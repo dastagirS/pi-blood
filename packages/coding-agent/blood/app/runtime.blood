@@ -1,0 +1,897 @@
+namespace pi_coding_agent
+
+priv fn runtime_poll_stdin_readable(timeout_ms: i32) -> Option<bool> needs { std.sys.Poll } {
+    let poller_result: Option<std.sys.Poller> = try {
+        Option.Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let poller = match poller_result {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    let token = std.sys.Token { raw: EVENT_POLL_TOKEN_STDIN }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let registered: bool = try {
+        std.sys.Poll.register(mut poller, 0, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        return Option.None
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    let timeout_ns = if timeout_ms <= 0 {
+        Option.Some(0u64)
+    } else {
+        Option.Some(timeout_ms.to_u64() * 1_000_000)
+    }
+    let count: Option<u64> = try {
+        Option.Some(std.sys.Poll.wait(mut poller, mut events, timeout_ns)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    match count {
+        Option.Some(value) => Option.Some(value > 0),
+        Option.None => Option.None,
+    }
+}
+
+pub fn CodingApp.flush_output(mut app: CodingApp) -> bool needs { std.sys.Stdio } {
+    let output = app.ui.screen.terminal.take_output()
+    pi_tui.write_process_stdout(output)
+}
+
+pub fn CodingApp.configure_write_log(mut app: CodingApp) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = pi_tui.runtime_resolve_write_log_path()
+    app.ui.screen.terminal.configure_write_log(path)
+}
+
+pub fn CodingApp.flush_write_log(mut app: CodingApp) -> bool needs { std.sys.Fs } {
+    let path = app.ui.screen.terminal.write_log_path.clone()
+    let data = app.ui.screen.terminal.take_write_log()
+    if path.len() == 0 || data.len() == 0 {
+        return true
+    }
+    if pi_tui.host_append_text_file(path, data) {
+        true
+    } else {
+        app.write_log_write_failed = true
+        false
+    }
+}
+
+pub fn CodingApp.configure_native_input(mut app: CodingApp) needs { std.sys.Env, tui_native.NativePlatform } {
+    let is_macos = std.os.macos()
+    let is_windows = std.os.windows()
+    app.ui.screen.platform_macos = is_macos
+    app.ui.screen.platform_windows = is_windows
+    app.ui.screen.terminal.configure_native_input(is_macos, pi_tui.runtime_term_program())
+    app.ui.screen.terminal.enable_windows_virtual_terminal_input()
+    if is_windows {
+        app.ui.screen.terminal.native_shift_enter_detection = true
+    }
+}
+
+pub fn CodingApp.sync_exit_restore_sequence(mut app: CodingApp) needs { tui_native.NativePlatform } {
+    let next = match app.ui.screen.exit_restore_sequence() {
+        Option.Some(sequence) => sequence,
+        Option.None => "",
+    }
+    if next == app.exit_restore_sequence_registered {
+        return
+    }
+    let _ = tui_native.set_exit_restore_sequence(next)
+    app.exit_restore_sequence_registered = next
+}
+
+pub fn CodingApp.refresh_dimensions(mut app: CodingApp) -> bool needs { std.sys.Tty } {
+    let dimensions = pi_tui.query_process_terminal_size()
+    let cols = dimensions.0
+    let rows = dimensions.1
+    if cols == app.ui.screen.terminal.cols && rows == app.ui.screen.terminal.rows {
+        return false
+    }
+    app.ui.screen.terminal.resize(cols, rows)
+    app.ui.screen.request_render(true)
+    true
+}
+
+pub fn CodingApp.next_poll_timeout_ms(app: view CodingApp, now_ms: u64) -> i32 {
+    let timeout = EVENT_POLL_INTERVAL_MS
+    let wait = pi_tui.runtime_timeout_until(app.stdin_buffer.pending_deadline_ms(), now_ms, timeout)
+    let with_timer = pi_tui.runtime_timeout_until(
+        app.ui.screen.next_timer_deadline_ms(),
+        now_ms,
+        wait,
+    )
+    let with_progress = pi_tui.runtime_timeout_until(
+        app.ui.screen.terminal.next_progress_keepalive_deadline_ms(),
+        now_ms,
+        with_timer,
+    )
+    with_progress.to_i32()
+}
+
+pub fn CodingApp.apply_advance(mut app: CodingApp, now_ms: u64) -> bool {
+    let _ = app.ui.screen.terminal.tick(now_ms)
+    app.ui.advance(now_ms)
+}
+
+pub fn CodingApp.route_input(mut app: CodingApp, data: str, now_ms: u64) {
+    if app.exit_requested || data.len() == 0 {
+        return
+    }
+    let sequences = app.ui.screen.terminal.ingest_input_sequence(data)
+    let index: u64 = 0
+    while index < sequences.len() && !app.exit_requested {
+        let _ = app.ui.handle_input(sequences[index].clone(), now_ms)
+        index += 1
+    }
+}
+
+pub fn CodingApp.drain_stdin_events(mut app: CodingApp, now_ms: u64) {
+    let _ = app.stdin_buffer.tick(now_ms)
+    let events = app.stdin_buffer.take_events()
+    let limit = if events.len() > MAX_INPUT_EVENTS_PER_PASS {
+        MAX_INPUT_EVENTS_PER_PASS
+    } else {
+        events.len()
+    }
+    let index: u64 = 0
+    while index < limit && !app.exit_requested {
+        let event = events[index].clone()
+        match event {
+            tui_terminal.StdinBufferEvent.Data(text) => {
+                app.route_input(text, now_ms)
+            },
+            tui_terminal.StdinBufferEvent.Paste(content) => {
+                app.route_input(pi_tui.paste_input_sequence(content), now_ms)
+            },
+        }
+        index += 1
+    }
+}
+
+pub fn CodingApp.read_input_chunk(mut app: CodingApp, now_ms: u64) -> bool needs { std.sys.Stdio } {
+    match pi_tui.read_process_input_chunk() {
+        Option.Some(chunk) => {
+            let _ = app.stdin_buffer.feed(chunk, now_ms)
+            true
+        },
+        Option.None => false,
+    }
+}
+
+pub fn CodingApp.process_host_requests(mut app: CodingApp, now_ms: u64) needs { std.sys.Process, tui_native.NativePlatform } {
+    match app.ui.screen.take_pending_copy() {
+        Option.Some(text) => {
+            let copied = pi_tui.copy_host_clipboard(text)
+            if copied {
+                app.ui.screen.complete_copy(pi_tui.AltScreenCopyOutcome.Success, now_ms)
+            } else {
+                app.copy_write_failed = true
+                app.ui.screen.complete_copy(pi_tui.AltScreenCopyOutcome.GenericFailure, now_ms)
+            }
+        },
+        Option.None => (),
+    }
+    match app.ui.screen.take_pending_open_url() {
+        Option.Some(url) => {
+            let opened = pi_tui.open_host_url(url)
+            if !opened {
+                app.url_open_failed = true
+                app.ui.flash("Failed to open URL", now_ms)
+            }
+        },
+        Option.None => (),
+    }
+    let paste_count = app.ui.screen.right_click_paste_count
+    if paste_count > app.last_right_click_paste_count {
+        app.last_right_click_paste_count = paste_count
+        match pi_tui.read_host_clipboard() {
+            Option.Some(text) => {
+                if text.len() > 0 {
+                    app.route_input(pi_tui.paste_input_sequence(text), now_ms)
+                }
+            },
+            Option.None => {
+                app.clipboard_read_failed = true
+            },
+        }
+    }
+}
+
+pub fn CodingApp.stream_tick(mut app: CodingApp, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Poll } {
+    match runtime_poll_stdin_readable(0) {
+        Option.Some(readable) => {
+            if readable {
+                match pi_tui.read_process_input_chunk() {
+                    Option.Some(chunk) => {
+                        let _ = app.stdin_buffer.feed(chunk, now_ms)
+                    },
+                    Option.None => (),
+                }
+            }
+        },
+        Option.None => (),
+    }
+    app.drain_stream_stdin(now_ms)
+    if app.exit_requested || app.abort_requested {
+        return false
+    }
+    let _ = app.ui.screen.terminal.tick(now_ms)
+    let _ = app.ui.advance(now_ms)
+    let _ = app.flush_output()
+    !app.exit_requested && !app.abort_requested
+}
+
+pub fn CodingApp.drain_stream_stdin(mut app: CodingApp, now_ms: u64) {
+    let _ = app.stdin_buffer.tick(now_ms)
+    let events = app.stdin_buffer.take_events()
+    let limit = if events.len() > MAX_INPUT_EVENTS_PER_PASS {
+        MAX_INPUT_EVENTS_PER_PASS
+    } else {
+        events.len()
+    }
+    let index: u64 = 0
+    while index < limit && !app.exit_requested && !app.abort_requested {
+        let event = events[index].clone()
+        match event {
+            tui_terminal.StdinBufferEvent.Data(text) => {
+                app.route_input(text, now_ms)
+            },
+            tui_terminal.StdinBufferEvent.Paste(content) => {
+                app.route_input(pi_tui.paste_input_sequence(content), now_ms)
+            },
+        }
+        app.consume_stream_events(now_ms)
+        index += 1
+    }
+}
+
+pub fn CodingApp.consume_stream_events(mut app: CodingApp, now_ms: u64) {
+    let count: u64 = 0
+    let running = true
+    while running && count < MAX_UI_EVENTS_PER_PASS {
+        match app.ui.take_event() {
+            Option.Some(event) => {
+                match event {
+                    pi_coding_ui.UiEvent.AbortRequested => {
+                        app.abort_requested = true
+                        app.activity = "Cancelling"
+                        app.ui.flash("Cancelling…", now_ms)
+                    },
+                    pi_coding_ui.UiEvent.QuitRequested => {
+                        app.abort_requested = true
+                        app.finish_exit(0)
+                    },
+                    _ => (),
+                }
+            },
+            Option.None => {
+                break
+            },
+        }
+        count += 1
+    }
+}
+
+pub fn CodingApp.consume_provider_event(mut app: CodingApp, event: pi_provider.ProviderEvent, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Poll } {
+    match event {
+        pi_provider.ProviderEvent.TextDelta { text } => {
+            app.ui.append_assistant_text(text)
+        },
+        pi_provider.ProviderEvent.ThinkingDelta { text } => {
+            app.ui.append_thinking(text)
+        },
+        pi_provider.ProviderEvent.ToolCallDelta { .. } => (),
+        pi_provider.ProviderEvent.Usage { .. } => (),
+        pi_provider.ProviderEvent.Retry { attempt, message } => {
+            app.ui.flash("Retry ${attempt}: ${message}", now_ms)
+        },
+        pi_provider.ProviderEvent.Done { .. } => (),
+        pi_provider.ProviderEvent.Error { message, .. } => {
+            app.stream_error_message = message.clone()
+        },
+    }
+    app.stream_tick(now_ms)
+}
+
+pub fn CodingApp.stream_round(mut app: CodingApp, now_ms: u64) -> pi_provider.ProviderStreamResult needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let request = app.session.build_request(
+        app.config.provider,
+        pi_agent_tools.tool_specs(),
+    )
+    app.ui.begin_assistant_message(now_ms)
+    let result = pi_provider.stream_provider(
+        app.config.provider.clone(),
+        request,
+        Option.None,
+        |event: pi_provider.ProviderEvent| -> bool {
+            app.consume_provider_event(event, pi_tui.runtime_now_ms())
+        },
+    )
+    app.ui.finish_assistant_message(pi_tui.runtime_now_ms())
+    result
+}
+
+pub fn CodingApp.execute_tool_call(mut app: CodingApp, call: pi_provider.ProviderToolCall, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Process, tui_native.NativePlatform } {
+    match pi_agent_tools.prepare_tool_call(call) {
+        pi_agent_tools.ToolPrepareResult.Invalid { call_id, name, message } => {
+            app.ui.add_tool_card(call_id, name, "Invalid tool call", message)
+            let result = pi_agent_tools.invalid_tool_result(call_id, name, message)
+            app.ui.update_tool_card(
+                result.call_id,
+                result.title,
+                result.output,
+                result.diff,
+                result.is_error,
+                "invalid",
+            )
+            app.session.record_tool_result(call, result, pi_tui.runtime_now_ms())
+            app.mark_dirty_and_save()
+            app.refresh_chrome()
+            !app.exit_requested && !app.abort_requested
+        },
+        pi_agent_tools.ToolPrepareResult.Ready { invocation, approval } => {
+            let details = match approval.clone() {
+                Option.Some(request) => request.details.clone(),
+                Option.None => call.arguments_json.clone(),
+            }
+            app.ui.add_tool_card(call.id, call.name, "Tool call", details)
+            let approved = if app.config.auto_approve {
+                true
+            } else {
+                match approval {
+                    Option.Some(request) => app.request_tool_approval(request, now_ms),
+                    Option.None => true,
+                }
+            }
+            if app.exit_requested || app.abort_requested {
+                return false
+            }
+            if !approved {
+                let result = pi_agent_tools.ToolResult {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    title: "Tool denied",
+                    output: "Tool call denied by user",
+                    is_error: true,
+                    duration_ms: 0u64,
+                }
+                app.ui.update_tool_card(
+                    call.id,
+                    result.title,
+                    result.output,
+                    result.diff,
+                    true,
+                    "denied",
+                )
+                app.session.record_tool_result(call, result, pi_tui.runtime_now_ms())
+                app.mark_dirty_and_save()
+                app.refresh_chrome()
+                return !app.exit_requested && !app.abort_requested
+            }
+            app.set_activity("Running ${call.name}", pi_tui.runtime_now_ms())
+            let result = pi_agent_tools.execute_tool(
+                call.id,
+                call.name,
+                invocation,
+                app.config.workspace_root,
+                true,
+            )
+            let status = if result.is_error { "failed" } else { "done" }
+            app.ui.update_tool_card(
+                call.id,
+                result.title,
+                result.output,
+                result.diff,
+                result.is_error,
+                status,
+            )
+            app.session.record_tool_result(call, result, pi_tui.runtime_now_ms())
+            app.mark_dirty_and_save()
+            app.refresh_chrome()
+            !app.exit_requested && !app.abort_requested
+        },
+    }
+}
+
+pub fn CodingApp.request_tool_approval(mut app: CodingApp, request: pi_agent_tools.ApprovalRequest, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, tui_native.NativePlatform } {
+    app.pending_approval = Option.Some(request.clone())
+    app.approval_decision = Option.None
+    app.ui.show_approval(
+        pi_coding_ui.UiApprovalRequest {
+            call_id: request.call_id.clone(),
+            tool_name: request.tool_name.clone(),
+            title: request.title.clone(),
+            details: request.details.clone(),
+            destructive: request.destructive,
+        },
+        now_ms,
+    )
+    app.ui.flash("Approve tool call? (y/n)", now_ms)
+    while app.approval_decision.is_none()
+        && !app.exit_requested
+        && !app.abort_requested
+        && app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Approval {
+        let loop_now = pi_tui.runtime_now_ms()
+        let _ = app.refresh_dimensions()
+        let _ = app.apply_advance(loop_now)
+        let _ = app.flush_write_log()
+        let _ = app.flush_output()
+        let timeout = app.next_poll_timeout_ms(pi_tui.runtime_now_ms())
+        match runtime_poll_stdin_readable(timeout) {
+            Option.None => {
+                app.finish_exit(1)
+                break
+            },
+            Option.Some(readable) => {
+                if readable {
+                    let input_now = pi_tui.runtime_now_ms()
+                    app.ui.screen.terminal.refresh_native_shift_pressed()
+                    if !app.read_input_chunk(input_now) {
+                        app.finish_exit(0)
+                        break
+                    }
+                }
+            },
+        }
+        if app.exit_requested {
+            break
+        }
+        let after_ms = pi_tui.runtime_now_ms()
+        let _ = app.refresh_dimensions()
+        app.ui.screen.terminal.refresh_native_shift_pressed()
+        app.drain_approval_stdin(after_ms)
+        let _ = app.apply_advance(pi_tui.runtime_now_ms())
+        let _ = app.flush_write_log()
+        let _ = app.flush_output()
+    }
+    let approved = match app.approval_decision {
+        Option.Some(value) => value,
+        Option.None => false,
+    }
+    app.pending_approval = Option.None
+    app.approval_decision = Option.None
+    if app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Approval {
+        app.ui.close_overlay()
+    }
+    app.ui.focus_editor()
+    approved
+}
+
+pub fn CodingApp.drain_approval_stdin(mut app: CodingApp, now_ms: u64) {
+    let _ = app.stdin_buffer.tick(now_ms)
+    let events = app.stdin_buffer.take_events()
+    let limit = if events.len() > MAX_INPUT_EVENTS_PER_PASS {
+        MAX_INPUT_EVENTS_PER_PASS
+    } else {
+        events.len()
+    }
+    let index: u64 = 0
+    while index < limit
+        && app.approval_decision.is_none()
+        && !app.exit_requested
+        && !app.abort_requested
+        && app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Approval {
+        let event = events[index].clone()
+        match event {
+            tui_terminal.StdinBufferEvent.Data(text) => {
+                app.route_input(text, now_ms)
+            },
+            tui_terminal.StdinBufferEvent.Paste(content) => {
+                app.route_input(pi_tui.paste_input_sequence(content), now_ms)
+            },
+        }
+        app.consume_approval_events(now_ms)
+        index += 1
+    }
+}
+
+pub fn CodingApp.consume_approval_events(mut app: CodingApp, now_ms: u64) {
+    let count: u64 = 0
+    let running = true
+    while running && count < MAX_UI_EVENTS_PER_PASS {
+        match app.ui.take_event() {
+            Option.Some(event) => {
+                match event {
+                    pi_coding_ui.UiEvent.ApprovalDecision { approved } => {
+                        app.approval_decision = Option.Some(approved)
+                        app.pending_approval = Option.None
+                    },
+                    pi_coding_ui.UiEvent.AbortRequested => {
+                        app.approval_decision = Option.Some(false)
+                        app.pending_approval = Option.None
+                        app.abort_requested = true
+                    },
+                    pi_coding_ui.UiEvent.QuitRequested => {
+                        app.approval_decision = Option.Some(false)
+                        app.pending_approval = Option.None
+                        app.abort_requested = true
+                        app.finish_exit(0)
+                    },
+                    _ => (),
+                }
+            },
+            Option.None => {
+                break
+            },
+        }
+        count += 1
+    }
+}
+
+pub fn CodingApp.record_user_prompt(mut app: CodingApp, prompt: str, now_ms: u64) needs { std.sys.Fs } {
+    app.last_user_prompt = prompt.clone()
+    app.ui.add_user_message(prompt)
+    app.session.record_user_message(prompt, now_ms)
+    if app.session.title.len() == 0 || app.session.title == "New session" {
+        let trimmed = prompt.trim()
+        let lines = std.text.split(trimmed, "\n")
+        let first = if lines.len() > 0 { lines[0].clone() } else { trimmed.clone() }
+        if first.len() > 0 {
+            app.session.title = first
+        }
+    }
+    app.persist_session()
+}
+
+pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if app.busy {
+        app.ui.flash("Request already in progress", now_ms)
+        return
+    }
+    app.begin_busy("Thinking", now_ms)
+    let rounds: u64 = 0
+    let finished = false
+    while !finished && rounds < MAX_TOOL_ROUNDS && !app.exit_requested && !app.abort_requested {
+        rounds += 1
+        app.stream_error_message = ""
+        app.set_activity(if rounds == 1u64 { "Thinking" } else { "Continuing" }, pi_tui.runtime_now_ms())
+        let result = app.stream_round(pi_tui.runtime_now_ms())
+        match result.status {
+            pi_provider.ProviderStatus.Ok => {
+                let calls = app.session.record_assistant_result(result, pi_tui.runtime_now_ms())
+                if result.text.len() > 0 {
+                    app.last_assistant_text = result.text.clone()
+                }
+                app.persist_session()
+                app.refresh_chrome()
+                if calls.len() == 0u64 {
+                    finished = true
+                } else {
+                    let index: u64 = 0
+                    while index < calls.len() && !app.exit_requested && !app.abort_requested {
+                        let call = calls[index].clone()
+                        let _ = app.execute_tool_call(call, pi_tui.runtime_now_ms())
+                        index += 1
+                    }
+                    if app.exit_requested || app.abort_requested {
+                        finished = true
+                    }
+                }
+            },
+            pi_provider.ProviderStatus.Aborted => {
+                if result.text.len() > 0 || result.thinking.len() > 0 {
+                    let partial = pi_provider.ProviderStreamResult {
+                        status: pi_provider.ProviderStatus.Aborted,
+                        stop_reason: pi_provider.StopReason.Aborted,
+                        usage: result.usage,
+                        text: result.text.clone(),
+                        thinking: result.thinking.clone(),
+                    }
+                    let _ = app.session.record_assistant_result(partial, pi_tui.runtime_now_ms())
+                    app.last_assistant_text = result.text.clone()
+                }
+                app.ui.add_system_message("Generation cancelled")
+                app.mark_dirty_and_save()
+                finished = true
+            },
+            pi_provider.ProviderStatus.Failed => {
+                let message = if result.error_message.len() > 0 {
+                    result.error_message.clone()
+                } else if app.stream_error_message.len() > 0 {
+                    app.stream_error_message.clone()
+                } else {
+                    "Provider request failed"
+                }
+                app.ui.add_error_message(message)
+                app.ui.flash("Provider request failed", pi_tui.runtime_now_ms())
+                finished = true
+            },
+        }
+    }
+    if rounds >= MAX_TOOL_ROUNDS && !finished && !app.exit_requested && !app.abort_requested {
+        app.ui.add_error_message("Stopped after maximum tool rounds")
+    }
+    app.end_busy(pi_tui.runtime_now_ms())
+    app.persist_session()
+}
+
+pub fn CodingApp.submit_prompt(mut app: CodingApp, text: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if app.busy {
+        return
+    }
+    let prompt = text.trim()
+    if prompt.len() == 0 {
+        return
+    }
+    app.ui.clear_editor()
+    if prompt.starts_with("/") {
+        match pi_coding_core.parse_slash_command(prompt) {
+            Option.Some(command) => {
+                app.handle_command(command.name, command.argument, now_ms)
+            },
+            Option.None => {
+                app.ui.add_error_message("Invalid slash command. Type /help for available commands.")
+            },
+        }
+        return
+    }
+    app.record_user_prompt(prompt, now_ms)
+    app.run_agent_turn(now_ms)
+}
+
+pub fn CodingApp.retry_last_turn(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if app.busy {
+        app.ui.flash("Request already in progress", now_ms)
+        return
+    }
+    if app.last_user_prompt.len() == 0 {
+        app.ui.flash("Nothing to retry", now_ms)
+        return
+    }
+    app.run_agent_turn(now_ms)
+}
+
+pub fn CodingApp.copy_last_assistant(mut app: CodingApp, now_ms: u64) {
+    let text = app.last_assistant_text.clone()
+    if text.len() == 0 {
+        app.ui.flash("No assistant response to copy", now_ms)
+        return
+    }
+    let _ = app.ui.screen.copy_text_to_clipboard(text, now_ms)
+}
+
+pub fn CodingApp.status_summary(app: view CodingApp) -> str {
+    "Session `${app.session.id}` · `${app.session.title}`\nProvider `${provider_display_id(app.config.provider)}` · model `${app.config.provider.model.id}` · workspace `${app.config.workspace_root}`\nTokens in ${app.session.total_input_tokens} / out ${app.session.total_output_tokens} · cost ${format_cost(app.session.total_cost_usd)}\nAuto-approve ${app.config.auto_approve} · show thinking ${app.show_thinking} · messages ${app.session.messages.len()}"
+}
+
+pub fn CodingApp.handle_command(mut app: CodingApp, raw_name: str, argument: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let name = normalize_command_name(raw_name)
+    match name {
+        "help" => {
+            app.show_help_overlay()
+        },
+        "model" => {
+            let requested = argument.trim()
+            if requested.len() > 0 {
+                app.apply_model_selection(requested, now_ms)
+            } else {
+                app.show_models_overlay()
+            }
+        },
+        "models" => {
+            let requested = argument.trim()
+            if requested == "refresh" {
+                app.refresh_models(now_ms)
+            } else if requested.len() > 0 {
+                app.apply_model_selection(requested, now_ms)
+            } else {
+                app.show_models_overlay()
+            }
+        },
+        "settings" => {
+            app.show_settings_overlay()
+        },
+        "sessions" => {
+            app.show_sessions_overlay(now_ms)
+        },
+        "new" => {
+            app.reset_to_new_session(now_ms, true)
+        },
+        "clear" => {
+            app.clear_conversation(now_ms)
+        },
+        "status" => {
+            app.ui.add_system_message(app.status_summary())
+        },
+        "copy" => {
+            app.copy_last_assistant(now_ms)
+        },
+        "retry" => {
+            app.retry_last_turn(now_ms)
+        },
+        "thinking" => {
+            let text_arg = argument.trim()
+            let enabled = if text_arg == "on" {
+                true
+            } else if text_arg == "off" {
+                false
+            } else {
+                !app.show_thinking
+            }
+            app.show_thinking = enabled
+            app.ui.set_show_thinking(enabled)
+            app.ui.add_system_message(if app.show_thinking { "Thinking display enabled" } else { "Thinking display disabled" })
+            app.refresh_chrome()
+        },
+        "quit" => {
+            app.persist_session()
+            app.finish_exit(0)
+        },
+        "exit" => {
+            app.persist_session()
+            app.finish_exit(0)
+        },
+        _ => {
+            app.ui.add_error_message("Unknown command `/${name}`. Type `/help` for available commands.")
+        },
+    }
+}
+
+pub fn normalize_command_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("/") {
+        let parts = std.text.split(trimmed, "/")
+        if parts.len() >= 2 {
+            return parts[1].clone()
+        }
+    }
+    trimmed.clone()
+}
+
+pub fn CodingApp.consume_ui_events(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let count: u64 = 0
+    while count < MAX_UI_EVENTS_PER_PASS && !app.exit_requested {
+        match app.ui.take_event() {
+            Option.Some(event) => {
+                app.handle_ui_event(event, pi_tui.runtime_now_ms())
+            },
+            Option.None => {
+                break
+            },
+        }
+        count += 1
+    }
+    let _ = now_ms
+}
+
+pub fn CodingApp.handle_ui_event(mut app: CodingApp, event: pi_coding_ui.UiEvent, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    match event {
+        pi_coding_ui.UiEvent.SubmitPrompt { text } => {
+            app.submit_prompt(text, now_ms)
+        },
+        pi_coding_ui.UiEvent.AbortRequested => {
+            if app.busy {
+                app.abort_requested = true
+            } else {
+                app.ui.flash("Nothing to cancel", now_ms)
+            }
+        },
+        pi_coding_ui.UiEvent.QuitRequested => {
+            app.persist_session()
+            app.finish_exit(0)
+        },
+        pi_coding_ui.UiEvent.ModelSelected { model_id } => {
+            app.apply_model_selection(model_id, now_ms)
+        },
+        pi_coding_ui.UiEvent.SettingChanged { id, value } => {
+            app.apply_setting(id, value, now_ms)
+            app.mark_dirty_and_save()
+        },
+        pi_coding_ui.UiEvent.SessionSelected { id } => {
+            app.load_session_by_id(id, now_ms)
+        },
+        pi_coding_ui.UiEvent.NewSessionRequested => {
+            app.reset_to_new_session(now_ms, true)
+        },
+        pi_coding_ui.UiEvent.ClearRequested => {
+            app.clear_conversation(now_ms)
+        },
+        pi_coding_ui.UiEvent.CopyRequested => {
+            app.copy_last_assistant(now_ms)
+        },
+        pi_coding_ui.UiEvent.RetryRequested => {
+            app.retry_last_turn(now_ms)
+        },
+        pi_coding_ui.UiEvent.StatusRequested => {
+            app.ui.add_system_message(app.status_summary())
+        },
+        pi_coding_ui.UiEvent.ToggleThinkingRequested => {
+            app.show_thinking = !app.show_thinking
+            app.ui.set_show_thinking(app.show_thinking)
+            app.ui.add_system_message(if app.show_thinking { "Thinking display enabled" } else { "Thinking display disabled" })
+            app.refresh_chrome()
+        },
+        pi_coding_ui.UiEvent.ApprovalDecision { approved } => {
+            match app.pending_approval {
+                Option.Some(_) => {
+                    app.approval_decision = Option.Some(approved)
+                    app.pending_approval = Option.None
+                },
+                Option.None => (),
+            }
+        },
+    }
+}
+
+pub fn run_coding_agent(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if !app.raw.enter() {
+        app.finish_exit(1)
+        return app.exit_code
+    }
+    let _ = app.refresh_dimensions()
+    app.configure_native_input()
+    app.configure_write_log()
+    let start_ms = pi_tui.runtime_now_ms()
+    app.ui.screen.start(start_ms)
+    app.sync_exit_restore_sequence()
+    app.ui.focus_editor()
+    app.refresh_chrome()
+    let _ = app.ui.screen.render_now(true, start_ms)
+    let _ = app.flush_write_log()
+    let _ = app.flush_output()
+    while !app.exit_requested {
+        let now_ms = pi_tui.runtime_now_ms()
+        let _ = app.refresh_dimensions()
+        let _ = app.apply_advance(now_ms)
+        let _ = app.flush_write_log()
+        let _ = app.flush_output()
+        if app.exit_requested {
+            break
+        }
+        let timeout = app.next_poll_timeout_ms(pi_tui.runtime_now_ms())
+        match runtime_poll_stdin_readable(timeout) {
+            Option.None => {
+                app.finish_exit(1)
+                break
+            },
+            Option.Some(readable) => {
+                if readable {
+                    let loop_now = pi_tui.runtime_now_ms()
+                    app.ui.screen.terminal.refresh_native_shift_pressed()
+                    if !app.read_input_chunk(loop_now) {
+                        app.finish_exit(0)
+                        break
+                    }
+                }
+            },
+        }
+        if app.exit_requested {
+            break
+        }
+        let after_ms = pi_tui.runtime_now_ms()
+        let _ = app.refresh_dimensions()
+        app.ui.screen.terminal.refresh_native_shift_pressed()
+        app.drain_stdin_events(after_ms)
+        if app.exit_requested {
+            break
+        }
+        app.process_host_requests(after_ms)
+        app.consume_ui_events(after_ms)
+        if app.exit_requested {
+            break
+        }
+        let _ = app.apply_advance(pi_tui.runtime_now_ms())
+        app.sync_exit_restore_sequence()
+        let _ = app.flush_write_log()
+        let _ = app.flush_output()
+    }
+    app.persist_session()
+    if !app.ui.screen.stopped {
+        app.ui.screen.terminal.begin_drain_input()
+        let _ = pi_tui.drain_process_input(EVENT_DRAIN_MAX_MS, EVENT_DRAIN_IDLE_MS)
+        app.ui.screen.stop(pi_tui.TuiStopOptions {}, pi_tui.runtime_now_ms())
+    }
+    app.sync_exit_restore_sequence()
+    let _ = app.flush_write_log()
+    let _ = app.flush_output()
+    app.raw.exit()
+    app.exit_code
+}

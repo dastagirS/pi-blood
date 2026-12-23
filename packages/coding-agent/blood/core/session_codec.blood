@@ -1,0 +1,416 @@
+namespace pi_coding_core
+
+priv const MAX_SESSION_BYTES: u64 = 16_777_216
+priv const MAX_SESSION_MESSAGES: u64 = 10_000
+priv const MAX_TOOL_CALLS_PER_MESSAGE: u64 = 512
+priv const SESSION_FILE_SUFFIX: str = ".json"
+
+@derive(Copy)
+priv enum JsonField {
+    Missing
+    Present { cursor: std.json.Cursor }
+}
+
+@derive(Copy)
+priv enum JsonNext {
+    End
+    Item { cursor: std.json.Cursor }
+}
+
+priv fn read_field(c: std.json.Cursor, key: str) -> JsonField fails { std.json.Bad } {
+    let field = c.get_field(key) catch {
+        std.json.Bad { at, field, expected, found } => fail std.json.Bad { at, field, expected, found },
+    }
+    match field {
+        Option.Some(cursor) => JsonField.Present { cursor },
+        Option.None => JsonField.Missing,
+    }
+}
+
+priv fn next_array_item(mut cursor: std.json.Cursor) -> JsonNext fails { std.json.Bad } {
+    let next = cursor.next_elem() catch {
+        std.json.Bad { at, field, expected, found } => fail std.json.Bad { at, field, expected, found },
+    }
+    match next {
+        Option.Some(item) => JsonNext.Item { cursor: item },
+        Option.None => JsonNext.End,
+    }
+}
+
+priv fn role_name(role: pi_provider.ProviderRole) -> str {
+    match role {
+        pi_provider.ProviderRole.System => "system",
+        pi_provider.ProviderRole.User => "user",
+        pi_provider.ProviderRole.Assistant => "assistant",
+        pi_provider.ProviderRole.Tool => "tool",
+    }
+}
+
+priv fn role_from_name(name: str) -> pi_provider.ProviderRole {
+    let normalized = std.text.lower(std.text.trim(name))
+    if normalized == "system" {
+        pi_provider.ProviderRole.System
+    } else if normalized == "assistant" {
+        pi_provider.ProviderRole.Assistant
+    } else if normalized == "tool" {
+        pi_provider.ProviderRole.Tool
+    } else {
+        pi_provider.ProviderRole.User
+    }
+}
+
+priv fn message_output_text(message: view ConversationMessage) -> str {
+    if message.tool_result is .Some(result) {
+        if result.output.len() > 0 {
+            result.output.clone()
+        } else {
+            message.content.clone()
+        }
+    } else {
+        message.content.clone()
+    }
+}
+
+priv fn message_error_text(message: view ConversationMessage) -> str {
+    if message.error.len() > 0 {
+        message.error.clone()
+    } else if message.is_error {
+        message.content.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn write_model(mut w: std.json.Writer, model: view pi_provider.ModelSpec) {
+    w.begin_object()
+    w.field_str("id", model.id)
+    w.field_str("name", model.name)
+    w.field_str("provider", model.provider)
+    w.field_u64("context_window", model.context_window)
+    w.field_u64("max_output_tokens", model.max_output_tokens)
+    w.field_f64("input_cost_per_million", model.input_cost_per_million)
+    w.field_f64("output_cost_per_million", model.output_cost_per_million)
+    w.field_bool("supports_tools", model.supports_tools)
+    w.field_bool("supports_reasoning", model.supports_reasoning)
+    w.end_object()
+}
+
+priv fn write_tool_call(mut w: std.json.Writer, call: view pi_provider.ProviderToolCall) {
+    w.begin_object()
+    w.field_str("id", call.id)
+    w.field_str("name", call.name)
+    w.field_str("arguments_json", call.arguments_json)
+    w.end_object()
+}
+
+priv fn write_tool_result(mut w: std.json.Writer, result: view pi_agent_tools.ToolResult) {
+    w.begin_object()
+    w.field_str("call_id", result.call_id)
+    w.field_str("name", result.name)
+    w.field_str("title", result.title)
+    w.field_str("output", result.output)
+    w.field_str("diff", result.diff)
+    w.field_bool("is_error", result.is_error)
+    w.key("exit_code")
+    match result.exit_code {
+        Option.Some(code) => w.i64(code.to_i64()),
+        Option.None => w.null(),
+    }
+    w.field_u64("duration_ms", result.duration_ms)
+    w.end_object()
+}
+
+priv fn write_message(mut w: std.json.Writer, message: view ConversationMessage) {
+    w.begin_object()
+    w.field_str("role", role_name(message.role))
+    w.field_str("content", message.content)
+    w.field_str("thinking", message.thinking)
+    w.field_str("tool_call_id", message.tool_call_id)
+    w.field_str("tool_name", message.tool_name)
+    w.field_bool("is_error", message.is_error)
+    w.field_str("error", message_error_text(message))
+    w.field_str("output", message_output_text(message))
+    w.key("tool_calls")
+    w.begin_array()
+    for call in message.tool_calls {
+        write_tool_call(mut w, call)
+    }
+    w.end_array()
+    w.key("tool_result")
+    match message.tool_result {
+        Option.Some(result) => write_tool_result(mut w, result),
+        Option.None => w.null(),
+    }
+    w.end_object()
+}
+
+priv fn encode_session(session: view AgentSession) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", SESSION_FORMAT_VERSION)
+    w.field_str("id", session.id)
+    w.field_str("title", session.title)
+    w.field_str("workspace", session.workspace_root)
+    w.key("model")
+    write_model(mut w, session.model)
+    w.field_str("system_prompt", session.system_prompt)
+    w.key("messages")
+    w.begin_array()
+    for message in session.messages {
+        write_message(mut w, message)
+    }
+    w.end_array()
+    w.field_u64("created_at_ms", session.created_at_ms)
+    w.field_u64("updated_at_ms", session.updated_at_ms)
+    w.field_u64("total_input_tokens", session.total_input_tokens)
+    w.field_u64("total_output_tokens", session.total_output_tokens)
+    w.field_f64("total_cost_usd", session.total_cost_usd)
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_model(c: std.json.Cursor) -> pi_provider.ModelSpec fails { std.json.Bad } {
+    pi_provider.ModelSpec {
+        id: c.str_or("id", "faux-coding-model")?,
+        name: c.str_or("name", "Faux Coding Model")?,
+        provider: c.str_or("provider", "faux")?,
+        context_window: c.u64_or("context_window", 128_000)?,
+        max_output_tokens: c.u64_or("max_output_tokens", 16_384)?,
+        input_cost_per_million: c.f64_or("input_cost_per_million", 0.0)?,
+        output_cost_per_million: c.f64_or("output_cost_per_million", 0.0)?,
+        supports_tools: c.bool_or("supports_tools", true)?,
+        supports_reasoning: c.bool_or("supports_reasoning", true)?,
+    }
+}
+
+priv fn decode_tool_call(c: std.json.Cursor) -> pi_provider.ProviderToolCall fails { std.json.Bad } {
+    let arguments_json = match read_field(c, "arguments_json")? {
+        JsonField.Present { cursor } => cursor.as_str()?,
+        JsonField.Missing => match read_field(c, "arguments")? {
+            JsonField.Present { cursor } => cursor.as_str()?,
+            JsonField.Missing => "{}",
+        },
+    }
+    pi_provider.ProviderToolCall {
+        id: c.str_or("id", "")?,
+        name: c.str_or("name", "")?,
+        arguments_json: arguments_json,
+    }
+}
+
+priv fn decode_tool_calls(root: std.json.Cursor) -> Vec<pi_provider.ProviderToolCall> fails { std.json.Bad } {
+    let calls = Vec.new<pi_provider.ProviderToolCall>()
+    let cursor = root
+    let count: u64 = 0
+    while count < MAX_TOOL_CALLS_PER_MESSAGE {
+        match next_array_item(mut cursor)? {
+            JsonNext.End => return calls,
+            JsonNext.Item { cursor: item } => {
+                calls.push(decode_tool_call(item)?)
+                count += 1
+            },
+        }
+    }
+    calls
+}
+
+priv fn decode_tool_result(c: std.json.Cursor) -> pi_agent_tools.ToolResult fails { std.json.Bad } {
+    let exit_code: Option<i32> = match read_field(c, "exit_code")? {
+        JsonField.Present { cursor } => match cursor.kind()? {
+            std.json.Kind.Null => Option.None,
+            _ => Option.Some(cursor.as_i64()?.to_i32()),
+        },
+        JsonField.Missing => Option.None,
+    }
+    pi_agent_tools.ToolResult {
+        call_id: c.str_or("call_id", "")?,
+        name: c.str_or("name", "")?,
+        title: c.str_or("title", "")?,
+        output: c.str_or("output", "")?,
+        diff: c.str_or("diff", "")?,
+        is_error: c.bool_or("is_error", false)?,
+        exit_code: exit_code,
+        duration_ms: c.u64_or("duration_ms", 0)?,
+    }
+}
+
+priv fn decode_message(c: std.json.Cursor) -> ConversationMessage fails { std.json.Bad } {
+    let content = match read_field(c, "content")? {
+        JsonField.Present { cursor } => cursor.as_str()?,
+        JsonField.Missing => match read_field(c, "output")? {
+            JsonField.Present { cursor } => cursor.as_str()?,
+            JsonField.Missing => "",
+        },
+    }
+    let is_error = c.bool_or("is_error", false)?
+    let error = c.str_or("error", "")?
+    if is_error && error.len() == 0 {
+        error = content.clone()
+    }
+    let tool_calls = match read_field(c, "tool_calls")? {
+        JsonField.Present { cursor } => decode_tool_calls(cursor)?,
+        JsonField.Missing => Vec.new<pi_provider.ProviderToolCall>(),
+    }
+    let tool_result: Option<pi_agent_tools.ToolResult> = match read_field(c, "tool_result")? {
+        JsonField.Present { cursor } => match cursor.kind()? {
+            std.json.Kind.Null => Option.None,
+            _ => Option.Some(decode_tool_result(cursor)?),
+        },
+        JsonField.Missing => Option.None,
+    }
+    ConversationMessage {
+        role: role_from_name(c.str_or("role", "user")?),
+        content: content,
+        thinking: c.str_or("thinking", "")?,
+        tool_call_id: c.str_or("tool_call_id", "")?,
+        tool_name: c.str_or("tool_name", "")?,
+        tool_calls: tool_calls,
+        is_error: is_error,
+        tool_result: tool_result,
+        error: error,
+    }
+}
+
+priv fn decode_messages(root: std.json.Cursor) -> Vec<ConversationMessage> fails { std.json.Bad } {
+    let messages = Vec.new<ConversationMessage>()
+    let cursor = root
+    let count: u64 = 0
+    while count < MAX_SESSION_MESSAGES {
+        match next_array_item(mut cursor)? {
+            JsonNext.End => return messages,
+            JsonNext.Item { cursor: item } => {
+                messages.push(decode_message(item)?)
+                count += 1
+            },
+        }
+    }
+    messages
+}
+
+priv fn decode_session_fields(text: str, requested_id: str) -> Option<AgentSession> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    match c.kind()? {
+        std.json.Kind.Object => (),
+        _ => return Option.None,
+    }
+    let version = c.u64_or("version", 0)?
+    if version != SESSION_FORMAT_VERSION {
+        return Option.None
+    }
+    let id = match read_field(c, "id")? {
+        JsonField.Present { cursor } => {
+            let raw = cursor.as_str()?
+            match sanitize_session_id(raw) {
+                Option.Some(valid) => valid,
+                Option.None => requested_id.clone(),
+            }
+        },
+        JsonField.Missing => requested_id.clone(),
+    }
+    let title = c.str_or("title", DEFAULT_SESSION_TITLE)?
+    let workspace = match read_field(c, "workspace")? {
+        JsonField.Present { cursor } => cursor.as_str()?,
+        JsonField.Missing => match read_field(c, "workspace_root")? {
+            JsonField.Present { cursor } => cursor.as_str()?,
+            JsonField.Missing => ".",
+        },
+    }
+    let model = match read_field(c, "model")? {
+        JsonField.Present { cursor } => match cursor.kind()? {
+            std.json.Kind.Null => pi_provider.default_model(),
+            _ => decode_model(cursor)?,
+        },
+        JsonField.Missing => pi_provider.default_model(),
+    }
+    let system_prompt = c.str_or("system_prompt", "")?
+    let messages = match read_field(c, "messages")? {
+        JsonField.Present { cursor } => decode_messages(cursor)?,
+        JsonField.Missing => Vec.new<ConversationMessage>(),
+    }
+    let created_at_ms = c.u64_or("created_at_ms", 0)?
+    let updated_at_ms = c.u64_or("updated_at_ms", 0)?
+    let total_input_tokens = c.u64_or("total_input_tokens", 0)?
+    let total_output_tokens = c.u64_or("total_output_tokens", 0)?
+    let total_cost_usd = c.f64_or("total_cost_usd", 0.0)?
+    Option.Some(AgentSession {
+        id: id,
+        title: title,
+        workspace_root: workspace,
+        model: model,
+        system_prompt: system_prompt,
+        messages: messages,
+        created_at_ms: created_at_ms,
+        updated_at_ms: updated_at_ms,
+        total_input_tokens: total_input_tokens,
+        total_output_tokens: total_output_tokens,
+        total_cost_usd: total_cost_usd,
+    })
+}
+
+priv fn decode_session(text: str, requested_id: str) -> Option<AgentSession> {
+    let result: Option<AgentSession> = try {
+        decode_session_fields(text, requested_id)?
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    result
+}
+
+priv fn session_file_path(directory: str, id: str) -> str {
+    std.path.join(directory, "${id}${SESSION_FILE_SUFFIX}")
+}
+
+priv fn session_id_from_file_name(name: str) -> Option<str> {
+    if !name.ends_with(SESSION_FILE_SUFFIX) || name.len() <= SESSION_FILE_SUFFIX.len() {
+        return Option.None
+    }
+    let stem = name[0..name.len() - SESSION_FILE_SUFFIX.len()].clone()
+    sanitize_session_id(stem)
+}
+
+priv fn ensure_session_directory(directory: str) -> bool needs { std.sys.Fs } {
+    if directory.len() == 0 {
+        return true
+    }
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(directory)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    made
+}
+
+priv fn read_session_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let result: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SESSION_BYTES)?
+        Option.Some(bytes.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    result
+}
+
+priv fn write_session_text(path: str, content: str) -> bool needs { std.sys.Fs } {
+    if content.len() > MAX_SESSION_BYTES {
+        return false
+    }
+    let bytes = std.bytes.of_str(content)
+    let atomic: bool = try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if atomic {
+        return true
+    }
+    let direct: bool = try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    direct
+}

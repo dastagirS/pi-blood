@@ -951,3 +951,9 @@ Set `PI_TUI_WRITE_LOG` to capture the raw ANSI stream written to stdout.
 ```bash
 PI_TUI_WRITE_LOG=/tmp/tui-ansi.log node test/chat-simple.ts
 ```
+
+## Pure Blood standalone implementation
+
+`blood/` contains a standalone native TUI rewritten in Blood with direct native OS integration through Blood FFI. It has no TypeScript facade, no WASM, no Node helper modules, and no host bridge. The TypeScript package above remains the original reference implementation.
+
+See [`blood/README.md`](blood/README.md) for workspace packages, tests, and the native demo command.

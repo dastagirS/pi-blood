@@ -1,0 +1,2071 @@
+namespace pi_provider
+
+pub const BLOOD_AUTH_FILE_NAME: str = "auth.json"
+pub const BLOOD_CONFIG_DIR_NAME: str = ".pi-coding-agent"
+pub const BLOOD_AGENT_DIR_ENV: str = "PI_CODING_AGENT_DIR"
+pub const OAUTH_REFRESH_SKEW_MS: u64 = 300_000u64
+
+priv const AUTH_MAX_FILE_BYTES: u64 = 1_048_576u64
+priv const AUTH_MAX_REFRESH_PAYLOAD_BYTES: u64 = 1_048_576u64
+priv const AUTH_MAX_CREDENTIALS: u64 = 512u64
+priv const AUTH_MAX_OBJECT_FIELDS: u64 = 128u64
+priv const AUTH_MAX_ENV_ENTRIES: u64 = 64u64
+priv const AUTH_MAX_EXTRA_FIELDS: u64 = 64u64
+priv const AUTH_FILE_MODE: u32 = 0o600
+priv const AUTH_DIR_MODE: u32 = 0o700
+
+@derive(Eq, Copy)
+pub enum CredentialKind {
+    ApiKey,
+    OAuth,
+}
+
+@derive(Eq)
+pub enum AuthError {
+    Io { message: str },
+    Malformed { message: str },
+    InvalidCredential { provider: str },
+}
+
+@derive(Eq, std.Json)
+pub struct AuthEnvEntry {
+    pub name: str = "",
+    pub value: str = "",
+}
+
+@derive(Eq, std.Json)
+pub struct AuthJsonField {
+    pub name: str = "",
+    pub value_json: str = "",
+}
+
+@derive(Eq, std.Json)
+pub struct AuthHeader {
+    pub name: str = "",
+    pub value: str = "",
+}
+
+@derive(Eq)
+pub enum Credential {
+    ApiKey {
+        provider: str = "",
+        key: str = "",
+        env: Vec<AuthEnvEntry> = Vec.new<AuthEnvEntry>(),
+        extra: Vec<AuthJsonField> = Vec.new<AuthJsonField>(),
+    },
+    OAuth {
+        provider: str = "",
+        access: str = "",
+        refresh: str = "",
+        expires: u64 = 0u64,
+        account: str = "",
+        extra: Vec<AuthJsonField> = Vec.new<AuthJsonField>(),
+    },
+}
+
+@derive(Eq)
+pub struct AuthRecord {
+    pub credentials: Vec<Credential> = Vec.new<Credential>(),
+}
+
+@derive(Eq)
+pub struct ResolvedAuth {
+    pub provider: str = "",
+    pub credential_kind: CredentialKind = CredentialKind.ApiKey,
+    pub api_key: str = "",
+    pub access_token: str = "",
+    pub headers: Vec<AuthHeader> = Vec.new<AuthHeader>(),
+    pub base_url: str = "",
+    pub env: Vec<AuthEnvEntry> = Vec.new<AuthEnvEntry>(),
+    pub source: str = "",
+    pub account: str = "",
+    pub expires_at: u64 = 0u64,
+}
+
+@derive(Eq)
+pub struct OAuthRefreshRequest {
+    pub provider: str = "",
+    pub token_url: str = "",
+    pub client_id: str = "",
+    pub refresh_token: str = "",
+    pub scope: str = "",
+    pub extra_params: Vec<AuthEnvEntry> = Vec.new<AuthEnvEntry>(),
+}
+
+/// Build a stored API-key credential for a provider.
+pub fn Credential.api_key(provider: str, key: str) -> Credential {
+    Credential.ApiKey {
+        provider: provider.clone(),
+        key: key.clone(),
+        env: Vec.new<AuthEnvEntry>(),
+        extra: Vec.new<AuthJsonField>(),
+    }
+}
+
+/// Build a stored OAuth credential for a provider.
+pub fn Credential.oauth(provider: str, access: str, refresh: str, expires: u64, account: str) -> Credential {
+    Credential.OAuth {
+        provider: provider.clone(),
+        access: access.clone(),
+        refresh: refresh.clone(),
+        expires,
+        account: account.clone(),
+        extra: Vec.new<AuthJsonField>(),
+    }
+}
+
+/// The provider id owning this credential.
+pub fn Credential.provider(credential: view Credential) -> str {
+    match credential {
+        Credential.ApiKey { provider, .. } => provider.clone(),
+        Credential.OAuth { provider, .. } => provider.clone(),
+    }
+}
+
+/// Whether this credential stores an API key or OAuth tokens.
+pub fn Credential.kind(credential: view Credential) -> CredentialKind {
+    match credential {
+        Credential.ApiKey { .. } => CredentialKind.ApiKey,
+        Credential.OAuth { .. } => CredentialKind.OAuth,
+    }
+}
+
+/// Whether this credential is an OAuth credential.
+pub fn Credential.is_oauth(credential: view Credential) -> bool {
+    Credential.kind(credential) == CredentialKind.OAuth
+}
+
+/// The stored API key, or an empty string for an OAuth credential.
+pub fn Credential.key_value(credential: view Credential) -> str {
+    match credential {
+        Credential.ApiKey { key, .. } => key.clone(),
+        Credential.OAuth { .. } => "",
+    }
+}
+
+/// The stored OAuth access token, or an empty string for an API-key credential.
+pub fn Credential.access_value(credential: view Credential) -> str {
+    match credential {
+        Credential.OAuth { access, .. } => access.clone(),
+        Credential.ApiKey { .. } => "",
+    }
+}
+
+/// The stored OAuth refresh token, or an empty string for an API-key credential.
+pub fn Credential.refresh_value(credential: view Credential) -> str {
+    match credential {
+        Credential.OAuth { refresh, .. } => refresh.clone(),
+        Credential.ApiKey { .. } => "",
+    }
+}
+
+/// The stored OAuth expiry in Unix milliseconds, or zero for an API-key credential.
+pub fn Credential.expires_at(credential: view Credential) -> u64 {
+    match credential {
+        Credential.OAuth { expires, .. } => expires,
+        Credential.ApiKey { .. } => 0u64,
+    }
+}
+
+/// The stored OAuth account id, or an empty string for an API-key credential.
+pub fn Credential.account_value(credential: view Credential) -> str {
+    match credential {
+        Credential.OAuth { account, .. } => account.clone(),
+        Credential.ApiKey { .. } => "",
+    }
+}
+
+/// Look up a provider-scoped environment value stored on an API-key credential.
+pub fn Credential.env_value(credential: view Credential, name: str) -> Option<str> {
+    match credential {
+        Credential.ApiKey { env, .. } => auth_env_entry_value(env, name),
+        Credential.OAuth { .. } => Option.None,
+    }
+}
+
+/// Copy the provider-scoped environment entries stored on this credential.
+pub fn Credential.env_entries(credential: view Credential) -> Vec<AuthEnvEntry> {
+    let entries = Vec.new<AuthEnvEntry>()
+    match credential {
+        Credential.ApiKey { env, .. } => {
+            for entry in env {
+                entries.push(entry.clone())
+            }
+        },
+        Credential.OAuth { .. } => (),
+    }
+    entries
+}
+
+/// Raw JSON text of an additional stored credential field.
+pub fn Credential.extra_raw(credential: view Credential, name: str) -> Option<str> {
+    match credential {
+        Credential.ApiKey { extra, .. } => auth_extra_raw(extra, name),
+        Credential.OAuth { extra, .. } => auth_extra_raw(extra, name),
+    }
+}
+
+/// String value of an additional stored credential field.
+pub fn Credential.extra_string(credential: view Credential, name: str) -> Option<str> {
+    match Credential.extra_raw(credential, name) {
+        Option.Some(raw) => auth_parse_json_string(raw),
+        Option.None => Option.None,
+    }
+}
+
+
+/// Create an empty credential record.
+pub fn AuthRecord.new() -> AuthRecord {
+    AuthRecord { credentials: Vec.new<Credential>() }
+}
+
+/// Look up the credential stored for a provider id.
+pub fn AuthRecord.get(record: view AuthRecord, provider: str) -> Option<Credential> {
+    let index: u64 = 0u64
+    while index < record.credentials.len() {
+        let matches = match record.credentials.get_view(index) {
+            Option.Some(current) => Credential.provider(current) == provider,
+            Option.None => false,
+        }
+        if matches {
+            return match record.credentials.get_cloned(index) {
+                Option.Some(value) => Option.Some { value },
+                Option.None => Option.None,
+            }
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+/// Insert or replace the credential for its provider id.
+pub fn AuthRecord.set(mut record: AuthRecord, credential: Credential) {
+    let provider = Credential.provider(credential)
+    let index: u64 = 0u64
+    while index < record.credentials.len() {
+        let matches = match record.credentials.get_view(index) {
+            Option.Some(current) => Credential.provider(current) == provider,
+            Option.None => false,
+        }
+        if matches {
+            record.credentials[index] = credential.clone()
+            return
+        }
+        index += 1u64
+    }
+    record.credentials.push(credential.clone())
+}
+
+/// Remove the credential for a provider id, reporting whether one existed.
+pub fn AuthRecord.delete(mut record: AuthRecord, provider: str) -> bool {
+    let index: u64 = 0u64
+    while index < record.credentials.len() {
+        let matches = match record.credentials.get_view(index) {
+            Option.Some(current) => Credential.provider(current) == provider,
+            Option.None => false,
+        }
+        if matches {
+            let removed = record.credentials.remove(index) catch {
+                NotFound { .. } => { return false },
+            }
+            let _ = removed
+            return true
+        }
+        index += 1u64
+    }
+    false
+}
+
+/// Stored provider ids in record order.
+pub fn AuthRecord.providers(record: view AuthRecord) -> Vec<str> {
+    let names = Vec.new<str>()
+    for credential in record.credentials {
+        names.push(Credential.provider(credential))
+    }
+    names
+}
+
+/// Number of stored credentials.
+pub fn AuthRecord.len(record: view AuthRecord) -> u64 {
+    record.credentials.len()
+}
+
+
+/// Look up a resolved request header by name.
+pub fn ResolvedAuth.header_value(auth: view ResolvedAuth, name: str) -> Option<str> {
+    auth_header_value(auth.headers, name)
+}
+
+
+/// Resolve the Blood agent config directory from the environment.
+pub fn auth_dir() -> str needs { std.sys.Env } {
+    let configured = match std.sys.Env.var_non_empty(BLOOD_AGENT_DIR_ENV) {
+        Option.Some(value) => value.trim(),
+        Option.None => "",
+    }
+    if !configured.is_empty() {
+        return auth_expand_home(configured)
+    }
+    let home = auth_home_dir()
+    if !home.is_empty() {
+        return std.path.join(home, BLOOD_CONFIG_DIR_NAME)
+    }
+    std.path.join(".", BLOOD_CONFIG_DIR_NAME)
+}
+
+/// Resolve the default auth.json path from the environment.
+pub fn auth_path() -> str needs { std.sys.Env } {
+    std.path.join(auth_dir(), BLOOD_AUTH_FILE_NAME)
+}
+
+/// Load auth credentials from the default auth.json path.
+pub fn load_auth() -> Result<AuthRecord, AuthError> needs { std.sys.Env, std.sys.Fs } {
+    load_auth_at(auth_path())
+}
+
+/// Load auth credentials from an explicit auth file path.
+pub fn load_auth_at(path: str) -> Result<AuthRecord, AuthError> needs { std.sys.Fs } {
+    match auth_read_text(path) {
+        Result.Ok { value: Option.None } => Result.Ok { value: AuthRecord.new() },
+        Result.Ok { value: Option.Some(text) } => auth_parse_record(text),
+        Result.Err { error } => Result.Err { error },
+    }
+}
+
+/// Replace the default auth file with the given credential record.
+pub fn save_auth(record: view AuthRecord) -> Result<(), AuthError> needs { std.sys.Env, std.sys.Fs } {
+    save_auth_at(auth_path(), record)
+}
+
+/// Replace an explicit auth file with the given credential record.
+pub fn save_auth_at(path: str, record: view AuthRecord) -> Result<(), AuthError> needs { std.sys.Fs } {
+    match auth_ensure_parent_dir(path) {
+        Result.Err { error } => return Result.Err { error },
+        Result.Ok { value: _ } => (),
+    }
+    let lock_path = auth_lock_path(path)
+    std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive, { =>
+        auth_save_unlocked(path, record)
+    }) catch {
+        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
+    }
+}
+
+/// Store a credential in the default auth file.
+pub fn set_auth_credential(credential: Credential) -> Result<(), AuthError> needs { std.sys.Env, std.sys.Fs } {
+    set_auth_credential_at(auth_path(), credential)
+}
+
+/// Store a credential in an explicit auth file using a locked read-modify-write.
+pub fn set_auth_credential_at(path: str, credential: Credential) -> Result<(), AuthError> needs { std.sys.Fs } {
+    match auth_ensure_parent_dir(path) {
+        Result.Err { error } => return Result.Err { error },
+        Result.Ok { value: _ } => (),
+    }
+    let lock_path = auth_lock_path(path)
+    std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive, { =>
+        auth_set_locked(path, credential)
+    }) catch {
+        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
+    }
+}
+
+/// Delete the stored credential for a provider from the default auth file.
+pub fn delete_auth_credential(provider: str) -> Result<bool, AuthError> needs { std.sys.Env, std.sys.Fs } {
+    delete_auth_credential_at(auth_path(), provider)
+}
+
+/// Delete a provider credential from an explicit auth file with a locked write.
+pub fn delete_auth_credential_at(path: str, provider: str) -> Result<bool, AuthError> needs { std.sys.Fs } {
+    match auth_ensure_parent_dir(path) {
+        Result.Err { error } => return Result.Err { error },
+        Result.Ok { value: _ } => (),
+    }
+    let lock_path = auth_lock_path(path)
+    std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive, { =>
+        auth_delete_locked(path, provider)
+    }) catch {
+        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
+    }
+}
+
+/// Read a single provider credential from the default auth file.
+pub fn load_auth_credential(provider: str) -> Result<Option<Credential>, AuthError> needs { std.sys.Env, std.sys.Fs } {
+    load_auth_credential_at(auth_path(), provider)
+}
+
+/// Read a single provider credential from an explicit auth file.
+pub fn load_auth_credential_at(path: str, provider: str) -> Result<Option<Credential>, AuthError> needs { std.sys.Fs } {
+    let record = match load_auth_at(path) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    Result.Ok { value: AuthRecord.get(record, provider) }
+}
+
+/// Environment variable names that can supply an API key for a provider.
+pub fn provider_env_names(provider_id: str) -> Vec<str> {
+    let names = Vec.new<str>()
+    if provider_id == "google-ai-ultra" || provider_id == "openai-codex" {
+        return names
+    }
+    if provider_id == "anthropic" {
+        names.push("ANTHROPIC_AUTH_TOKEN")
+        names.push("ANTHROPIC_OAUTH_TOKEN")
+        names.push("ANTHROPIC_API_KEY")
+    } else if provider_id == "openai" {
+        names.push("OPENAI_API_KEY")
+    } else if provider_id == "azure" {
+        names.push("AZURE_OPENAI_API_KEY")
+    } else if provider_id == "google" {
+        names.push("GEMINI_API_KEY")
+        names.push("GOOGLE_API_KEY")
+    } else if provider_id == "google-vertex" {
+        names.push("GOOGLE_CLOUD_API_KEY")
+    } else if provider_id == "amazon-bedrock" {
+        names.push("AWS_BEARER_TOKEN_BEDROCK")
+    } else if provider_id == "ant-ling" {
+        names.push("ANT_LING_API_KEY")
+    } else if provider_id == "baseten" {
+        names.push("BASETEN_API_KEY")
+    } else if provider_id == "cerebras" {
+        names.push("CEREBRAS_API_KEY")
+    } else if provider_id == "deepseek" {
+        names.push("DEEPSEEK_API_KEY")
+    } else if provider_id == "fireworks" {
+        names.push("FIREWORKS_API_KEY")
+    } else if provider_id == "github-copilot" {
+        names.push("COPILOT_GITHUB_TOKEN")
+    } else if provider_id == "groq" {
+        names.push("GROQ_API_KEY")
+    } else if provider_id == "huggingface" {
+        names.push("HF_TOKEN")
+    } else if provider_id == "kimi-coding" {
+        names.push("KIMI_API_KEY")
+    } else if provider_id == "meta" {
+        names.push("META_API_KEY")
+    } else if provider_id == "minimax" {
+        names.push("MINIMAX_API_KEY")
+    } else if provider_id == "minimax-cn" {
+        names.push("MINIMAX_CN_API_KEY")
+    } else if provider_id == "mistral" {
+        names.push("MISTRAL_API_KEY")
+    } else if provider_id == "moonshotai" || provider_id == "moonshotai-cn" {
+        names.push("MOONSHOT_API_KEY")
+    } else if provider_id == "nvidia" {
+        names.push("NVIDIA_API_KEY")
+    } else if provider_id == "opencode" || provider_id == "opencode-go" {
+        names.push("OPENCODE_API_KEY")
+    } else if provider_id == "openrouter" {
+        names.push("OPENROUTER_API_KEY")
+    } else if provider_id == "radius" {
+        names.push("RADIUS_API_KEY")
+    } else if provider_id == "together" {
+        names.push("TOGETHER_API_KEY")
+    } else if provider_id == "typesafe" {
+        names.push("TYPESAFE_API_KEY")
+    } else if provider_id == "vercel-ai-gateway" {
+        names.push("AI_GATEWAY_API_KEY")
+    } else if provider_id == "xai" {
+        names.push("XAI_API_KEY")
+    } else if provider_id == "xiaomi" {
+        names.push("XIAOMI_API_KEY")
+    } else if provider_id == "xiaomi-token-plan-ams" {
+        names.push("XIAOMI_TOKEN_PLAN_AMS_API_KEY")
+    } else if provider_id == "xiaomi-token-plan-cn" {
+        names.push("XIAOMI_TOKEN_PLAN_CN_API_KEY")
+    } else if provider_id == "xiaomi-token-plan-sgp" {
+        names.push("XIAOMI_TOKEN_PLAN_SGP_API_KEY")
+    } else if provider_id == "zai" {
+        names.push("ZAI_API_KEY")
+    } else if provider_id == "zai-coding-cn" {
+        names.push("ZAI_CODING_CN_API_KEY")
+    } else if provider_id == "cloudflare-workers-ai" || provider_id == "cloudflare-ai-gateway" {
+        names.push("CLOUDFLARE_API_KEY")
+    } else if provider_id == "qwen-token-plan" {
+        names.push("QWEN_TOKEN_PLAN_TEAM_API_KEY")
+        names.push("QWEN_TOKEN_PLAN_API_KEY")
+    } else if provider_id == "qwen-token-plan-cn" {
+        names.push("QWEN_TOKEN_PLAN_TEAM_CN_API_KEY")
+        names.push("QWEN_TOKEN_PLAN_CN_API_KEY")
+    } else if provider_id == "qwen-token-plan-individual" {
+        names.push("QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY")
+        names.push("QWEN_TOKEN_PLAN_API_KEY")
+    } else if provider_id == "qwen-token-plan-individual-cn" {
+        names.push("QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY")
+        names.push("QWEN_TOKEN_PLAN_CN_API_KEY")
+    }
+    names
+}
+
+/// Resolve request auth for a provider from stored credentials or ambient sources.
+pub fn resolve_provider_auth(provider_id: str, api: str) -> Option<ResolvedAuth> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = auth_path()
+    let record = match load_auth_at(path) {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            return Option.None
+        },
+    }
+    resolve_provider_auth_with_record(provider_id, api, record)
+}
+
+/// Resolve request auth for a provider against an in-memory credential record.
+pub fn resolve_provider_auth_with_record(
+    provider_id: str,
+    api: str,
+    record: view AuthRecord,
+) -> Option<ResolvedAuth> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let stored = AuthRecord.get(record, provider_id)
+    match stored {
+        Option.Some(credential) => {
+            if Credential.is_oauth(credential) {
+                if !auth_provider_supports_oauth(provider_id) {
+                    return Option.None
+                }
+                return auth_resolve_stored_oauth(provider_id, api, credential)
+            }
+            if !auth_provider_supports_api_key(provider_id) {
+                return Option.None
+            }
+            auth_resolve_api_key(provider_id, api, Option.Some { value: credential })
+        },
+        Option.None => {
+            if !auth_provider_supports_api_key(provider_id) {
+                return Option.None
+            }
+            auth_resolve_api_key(provider_id, api, Option.None)
+        },
+    }
+}
+
+/// Whether a stored OAuth credential is expired or inside the refresh skew window.
+pub fn oauth_needs_refresh(credential: view Credential, now_ms: u64) -> bool {
+    if !Credential.is_oauth(credential) {
+        return false
+    }
+    let expires = Credential.expires_at(credential)
+    if expires == 0u64 {
+        return false
+    }
+    let threshold = if now_ms > std.u64.MAX - OAUTH_REFRESH_SKEW_MS {
+        std.u64.MAX
+    } else {
+        now_ms + OAUTH_REFRESH_SKEW_MS
+    }
+    expires <= threshold
+}
+
+/// Whether a stored OAuth credential is expired at the given Unix time.
+pub fn oauth_is_expired(credential: view Credential, now_ms: u64) -> bool {
+    if !Credential.is_oauth(credential) {
+        return false
+    }
+    let expires = Credential.expires_at(credential)
+    expires != 0u64 && expires <= now_ms
+}
+
+/// Build a form-encoded OAuth refresh request from a stored OAuth credential.
+pub fn oauth_refresh_request(
+    credential: view Credential,
+    token_url: str,
+    client_id: str,
+    scope: str,
+) -> Result<OAuthRefreshRequest, AuthError> {
+    if !Credential.is_oauth(credential) {
+        return Result.Err { error: AuthError.InvalidCredential { provider: Credential.provider(credential) } }
+    }
+    let refresh = Credential.refresh_value(credential).trim()
+    if refresh.is_empty() {
+        return Result.Err { error: AuthError.Malformed { message: "OAuth credential has no refresh token" } }
+    }
+    let client = client_id.trim()
+    let token_endpoint = token_url.trim()
+    if token_endpoint.is_empty() || client.is_empty() {
+        return Result.Err { error: AuthError.Malformed { message: "OAuth refresh requires token_url and client_id" } }
+    }
+    Result.Ok {
+        value: OAuthRefreshRequest {
+            provider: Credential.provider(credential),
+            token_url: token_endpoint,
+            client_id: client,
+            refresh_token: refresh,
+            scope: scope.trim(),
+            extra_params: Vec.new<AuthEnvEntry>(),
+        },
+    }
+}
+
+/// Encode an OAuth refresh request as an application/x-www-form-urlencoded body.
+pub fn oauth_refresh_form(request: view OAuthRefreshRequest) -> str {
+    let body: str = ""
+    auth_form_push(mut body, "grant_type", "refresh_token")
+    auth_form_push(mut body, "refresh_token", request.refresh_token)
+    auth_form_push(mut body, "client_id", request.client_id)
+    if !request.scope.is_empty() {
+        auth_form_push(mut body, "scope", request.scope)
+    }
+    for entry in request.extra_params {
+        if !entry.name.is_empty() && !entry.value.is_empty() {
+            auth_form_push(mut body, entry.name, entry.value)
+        }
+    }
+    body
+}
+
+/// Headers for an OAuth refresh POST using the form body.
+pub fn oauth_refresh_headers() -> Vec<AuthHeader> {
+    let headers = Vec.new<AuthHeader>()
+    headers.push(AuthHeader {
+        name: "Content-Type",
+        value: "application/x-www-form-urlencoded",
+    })
+    headers.push(AuthHeader { name: "Accept", value: "application/json" })
+    headers
+}
+
+/// Parse a standard OAuth token refresh response into an updated OAuth credential.
+pub fn oauth_parse_refresh_response(
+    previous: view Credential,
+    response_json: str,
+    now_ms: u64,
+) -> Result<Credential, AuthError> {
+    if !Credential.is_oauth(previous) {
+        return Result.Err { error: AuthError.InvalidCredential { provider: Credential.provider(previous) } }
+    }
+    if response_json.len() > AUTH_MAX_REFRESH_PAYLOAD_BYTES {
+        return Result.Err { error: AuthError.Malformed { message: "OAuth refresh response is too large" } }
+    }
+    let trimmed = auth_strip_bom(response_json).trim()
+    if trimmed.is_empty() {
+        return Result.Err { error: AuthError.Malformed { message: "OAuth refresh response is empty" } }
+    }
+    match auth_validate_single_doc(trimmed) {
+        Result.Err { error } => return Result.Err { error },
+        Result.Ok { value: _ } => (),
+    }
+    auth_refresh_response_credential(previous, trimmed, now_ms)
+}
+
+priv fn auth_home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOME") {
+        Option.Some(value) => {
+            let trimmed = value.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        },
+        Option.None => (),
+    }
+    match std.sys.Env.var_non_empty("USERPROFILE") {
+        Option.Some(value) => {
+            let trimmed = value.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        },
+        Option.None => (),
+    }
+    let drive = auth_env_value("HOMEDRIVE")
+    let rest = auth_env_value("HOMEPATH")
+    if !drive.is_empty() && !rest.is_empty() {
+        return "${drive}${rest}"
+    }
+    ""
+}
+
+priv fn auth_expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        let home = auth_home_dir()
+        if home.is_empty() {
+            return path.clone()
+        }
+        return home
+    }
+    if path.starts_with("~/") || path.starts_with("~\\") {
+        let home = auth_home_dir()
+        if home.is_empty() {
+            return path.clone()
+        }
+        return std.path.join(home, path[2..path.len()].clone())
+    }
+    path.clone()
+}
+
+priv fn auth_env_value(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        Option.Some(value) => value.trim(),
+        Option.None => "",
+    }
+}
+
+priv fn auth_env_entry_value(entries: view Vec<AuthEnvEntry>, name: str) -> Option<str> {
+    let index: u64 = 0u64
+    while index < entries.len() {
+        let matches = match entries.get_view(index) {
+            Option.Some(entry) => entry.name == name,
+            Option.None => false,
+        }
+        if matches {
+            return match entries.get_view(index) {
+                Option.Some(entry) => {
+                    let value = entry.value.clone()
+                    if value.is_empty() { Option.None } else { Option.Some { value } }
+                },
+                Option.None => Option.None,
+            }
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+priv fn auth_extra_raw(entries: view Vec<AuthJsonField>, name: str) -> Option<str> {
+    let index: u64 = 0u64
+    while index < entries.len() {
+        let matches = match entries.get_view(index) {
+            Option.Some(entry) => entry.name == name,
+            Option.None => false,
+        }
+        if matches {
+            return match entries.get_view(index) {
+                Option.Some(entry) => Option.Some { value: entry.value_json.clone() },
+                Option.None => Option.None,
+            }
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+priv fn auth_parse_json_string(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let parsed: Option<str> = try {
+        let bytes: [u8] = trimmed
+        let cursor = std.json.Cursor.new(bytes)
+        Option.Some { value: cursor.as_str()? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn auth_header_value(headers: view Vec<AuthHeader>, name: str) -> Option<str> {
+    let index: u64 = 0u64
+    while index < headers.len() {
+        let matches = match headers.get_view(index) {
+            Option.Some(header) => header.name == name,
+            Option.None => false,
+        }
+        if matches {
+            return match headers.get_view(index) {
+                Option.Some(header) => Option.Some { value: header.value.clone() },
+                Option.None => Option.None,
+            }
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+priv fn auth_io_error(kind: std.sys.IoKind) -> AuthError {
+    AuthError.Io { message: kind.message() }
+}
+
+priv fn auth_lock_path(path: str) -> str {
+    "${path}.lock"
+}
+
+priv fn auth_ensure_parent_dir(path: str) -> Result<(), AuthError> needs { std.sys.Fs } {
+    let parent_result: Result<str, AuthError> = try {
+        let parent = std.path.parent(path)?
+        Result.Ok { value: parent }
+    } catch {
+        std.NotFound { .. } => Result.Err { error: AuthError.Io { message: "auth path has no parent directory" } },
+    }
+    let parent = match parent_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    if parent.is_empty() {
+        return Result.Ok { value: () }
+    }
+    let exists = std.sys.Fs.exists(parent) catch {
+        std.sys.IoError { kind, .. } => return Result.Err { error: auth_io_error(kind) },
+    }
+    if exists {
+        return Result.Ok { value: () }
+    }
+    let ensure_result: Result<(), AuthError> = try {
+        std.sys.Fs.create_dir_mode(parent, AUTH_DIR_MODE)?
+        Result.Ok { value: () }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.Exists {
+                Result.Ok { value: () }
+            } else if kind is std.sys.IoKind.NotFound {
+                auth_make_dir_all(parent)
+            } else {
+                Result.Err { error: auth_io_error(kind) }
+            }
+        },
+    }
+    ensure_result
+}
+
+priv fn auth_make_dir_all(path: str) -> Result<(), AuthError> needs { std.sys.Fs } {
+    let result: Result<(), AuthError> = try {
+        std.sys.Fs.make_dir_all(path)?
+        Result.Ok { value: () }
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
+    }
+    result
+}
+
+priv fn auth_read_text(path: str) -> Result<Option<str>, AuthError> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { kind, .. } => return Result.Err { error: auth_io_error(kind) },
+    }
+    if !exists {
+        return Result.Ok { value: Option.None }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, AUTH_MAX_FILE_BYTES) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return Result.Ok { value: Option.None }
+            }
+            return Result.Err { error: auth_io_error(kind) }
+        },
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => return Result.Err { error: AuthError.Malformed { message: "auth.json is not valid UTF-8" } },
+    }
+    Result.Ok { value: Option.Some { value: text } }
+}
+
+priv fn auth_save_unlocked(path: str, record: view AuthRecord) -> Result<(), AuthError> needs { std.sys.Fs } {
+    let encoded = match auth_encode_record(record) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    auth_write_file(path, encoded)
+}
+
+priv fn auth_set_locked(path: str, credential: Credential) -> Result<(), AuthError> needs { std.sys.Fs } {
+    let record = match load_auth_at(path) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let mut_record = record
+    AuthRecord.set(mut mut_record, credential)
+    auth_save_unlocked(path, mut_record)
+}
+
+priv fn auth_delete_locked(path: str, provider: str) -> Result<bool, AuthError> needs { std.sys.Fs } {
+    let record = match load_auth_at(path) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let mut_record = record
+    let removed = AuthRecord.delete(mut mut_record, provider)
+    if !removed {
+        return Result.Ok { value: false }
+    }
+    match auth_save_unlocked(path, mut_record) {
+        Result.Ok { value: _ } => Result.Ok { value: true },
+        Result.Err { error } => Result.Err { error },
+    }
+}
+
+priv fn auth_write_file(path: str, content: str) -> Result<(), AuthError> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp_path = "${path}.tmp.${pid}.${nonce}"
+    let os_path = std.path.OsPath.from_str(temp_path)
+    let open_result: Result<std.os.Fd, AuthError> = try {
+        let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.ReadWriteCreateNew, AUTH_FILE_MODE)?
+        Result.Ok { value: fd }
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
+    }
+    let fd = match open_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let write_result: Result<(), AuthError> = try {
+        std.sys.Fs.write_all(fd, content)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        Result.Ok { value: () }
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
+    }
+    match write_result {
+        Result.Ok { value: _ } => (),
+        Result.Err { error } => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = auth_remove_quiet(temp_path)
+            return Result.Err { error }
+        },
+    }
+    let close_result: Result<(), AuthError> = try {
+        std.sys.Fs.close(move fd)?
+        Result.Ok { value: () }
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
+    }
+    match close_result {
+        Result.Ok { value: _ } => (),
+        Result.Err { error } => {
+            let _ = auth_remove_quiet(temp_path)
+            return Result.Err { error }
+        },
+    }
+    let rename_result: Result<(), AuthError> = try {
+        std.sys.Fs.rename(temp_path, path)?
+        Result.Ok { value: () }
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
+    }
+    match rename_result {
+        Result.Ok { value: _ } => Result.Ok { value: () },
+        Result.Err { error } => {
+            let _ = auth_remove_quiet(temp_path)
+            Result.Err { error }
+        },
+    }
+}
+
+priv fn auth_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = kind
+            false
+        },
+    }
+    removed
+}
+
+priv fn auth_strip_bom(text: str) -> str {
+    let bytes: [u8] = text
+    if bytes.len() >= 3u64 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 {
+        return text[3..text.len()]
+    }
+    text.clone()
+}
+
+priv fn auth_parse_record(text: str) -> Result<AuthRecord, AuthError> {
+    let trimmed = auth_strip_bom(text).trim()
+    if trimmed.is_empty() {
+        return Result.Ok { value: AuthRecord.new() }
+    }
+    match auth_validate_single_doc(trimmed) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error } => return Result.Err { error },
+    }
+    let parsed: Result<AuthRecord, AuthError> = try {
+        Result.Ok { value: auth_decode_record_fields(trimmed)? }
+    } catch {
+        std.json.Bad { .. } => Result.Err { error: AuthError.Malformed { message: "auth.json is not valid JSON" } },
+        std.Malformed { .. } => Result.Err { error: AuthError.Malformed { message: "auth.json is not valid UTF-8" } },
+        AuthError.Io { message, .. } => Result.Err { error: AuthError.Io { message } },
+        AuthError.Malformed { message, .. } => Result.Err { error: AuthError.Malformed { message } },
+        AuthError.InvalidCredential { provider, .. } => Result.Err { error: AuthError.InvalidCredential { provider } },
+    }
+    parsed
+}
+
+priv fn auth_validate_single_doc(text: str) -> Result<(), AuthError> {
+    let bytes: [u8] = text
+    let scan = std.json.Cursor.new(bytes)
+    let first = scan.next_doc() catch {
+        std.json.Bad { .. } => return Result.Err { error: AuthError.Malformed { message: "auth.json is not valid JSON" } },
+    }
+    match first {
+        Option.Some { value: _ } => (),
+        Option.None => return Result.Err { error: AuthError.Malformed { message: "auth.json is empty" } },
+    }
+    let second = scan.next_doc() catch {
+        std.json.Bad { .. } => return Result.Err { error: AuthError.Malformed { message: "auth.json is not valid JSON" } },
+    }
+    match second {
+        Option.None => Result.Ok { value: () },
+        Option.Some { value: _ } => Result.Err { error: AuthError.Malformed { message: "auth.json has trailing data" } },
+    }
+}
+
+priv fn auth_decode_record_fields(text: str) -> AuthRecord fails { AuthError, std.json.Bad, std.Malformed } {
+    let bytes: [u8] = text
+    let c = std.json.Cursor.new(bytes)
+    match c.kind()? {
+        std.json.Kind.Object => (),
+        _ => fail AuthError.Malformed { message: "auth.json must be an object" },
+    }
+    let record = AuthRecord.new()
+    let iter = c
+    let count: u64 = 0u64
+    loop {
+        if count >= AUTH_MAX_CREDENTIALS {
+            fail AuthError.Malformed { message: "auth.json has too many providers" }
+        }
+        let next = iter.next_field()?
+        match next {
+            Option.None => break,
+            Option.Some(field) => {
+                let provider = match auth_decode_key(field.key_raw) {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => fail error,
+                }
+                if provider.is_empty() {
+                    fail AuthError.Malformed { message: "auth.json has an empty provider id" }
+                }
+                let credential = auth_decode_credential(provider, field.value)?
+                AuthRecord.set(mut record, credential)
+            },
+        }
+        count += 1u64
+    }
+    record
+}
+
+priv fn auth_decode_key(raw: [u8]) -> Result<str, AuthError> {
+    let quoted = std.bytes.Bytes.new()
+    quoted.push_byte(34u8)
+    quoted.push_bytes(raw)
+    quoted.push_byte(34u8)
+    let decoded: Option<str> = try {
+        let text = quoted.to_str()?
+        let bytes: [u8] = text
+        let cursor = std.json.Cursor.new(bytes)
+        Option.Some { value: cursor.as_str()? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.json.Bad { .. } => Option.None,
+    }
+    match decoded {
+        Option.Some { value } => Result.Ok { value },
+        Option.None => Result.Err { error: AuthError.Malformed { message: "auth.json has an invalid key" } },
+    }
+}
+
+priv fn auth_decode_credential(
+    provider: str,
+    cursor: std.json.Cursor,
+) -> Credential fails { AuthError, std.json.Bad, std.Malformed } {
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => fail AuthError.InvalidCredential { provider: provider.clone() },
+    }
+    let kind = match cursor.opt_str("type")? {
+        Option.Some(text) => text,
+        Option.None => fail AuthError.InvalidCredential { provider: provider.clone() },
+    }
+    if kind == "api_key" {
+        return auth_decode_api_key(provider, cursor)?
+    }
+    if kind == "oauth" {
+        return auth_decode_oauth(provider, cursor)?
+    }
+    fail AuthError.InvalidCredential { provider: provider.clone() }
+}
+
+priv fn auth_decode_api_key(
+    provider: str,
+    cursor: std.json.Cursor,
+) -> Credential fails { AuthError, std.json.Bad, std.Malformed } {
+    let key: Option<str> = Option.None
+    let env = Vec.new<AuthEnvEntry>()
+    let extra = Vec.new<AuthJsonField>()
+    let iter = cursor
+    let count: u64 = 0u64
+    loop {
+        if count >= AUTH_MAX_OBJECT_FIELDS {
+            fail AuthError.InvalidCredential { provider: provider.clone() }
+        }
+        let next = iter.next_field()?
+        match next {
+            Option.None => break,
+            Option.Some(field) => {
+                let name = match auth_decode_key(field.key_raw) {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => fail error,
+                }
+                if name == "type" {
+                    ()
+                } else if name == "key" {
+                    match field.value.kind()? {
+                        std.json.Kind.Str => {
+                            let text = field.value.as_str()?
+                            key = Option.Some { value: text }
+                        },
+                        _ => fail AuthError.InvalidCredential { provider: provider.clone() },
+                    }
+                } else if name == "env" {
+                    env = auth_decode_env(provider, field.value)?
+                } else {
+                    if extra.len() >= AUTH_MAX_EXTRA_FIELDS {
+                        fail AuthError.InvalidCredential { provider: provider.clone() }
+                    }
+                    let raw_bytes = field.value.raw()?
+                    let raw = std.bytes.to_str(raw_bytes)?
+                    extra.push(AuthJsonField { name, value_json: raw })
+                }
+            },
+        }
+        count += 1u64
+    }
+    let key_value = match key {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    Credential.ApiKey {
+        provider: provider.clone(),
+        key: key_value,
+        env,
+        extra,
+    }
+}
+
+priv fn auth_decode_oauth(
+    provider: str,
+    cursor: std.json.Cursor,
+) -> Credential fails { AuthError, std.json.Bad, std.Malformed } {
+    let access: Option<str> = Option.None
+    let refresh: Option<str> = Option.None
+    let expires: Option<u64> = Option.None
+    let account: Option<str> = Option.None
+    let extra = Vec.new<AuthJsonField>()
+    let iter = cursor
+    let count: u64 = 0u64
+    loop {
+        if count >= AUTH_MAX_OBJECT_FIELDS {
+            fail AuthError.InvalidCredential { provider: provider.clone() }
+        }
+        let next = iter.next_field()?
+        match next {
+            Option.None => break,
+            Option.Some(field) => {
+                let name = match auth_decode_key(field.key_raw) {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => fail error,
+                }
+                if name == "type" {
+                    ()
+                } else if name == "access" {
+                    match field.value.kind()? {
+                        std.json.Kind.Str => {
+                            let text = field.value.as_str()?
+                            access = Option.Some { value: text }
+                        },
+                        _ => fail AuthError.InvalidCredential { provider: provider.clone() },
+                    }
+                } else if name == "refresh" {
+                    match field.value.kind()? {
+                        std.json.Kind.Str => {
+                            let text = field.value.as_str()?
+                            refresh = Option.Some { value: text }
+                        },
+                        _ => fail AuthError.InvalidCredential { provider: provider.clone() },
+                    }
+                } else if name == "expires" {
+                    match field.value.kind()? {
+                        std.json.Kind.Number => {
+                            expires = Option.Some { value: field.value.as_u64()? }
+                        },
+                        _ => fail AuthError.InvalidCredential { provider: provider.clone() },
+                    }
+                } else if name == "account" || name == "accountId" {
+                    match field.value.kind()? {
+                        std.json.Kind.Str => {
+                            let text = field.value.as_str()?
+                            account = Option.Some { value: text }
+                        },
+                        std.json.Kind.Null => (),
+                        _ => fail AuthError.InvalidCredential { provider: provider.clone() },
+                    }
+                } else {
+                    if extra.len() >= AUTH_MAX_EXTRA_FIELDS {
+                        fail AuthError.InvalidCredential { provider: provider.clone() }
+                    }
+                    let raw_bytes = field.value.raw()?
+                    let raw = std.bytes.to_str(raw_bytes)?
+                    extra.push(AuthJsonField { name, value_json: raw })
+                }
+            },
+        }
+        count += 1u64
+    }
+    let access_value = match access {
+        Option.Some { value } => value,
+        Option.None => fail AuthError.InvalidCredential { provider: provider.clone() },
+    }
+    let refresh_value = match refresh {
+        Option.Some { value } => value,
+        Option.None => fail AuthError.InvalidCredential { provider: provider.clone() },
+    }
+    let expires_value = match expires {
+        Option.Some { value } => value,
+        Option.None => fail AuthError.InvalidCredential { provider: provider.clone() },
+    }
+    let account_value = match account {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    Credential.OAuth {
+        provider: provider.clone(),
+        access: access_value,
+        refresh: refresh_value,
+        expires: expires_value,
+        account: account_value,
+        extra,
+    }
+}
+
+priv fn auth_decode_env(
+    provider: str,
+    cursor: std.json.Cursor,
+) -> Vec<AuthEnvEntry> fails { AuthError, std.json.Bad } {
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => fail AuthError.InvalidCredential { provider: provider.clone() },
+    }
+    let entries = Vec.new<AuthEnvEntry>()
+    let iter = cursor
+    let count: u64 = 0u64
+    loop {
+        if count >= AUTH_MAX_ENV_ENTRIES {
+            fail AuthError.InvalidCredential { provider: provider.clone() }
+        }
+        let next = iter.next_field()?
+        match next {
+            Option.None => break,
+            Option.Some(field) => {
+                let name = match auth_decode_key(field.key_raw) {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => fail error,
+                }
+                match field.value.kind()? {
+                    std.json.Kind.Str => {
+                        let text = field.value.as_str()?
+                        entries.push(AuthEnvEntry { name, value: text })
+                    },
+                    _ => fail AuthError.InvalidCredential { provider: provider.clone() },
+                }
+            },
+        }
+        count += 1u64
+    }
+    entries
+}
+
+priv fn auth_encode_record(record: view AuthRecord) -> Result<str, AuthError> {
+    let encoded: Result<str, AuthError> = try {
+        Result.Ok { value: auth_encode_record_fields(record)? }
+    } catch {
+        std.json.Bad { .. } => Result.Err { error: AuthError.Malformed { message: "credential metadata is not valid JSON" } },
+    }
+    encoded
+}
+
+priv fn auth_encode_record_fields(record: view AuthRecord) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for credential in record.credentials {
+        let provider = Credential.provider(credential)
+        w.key(provider)
+        auth_write_credential(mut w, credential)?
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn auth_write_credential(mut w: std.json.Writer, credential: view Credential) fails { std.json.Bad } {
+    w.begin_object()
+    match credential {
+        Credential.ApiKey { key, env, extra, .. } => {
+            w.field_str("type", "api_key")
+            if !key.is_empty() {
+                w.field_str("key", key)
+            }
+            if env.len() > 0u64 {
+                w.key("env")
+                w.begin_object()
+                for entry in env {
+                    w.field_str(entry.name, entry.value)
+                }
+                w.end_object()
+            }
+            for field in extra {
+                w.field_raw(field.name, field.value_json)?
+            }
+        },
+        Credential.OAuth { access, refresh, expires, account, extra, .. } => {
+            w.field_str("type", "oauth")
+            w.field_str("access", access)
+            w.field_str("refresh", refresh)
+            w.field_u64("expires", expires)
+            if !account.is_empty() {
+                w.field_str("account", account)
+            }
+            for field in extra {
+                w.field_raw(field.name, field.value_json)?
+            }
+        },
+    }
+    w.end_object()
+}
+
+priv fn auth_provider_supports_api_key(provider_id: str) -> bool {
+    provider_id != "google-ai-ultra" && provider_id != "openai-codex"
+}
+
+priv fn auth_provider_supports_oauth(provider_id: str) -> bool {
+    provider_id == "anthropic"
+        || provider_id == "github-copilot"
+        || provider_id == "google-ai-ultra"
+        || provider_id == "kimi-coding"
+        || provider_id == "meta"
+        || provider_id == "openai-codex"
+        || provider_id == "openai"
+        || provider_id == "openrouter"
+        || provider_id == "radius"
+        || provider_id == "xai"
+}
+
+priv fn auth_resolve_stored_oauth(
+    provider_id: str,
+    api: str,
+    credential: Credential,
+) -> Option<ResolvedAuth> needs { std.sys.Clock } {
+    let now_ms = auth_now_ms()
+    auth_resolve_oauth_with_now(provider_id, api, credential, now_ms)
+}
+
+priv fn auth_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        return 0u64
+    }
+    std.i64.to_u64(ns) / 1_000_000u64
+}
+
+priv fn auth_resolve_oauth_with_now(
+    provider_id: str,
+    api: str,
+    credential: Credential,
+    now_ms: u64,
+) -> Option<ResolvedAuth> {
+    let _ = api
+    if !auth_provider_supports_oauth(provider_id) {
+        return Option.None
+    }
+    if oauth_needs_refresh(credential, now_ms) {
+        return Option.None
+    }
+    let access = Credential.access_value(credential).trim()
+    if access.is_empty() {
+        return Option.None
+    }
+    let account = Credential.account_value(credential)
+    let expires_at = Credential.expires_at(credential)
+    let resolved = ResolvedAuth {
+        provider: provider_id.clone(),
+        credential_kind: CredentialKind.OAuth,
+        api_key: "",
+        access_token: access.clone(),
+        headers: Vec.new<AuthHeader>(),
+        base_url: "",
+        env: Vec.new<AuthEnvEntry>(),
+        source: "OAuth",
+        account: account.clone(),
+        expires_at,
+    }
+    if provider_id == "google-ai-ultra" || provider_id == "kimi-coding" {
+        resolved.headers.push(AuthHeader {
+            name: "Authorization",
+            value: "Bearer ${access}",
+        })
+        return Option.Some { value: resolved }
+    }
+    resolved.api_key = access.clone()
+    if provider_id == "github-copilot" {
+        let enterprise = Credential.extra_string(credential, "enterpriseUrl")
+        let domain = match enterprise {
+            Option.Some(value) => value,
+            Option.None => match Credential.extra_string(credential, "enterpriseDomain") {
+                Option.Some(value) => value,
+                Option.None => "",
+            },
+        }
+        resolved.base_url = auth_copilot_base_url(access, domain)
+    }
+    if provider_id == "openai-codex" && !account.is_empty() {
+        resolved.headers.push(AuthHeader {
+            name: "chatgpt-account-id",
+            value: account,
+        })
+    }
+    Option.Some { value: resolved }
+}
+
+priv fn auth_copilot_base_url(token: str, enterprise_domain: str) -> str {
+    let marker = "proxy-ep="
+    match std.text.find_sub_in(token, 0u64, token.len(), marker) {
+        Option.Some(position) => {
+            let start = position + marker.len()
+            let rest = token[start..token.len()]
+            let end = match std.text.find_sub_in(rest, 0u64, rest.len(), ";") {
+                Option.Some(index) => index,
+                Option.None => rest.len(),
+            }
+            let proxy = rest[0..end]
+            if !proxy.is_empty() {
+                let host = if proxy.starts_with("proxy.") {
+                    "api.${proxy[6..proxy.len()]}"
+                } else {
+                    proxy.clone()
+                }
+                return "https://${host}"
+            }
+        },
+        Option.None => (),
+    }
+    let domain = enterprise_domain.trim()
+    if !domain.is_empty() {
+        return "https://copilot-api.${domain}"
+    }
+    "https://api.individual.githubcopilot.com"
+}
+
+priv fn auth_resolve_api_key(
+    provider_id: str,
+    api: str,
+    stored: Option<Credential>,
+) -> Option<ResolvedAuth> needs { std.sys.Env, std.sys.Fs } {
+    let _ = api
+    if provider_id == "anthropic" {
+        return auth_resolve_anthropic(stored)
+    }
+    if provider_id == "amazon-bedrock" {
+        return auth_resolve_bedrock(stored)
+    }
+    if provider_id == "google-vertex" {
+        return auth_resolve_vertex(stored)
+    }
+    if provider_id == "cloudflare-workers-ai" || provider_id == "cloudflare-ai-gateway" {
+        return auth_resolve_cloudflare(provider_id, stored)
+    }
+    let stored_key = auth_stored_key(stored).trim()
+    if !stored_key.is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: provider_id.clone(),
+                credential_kind: CredentialKind.ApiKey,
+                api_key: stored_key,
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env: auth_stored_env_entries(stored),
+                source: "stored credential",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    let names = provider_env_names(provider_id)
+    let index: u64 = 0u64
+    while index < names.len() {
+        let name = match names.get_cloned(index) {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        if !name.is_empty() {
+            let value = auth_env_value(name)
+            if !value.is_empty() {
+                return Option.Some {
+                    value: ResolvedAuth {
+                        provider: provider_id.clone(),
+                        credential_kind: CredentialKind.ApiKey,
+                        api_key: value,
+                        access_token: "",
+                        headers: Vec.new<AuthHeader>(),
+                        base_url: "",
+                        env: Vec.new<AuthEnvEntry>(),
+                        source: name,
+                        account: "",
+                        expires_at: 0u64,
+                    },
+                }
+            }
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+priv fn auth_stored_key(stored: Option<Credential>) -> str {
+    match stored {
+        Option.Some(credential) => {
+            if Credential.is_oauth(credential) {
+                ""
+            } else {
+                Credential.key_value(credential).trim()
+            }
+        },
+        Option.None => "",
+    }
+}
+
+priv fn auth_stored_env_value(stored: Option<Credential>, name: str) -> str {
+    match stored {
+        Option.Some(credential) => {
+            if Credential.is_oauth(credential) {
+                ""
+            } else {
+                match Credential.env_value(credential, name) {
+                    Option.Some(value) => value.trim(),
+                    Option.None => "",
+                }
+            }
+        },
+        Option.None => "",
+    }
+}
+
+priv fn auth_stored_env_entries(stored: Option<Credential>) -> Vec<AuthEnvEntry> {
+    match stored {
+        Option.Some(credential) => Credential.env_entries(credential),
+        Option.None => Vec.new<AuthEnvEntry>(),
+    }
+}
+
+priv fn auth_env_or_stored(stored: Option<Credential>, name: str) -> str needs { std.sys.Env } {
+    let stored_value = auth_stored_env_value(stored, name)
+    if !stored_value.is_empty() {
+        return stored_value
+    }
+    auth_env_value(name)
+}
+
+priv fn auth_resolve_anthropic(stored: Option<Credential>) -> Option<ResolvedAuth> needs { std.sys.Env } {
+    let stored_key = auth_stored_key(stored).trim()
+    if !stored_key.is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "anthropic",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: stored_key,
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env: auth_stored_env_entries(stored),
+                source: "stored credential",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    let auth_token = auth_env_value("ANTHROPIC_AUTH_TOKEN")
+    if !auth_token.is_empty() {
+        let headers = Vec.new<AuthHeader>()
+        headers.push(AuthHeader {
+            name: "Authorization",
+            value: "Bearer ${auth_token}",
+        })
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "anthropic",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: "",
+                access_token: auth_token,
+                headers,
+                base_url: "",
+                env: Vec.new<AuthEnvEntry>(),
+                source: "ANTHROPIC_AUTH_TOKEN",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    let oauth_token = auth_env_value("ANTHROPIC_OAUTH_TOKEN")
+    if !oauth_token.is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "anthropic",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: oauth_token,
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env: Vec.new<AuthEnvEntry>(),
+                source: "ANTHROPIC_OAUTH_TOKEN",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    let api_key = auth_env_value("ANTHROPIC_API_KEY")
+    if !api_key.is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "anthropic",
+                credential_kind: CredentialKind.ApiKey,
+                api_key,
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env: Vec.new<AuthEnvEntry>(),
+                source: "ANTHROPIC_API_KEY",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    let rule_id = auth_env_value("ANTHROPIC_FEDERATION_RULE_ID")
+    let organization_id = auth_env_value("ANTHROPIC_ORGANIZATION_ID")
+    let identity_file = auth_env_value("ANTHROPIC_IDENTITY_TOKEN_FILE")
+    if rule_id.is_empty() || organization_id.is_empty() || identity_file.is_empty() {
+        return Option.None
+    }
+    let env = Vec.new<AuthEnvEntry>()
+    env.push(AuthEnvEntry { name: "ANTHROPIC_FEDERATION_RULE_ID", value: rule_id })
+    env.push(AuthEnvEntry { name: "ANTHROPIC_ORGANIZATION_ID", value: organization_id })
+    env.push(AuthEnvEntry { name: "ANTHROPIC_IDENTITY_TOKEN_FILE", value: identity_file })
+    let service_account = auth_env_value("ANTHROPIC_SERVICE_ACCOUNT_ID")
+    if !service_account.is_empty() {
+        env.push(AuthEnvEntry { name: "ANTHROPIC_SERVICE_ACCOUNT_ID", value: service_account })
+    }
+    let workspace = auth_env_value("ANTHROPIC_WORKSPACE_ID")
+    if !workspace.is_empty() {
+        env.push(AuthEnvEntry { name: "ANTHROPIC_WORKSPACE_ID", value: workspace })
+    }
+    Option.Some {
+        value: ResolvedAuth {
+            provider: "anthropic",
+            credential_kind: CredentialKind.ApiKey,
+            api_key: "",
+            access_token: "",
+            headers: Vec.new<AuthHeader>(),
+            base_url: "",
+            env,
+            source: "workload identity federation",
+            account: "",
+            expires_at: 0u64,
+        },
+    }
+}
+
+priv fn auth_resolve_bedrock(stored: Option<Credential>) -> Option<ResolvedAuth> needs { std.sys.Env } {
+    let stored_key = auth_stored_key(stored).trim()
+    if !stored_key.is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "amazon-bedrock",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: stored_key,
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env: auth_stored_env_entries(stored),
+                source: "stored credential",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    let bearer = auth_env_value("AWS_BEARER_TOKEN_BEDROCK")
+    if !bearer.is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "amazon-bedrock",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: bearer,
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env: Vec.new<AuthEnvEntry>(),
+                source: "AWS_BEARER_TOKEN_BEDROCK",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    let profile = auth_env_or_stored(stored, "AWS_PROFILE")
+    let env = auth_stored_env_entries(stored)
+    if !profile.is_empty() {
+        let env_has_profile = false
+        match auth_env_entry_value(env, "AWS_PROFILE") {
+            Option.Some { value: _ } => env_has_profile = true,
+            Option.None => (),
+        }
+        if !env_has_profile {
+            env.push(AuthEnvEntry { name: "AWS_PROFILE", value: profile })
+        }
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "amazon-bedrock",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: "",
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env,
+                source: "AWS_PROFILE",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    let access_key = auth_env_value("AWS_ACCESS_KEY_ID")
+    let secret_key = auth_env_value("AWS_SECRET_ACCESS_KEY")
+    if !access_key.is_empty() && !secret_key.is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "amazon-bedrock",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: "",
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env,
+                source: "AWS access keys",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    if !auth_env_value("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_empty()
+        || !auth_env_value("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "amazon-bedrock",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: "",
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env,
+                source: "ECS task role",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    if !auth_env_value("AWS_WEB_IDENTITY_TOKEN_FILE").is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "amazon-bedrock",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: "",
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env,
+                source: "web identity token",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    Option.None
+}
+
+priv fn auth_resolve_vertex(stored: Option<Credential>) -> Option<ResolvedAuth> needs { std.sys.Env, std.sys.Fs } {
+    let stored_key = auth_stored_key(stored).trim()
+    if !stored_key.is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "google-vertex",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: stored_key,
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env: auth_stored_env_entries(stored),
+                source: "stored credential",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    let env_key = auth_env_value("GOOGLE_CLOUD_API_KEY")
+    if !env_key.is_empty() {
+        return Option.Some {
+            value: ResolvedAuth {
+                provider: "google-vertex",
+                credential_kind: CredentialKind.ApiKey,
+                api_key: env_key,
+                access_token: "",
+                headers: Vec.new<AuthHeader>(),
+                base_url: "",
+                env: Vec.new<AuthEnvEntry>(),
+                source: "GOOGLE_CLOUD_API_KEY",
+                account: "",
+                expires_at: 0u64,
+            },
+        }
+    }
+    let credentials_path = auth_env_or_stored(stored, "GOOGLE_APPLICATION_CREDENTIALS")
+    let resolved_credentials_path = if credentials_path.is_empty() {
+        "~/.config/gcloud/application_default_credentials.json"
+    } else {
+        credentials_path
+    }
+    let exists_path = auth_expand_home(resolved_credentials_path)
+    let exists = std.sys.Fs.exists(exists_path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return Option.None
+    }
+    let project = auth_env_or_stored(stored, "GOOGLE_CLOUD_PROJECT")
+    let project_value = if project.is_empty() { auth_env_value("GCLOUD_PROJECT") } else { project }
+    let location = auth_env_or_stored(stored, "GOOGLE_CLOUD_LOCATION")
+    if project_value.is_empty() || location.is_empty() {
+        return Option.None
+    }
+    let env = auth_stored_env_entries(stored)
+    auth_set_env_entry(mut env, "GOOGLE_CLOUD_PROJECT", project_value)
+    auth_set_env_entry(mut env, "GOOGLE_CLOUD_LOCATION", location)
+    auth_set_env_entry(mut env, "GOOGLE_APPLICATION_CREDENTIALS", resolved_credentials_path)
+    let source = match stored {
+        Option.Some { value: _ } => "stored credential",
+        Option.None => "gcloud application default credentials",
+    }
+    Option.Some {
+        value: ResolvedAuth {
+            provider: "google-vertex",
+            credential_kind: CredentialKind.ApiKey,
+            api_key: "",
+            access_token: "",
+            headers: Vec.new<AuthHeader>(),
+            base_url: "",
+            env,
+            source,
+            account: "",
+            expires_at: 0u64,
+        },
+    }
+}
+
+priv fn auth_set_env_entry(mut entries: Vec<AuthEnvEntry>, name: str, value: str) {
+    let index: u64 = 0u64
+    while index < entries.len() {
+        let matches = match entries.get_view(index) {
+            Option.Some(entry) => entry.name == name,
+            Option.None => false,
+        }
+        if matches {
+            entries[index] = AuthEnvEntry { name: name.clone(), value: value.clone() }
+            return
+        }
+        index += 1u64
+    }
+    entries.push(AuthEnvEntry { name: name.clone(), value: value.clone() })
+}
+
+priv fn auth_resolve_cloudflare(
+    provider_id: str,
+    stored: Option<Credential>,
+) -> Option<ResolvedAuth> needs { std.sys.Env } {
+    let stored_key = auth_stored_key(stored).trim()
+    let api_key = if stored_key.is_empty() {
+        auth_env_value("CLOUDFLARE_API_KEY")
+    } else {
+        stored_key
+    }
+    if api_key.is_empty() {
+        return Option.None
+    }
+    let account_id = auth_env_or_stored(stored, "CLOUDFLARE_ACCOUNT_ID")
+    if account_id.is_empty() {
+        return Option.None
+    }
+    let gateway_id = auth_env_or_stored(stored, "CLOUDFLARE_GATEWAY_ID")
+    if provider_id == "cloudflare-ai-gateway" && gateway_id.is_empty() {
+        return Option.None
+    }
+    let env = auth_stored_env_entries(stored)
+    auth_set_env_entry(mut env, "CLOUDFLARE_ACCOUNT_ID", account_id)
+    if !gateway_id.is_empty() {
+        auth_set_env_entry(mut env, "CLOUDFLARE_GATEWAY_ID", gateway_id)
+    }
+    let source = if !stored_key.is_empty() { "stored credential" } else { "CLOUDFLARE_API_KEY" }
+    let resolved = ResolvedAuth {
+        provider: provider_id.clone(),
+        credential_kind: CredentialKind.ApiKey,
+        api_key: "",
+        access_token: "",
+        headers: Vec.new<AuthHeader>(),
+        base_url: "",
+        env,
+        source,
+        account: "",
+        expires_at: 0u64,
+    }
+    if provider_id == "cloudflare-ai-gateway" {
+        resolved.headers.push(AuthHeader {
+            name: "cf-aig-authorization",
+            value: "Bearer ${api_key}",
+        })
+        return Option.Some { value: resolved }
+    }
+    resolved.api_key = api_key
+    Option.Some { value: resolved }
+}
+
+priv fn auth_form_push(mut body: str, name: str, value: str) {
+    if !body.is_empty() {
+        body.push("&")
+    }
+    std.url.encode_form(mut body, name)
+    body.push("=")
+    std.url.encode_form(mut body, value)
+}
+
+priv fn auth_refresh_response_credential(
+    previous: view Credential,
+    text: str,
+    now_ms: u64,
+) -> Result<Credential, AuthError> {
+    let result: Result<Credential, AuthError> = try {
+        Result.Ok { value: auth_decode_refresh_text(previous, text, now_ms)? }
+    } catch {
+        std.json.Bad { .. } => Result.Err { error: AuthError.Malformed { message: "OAuth refresh response is not valid JSON" } },
+        AuthError.Io { message, .. } => Result.Err { error: AuthError.Io { message } },
+        AuthError.Malformed { message, .. } => Result.Err { error: AuthError.Malformed { message } },
+        AuthError.InvalidCredential { provider, .. } => Result.Err { error: AuthError.InvalidCredential { provider } },
+    }
+    result
+}
+
+priv fn auth_decode_refresh_text(
+    previous: view Credential,
+    text: str,
+    now_ms: u64,
+) -> Credential fails { AuthError, std.json.Bad } {
+    let bytes: [u8] = text
+    let c = std.json.Cursor.new(bytes)
+    match c.kind()? {
+        std.json.Kind.Object => (),
+        _ => fail AuthError.Malformed { message: "OAuth refresh response must be an object" },
+    }
+    let access_raw = match c.opt_str("access_token")? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+    let access = access_raw.trim()
+    if access.is_empty() {
+        fail AuthError.Malformed { message: "OAuth refresh response is missing access_token" }
+    }
+    let refresh_raw = match c.opt_str("refresh_token")? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+    let refresh_trimmed = refresh_raw.trim()
+    let refresh = if refresh_trimmed.is_empty() {
+        Credential.refresh_value(previous)
+    } else {
+        refresh_trimmed
+    }
+    let expires_seconds = match c.opt_u64("expires_in")? {
+        Option.Some(value) => value,
+        Option.None => 0u64,
+    }
+    if expires_seconds == 0u64 {
+        fail AuthError.Malformed { message: "OAuth refresh response is missing expires_in" }
+    }
+    let expires = auth_expiry_ms(now_ms, expires_seconds)
+    let account_id_raw = match c.opt_str("account_id")? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+    let account_raw = match c.opt_str("account")? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+    let account_candidate = if !account_id_raw.trim().is_empty() {
+        account_id_raw.trim()
+    } else {
+        account_raw.trim()
+    }
+    let account = if account_candidate.is_empty() {
+        Credential.account_value(previous)
+    } else {
+        account_candidate
+    }
+    let extra = auth_copy_extra(previous)
+    let scope_raw = match c.opt_str("scope")? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+    let scope = scope_raw.trim()
+    if !scope.is_empty() {
+        let quoted = auth_json_quote(scope)
+        auth_set_extra_raw(mut extra, "scope", quoted)
+    }
+    Credential.OAuth {
+        provider: Credential.provider(previous),
+        access,
+        refresh,
+        expires,
+        account,
+        extra,
+    }
+}
+
+priv fn auth_expiry_ms(now_ms: u64, seconds: u64) -> u64 {
+    if seconds > std.u64.MAX / 1_000u64 {
+        return std.u64.MAX
+    }
+    let delta = seconds * 1_000u64
+    if now_ms > std.u64.MAX - delta {
+        return std.u64.MAX
+    }
+    now_ms + delta
+}
+
+priv fn auth_copy_extra(credential: view Credential) -> Vec<AuthJsonField> {
+    let fields = Vec.new<AuthJsonField>()
+    match credential {
+        Credential.ApiKey { extra, .. } => {
+            for field in extra {
+                fields.push(field.clone())
+            }
+        },
+        Credential.OAuth { extra, .. } => {
+            for field in extra {
+                fields.push(field.clone())
+            }
+        },
+    }
+    fields
+}
+
+priv fn auth_json_quote(value: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(value)
+    w.finish()
+}
+
+priv fn auth_set_extra_raw(mut fields: Vec<AuthJsonField>, name: str, value_json: str) {
+    let index: u64 = 0u64
+    while index < fields.len() {
+        let matches = match fields.get_view(index) {
+            Option.Some(field) => field.name == name,
+            Option.None => false,
+        }
+        if matches {
+            fields[index] = AuthJsonField { name: name.clone(), value_json: value_json.clone() }
+            return
+        }
+        index += 1u64
+    }
+    fields.push(AuthJsonField { name: name.clone(), value_json: value_json.clone() })
+}

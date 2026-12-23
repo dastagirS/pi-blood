@@ -1,0 +1,1829 @@
+namespace pi_provider
+
+priv const openai_responses_ENDPOINT_PATH: str = "/responses"
+priv const openai_responses_MIN_OUTPUT_TOKENS: u64 = 16u64
+priv const openai_responses_MAX_TIMEOUT_MS: u64 = 3_600_000u64
+priv const openai_responses_RETRY_SLICE_MS: u64 = 25u64
+
+@derive(Eq, Copy)
+priv enum OpenAiResponsesSlotKind { Text, Thinking, ToolCall }
+
+priv struct OpenAiResponsesSlot {
+    used: bool = false
+    kind: OpenAiResponsesSlotKind = OpenAiResponsesSlotKind.Text
+    call_id: str = ""
+    name: str = ""
+    arguments: str = ""
+    announced: bool = false
+    streamed_arguments: bool = false
+    streamed_text: bool = false
+    streamed_thinking: bool = false
+}
+
+priv struct OpenAiResponsesStreamState {
+    text: str = ""
+    thinking: str = ""
+    slots: Vec<OpenAiResponsesSlot> = Vec.new<OpenAiResponsesSlot>()
+    usage: TokenUsage = TokenUsage {}
+    stop_reason: StopReason = StopReason.Stop
+    saw_terminal: bool = false
+    emitted: bool = false
+}
+
+priv enum OpenAiResponsesDispatch {
+    Continue,
+    CallbackStopped,
+    Error { message: str },
+}
+
+priv enum OpenAiResponsesBodyRead {
+    Text { text: str },
+    Aborted,
+}
+
+priv struct OpenAiResponsesAttempt {
+    result: ProviderStreamResult,
+    emitted: bool,
+}
+
+/// Stream an OpenAI Responses API response over SSE.
+pub fn openai_responses_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let api_key: str = config.effective_api_key()
+    let endpoint: str = openai_responses_endpoint(config.base_url)
+    let azure: bool = openai_responses_is_azure(config.base_url)
+    let max_output_tokens: Option<u64> = openai_responses_effective_max_output_tokens(config, request)
+    let temperature: Option<f64> = openai_responses_effective_temperature(config, request)
+    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
+    let max_attempts: u64 = max_retries_capped + 1u64
+
+    let payload_result: Result<str, std.json.Bad> = try {
+        Result.Ok { value: openai_responses_encode_request(config.model.id, request, max_output_tokens, temperature)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let payload: str = match payload_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            let message: str = "Failed to encode OpenAI Responses request JSON"
+            let _ = on_event(ProviderEvent.Error {
+                message: message.clone(),
+                retryable: false,
+                status_code: 0u16,
+            })
+            return ProviderStreamResult {
+                status: ProviderStatus.Failed,
+                stop_reason: StopReason.Error,
+                error_message: message,
+                retryable: false,
+                status_code: 0u16,
+                attempts: 0u64,
+            }
+        },
+    }
+
+    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok { value: openai_responses_build_request(endpoint, api_key, azure, payload, request.timeout_ms)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let base_request: http.ClientRequest = match built_request {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            let message: str = "Invalid OpenAI Responses request headers"
+            let _ = on_event(ProviderEvent.Error {
+                message: message.clone(),
+                retryable: false,
+                status_code: 0u16,
+            })
+            return ProviderStreamResult {
+                status: ProviderStatus.Failed,
+                stop_reason: StopReason.Error,
+                error_message: message,
+                retryable: false,
+                status_code: 0u16,
+                attempts: 0u64,
+            }
+        },
+    }
+
+    let attempt: u64 = 0u64
+    loop {
+        if openai_responses_cancel_requested(cancel) {
+            return ProviderStreamResult {
+                status: ProviderStatus.Aborted,
+                stop_reason: StopReason.Aborted,
+                attempts: attempt,
+            }
+        }
+        attempt += 1u64
+        let outcome: OpenAiResponsesAttempt = openai_responses_run_attempt(
+            base_request,
+            config.model.input_cost_per_million,
+            config.model.output_cost_per_million,
+            cancel,
+            on_event,
+        )
+        let emitted: bool = outcome.emitted
+        let result: ProviderStreamResult = outcome.result
+        result.attempts = attempt
+        let failed: bool = match result.status {
+            ProviderStatus.Failed => true,
+            _ => false,
+        }
+        if !failed {
+            return result
+        }
+        let retryable: bool = result.retryable
+        let status_code: u16 = result.status_code
+        let error_message: str = result.error_message.clone()
+        if !retryable || emitted || attempt >= max_attempts {
+            let _ = on_event(ProviderEvent.Error {
+                message: error_message.clone(),
+                retryable,
+                status_code,
+            })
+            return result
+        }
+        let next_attempt: u64 = attempt + 1u64
+        let delay_ms: u64 = openai_responses_retry_delay_ms(attempt)
+        let retry_message: str = openai_responses_retry_message(status_code, error_message, delay_ms)
+        if !on_event(ProviderEvent.Retry {
+            attempt: next_attempt,
+            message: retry_message,
+        }) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+        if !openai_responses_wait_retry(delay_ms, cancel) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+    }
+}
+
+priv fn openai_responses_endpoint(base_url: str) -> str {
+    let trimmed: str = base_url.trim()
+    if trimmed.is_empty() {
+        return "${DEFAULT_OPENAI_BASE_URL}${openai_responses_ENDPOINT_PATH}"
+    }
+    let query_at: u64 = std.text.find_byte_in(trimmed, 0u64, trimmed.len, 63u8)
+    let base_part: str = if query_at < trimmed.len { trimmed[0..query_at].clone() } else { trimmed.clone() }
+    let query_part: str = if query_at < trimmed.len { trimmed[query_at..trimmed.len].clone() } else { "" }
+    let bytes: [u8] = base_part
+    let end: u64 = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "${DEFAULT_OPENAI_BASE_URL}${openai_responses_ENDPOINT_PATH}"
+    }
+    let root: str = base_part[0..end].clone()
+    let endpoint: str = if std.text.ends_with(root, openai_responses_ENDPOINT_PATH) {
+        root
+    } else {
+        let combined: str = root.clone()
+        combined.push(openai_responses_ENDPOINT_PATH)
+        combined
+    }
+    if query_part.is_empty() {
+        endpoint
+    } else {
+        endpoint.push(query_part)
+        endpoint
+    }
+}
+
+priv fn openai_responses_is_azure(base_url: str) -> bool {
+    let lowered: str = std.text.lower(base_url)
+    std.text.contains(lowered, ".azure.com") || std.text.contains(lowered, ".azure-api.net")
+}
+
+priv fn openai_responses_effective_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        return DEFAULT_TIMEOUT_MS
+    }
+    std.num.min<u64>(timeout_ms, openai_responses_MAX_TIMEOUT_MS)
+}
+
+priv fn openai_responses_effective_max_output_tokens(
+    config: view ProviderConfig,
+    request: view ProviderRequest,
+) -> Option<u64> {
+    let raw: Option<u64> = match request.max_output_tokens {
+        Option.Some(value) => Option.Some(value),
+        Option.None => config.max_output_tokens,
+    }
+    match raw {
+        Option.Some(value) => {
+            if value == 0u64 {
+                Option.None
+            } else {
+                Option.Some(std.num.max<u64>(value, openai_responses_MIN_OUTPUT_TOKENS))
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn openai_responses_effective_temperature(
+    config: view ProviderConfig,
+    request: view ProviderRequest,
+) -> Option<f64> {
+    match request.temperature {
+        Option.Some(value) => Option.Some(value),
+        Option.None => config.temperature,
+    }
+}
+
+priv fn openai_responses_valid_json_object(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let bytes: [u8] = trimmed
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let result: Result<bool, std.json.Bad> = try {
+        match cursor.kind()? {
+            std.json.Kind.Object => Result.Ok { value: true },
+            _ => Result.Ok { value: false },
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => if value { trimmed } else { "{}" },
+        Result.Err { error } => {
+            let _ = error
+            "{}"
+        },
+    }
+}
+
+priv fn openai_responses_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec) fails { std.json.Bad } {
+    let parameters: str = openai_responses_valid_json_object(tool.parameters_json)
+    w.begin_object()
+    w.field_str("type", "function")
+    w.field_str("name", tool.name)
+    w.field_str("description", tool.description)
+    w.field_raw("parameters", parameters)?
+    w.end_object()
+}
+
+priv fn openai_responses_write_function_call(mut w: std.json.Writer, call: view ProviderToolCall) {
+    let arguments: str = if call.arguments_json.trim().is_empty() { "{}" } else { call.arguments_json.clone() }
+    w.begin_object()
+    w.field_str("type", "function_call")
+    w.field_str("call_id", call.id)
+    w.field_str("name", call.name)
+    w.field_str("arguments", arguments)
+    w.field_str("status", "completed")
+    w.end_object()
+}
+
+priv fn openai_responses_write_input_message(mut w: std.json.Writer, message: view ProviderMessage) {
+    match message.role {
+        ProviderRole.System => {
+            w.begin_object()
+            w.field_str("role", "system")
+            w.field_str("content", message.content)
+            w.end_object()
+        },
+        ProviderRole.User => {
+            w.begin_object()
+            w.field_str("role", "user")
+            w.key("content")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "input_text")
+            w.field_str("text", message.content)
+            w.end_object()
+            w.end_array()
+            w.end_object()
+        },
+        ProviderRole.Assistant => {
+            if !message.content.is_empty() {
+                w.begin_object()
+                w.field_str("type", "message")
+                w.field_str("role", "assistant")
+                w.field_str("status", "completed")
+                w.key("content")
+                w.begin_array()
+                w.begin_object()
+                w.field_str("type", "output_text")
+                w.field_str("text", message.content)
+                w.key("annotations")
+                w.begin_array()
+                w.end_array()
+                w.end_object()
+                w.end_array()
+                w.end_object()
+            }
+            for call in message.tool_calls {
+                openai_responses_write_function_call(mut w, call)
+            }
+        },
+        ProviderRole.Tool => {
+            w.begin_object()
+            w.field_str("type", "function_call_output")
+            w.field_str("call_id", message.tool_call_id)
+            w.field_str("output", message.content)
+            w.end_object()
+        },
+    }
+}
+
+priv fn openai_responses_encode_request(
+    configured_model_id: str,
+    request: view ProviderRequest,
+    max_output_tokens: Option<u64>,
+    temperature: Option<f64>,
+) -> str fails { std.json.Bad } {
+    let trimmed_model: str = configured_model_id.trim()
+    let model_id: str = if trimmed_model.is_empty() { DEFAULT_OPENAI_MODEL_ID.clone() } else { trimmed_model }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model_id)
+    w.field_bool("stream", true)
+    w.field_bool("store", false)
+    if !request.system_prompt.trim().is_empty() {
+        w.field_str("instructions", request.system_prompt)
+    }
+    w.key("input")
+    w.begin_array()
+    for message in request.messages {
+        openai_responses_write_input_message(mut w, message)
+    }
+    w.end_array()
+    match max_output_tokens {
+        Option.Some(value) => w.field_u64("max_output_tokens", value),
+        Option.None => (),
+    }
+    match temperature {
+        Option.Some(value) => w.field_f64("temperature", value),
+        Option.None => (),
+    }
+    if request.tools.len() > 0u64 {
+        w.key("tools")
+        w.begin_array()
+        for tool in request.tools {
+            openai_responses_write_tool(mut w, tool)?
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn openai_responses_build_request(
+    endpoint: str,
+    api_key: str,
+    azure: bool,
+    payload: str,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let effective_timeout: u64 = openai_responses_effective_timeout_ms(timeout_ms)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: effective_timeout,
+        headers_ms: effective_timeout,
+        total_ms: effective_timeout,
+        idle_ms: effective_timeout,
+    }
+    let request: http.ClientRequest = http.ClientRequest.post(endpoint)
+    let request: http.ClientRequest = request.with_timeout(timeout)
+    let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
+    let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
+    let request: http.ClientRequest = request.with_json_body(payload)
+    let request: http.ClientRequest = if azure && !api_key.is_empty() {
+        request.with_header("api-key", api_key)?
+    } else {
+        request
+    }
+    if !api_key.is_empty() {
+        return request.with_bearer(api_key)?
+    }
+    request
+}
+
+priv fn openai_responses_stream_config() -> http.StreamConfig {
+    http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        read_chunk_bytes: STREAM_READ_CHUNK_BYTES,
+        max_head_bytes: MAX_RESPONSE_HEAD_BYTES,
+        max_body_bytes: Option.Some(MAX_RESPONSE_BYTES),
+    }
+}
+
+priv fn openai_responses_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() {
+        return true
+    }
+    match cancel {
+        Option.Some(token) => token.is_cancelled(),
+        Option.None => false,
+    }
+}
+
+priv fn openai_responses_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if openai_responses_cancel_requested(cancel) {
+        return false
+    }
+    let remaining: u64 = delay_ms
+    while remaining > 0u64 {
+        let slice: u64 = std.num.min<u64>(remaining, openai_responses_RETRY_SLICE_MS)
+        let waited: Result<(), std.tasks.Cancelled> = try {
+            std.tasks.sleep(std.time.millis(slice.to_i64()))?
+            Result.Ok { value: () }
+        } catch {
+            error => Result.Err { error },
+        }
+        match waited {
+            Result.Ok { value } => {
+                let _ = value
+            },
+            Result.Err { error } => {
+                let _ = error
+                return false
+            },
+        }
+        if openai_responses_cancel_requested(cancel) {
+            return false
+        }
+        remaining -= slice
+    }
+    true
+}
+
+priv fn openai_responses_retry_delay_ms(completed_attempt: u64) -> u64 {
+    let delay: u64 = RETRY_BASE_DELAY_MS
+    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
+    let step: u64 = 0u64
+    while step < doublings && delay < RETRY_MAX_DELAY_MS {
+        if delay > RETRY_MAX_DELAY_MS / 2u64 {
+            delay = RETRY_MAX_DELAY_MS
+        } else {
+            delay *= 2u64
+        }
+        step += 1u64
+    }
+    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
+}
+
+priv fn openai_responses_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
+    let prefix: str = if status_code == 0u16 {
+        "Retrying request"
+    } else {
+        "Retrying request after HTTP $status_code"
+    }
+    "$prefix in ${delay_ms}ms: $error_message"
+}
+
+priv fn openai_responses_client_error_is_cancelled(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => true,
+            _ => false,
+        },
+        http.ClientError.Response { .. } => false,
+    }
+}
+
+priv fn openai_responses_client_error_status(error: http.ClientError) -> u16 {
+    match error.status() {
+        Option.Some(value) => value,
+        Option.None => 0u16,
+    }
+}
+
+priv fn openai_responses_client_error_message(error: http.ClientError) -> str {
+    "Request failed: ${error.describe()}"
+}
+
+priv fn openai_responses_client_error_retryable(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. } => true,
+            http.RequestError.Dns { .. } => true,
+            http.RequestError.Timeout { .. } => true,
+            http.RequestError.Transport { .. } => true,
+            http.RequestError.BodyRead { .. } => true,
+            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
+                http.TlsErrorKind.Handshake => true,
+                http.TlsErrorKind.Closed => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => http.is_retryable_status(status),
+            _ => false,
+        },
+    }
+}
+
+priv fn openai_responses_truncate(text: str, max_bytes: u64) -> str {
+    let bytes: [u8] = text
+    if bytes.len() <= max_bytes {
+        return text.clone()
+    }
+    let boundary: u64 = std.text.floor_char_boundary(text, max_bytes)
+    std.text.from_utf8_lossy(bytes[0..boundary])
+}
+
+priv fn openai_responses_error_body_message(body: str) -> Option<str> fails { std.json.Bad } {
+    let bytes: [u8] = body
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => {
+            match cursor.opt_field("error")? {
+                Option.Some(error_cursor) => {
+                    match error_cursor.kind()? {
+                        std.json.Kind.Str => {
+                            let message: str = error_cursor.as_str()?
+                            return Option.Some(message)
+                        },
+                        std.json.Kind.Object => {
+                            match error_cursor.opt_str("message")? {
+                                Option.Some(message) => return Option.Some(message),
+                                Option.None => (),
+                            }
+                        },
+                        _ => (),
+                    }
+                },
+                Option.None => (),
+            }
+            cursor.opt_str("message")?
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn openai_responses_parse_error_message(body: str) -> Option<str> {
+    let result: Result<Option<str>, std.json.Bad> = try {
+        Result.Ok { value: openai_responses_error_body_message(body)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            Option.None
+        },
+    }
+}
+
+priv fn openai_responses_format_http_error(status: u16, body: str) -> str {
+    let parsed: Option<str> = openai_responses_parse_error_message(body)
+    let detail: str = match parsed {
+        Option.Some(message) => {
+            let trimmed_message: str = message.trim()
+            if trimmed_message.is_empty() {
+                openai_responses_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+            } else {
+                openai_responses_truncate(trimmed_message, MAX_ERROR_MESSAGE_BYTES)
+            }
+        },
+        Option.None => openai_responses_truncate(body, MAX_ERROR_MESSAGE_BYTES),
+    }
+    let trimmed_detail: str = detail.trim()
+    if trimmed_detail.is_empty() {
+        "HTTP $status error"
+    } else {
+        "HTTP $status: $trimmed_detail"
+    }
+}
+
+priv fn openai_responses_format_sse_error(body: str) -> str {
+    let parsed: Option<str> = openai_responses_parse_error_message(body)
+    let detail: str = match parsed {
+        Option.Some(message) => {
+            let trimmed_message: str = message.trim()
+            if trimmed_message.is_empty() {
+                openai_responses_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+            } else {
+                openai_responses_truncate(trimmed_message, MAX_ERROR_MESSAGE_BYTES)
+            }
+        },
+        Option.None => openai_responses_truncate(body, MAX_ERROR_MESSAGE_BYTES),
+    }
+    let trimmed_detail: str = detail.trim()
+    if trimmed_detail.is_empty() {
+        "Provider returned an SSE error event"
+    } else {
+        "Provider error: $trimmed_detail"
+    }
+}
+
+priv fn openai_responses_error_message_from_cursor(cursor: std.json.Cursor) -> str fails { std.json.Bad } {
+    let code: str = match cursor.opt_str("code")? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+    let message: str = ""
+    match cursor.opt_field("error")? {
+        Option.Some(error_cursor) => match error_cursor.kind()? {
+            std.json.Kind.Str => {
+                message = error_cursor.as_str()?
+            },
+            std.json.Kind.Object => {
+                if code.is_empty() {
+                    match error_cursor.opt_str("code")? {
+                        Option.Some(value) => code = value,
+                        Option.None => (),
+                    }
+                }
+                match error_cursor.opt_str("message")? {
+                    Option.Some(value) => message = value,
+                    Option.None => (),
+                }
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    if message.is_empty() {
+        match cursor.opt_str("message")? {
+            Option.Some(value) => message = value,
+            Option.None => (),
+        }
+    }
+    if message.is_empty() {
+        return "Provider error: request failed"
+    }
+    if !code.is_empty() {
+        "Error Code $code: $message"
+    } else {
+        "Provider error: $message"
+    }
+}
+
+priv fn openai_responses_parse_error_event_message(data: str) -> Option<str> {
+    let result: Result<Option<str>, std.json.Bad> = try {
+        let bytes: [u8] = data
+        let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+        match cursor.kind()? {
+            std.json.Kind.Object => Result.Ok { value: Option.Some(openai_responses_error_message_from_cursor(cursor)?) },
+            _ => Result.Ok { value: Option.None },
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            Option.None
+        },
+    }
+}
+
+priv fn openai_responses_sse_error_message(data: str) -> str {
+    match openai_responses_parse_error_event_message(data) {
+        Option.Some(message) => message,
+        Option.None => openai_responses_format_sse_error(data),
+    }
+}
+
+priv fn openai_responses_sat_sub(a: u64, b: u64) -> u64 {
+    if b > a {
+        0u64
+    } else {
+        a - b
+    }
+}
+
+priv fn openai_responses_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn openai_responses_cost_usd(
+    input_side_tokens: u64,
+    output_tokens: u64,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> f64 {
+    (input_side_tokens.to_f64() * input_cost_per_million + output_tokens.to_f64() * output_cost_per_million) / 1_000_000.0
+}
+
+priv fn openai_responses_usage_detail_tokens(
+    usage_cursor: std.json.Cursor,
+    details_key: str,
+    field_key: str,
+) -> u64 fails { std.json.Bad } {
+    match usage_cursor.opt_field(details_key)? {
+        Option.Some(details) => match details.kind()? {
+            std.json.Kind.Object => match details.opt_u64(field_key)? {
+                Option.Some(value) => value,
+                Option.None => 0u64,
+            },
+            _ => 0u64,
+        },
+        Option.None => 0u64,
+    }
+}
+
+priv fn openai_responses_parse_usage(
+    usage_cursor: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> TokenUsage fails { std.json.Bad } {
+    let raw_input_tokens: u64 = match usage_cursor.opt_u64("input_tokens")? {
+        Option.Some(value) => value,
+        Option.None => match usage_cursor.opt_u64("prompt_tokens")? {
+            Option.Some(value) => value,
+            Option.None => 0u64,
+        },
+    }
+    let output_tokens: u64 = match usage_cursor.opt_u64("output_tokens")? {
+        Option.Some(value) => value,
+        Option.None => match usage_cursor.opt_u64("completion_tokens")? {
+            Option.Some(value) => value,
+            Option.None => 0u64,
+        },
+    }
+    let cache_read_tokens: u64 = openai_responses_usage_detail_tokens(usage_cursor, "input_tokens_details", "cached_tokens")?
+    let cache_read_fallback: u64 = openai_responses_usage_detail_tokens(usage_cursor, "prompt_tokens_details", "cached_tokens")?
+    if cache_read_tokens == 0u64 {
+        cache_read_tokens = cache_read_fallback
+    }
+    let cache_write_tokens: u64 = openai_responses_usage_detail_tokens(usage_cursor, "input_tokens_details", "cache_write_tokens")?
+    let input_tokens: u64 = openai_responses_sat_sub(
+        openai_responses_sat_sub(raw_input_tokens, cache_read_tokens),
+        cache_write_tokens,
+    )
+    let input_side_tokens: u64 = openai_responses_sat_add(
+        input_tokens,
+        openai_responses_sat_add(cache_read_tokens, cache_write_tokens),
+    )
+    TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        cost_usd: openai_responses_cost_usd(
+            input_side_tokens,
+            output_tokens,
+            input_cost_per_million,
+            output_cost_per_million,
+        ),
+    }
+}
+
+priv fn openai_responses_optional_str(cursor: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match cursor.opt_str(key)? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+}
+
+priv fn openai_responses_output_index(cursor: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    match cursor.opt_u64("output_index")? {
+        Option.Some(value) => value,
+        Option.None => 0u64,
+    }
+}
+
+priv fn openai_responses_item_call_id(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let call_id: str = openai_responses_optional_str(item, "call_id")?
+    if !call_id.is_empty() {
+        return call_id
+    }
+    openai_responses_optional_str(item, "id")?
+}
+
+priv fn openai_responses_parts_text(cursor: std.json.Cursor, field: str) -> str fails { std.json.Bad } {
+    let joined: str = ""
+    match cursor.opt_field(field)? {
+        Option.Some(parts) => match parts.kind()? {
+            std.json.Kind.Array => {
+                let iter: std.json.Cursor = parts
+                let first: bool = true
+                loop {
+                    match iter.next_elem()? {
+                        Option.Some(part) => match part.kind()? {
+                            std.json.Kind.Object => {
+                                let text: str = openai_responses_optional_str(part, "text")?
+                                if !first {
+                                    joined.push("\n\n")
+                                }
+                                joined.push(text)
+                                first = false
+                            },
+                            _ => (),
+                        },
+                        Option.None => break,
+                    }
+                }
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    joined
+}
+
+priv fn openai_responses_reasoning_text(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let summary: str = openai_responses_parts_text(item, "summary")?
+    if !summary.is_empty() {
+        return summary
+    }
+    openai_responses_parts_text(item, "content")?
+}
+
+priv fn openai_responses_message_content_text(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text: str = ""
+    match item.opt_field("content")? {
+        Option.Some(content) => match content.kind()? {
+            std.json.Kind.Array => {
+                let iter: std.json.Cursor = content
+                loop {
+                    match iter.next_elem()? {
+                        Option.Some(part) => match part.kind()? {
+                            std.json.Kind.Object => {
+                                let part_type: str = openai_responses_optional_str(part, "type")?
+                                if part_type == "output_text" {
+                                    let part_text: str = openai_responses_optional_str(part, "text")?
+                                    text.push(part_text)
+                                } else if part_type == "refusal" {
+                                    let refusal: str = openai_responses_optional_str(part, "refusal")?
+                                    text.push(refusal)
+                                }
+                            },
+                            _ => (),
+                        },
+                        Option.None => break,
+                    }
+                }
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    text
+}
+
+priv fn openai_responses_prepare_slot(
+    mut state: OpenAiResponsesStreamState,
+    index: u64,
+    kind: OpenAiResponsesSlotKind,
+) -> bool {
+    if index >= MAX_TOOL_CALLS {
+        return false
+    }
+    let need: u64 = index + 1u64
+    let current: u64 = state.slots.len()
+    if need > current {
+        let missing: u64 = need - current
+        state.slots.reserve(missing)
+        let step: u64 = 0u64
+        while step < missing {
+            state.slots.push(OpenAiResponsesSlot {})
+            step += 1u64
+        }
+    }
+    if state.slots[index].used && state.slots[index].kind != kind {
+        return false
+    }
+    state.slots[index].used = true
+    state.slots[index].kind = kind
+    true
+}
+
+priv fn openai_responses_slot_error(index: u64) -> OpenAiResponsesDispatch {
+    OpenAiResponsesDispatch.Error {
+        message: "Responses output index $index is invalid or changed item type",
+    }
+}
+
+priv fn openai_responses_emit_tool_delta_with_meta(
+    mut state: OpenAiResponsesStreamState,
+    index: u64,
+    arguments_delta: str,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch {
+    let include_meta: bool = !state.slots[index].announced
+        && (!state.slots[index].call_id.is_empty() || !state.slots[index].name.is_empty())
+    let id_out: str = if include_meta { state.slots[index].call_id.clone() } else { "" }
+    let name_out: str = if include_meta { state.slots[index].name.clone() } else { "" }
+    if include_meta {
+        state.slots[index].announced = true
+    }
+    if id_out.is_empty() && name_out.is_empty() && arguments_delta.is_empty() {
+        return OpenAiResponsesDispatch.Continue
+    }
+    state.emitted = true
+    if !on_event(ProviderEvent.ToolCallDelta {
+        index,
+        id: id_out,
+        name: name_out,
+        arguments_delta: arguments_delta.clone(),
+    }) {
+        return OpenAiResponsesDispatch.CallbackStopped
+    }
+    OpenAiResponsesDispatch.Continue
+}
+
+priv fn openai_responses_announce_tool_slot(
+    mut state: OpenAiResponsesStreamState,
+    index: u64,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch {
+    if state.slots[index].announced {
+        return OpenAiResponsesDispatch.Continue
+    }
+    openai_responses_emit_tool_delta_with_meta(mut state, index, "", on_event)
+}
+
+priv fn openai_responses_push_tool_argument_delta(
+    mut state: OpenAiResponsesStreamState,
+    index: u64,
+    delta: str,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch {
+    if delta.is_empty() {
+        return OpenAiResponsesDispatch.Continue
+    }
+    state.slots[index].arguments.push(delta)
+    state.slots[index].streamed_arguments = true
+    openai_responses_emit_tool_delta_with_meta(mut state, index, delta, on_event)
+}
+
+priv fn openai_responses_apply_tool_arguments_final(
+    mut state: OpenAiResponsesStreamState,
+    index: u64,
+    final_arguments: str,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch {
+    if !openai_responses_prepare_slot(mut state, index, OpenAiResponsesSlotKind.ToolCall) {
+        return openai_responses_slot_error(index)
+    }
+    let desired: str = if final_arguments.is_empty() {
+        state.slots[index].arguments.clone()
+    } else {
+        final_arguments.clone()
+    }
+    let current: str = state.slots[index].arguments.clone()
+    if desired == current {
+        if !current.is_empty() && !state.slots[index].streamed_arguments {
+            state.slots[index].streamed_arguments = true
+            let dispatch: OpenAiResponsesDispatch = openai_responses_emit_tool_delta_with_meta(mut state, index, current, on_event)
+            match dispatch {
+                OpenAiResponsesDispatch.Continue => (),
+                other => return other,
+            }
+        }
+        return openai_responses_announce_tool_slot(mut state, index, on_event)
+    }
+    if current.is_empty() {
+        state.slots[index].arguments = desired.clone()
+        state.slots[index].streamed_arguments = true
+        let dispatch: OpenAiResponsesDispatch = openai_responses_emit_tool_delta_with_meta(mut state, index, desired, on_event)
+        match dispatch {
+            OpenAiResponsesDispatch.Continue => (),
+            other => return other,
+        }
+        return openai_responses_announce_tool_slot(mut state, index, on_event)
+    }
+    if std.text.starts_with(desired, current) {
+        let extra: str = desired[current.len()..desired.len()].clone()
+        state.slots[index].arguments = desired.clone()
+        state.slots[index].streamed_arguments = true
+        let dispatch: OpenAiResponsesDispatch = openai_responses_emit_tool_delta_with_meta(mut state, index, extra, on_event)
+        match dispatch {
+            OpenAiResponsesDispatch.Continue => (),
+            other => return other,
+        }
+        return openai_responses_announce_tool_slot(mut state, index, on_event)
+    }
+    state.slots[index].arguments = desired.clone()
+    if !state.slots[index].streamed_arguments && !desired.is_empty() {
+        state.slots[index].streamed_arguments = true
+        let dispatch: OpenAiResponsesDispatch = openai_responses_emit_tool_delta_with_meta(mut state, index, desired, on_event)
+        match dispatch {
+            OpenAiResponsesDispatch.Continue => (),
+            other => return other,
+        }
+    }
+    openai_responses_announce_tool_slot(mut state, index, on_event)
+}
+
+priv fn openai_responses_apply_text_delta(
+    mut state: OpenAiResponsesStreamState,
+    index: u64,
+    delta: str,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch {
+    if delta.is_empty() {
+        return OpenAiResponsesDispatch.Continue
+    }
+    if !openai_responses_prepare_slot(mut state, index, OpenAiResponsesSlotKind.Text) {
+        return openai_responses_slot_error(index)
+    }
+    state.slots[index].streamed_text = true
+    state.text.push(delta)
+    state.emitted = true
+    if !on_event(ProviderEvent.TextDelta { text: delta.clone() }) {
+        return OpenAiResponsesDispatch.CallbackStopped
+    }
+    OpenAiResponsesDispatch.Continue
+}
+
+priv fn openai_responses_apply_thinking_delta(
+    mut state: OpenAiResponsesStreamState,
+    index: u64,
+    delta: str,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch {
+    if delta.is_empty() {
+        return OpenAiResponsesDispatch.Continue
+    }
+    if !openai_responses_prepare_slot(mut state, index, OpenAiResponsesSlotKind.Thinking) {
+        return openai_responses_slot_error(index)
+    }
+    state.slots[index].streamed_thinking = true
+    state.thinking.push(delta)
+    state.emitted = true
+    if !on_event(ProviderEvent.ThinkingDelta { text: delta.clone() }) {
+        return OpenAiResponsesDispatch.CallbackStopped
+    }
+    OpenAiResponsesDispatch.Continue
+}
+
+priv fn openai_responses_apply_final_text(
+    mut state: OpenAiResponsesStreamState,
+    index: u64,
+    final_text: str,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch {
+    if final_text.is_empty() {
+        return OpenAiResponsesDispatch.Continue
+    }
+    if !openai_responses_prepare_slot(mut state, index, OpenAiResponsesSlotKind.Text) {
+        return openai_responses_slot_error(index)
+    }
+    if state.slots[index].streamed_text {
+        return OpenAiResponsesDispatch.Continue
+    }
+    state.slots[index].streamed_text = true
+    state.text.push(final_text)
+    state.emitted = true
+    if !on_event(ProviderEvent.TextDelta { text: final_text.clone() }) {
+        return OpenAiResponsesDispatch.CallbackStopped
+    }
+    OpenAiResponsesDispatch.Continue
+}
+
+priv fn openai_responses_apply_final_thinking(
+    mut state: OpenAiResponsesStreamState,
+    index: u64,
+    final_thinking: str,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch {
+    if final_thinking.is_empty() {
+        return OpenAiResponsesDispatch.Continue
+    }
+    if !openai_responses_prepare_slot(mut state, index, OpenAiResponsesSlotKind.Thinking) {
+        return openai_responses_slot_error(index)
+    }
+    if state.slots[index].streamed_thinking {
+        return OpenAiResponsesDispatch.Continue
+    }
+    state.slots[index].streamed_thinking = true
+    state.thinking.push(final_thinking)
+    state.emitted = true
+    if !on_event(ProviderEvent.ThinkingDelta { text: final_thinking.clone() }) {
+        return OpenAiResponsesDispatch.CallbackStopped
+    }
+    OpenAiResponsesDispatch.Continue
+}
+
+priv fn openai_responses_apply_thinking_newline(
+    mut state: OpenAiResponsesStreamState,
+    index: u64,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch {
+    if index >= state.slots.len() {
+        return OpenAiResponsesDispatch.Continue
+    }
+    if !state.slots[index].used || state.slots[index].kind != OpenAiResponsesSlotKind.Thinking {
+        return OpenAiResponsesDispatch.Continue
+    }
+    openai_responses_apply_thinking_delta(mut state, index, "\n\n", on_event)
+}
+
+priv fn openai_responses_event_item(cursor: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    match cursor.opt_field("item")? {
+        Option.Some(item) => match item.kind()? {
+            std.json.Kind.Object => Option.Some(item),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn openai_responses_handle_item_added(
+    mut state: OpenAiResponsesStreamState,
+    cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch fails { std.json.Bad } {
+    let index: u64 = openai_responses_output_index(cursor)?
+    let item: std.json.Cursor = match openai_responses_event_item(cursor)? {
+        Option.Some(value) => value,
+        Option.None => return OpenAiResponsesDispatch.Error { message: "Responses output_item event has no item object" },
+    }
+    let item_type: str = openai_responses_optional_str(item, "type")?
+    if item_type == "function_call" {
+        if !openai_responses_prepare_slot(mut state, index, OpenAiResponsesSlotKind.ToolCall) {
+            return openai_responses_slot_error(index)
+        }
+        let call_id: str = openai_responses_item_call_id(item)?
+        if !call_id.is_empty() && state.slots[index].call_id.is_empty() {
+            state.slots[index].call_id = call_id
+        }
+        let name: str = openai_responses_optional_str(item, "name")?
+        if !name.is_empty() && state.slots[index].name.is_empty() {
+            state.slots[index].name = name
+        }
+        let initial: str = openai_responses_optional_str(item, "arguments")?
+        if !initial.is_empty() && !state.slots[index].streamed_arguments && state.slots[index].arguments.is_empty() {
+            let dispatch: OpenAiResponsesDispatch = openai_responses_push_tool_argument_delta(mut state, index, initial, on_event)
+            match dispatch {
+                OpenAiResponsesDispatch.Continue => (),
+                other => return other,
+            }
+        }
+        return openai_responses_announce_tool_slot(mut state, index, on_event)
+    }
+    if item_type == "reasoning" {
+        if !openai_responses_prepare_slot(mut state, index, OpenAiResponsesSlotKind.Thinking) {
+            return openai_responses_slot_error(index)
+        }
+        return OpenAiResponsesDispatch.Continue
+    }
+    if item_type == "message" {
+        if !openai_responses_prepare_slot(mut state, index, OpenAiResponsesSlotKind.Text) {
+            return openai_responses_slot_error(index)
+        }
+        return OpenAiResponsesDispatch.Continue
+    }
+    if item_type == "custom_tool_call" {
+        return OpenAiResponsesDispatch.Error { message: "Responses custom_tool_call items are not supported" }
+    }
+    OpenAiResponsesDispatch.Continue
+}
+
+priv fn openai_responses_handle_item_done(
+    mut state: OpenAiResponsesStreamState,
+    cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch fails { std.json.Bad } {
+    let index: u64 = openai_responses_output_index(cursor)?
+    let item: std.json.Cursor = match openai_responses_event_item(cursor)? {
+        Option.Some(value) => value,
+        Option.None => return OpenAiResponsesDispatch.Error { message: "Responses output_item event has no item object" },
+    }
+    let item_type: str = openai_responses_optional_str(item, "type")?
+    if item_type == "function_call" {
+        if !openai_responses_prepare_slot(mut state, index, OpenAiResponsesSlotKind.ToolCall) {
+            return openai_responses_slot_error(index)
+        }
+        let call_id: str = openai_responses_item_call_id(item)?
+        if !call_id.is_empty() && state.slots[index].call_id.is_empty() {
+            state.slots[index].call_id = call_id
+        }
+        let name: str = openai_responses_optional_str(item, "name")?
+        if !name.is_empty() && state.slots[index].name.is_empty() {
+            state.slots[index].name = name
+        }
+        let final_arguments: str = openai_responses_optional_str(item, "arguments")?
+        let dispatch: OpenAiResponsesDispatch = openai_responses_apply_tool_arguments_final(
+            mut state,
+            index,
+            final_arguments,
+            on_event,
+        )
+        match dispatch {
+            OpenAiResponsesDispatch.Continue => (),
+            other => return other,
+        }
+        return openai_responses_announce_tool_slot(mut state, index, on_event)
+    }
+    if item_type == "message" {
+        let final_text: str = openai_responses_message_content_text(item)?
+        return openai_responses_apply_final_text(mut state, index, final_text, on_event)
+    }
+    if item_type == "reasoning" {
+        let final_thinking: str = openai_responses_reasoning_text(item)?
+        return openai_responses_apply_final_thinking(mut state, index, final_thinking, on_event)
+    }
+    if item_type == "custom_tool_call" {
+        return OpenAiResponsesDispatch.Error { message: "Responses custom_tool_call items are not supported" }
+    }
+    OpenAiResponsesDispatch.Continue
+}
+
+priv fn openai_responses_response_error_message(
+    response_cursor: std.json.Cursor,
+    status: str,
+) -> str fails { std.json.Bad } {
+    match response_cursor.opt_field("error")? {
+        Option.Some(error_cursor) => match error_cursor.kind()? {
+            std.json.Kind.Object => {
+                let code: str = openai_responses_optional_str(error_cursor, "code")?
+                let message: str = openai_responses_optional_str(error_cursor, "message")?
+                if code.is_empty() && message.is_empty() {
+                    "Unknown error (no error details in response)"
+                } else if code.is_empty() {
+                    message
+                } else if message.is_empty() {
+                    "$code: no message"
+                } else {
+                    "$code: $message"
+                }
+            },
+            std.json.Kind.Str => error_cursor.as_str()?,
+            _ => "Unknown error (no error details in response)",
+        },
+        Option.None => match response_cursor.opt_field("incomplete_details")? {
+            Option.Some(details) => match details.kind()? {
+                std.json.Kind.Object => match details.opt_str("reason")? {
+                    Option.Some(reason) => "incomplete: $reason",
+                    Option.None => "Unknown error (no error details in response)",
+                },
+                _ => "Unknown error (no error details in response)",
+            },
+            Option.None => {
+                if std.text.eq_ignore_ascii_case(status, "cancelled") {
+                    "Response was cancelled"
+                } else {
+                    "Unknown error (no error details in response)"
+                }
+            },
+        },
+    }
+}
+
+priv fn openai_responses_failed_event_message(cursor: std.json.Cursor) -> str fails { std.json.Bad } {
+    match cursor.opt_field("response")? {
+        Option.Some(response) => match response.kind()? {
+            std.json.Kind.Object => {
+                let status: str = openai_responses_optional_str(response, "status")?
+                let effective_status: str = if status.is_empty() { "failed" } else { status }
+                openai_responses_response_error_message(response, effective_status)?
+            },
+            _ => "Unknown error (no error details in response)",
+        },
+        Option.None => "Unknown error (no error details in response)",
+    }
+}
+
+priv fn openai_responses_apply_terminal(
+    mut state: OpenAiResponsesStreamState,
+    response: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> OpenAiResponsesDispatch fails { std.json.Bad } {
+    match response.kind()? {
+        std.json.Kind.Object => (),
+        _ => return OpenAiResponsesDispatch.Error { message: "Responses terminal event is missing a response object" },
+    }
+    state.saw_terminal = true
+    match response.opt_field("usage")? {
+        Option.Some(usage_cursor) => match usage_cursor.kind()? {
+            std.json.Kind.Object => {
+                state.usage = openai_responses_parse_usage(
+                    usage_cursor,
+                    input_cost_per_million,
+                    output_cost_per_million,
+                )?
+            },
+            std.json.Kind.Null => (),
+            _ => return OpenAiResponsesDispatch.Error { message: "Responses usage is not a JSON object" },
+        },
+        Option.None => (),
+    }
+    let status: str = openai_responses_optional_str(response, "status")?
+    let incomplete_reason: str = ""
+    match response.opt_field("incomplete_details")? {
+        Option.Some(details) => match details.kind()? {
+            std.json.Kind.Object => {
+                let reason: str = openai_responses_optional_str(details, "reason")?
+                if !reason.is_empty() {
+                    incomplete_reason = reason
+                }
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    let normalized: str = std.text.lower(status.trim())
+    if normalized == "completed" || normalized.is_empty() {
+        state.stop_reason = StopReason.Stop
+        return OpenAiResponsesDispatch.Continue
+    }
+    if normalized == "incomplete" {
+        if std.text.eq_ignore_ascii_case(incomplete_reason.trim(), "max_output_tokens") {
+            state.stop_reason = StopReason.Length
+            return OpenAiResponsesDispatch.Continue
+        }
+        let message: str = if incomplete_reason.is_empty() {
+            "Response incomplete without a provider reason"
+        } else {
+            "Response incomplete: $incomplete_reason"
+        }
+        state.stop_reason = StopReason.Error
+        return OpenAiResponsesDispatch.Error { message }
+    }
+    if normalized == "failed" || normalized == "cancelled" {
+        let message: str = openai_responses_response_error_message(response, normalized)?
+        state.stop_reason = StopReason.Error
+        return OpenAiResponsesDispatch.Error { message }
+    }
+    if normalized == "in_progress" || normalized == "queued" {
+        state.stop_reason = StopReason.Stop
+        return OpenAiResponsesDispatch.Continue
+    }
+    OpenAiResponsesDispatch.Error { message: "Unhandled Responses status: $status" }
+}
+
+priv fn openai_responses_handle_sse_data_inner(
+    mut state: OpenAiResponsesStreamState,
+    event_name: str,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch fails { std.json.Bad } {
+    let bytes: [u8] = data
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return OpenAiResponsesDispatch.Error { message: "Responses stream event is not a JSON object" },
+    }
+    let raw_type: str = openai_responses_optional_str(cursor, "type")?
+    let event_type: str = if !raw_type.is_empty() {
+        raw_type
+    } else if !event_name.is_empty() && !std.text.eq_ignore_ascii_case(event_name, "message") {
+        event_name.clone()
+    } else {
+        ""
+    }
+    if event_type == "error" {
+        let message: str = openai_responses_error_message_from_cursor(cursor)?
+        return OpenAiResponsesDispatch.Error { message }
+    }
+    if event_type.is_empty() {
+        match cursor.opt_field("error")? {
+            Option.Some(error_cursor) => match error_cursor.kind()? {
+                std.json.Kind.Null => (),
+                _ => {
+                    let message: str = openai_responses_error_message_from_cursor(cursor)?
+                    return OpenAiResponsesDispatch.Error { message }
+                },
+            },
+            Option.None => (),
+        }
+    }
+    if event_type == "response.created" || event_type == "response.in_progress" || event_type == "response.queued" {
+        return OpenAiResponsesDispatch.Continue
+    }
+    if event_type == "response.output_item.added" {
+        return openai_responses_handle_item_added(mut state, cursor, on_event)?
+    }
+    if event_type == "response.output_item.done" {
+        return openai_responses_handle_item_done(mut state, cursor, on_event)?
+    }
+    if event_type == "response.output_text.delta" || event_type == "response.refusal.delta" {
+        let index: u64 = openai_responses_output_index(cursor)?
+        let delta: str = openai_responses_optional_str(cursor, "delta")?
+        return openai_responses_apply_text_delta(mut state, index, delta, on_event)
+    }
+    if event_type == "response.output_text.done" {
+        let index: u64 = openai_responses_output_index(cursor)?
+        let final_text: str = openai_responses_optional_str(cursor, "text")?
+        return openai_responses_apply_final_text(mut state, index, final_text, on_event)
+    }
+    if event_type == "response.reasoning_summary_text.delta" || event_type == "response.reasoning_text.delta" {
+        let index: u64 = openai_responses_output_index(cursor)?
+        let delta: str = openai_responses_optional_str(cursor, "delta")?
+        return openai_responses_apply_thinking_delta(mut state, index, delta, on_event)
+    }
+    if event_type == "response.reasoning_summary_text.done" || event_type == "response.reasoning_text.done" {
+        let index: u64 = openai_responses_output_index(cursor)?
+        let final_thinking: str = openai_responses_optional_str(cursor, "text")?
+        return openai_responses_apply_final_thinking(mut state, index, final_thinking, on_event)
+    }
+    if event_type == "response.reasoning_summary_part.done" {
+        let index: u64 = openai_responses_output_index(cursor)?
+        return openai_responses_apply_thinking_newline(mut state, index, on_event)
+    }
+    if event_type == "response.function_call_arguments.delta" {
+        let index: u64 = openai_responses_output_index(cursor)?
+        let delta: str = openai_responses_optional_str(cursor, "delta")?
+        if delta.is_empty() {
+            return OpenAiResponsesDispatch.Continue
+        }
+        if !openai_responses_prepare_slot(mut state, index, OpenAiResponsesSlotKind.ToolCall) {
+            return openai_responses_slot_error(index)
+        }
+        return openai_responses_push_tool_argument_delta(mut state, index, delta, on_event)
+    }
+    if event_type == "response.function_call_arguments.done" {
+        let index: u64 = openai_responses_output_index(cursor)?
+        let final_arguments: str = openai_responses_optional_str(cursor, "arguments")?
+        return openai_responses_apply_tool_arguments_final(mut state, index, final_arguments, on_event)
+    }
+    if event_type == "response.completed" || event_type == "response.incomplete" {
+        match cursor.opt_field("response")? {
+            Option.Some(response) => {
+                return openai_responses_apply_terminal(
+                    mut state,
+                    response,
+                    input_cost_per_million,
+                    output_cost_per_million,
+                )?
+            },
+            Option.None => {
+                return OpenAiResponsesDispatch.Error {
+                    message: "Responses terminal event is missing a response object",
+                }
+            },
+        }
+    }
+    if event_type == "response.failed" {
+        state.saw_terminal = true
+        let message: str = openai_responses_failed_event_message(cursor)?
+        return OpenAiResponsesDispatch.Error { message }
+    }
+    OpenAiResponsesDispatch.Continue
+}
+
+priv fn openai_responses_handle_sse_data(
+    mut state: OpenAiResponsesStreamState,
+    event_name: str,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesDispatch {
+    let result: Result<OpenAiResponsesDispatch, std.json.Bad> = try {
+        Result.Ok { value: openai_responses_handle_sse_data_inner(
+            mut state,
+            event_name,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            OpenAiResponsesDispatch.Error { message: "Malformed JSON in Responses SSE stream event" }
+        },
+    }
+}
+
+priv fn openai_responses_error_attempt(message: str, retryable: bool, status_code: u16) -> OpenAiResponsesAttempt {
+    OpenAiResponsesAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Failed,
+            stop_reason: StopReason.Error,
+            error_message: message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn openai_responses_aborted_attempt(status_code: u16) -> OpenAiResponsesAttempt {
+    OpenAiResponsesAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Aborted,
+            stop_reason: StopReason.Aborted,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn openai_responses_has_tool_call_slots(state: view OpenAiResponsesStreamState) -> bool {
+    let index: u64 = 0u64
+    while index < state.slots.len() {
+        if state.slots[index].used && state.slots[index].kind == OpenAiResponsesSlotKind.ToolCall {
+            return true
+        }
+        index += 1u64
+    }
+    false
+}
+
+priv fn openai_responses_finalize_tool_calls(slots: view Vec<OpenAiResponsesSlot>) -> Vec<ProviderToolCall> {
+    let calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    let index: u64 = 0u64
+    while index < slots.len() {
+        if slots[index].used && slots[index].kind == OpenAiResponsesSlotKind.ToolCall {
+            let arguments: str = slots[index].arguments.clone()
+            let final_arguments: str = if arguments.trim().is_empty() { "{}" } else { arguments }
+            calls.push(ProviderToolCall {
+                id: slots[index].call_id.clone(),
+                name: slots[index].name.clone(),
+                arguments_json: final_arguments,
+            })
+        }
+        index += 1u64
+    }
+    calls
+}
+
+priv fn openai_responses_finish_state_attempt(
+    move state: OpenAiResponsesStreamState,
+    status: ProviderStatus,
+    stop_reason: StopReason,
+    error_message: str,
+    retryable: bool,
+    status_code: u16,
+) -> OpenAiResponsesAttempt {
+    let emitted: bool = state.emitted
+    let OpenAiResponsesStreamState { text, thinking, slots, usage, .. } = move state
+    let final_tool_calls: Vec<ProviderToolCall> = openai_responses_finalize_tool_calls(slots)
+    OpenAiResponsesAttempt {
+        emitted,
+        result: ProviderStreamResult {
+            status,
+            stop_reason,
+            usage,
+            text,
+            thinking,
+            tool_calls: final_tool_calls,
+            error_message: error_message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn openai_responses_read_body_bounded(
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+) -> OpenAiResponsesBodyRead needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let collected: Vec<u8> = Vec.new<u8>()
+    let reads: u64 = 0u64
+    while collected.len() < MAX_ERROR_BODY_BYTES && reads < MAX_ERROR_BODY_READS {
+        if openai_responses_cancel_requested(cancel) {
+            return OpenAiResponsesBodyRead.Aborted
+        }
+        let next_result: Result<Option<Vec<u8>>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_chunk_with_cancel(token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_chunk()? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        reads += 1u64
+        match next_result {
+            Result.Ok { value } => match value {
+                Option.Some(chunk) => {
+                    if chunk.len() == 0u64 {
+                        break
+                    }
+                    let left: u64 = MAX_ERROR_BODY_BYTES - collected.len()
+                    let take: u64 = std.num.min<u64>(chunk.len(), left)
+                    if take > 0u64 {
+                        let chunk_view: [u8] = chunk.view_of()
+                        collected.push_bytes(chunk_view[0..take])
+                    }
+                    if collected.len() >= MAX_ERROR_BODY_BYTES {
+                        break
+                    }
+                },
+                Option.None => break,
+            },
+            Result.Err { error } => {
+                if openai_responses_client_error_is_cancelled(error) || openai_responses_cancel_requested(cancel) {
+                    return OpenAiResponsesBodyRead.Aborted
+                }
+                break
+            },
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(collected.view_of())
+    OpenAiResponsesBodyRead.Text { text: openai_responses_truncate(text, MAX_ERROR_MESSAGE_BYTES) }
+}
+
+priv fn openai_responses_open_stream(
+    request: http.ClientRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    stream_config: http.StreamConfig,
+) -> http.HttpStream needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { http.ClientError } {
+    match cancel {
+        Option.Some(token) => http.HttpStream.open_with_cancel(request, stream_config, token)?,
+        Option.None => http.HttpStream.open(request, stream_config)?,
+    }
+}
+
+priv fn openai_responses_read_sse(
+    status_code: u16,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let state: OpenAiResponsesStreamState = OpenAiResponsesStreamState {}
+    let parser: http.SseParser = http.SseParser.new()
+    let events_seen: u64 = 0u64
+    loop {
+        if openai_responses_cancel_requested(cancel) {
+            return openai_responses_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+        }
+        let next_result: Result<Option<http.SseEvent>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_sse_with_cancel(mut parser, token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_sse(mut parser)? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        let next_opt: Option<http.SseEvent> = match next_result {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                if openai_responses_client_error_is_cancelled(error) || openai_responses_cancel_requested(cancel) {
+                    return openai_responses_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+                }
+                let message: str = openai_responses_client_error_message(error)
+                let retryable: bool = !state.emitted && openai_responses_client_error_retryable(error)
+                let error_status: u16 = openai_responses_client_error_status(error)
+                return openai_responses_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
+            },
+        }
+        let event: http.SseEvent = match next_opt {
+            Option.Some(value) => value,
+            Option.None => break,
+        }
+        events_seen += 1u64
+        if events_seen > MAX_SSE_EVENTS {
+            return openai_responses_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "SSE event limit exceeded", false, status_code)
+        }
+        let http.SseEvent { event: event_name, data, .. } = event
+        let data_len: u64 = data.len()
+        if data_len <= 16u64 && data.trim() == "[DONE]" {
+            break
+        }
+        if std.text.eq_ignore_ascii_case(event_name, "error") {
+            let message: str = openai_responses_sse_error_message(data)
+            return openai_responses_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+        }
+        if data_len == 0u64 {
+            continue
+        }
+        let dispatch: OpenAiResponsesDispatch = openai_responses_handle_sse_data(
+            mut state,
+            event_name,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )
+        match dispatch {
+            OpenAiResponsesDispatch.Continue => (),
+            OpenAiResponsesDispatch.CallbackStopped => {
+                return openai_responses_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+            },
+            OpenAiResponsesDispatch.Error { message } => {
+                return openai_responses_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+            },
+        }
+        if state.saw_terminal {
+            break
+        }
+    }
+    if events_seen == 0u64 && !state.saw_terminal {
+        return openai_responses_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Provider returned an empty response stream", true, status_code)
+    }
+    if !state.saw_terminal {
+        let retryable: bool = !state.emitted
+        return openai_responses_finish_state_attempt(
+            move state,
+            ProviderStatus.Failed,
+            StopReason.Error,
+            "Responses stream ended before terminal response event",
+            retryable,
+            status_code,
+        )
+    }
+    if state.stop_reason == StopReason.Error {
+        return openai_responses_finish_state_attempt(
+            move state,
+            ProviderStatus.Failed,
+            StopReason.Error,
+            "Provider stopped before completing the request",
+            false,
+            status_code,
+        )
+    }
+    let stop_reason: StopReason = if state.stop_reason == StopReason.Stop && openai_responses_has_tool_call_slots(state) {
+        StopReason.ToolCalls
+    } else {
+        state.stop_reason
+    }
+    if !on_event(ProviderEvent.Usage { usage: state.usage }) {
+        return openai_responses_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    if !on_event(ProviderEvent.Done { stop_reason }) {
+        return openai_responses_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    openai_responses_finish_state_attempt(move state, ProviderStatus.Ok, stop_reason, "", false, status_code)
+}
+
+priv fn openai_responses_run_attempt(
+    base_request: http.ClientRequest,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiResponsesAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let stream_config: http.StreamConfig = openai_responses_stream_config()
+    let request_copy: http.ClientRequest = base_request.clone()
+    let opened: Result<http.HttpStream, http.ClientError> = try {
+        Result.Ok { value: openai_responses_open_stream(request_copy, cancel, stream_config)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let stream: http.HttpStream = match opened {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            if openai_responses_client_error_is_cancelled(error) || openai_responses_cancel_requested(cancel) {
+                return openai_responses_aborted_attempt(0u16)
+            }
+            let message: str = openai_responses_client_error_message(error)
+            let retryable: bool = openai_responses_client_error_retryable(error)
+            let status_code: u16 = openai_responses_client_error_status(error)
+            return openai_responses_error_attempt(message, retryable, status_code)
+        },
+    }
+    defer http.HttpStream.close(move stream)
+    let status_code: u16 = stream.status()
+    if status_code < 200u16 || status_code >= 300u16 {
+        let body_outcome: OpenAiResponsesBodyRead = openai_responses_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            OpenAiResponsesBodyRead.Aborted => return openai_responses_aborted_attempt(status_code),
+            OpenAiResponsesBodyRead.Text { text } => {
+                let message: str = openai_responses_format_http_error(status_code, text)
+                let retryable: bool = http.is_retryable_status(status_code)
+                return openai_responses_error_attempt(message, retryable, status_code)
+            },
+        }
+    }
+    let content_type: str = match stream.header("content-type") {
+        Option.Some(value) => std.text.lower(value),
+        Option.None => "",
+    }
+    if std.text.contains(content_type, "application/json") {
+        let body_outcome: OpenAiResponsesBodyRead = openai_responses_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            OpenAiResponsesBodyRead.Aborted => return openai_responses_aborted_attempt(status_code),
+            OpenAiResponsesBodyRead.Text { text } => {
+                let message: str = openai_responses_format_sse_error(text)
+                return openai_responses_error_attempt(message, false, status_code)
+            },
+        }
+    }
+    openai_responses_read_sse(status_code, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+}

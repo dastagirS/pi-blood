@@ -1,0 +1,390 @@
+namespace pi_coding_core
+
+pub const DEFAULT_SESSION_TITLE: str = "New session"
+pub const SESSION_FORMAT_VERSION: u64 = 1
+pub const MAX_SESSION_ID_LENGTH: u64 = 128
+
+priv const MAX_TITLE_BYTES: u64 = 60
+priv const TITLE_ELLIPSIS: str = "..."
+
+pub struct AppConfig {
+    pub provider: pi_provider.ProviderConfig = pi_provider.ProviderConfig {}
+    pub workspace_root: str = "."
+    pub session_dir: str = "./.pi-coding-sessions"
+    pub auto_approve: bool = false
+    pub show_thinking: bool = true
+    pub show_tool_details: bool = true
+    pub session_id: str = ""
+    pub system_prompt: str = ""
+}
+
+pub fn AppConfig.default(workspace_root: str) -> AppConfig {
+    AppConfig {
+        workspace_root: workspace_root.clone(),
+        session_dir: "${workspace_root}/.pi-coding-sessions",
+        system_prompt: default_system_prompt(workspace_root),
+    }
+}
+
+pub fn AppConfig.from_env() -> AppConfig needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_config_from_env(".")
+}
+
+pub fn load_app_config(workspace_root: str) -> AppConfig needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_config_from_env(workspace_root)
+}
+
+pub struct ConversationMessage {
+    pub role: pi_provider.ProviderRole = pi_provider.ProviderRole.User
+    pub content: str = ""
+    pub thinking: str = ""
+    pub tool_call_id: str = ""
+    pub tool_name: str = ""
+    pub tool_calls: Vec<pi_provider.ProviderToolCall> = Vec.new<pi_provider.ProviderToolCall>()
+    pub is_error: bool = false
+    pub tool_result: Option<pi_agent_tools.ToolResult> = .None
+    pub error: str = ""
+}
+
+pub struct AgentSession {
+    pub id: str = ""
+    pub title: str = "New session"
+    pub workspace_root: str = "."
+    pub model: pi_provider.ModelSpec = pi_provider.ModelSpec {}
+    pub system_prompt: str = ""
+    pub messages: Vec<ConversationMessage> = Vec.new<ConversationMessage>()
+    pub created_at_ms: u64 = 0
+    pub updated_at_ms: u64 = 0
+    pub total_input_tokens: u64 = 0
+    pub total_output_tokens: u64 = 0
+    pub total_cost_usd: f64 = 0.0
+}
+
+pub fn AgentSession.new(
+    id: str,
+    workspace_root: str,
+    model: pi_provider.ModelSpec,
+    system_prompt: str,
+    now_ms: u64,
+) -> AgentSession {
+    AgentSession {
+        id: id.clone(),
+        title: DEFAULT_SESSION_TITLE.clone(),
+        workspace_root: workspace_root.clone(),
+        model: model.clone(),
+        system_prompt: system_prompt.clone(),
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    }
+}
+
+pub fn AgentSession.build_request(
+    session: view AgentSession,
+    config: view pi_provider.ProviderConfig,
+    tools: Vec<pi_provider.ProviderToolSpec>,
+) -> pi_provider.ProviderRequest {
+    let messages = Vec.new<pi_provider.ProviderMessage>()
+    for message in session.messages {
+        messages.push(pi_provider.ProviderMessage {
+            role: message.role,
+            content: message.content.clone(),
+            thinking: message.thinking.clone(),
+            tool_call_id: message.tool_call_id.clone(),
+            tool_name: message.tool_name.clone(),
+            tool_calls: message.tool_calls.clone(),
+            is_error: message.is_error,
+        })
+    }
+    let prompt = if session.system_prompt.trim().len() == 0 {
+        default_system_prompt(session.workspace_root)
+    } else {
+        session.system_prompt.clone()
+    }
+    pi_provider.build_request(config, messages, tools, prompt)
+}
+
+pub fn AgentSession.record_user_message(mut session: AgentSession, text: str, now_ms: u64) {
+    let has_user = false
+    for message in session.messages {
+        if message.role is .User {
+            has_user = true
+        }
+    }
+    if !has_user && (session.title == DEFAULT_SESSION_TITLE || session.title.len() == 0) {
+        let title = generate_session_title(text)
+        if title.len() > 0 {
+            session.title = title
+        }
+    }
+    session.messages.push(ConversationMessage {
+        role: pi_provider.ProviderRole.User,
+        content: text.clone(),
+    })
+    session.updated_at_ms = now_ms
+}
+
+pub fn AgentSession.record_assistant_result(
+    mut session: AgentSession,
+    result: view pi_provider.ProviderStreamResult,
+    now_ms: u64,
+) -> Vec<pi_provider.ProviderToolCall> {
+    let is_error = result.status is .Failed
+    let error = result.error_message.clone()
+    session.messages.push(ConversationMessage {
+        role: pi_provider.ProviderRole.Assistant,
+        content: result.text.clone(),
+        thinking: result.thinking.clone(),
+        tool_calls: result.tool_calls.clone(),
+        is_error: is_error,
+        error: error,
+    })
+    session.total_input_tokens += result.usage.input_tokens
+    session.total_output_tokens += result.usage.output_tokens
+    session.total_cost_usd += result.usage.cost_usd
+    session.updated_at_ms = now_ms
+    result.tool_calls.clone()
+}
+
+pub fn AgentSession.record_tool_result(
+    mut session: AgentSession,
+    call: pi_provider.ProviderToolCall,
+    result: pi_agent_tools.ToolResult,
+    now_ms: u64,
+) {
+    let error = if result.is_error { result.output.clone() } else { "" }
+    session.messages.push(ConversationMessage {
+        role: pi_provider.ProviderRole.Tool,
+        content: result.output.clone(),
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        is_error: result.is_error,
+        tool_result: Option.Some(result.clone()),
+        error: error,
+    })
+    session.updated_at_ms = now_ms
+}
+
+pub fn AgentSession.clear(mut session: AgentSession, now_ms: u64) {
+    session.title = DEFAULT_SESSION_TITLE.clone()
+    session.messages.clear()
+    session.total_input_tokens = 0
+    session.total_output_tokens = 0
+    session.total_cost_usd = 0.0
+    session.updated_at_ms = now_ms
+}
+
+pub struct SessionSummary {
+    pub id: str = ""
+    pub title: str = ""
+    pub updated_at_ms: u64 = 0
+    pub message_count: u64 = 0
+    pub model_id: str = ""
+}
+
+pub struct SessionStore {
+    pub directory: str = ""
+}
+
+pub fn SessionStore.new(directory: str) -> SessionStore {
+    SessionStore { directory: directory.clone() }
+}
+
+pub fn SessionStore.list(store: view SessionStore) -> Vec<SessionSummary> needs { std.sys.Fs } {
+    let summaries = Vec.new<SessionSummary>()
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(store.directory)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let entries = match listed {
+        Option.Some(value) => value,
+        Option.None => return summaries,
+    }
+    for entry in entries {
+        match session_id_from_file_name(entry.name) {
+            Option.Some(id) => {
+                let path = session_file_path(store.directory, id)
+                match read_session_text(path) {
+                    Option.Some(text) => match decode_session(text, id) {
+                        Option.Some(session) => {
+                            summaries.push(SessionSummary {
+                                id: session.id.clone(),
+                                title: session.title.clone(),
+                                updated_at_ms: session.updated_at_ms,
+                                message_count: session.messages.len(),
+                                model_id: session.model.id.clone(),
+                            })
+                        },
+                        Option.None => (),
+                    },
+                    Option.None => (),
+                }
+            },
+            Option.None => (),
+        }
+    }
+    summaries.sort_by { a, b =>
+        if a.updated_at_ms > b.updated_at_ms {
+            std.Ordering.Less
+        } else if a.updated_at_ms < b.updated_at_ms {
+            std.Ordering.Greater
+        } else {
+            std.text.cmp(a.id, b.id)
+        }
+    }
+    summaries
+}
+
+pub fn SessionStore.save(store: view SessionStore, session: view AgentSession) -> bool needs { std.sys.Fs } {
+    match sanitize_session_id(session.id.clone()) {
+        Option.Some(id) => {
+            if !ensure_session_directory(store.directory) {
+                return false
+            }
+            let path = session_file_path(store.directory, id)
+            let text = encode_session(session)
+            write_session_text(path, text)
+        },
+        Option.None => false,
+    }
+}
+
+pub fn SessionStore.load(store: view SessionStore, id: str) -> Option<AgentSession> needs { std.sys.Fs } {
+    match sanitize_session_id(id) {
+        Option.Some(valid_id) => {
+            let path = session_file_path(store.directory, valid_id)
+            match read_session_text(path) {
+                Option.Some(text) => decode_session(text, valid_id),
+                Option.None => Option.None,
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+pub fn SessionStore.delete(store: view SessionStore, id: str) -> bool needs { std.sys.Fs } {
+    match sanitize_session_id(id) {
+        Option.Some(valid_id) => {
+            let path = session_file_path(store.directory, valid_id)
+            let removed: bool = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            removed
+        },
+        Option.None => false,
+    }
+}
+
+pub struct ParsedCommand {
+    pub name: str = ""
+    pub argument: str = ""
+}
+
+pub struct BuiltinCommand {
+    pub name: str = ""
+    pub description: str = ""
+    pub argument_hint: str = ""
+}
+
+pub fn parse_slash_command(input: str) -> Option<ParsedCommand> {
+    let trimmed = input.trim()
+    if !trimmed.starts_with("/") || trimmed.len() <= 1 {
+        return Option.None
+    }
+    let body = trimmed[1..]
+    if body.len() == 0 || std.text.is_ascii_space(body.byte(0)) {
+        return Option.None
+    }
+    let end = command_name_end(body)
+    let name = body[0..end].clone()
+    let start = end
+    while start < body.len() && std.text.is_ascii_space(body.byte(start)) {
+        start += 1
+    }
+    let argument = if start < body.len() { body[start..].clone() } else { "" }
+    Option.Some(ParsedCommand { name: name, argument: argument })
+}
+
+pub fn builtin_commands() -> Vec<BuiltinCommand> {
+    let commands = Vec.new<BuiltinCommand>()
+    commands.push(BuiltinCommand { name: "help", description: "Show available commands", argument_hint: "" })
+    commands.push(BuiltinCommand { name: "model", description: "Select the active model", argument_hint: "<model>" })
+    commands.push(BuiltinCommand { name: "models", description: "List available models", argument_hint: "[model|refresh]" })
+    commands.push(BuiltinCommand { name: "settings", description: "Open settings", argument_hint: "" })
+    commands.push(BuiltinCommand { name: "sessions", description: "List and resume saved sessions", argument_hint: "" })
+    commands.push(BuiltinCommand { name: "new", description: "Start a new session", argument_hint: "" })
+    commands.push(BuiltinCommand { name: "clear", description: "Clear the current session", argument_hint: "" })
+    commands.push(BuiltinCommand { name: "status", description: "Show session status", argument_hint: "" })
+    commands.push(BuiltinCommand { name: "copy", description: "Copy the last assistant response", argument_hint: "" })
+    commands.push(BuiltinCommand { name: "retry", description: "Retry the last request", argument_hint: "" })
+    commands.push(BuiltinCommand { name: "thinking", description: "Toggle or set thinking display", argument_hint: "<on|off>" })
+    commands.push(BuiltinCommand { name: "quit", description: "Quit the coding agent", argument_hint: "" })
+    commands
+}
+
+pub fn default_system_prompt(workspace_root: str) -> str {
+    "You are Pi, a coding agent working in the workspace ${workspace_root}.\nYou can inspect and change the workspace with tools: list, read, write, edit, and run_command.\nInspect relevant files before editing, keep changes focused, verify your work, and answer concisely."
+}
+
+pub fn generate_session_title(text: str) -> str {
+    let words = std.text.split_whitespace(text)
+    let normalized = std.text.join(words, " ")
+    if normalized.len() == 0 {
+        return DEFAULT_SESSION_TITLE.clone()
+    }
+    if normalized.len() <= MAX_TITLE_BYTES {
+        return normalized
+    }
+    let cut = std.text.floor_char_boundary(normalized, MAX_TITLE_BYTES - TITLE_ELLIPSIS.len())
+    let title = normalized[0..cut].clone()
+    title.push(TITLE_ELLIPSIS)
+    title
+}
+
+pub fn sanitize_session_id(id: str) -> Option<str> {
+    let length = id.len()
+    if length == 0 || length > MAX_SESSION_ID_LENGTH {
+        return Option.None
+    }
+    if id.byte(0) == '.' || id.byte(length - 1) == '.' {
+        return Option.None
+    }
+    let index: u64 = 0
+    let previous_dot = false
+    while index < length {
+        let byte = id.byte(index)
+        let allowed = (byte >= 'a' && byte <= 'z')
+            || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9')
+            || byte == '-'
+            || byte == '_'
+            || byte == '.'
+        if !allowed {
+            return Option.None
+        }
+        if byte == '.' && previous_dot {
+            return Option.None
+        }
+        previous_dot = byte == '.'
+        index += 1
+    }
+    Option.Some(id.clone())
+}
+
+pub fn generate_session_id(now_ns: u64) -> str {
+    "session-${now_ns}"
+}
+
+priv fn command_name_end(body: str) -> u64 {
+    let index: u64 = 0
+    while index < body.len() {
+        if std.text.is_ascii_space(body.byte(index)) {
+            return index
+        }
+        index += 1
+    }
+    body.len()
+}

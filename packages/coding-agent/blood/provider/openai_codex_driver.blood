@@ -1,0 +1,2021 @@
+namespace pi_provider
+
+priv const CODEX_DEFAULT_BASE_URL: str = "https://chatgpt.com/backend-api"
+priv const CODEX_DEFAULT_MODEL_ID: str = "gpt-5.6-luna"
+priv const CODEX_RESPONSES_PATH: str = "/codex/responses"
+priv const CODEX_CODEX_PATH: str = "/codex"
+priv const CODEX_JWT_CLAIM_PATH: str = "https://api.openai.com/auth"
+priv const CODEX_JWT_ACCOUNT_FIELD: str = "chatgpt_account_id"
+priv const CODEX_MIN_OUTPUT_TOKENS: u64 = 16u64
+priv const CODEX_MAX_TIMEOUT_MS: u64 = 3_600_000u64
+priv const CODEX_RETRY_SLICE_MS: u64 = 25u64
+priv const CODEX_MAX_RETRY_DELAY_MS: u64 = 60_000u64
+priv const CODEX_MAX_RETRY_AFTER_SECONDS: u64 = 86_400u64
+priv const CODEX_MS_PER_SECOND: u64 = 1_000u64
+priv const CODEX_TOKENS_PER_MILLION: f64 = 1_000_000.0
+priv const CODEX_MAX_OUTPUT_SLOTS: u64 = 512u64
+priv const CODEX_BETA_HEADER: str = "responses=experimental"
+priv const CODEX_ORIGINATOR: str = "pi"
+priv const CODEX_TEXT_VERBOSITY: str = "low"
+priv const CODEX_ENCODED_REASONING_ITEM: str = "reasoning.encrypted_content"
+priv const CODEX_ACCESS_TOKEN_ENV: str = "OPENAI_CODEX_ACCESS_TOKEN"
+priv const CODEX_ACCOUNT_ID_ENV: str = "OPENAI_CODEX_ACCOUNT_ID"
+priv const CODEX_CHATGPT_ACCOUNT_ID_ENV: str = "CHATGPT_ACCOUNT_ID"
+priv const CODEX_SESSION_ID_ENV: str = "OPENAI_CODEX_SESSION_ID"
+priv const CODEX_ACCOUNT_HEADER: str = "chatgpt-account-id"
+priv const CODEX_BETA_HEADER_NAME: str = "OpenAI-Beta"
+priv const CODEX_ORIGINATOR_HEADER: str = "originator"
+priv const CODEX_SESSION_HEADER: str = "session-id"
+priv const CODEX_CLIENT_REQUEST_HEADER: str = "x-client-request-id"
+priv const CODEX_ACCEPT_HEADER: str = "Accept"
+priv const CODEX_CONTENT_TYPE_HEADER: str = "Content-Type"
+priv const CODEX_EVENT_STREAM_CONTENT_TYPE: str = "text/event-stream"
+priv const CODEX_JSON_CONTENT_TYPE: str = "application/json"
+
+@derive(Copy, Eq)
+priv enum CodexSlotKind { Other, ToolCall }
+
+priv struct CodexOutputSlot {
+    kind: CodexSlotKind = CodexSlotKind.Other
+    tool_index: u64 = 0u64
+    arguments_json: str = ""
+    closed: bool = false
+    finalized: bool = false
+}
+
+priv struct CodexStreamState {
+    text: str = ""
+    thinking: str = ""
+    tool_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    slots: Vec<CodexOutputSlot> = Vec.new<CodexOutputSlot>()
+    usage: TokenUsage = TokenUsage {}
+    stop_reason: StopReason = StopReason.Stop
+    has_terminal: bool = false
+    emitted: bool = false
+}
+
+priv enum CodexDispatch {
+    Continue,
+    CallbackStopped,
+    Error { message: str },
+}
+
+priv enum CodexBodyRead {
+    Text { text: str },
+    Aborted,
+}
+
+priv struct CodexAttempt {
+    result: ProviderStreamResult,
+    emitted: bool,
+    retry_after_ms: Option<u64> = Option.None,
+}
+
+priv struct CodexRequestAuth {
+    endpoint: str = ""
+    access_token: str = ""
+    account_id: str = ""
+    session_id: str = ""
+}
+
+/// Stream one OpenAI Codex Responses API turn over SSE.
+pub fn openai_codex_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let access_token: str = codex_resolve_access_token(config)
+    if access_token.is_empty() {
+        let provider_label: str = codex_provider_label(config)
+        let message: str = "No API key for provider: ${provider_label}"
+        return codex_preflight_failure(on_event, message)
+    }
+    let account_id: str = match codex_resolve_account_id(access_token) {
+        Option.Some { value } => value,
+        Option.None => {
+            let message: str = "Failed to extract ${CODEX_JWT_ACCOUNT_FIELD} from OpenAI Codex token; set ${CODEX_ACCOUNT_ID_ENV}"
+            return codex_preflight_failure(on_event, message)
+        },
+    }
+    let session_id: str = codex_env_trimmed(CODEX_SESSION_ID_ENV)
+    let endpoint: str = codex_endpoint(config.base_url)
+    let max_tokens: Option<u64> = codex_effective_max_tokens(request)
+    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
+    let max_attempts: u64 = max_retries_capped + 1u64
+
+    let payload_result: Result<str, std.json.Bad> = try {
+        Result.Ok { value: codex_encode_request(config.model.id, request, max_tokens)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let payload: str = match payload_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            let message: str = "Failed to encode OpenAI Codex request JSON"
+            return codex_preflight_failure(on_event, message)
+        },
+    }
+
+    let effective_timeout_ms: u64 = codex_effective_timeout_ms(config, request)
+    let auth: CodexRequestAuth = CodexRequestAuth {
+        endpoint,
+        access_token,
+        account_id,
+        session_id,
+    }
+    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok { value: codex_build_request(auth, payload, effective_timeout_ms)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let base_request: http.ClientRequest = match built_request {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            let message: str = "Invalid OpenAI Codex request headers"
+            return codex_preflight_failure(on_event, message)
+        },
+    }
+
+    let input_cost_per_million: f64 = config.model.input_cost_per_million
+    let output_cost_per_million: f64 = config.model.output_cost_per_million
+    let attempt: u64 = 0u64
+    loop {
+        if codex_cancel_requested(cancel) {
+            return ProviderStreamResult {
+                status: ProviderStatus.Aborted,
+                stop_reason: StopReason.Aborted,
+                attempts: attempt,
+            }
+        }
+        attempt += 1u64
+        let outcome: CodexAttempt = codex_run_attempt(
+            base_request,
+            input_cost_per_million,
+            output_cost_per_million,
+            cancel,
+            on_event,
+        )
+        let emitted: bool = outcome.emitted
+        let retry_after_ms: Option<u64> = outcome.retry_after_ms
+        let result: ProviderStreamResult = outcome.result
+        result.attempts = attempt
+        let failed: bool = match result.status {
+            ProviderStatus.Failed => true,
+            _ => false,
+        }
+        if !failed {
+            return result
+        }
+        let retryable: bool = result.retryable
+        let status_code: u16 = result.status_code
+        let error_message: str = result.error_message.clone()
+        if !retryable || emitted || attempt >= max_attempts {
+            let _ = on_event(ProviderEvent.Error {
+                message: error_message.clone(),
+                retryable,
+                status_code,
+            })
+            return result
+        }
+        let delay_result: Result<u64, str> = codex_retry_delay_ms(attempt, retry_after_ms)
+        let delay_ms: u64 = match delay_result {
+            Result.Ok { value } => value,
+            Result.Err { error: delay_message } => {
+                result.retryable = false
+                result.error_message = delay_message.clone()
+                let _ = on_event(ProviderEvent.Error {
+                    message: delay_message,
+                    retryable: false,
+                    status_code,
+                })
+                return result
+            },
+        }
+        let next_attempt: u64 = attempt + 1u64
+        let retry_message: str = codex_retry_message(status_code, error_message, delay_ms)
+        if !on_event(ProviderEvent.Retry {
+            attempt: next_attempt,
+            message: retry_message,
+        }) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+        if !codex_wait_retry(delay_ms, cancel) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+    }
+}
+
+priv fn codex_provider_label(config: view ProviderConfig) -> str {
+    let trimmed: str = config.provider_id.trim()
+    if trimmed.is_empty() {
+        "openai-codex"
+    } else {
+        trimmed
+    }
+}
+
+priv fn codex_preflight_failure(on_event: ProviderEvent -> bool, message: str) -> ProviderStreamResult {
+    let _ = on_event(ProviderEvent.Error {
+        message: message.clone(),
+        retryable: false,
+        status_code: 0u16,
+    })
+    ProviderStreamResult {
+        status: ProviderStatus.Failed,
+        stop_reason: StopReason.Error,
+        error_message: message.clone(),
+        retryable: false,
+        status_code: 0u16,
+        attempts: 0u64,
+    }
+}
+
+priv fn codex_env_trimmed(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some { value } => value.trim(),
+        Option.None => "",
+    }
+}
+
+priv fn codex_resolve_access_token(config: view ProviderConfig) -> str needs { std.sys.Env } {
+    let configured: str = config.effective_api_key()
+    if !configured.is_empty() {
+        return configured
+    }
+    codex_env_trimmed(CODEX_ACCESS_TOKEN_ENV)
+}
+
+priv fn codex_decode_jwt_payload(segment: str) -> Option<str> {
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(
+            std.bytes.of_str(segment),
+            std.enc.Base64.UrlNoPad,
+            std.enc.Base64Mode.Lenient,
+        )?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    let text: str = try {
+        std.text.from_utf8(decoded)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    Option.Some { value: text }
+}
+
+priv fn codex_account_id_from_jwt(token: str) -> Option<str> {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64 {
+        return Option.None
+    }
+    let payload_segment: str = parts[1].trim()
+    if payload_segment.is_empty() {
+        return Option.None
+    }
+    let payload_json: str = match codex_decode_jwt_payload(payload_segment) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let bytes: [u8] = payload_json
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let parsed: Result<Option<str>, std.json.Bad> = try {
+        match cursor.kind()? {
+            std.json.Kind.Object => match cursor.opt_field(CODEX_JWT_CLAIM_PATH)? {
+                Option.Some { value: claim } => match claim.kind()? {
+                    std.json.Kind.Object => Result.Ok { value: claim.opt_str(CODEX_JWT_ACCOUNT_FIELD)? },
+                    _ => Result.Ok { value: Option.None },
+                },
+                Option.None => Result.Ok { value: Option.None },
+            },
+            _ => Result.Ok { value: Option.None },
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match parsed {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            Option.None
+        },
+    }
+}
+
+priv fn codex_resolve_account_id(token: str) -> Option<str> needs { std.sys.Env } {
+    match codex_account_id_from_jwt(token) {
+        Option.Some { value } => {
+            let trimmed: str = value.trim()
+            if !trimmed.is_empty() {
+                return Option.Some { value: trimmed }
+            }
+        },
+        Option.None => (),
+    }
+    let from_codex_env: str = codex_env_trimmed(CODEX_ACCOUNT_ID_ENV)
+    if !from_codex_env.is_empty() {
+        return Option.Some { value: from_codex_env }
+    }
+    let from_chatgpt_env: str = codex_env_trimmed(CODEX_CHATGPT_ACCOUNT_ID_ENV)
+    if !from_chatgpt_env.is_empty() {
+        return Option.Some { value: from_chatgpt_env }
+    }
+    Option.None
+}
+
+priv fn codex_endpoint(base_url: str) -> str {
+    let trimmed: str = base_url.trim()
+    let raw: str = if trimmed.is_empty() { CODEX_DEFAULT_BASE_URL.clone() } else { trimmed }
+    let bytes: [u8] = raw
+    let end: u64 = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "${CODEX_DEFAULT_BASE_URL}${CODEX_RESPONSES_PATH}"
+    }
+    let root: str = raw[0..end].clone()
+    if std.text.ends_with(root, CODEX_RESPONSES_PATH) {
+        return root
+    }
+    if std.text.ends_with(root, CODEX_CODEX_PATH) {
+        return "${root}/responses"
+    }
+    root.push(CODEX_RESPONSES_PATH)
+    root
+}
+
+priv fn codex_effective_timeout_ms(config: view ProviderConfig, request: view ProviderRequest) -> u64 {
+    let raw: u64 = if request.timeout_ms > 0u64 { request.timeout_ms } else { config.timeout_ms }
+    let effective: u64 = if raw == 0u64 { DEFAULT_TIMEOUT_MS } else { raw }
+    std.num.min<u64>(effective, CODEX_MAX_TIMEOUT_MS)
+}
+
+priv fn codex_effective_max_tokens(request: view ProviderRequest) -> Option<u64> {
+    match request.max_output_tokens {
+        Option.Some { value } => {
+            if value == 0u64 {
+                Option.None
+            } else {
+                Option.Some { value: std.num.max<u64>(value, CODEX_MIN_OUTPUT_TOKENS) }
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn codex_valid_json_object(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let bytes: [u8] = trimmed
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let result: Result<bool, std.json.Bad> = try {
+        match cursor.kind()? {
+            std.json.Kind.Object => Result.Ok { value: true },
+            _ => Result.Ok { value: false },
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => if value { trimmed } else { "{}" },
+        Result.Err { error } => {
+            let _ = error
+            "{}"
+        },
+    }
+}
+
+priv fn codex_write_developer_message(mut w: std.json.Writer, text: str) {
+    w.begin_object()
+    w.field_str("role", "developer")
+    w.field_str("content", text)
+    w.end_object()
+}
+
+priv fn codex_write_user_message(mut w: std.json.Writer, message: view ProviderMessage) {
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "input_text")
+    w.field_str("text", message.content)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+}
+
+priv fn codex_write_assistant_message(
+    mut w: std.json.Writer,
+    message: view ProviderMessage,
+    message_index: u64,
+) {
+    if !message.content.trim().is_empty() {
+        let item_id: str = "msg_pi_${message_index}"
+        w.begin_object()
+        w.field_str("type", "message")
+        w.field_str("role", "assistant")
+        w.field_str("id", item_id)
+        w.field_str("status", "completed")
+        w.key("content")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "output_text")
+        w.field_str("text", message.content)
+        w.key("annotations")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.end_object()
+    }
+    for call in message.tool_calls {
+        if call.name.trim().is_empty() {
+            continue
+        }
+        let arguments: str = if call.arguments_json.trim().is_empty() {
+            "{}"
+        } else {
+            codex_valid_json_object(call.arguments_json)
+        }
+        w.begin_object()
+        w.field_str("type", "function_call")
+        w.field_str("call_id", call.id)
+        w.field_str("name", call.name)
+        w.field_str("arguments", arguments)
+        w.field_str("status", "completed")
+        w.end_object()
+    }
+}
+
+priv fn codex_write_tool_message(mut w: std.json.Writer, message: view ProviderMessage) {
+    w.begin_object()
+    w.field_str("type", "function_call_output")
+    w.field_str("call_id", message.tool_call_id)
+    w.field_str("output", message.content)
+    w.end_object()
+}
+
+priv fn codex_write_input_item(
+    mut w: std.json.Writer,
+    message: view ProviderMessage,
+    message_index: u64,
+) {
+    match message.role {
+        ProviderRole.System => {
+            if !message.content.trim().is_empty() {
+                codex_write_developer_message(mut w, message.content)
+            }
+        },
+        ProviderRole.User => codex_write_user_message(mut w, message),
+        ProviderRole.Assistant => codex_write_assistant_message(mut w, message, message_index),
+        ProviderRole.Tool => codex_write_tool_message(mut w, message),
+    }
+}
+
+priv fn codex_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec) fails { std.json.Bad } {
+    let parameters: str = codex_valid_json_object(tool.parameters_json)
+    w.begin_object()
+    w.field_str("type", "function")
+    w.field_str("name", tool.name)
+    w.field_str("description", tool.description)
+    w.field_raw("parameters", parameters)?
+    w.end_object()
+}
+
+priv fn codex_encode_request(
+    configured_model_id: str,
+    request: view ProviderRequest,
+    max_tokens: Option<u64>,
+) -> str fails { std.json.Bad } {
+    let trimmed_model: str = configured_model_id.trim()
+    let model_id: str = if trimmed_model.is_empty() { CODEX_DEFAULT_MODEL_ID.clone() } else { trimmed_model }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model_id)
+    w.field_bool("store", false)
+    w.field_bool("stream", true)
+    w.field_str("tool_choice", "auto")
+    w.field_bool("parallel_tool_calls", true)
+    match max_tokens {
+        Option.Some { value } => w.field_u64("max_output_tokens", value),
+        Option.None => (),
+    }
+    match request.temperature {
+        Option.Some { value } => w.field_f64("temperature", value),
+        Option.None => (),
+    }
+    w.key("input")
+    w.begin_array()
+    if !request.system_prompt.trim().is_empty() {
+        codex_write_developer_message(mut w, request.system_prompt)
+    }
+    let message_index: u64 = 0u64
+    for message in request.messages {
+        codex_write_input_item(mut w, message, message_index)
+        message_index += 1u64
+    }
+    w.end_array()
+    w.key("include")
+    w.begin_array()
+    w.str(CODEX_ENCODED_REASONING_ITEM)
+    w.end_array()
+    w.key("text")
+    w.begin_object()
+    w.field_str("verbosity", CODEX_TEXT_VERBOSITY)
+    w.end_object()
+    if request.tools.len() > 0u64 {
+        w.key("tools")
+        w.begin_array()
+        for tool in request.tools {
+            codex_write_tool(mut w, tool)?
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn codex_build_request(
+    auth: CodexRequestAuth,
+    payload: str,
+    effective_timeout_ms: u64,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: effective_timeout_ms,
+        headers_ms: effective_timeout_ms,
+        total_ms: effective_timeout_ms,
+        idle_ms: effective_timeout_ms,
+    }
+    let request: http.ClientRequest = http.ClientRequest.post(auth.endpoint)
+    let request: http.ClientRequest = request.with_timeout(timeout)
+    let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request.with_bearer(auth.access_token)?
+    let request: http.ClientRequest = request.with_header(CODEX_ACCEPT_HEADER, CODEX_EVENT_STREAM_CONTENT_TYPE)?
+    let request: http.ClientRequest = request.with_header(CODEX_CONTENT_TYPE_HEADER, CODEX_JSON_CONTENT_TYPE)?
+    let request: http.ClientRequest = request.with_header(CODEX_BETA_HEADER_NAME, CODEX_BETA_HEADER)?
+    let request: http.ClientRequest = request.with_header(CODEX_ACCOUNT_HEADER, auth.account_id)?
+    let request: http.ClientRequest = request.with_header(CODEX_ORIGINATOR_HEADER, CODEX_ORIGINATOR)?
+    if !auth.session_id.is_empty() {
+        let request: http.ClientRequest = request.with_header(CODEX_SESSION_HEADER, auth.session_id)?
+        let request: http.ClientRequest = request.with_header(CODEX_CLIENT_REQUEST_HEADER, auth.session_id)?
+        return request.with_json_body(payload)
+    }
+    request.with_json_body(payload)
+}
+
+priv fn codex_stream_config() -> http.StreamConfig {
+    http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        read_chunk_bytes: STREAM_READ_CHUNK_BYTES,
+        max_head_bytes: MAX_RESPONSE_HEAD_BYTES,
+        max_body_bytes: Option.Some(MAX_RESPONSE_BYTES),
+    }
+}
+
+priv fn codex_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() {
+        return true
+    }
+    match cancel {
+        Option.Some { value: token } => token.is_cancelled(),
+        Option.None => false,
+    }
+}
+
+priv fn codex_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if codex_cancel_requested(cancel) {
+        return false
+    }
+    let remaining: u64 = delay_ms
+    while remaining > 0u64 {
+        let slice: u64 = std.num.min<u64>(remaining, CODEX_RETRY_SLICE_MS)
+        let waited: Result<(), std.tasks.Cancelled> = try {
+            std.tasks.sleep(std.time.millis(slice.to_i64()))?
+            Result.Ok { value: () }
+        } catch {
+            error => Result.Err { error },
+        }
+        match waited {
+            Result.Ok { value } => {
+                let _ = value
+            },
+            Result.Err { error } => {
+                let _ = error
+                return false
+            },
+        }
+        if codex_cancel_requested(cancel) {
+            return false
+        }
+        remaining -= slice
+    }
+    true
+}
+
+priv fn codex_backoff_delay_ms(completed_attempt: u64) -> u64 {
+    let delay: u64 = RETRY_BASE_DELAY_MS
+    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
+    let step: u64 = 0u64
+    while step < doublings && delay < RETRY_MAX_DELAY_MS {
+        if delay > RETRY_MAX_DELAY_MS / 2u64 {
+            delay = RETRY_MAX_DELAY_MS
+        } else {
+            delay *= 2u64
+        }
+        step += 1u64
+    }
+    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
+}
+
+priv fn codex_retry_delay_ms(completed_attempt: u64, retry_after_ms: Option<u64>) -> Result<u64, str> {
+    match retry_after_ms {
+        Option.Some { value } => {
+            if value > CODEX_MAX_RETRY_DELAY_MS {
+                let seconds: u64 = (value + CODEX_MS_PER_SECOND - 1u64) / CODEX_MS_PER_SECOND
+                let max_seconds: u64 = CODEX_MAX_RETRY_DELAY_MS / CODEX_MS_PER_SECOND
+                return Result.Err { error: "Server requested ${seconds}s retry delay (max: ${max_seconds}s)" }
+            }
+            Result.Ok { value }
+        },
+        Option.None => Result.Ok { value: codex_backoff_delay_ms(completed_attempt) },
+    }
+}
+
+priv fn codex_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
+    let prefix: str = if status_code == 0u16 {
+        "Retrying Codex request"
+    } else {
+        "Retrying Codex request after HTTP $status_code"
+    }
+    "$prefix in ${delay_ms}ms: $error_message"
+}
+
+priv fn codex_parse_u64_trimmed(raw: str) -> Option<u64> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    try {
+        Option.Some { value: std.num.parse_u64(trimmed)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn codex_retry_after_delay_ms(
+    retry_after_ms_header: Option<str>,
+    retry_after_header: Option<str>,
+) -> Option<u64> {
+    match retry_after_ms_header {
+        Option.Some { value } => match codex_parse_u64_trimmed(value) {
+            Option.Some { value: millis } => return Option.Some { value: millis },
+            Option.None => (),
+        },
+        Option.None => (),
+    }
+    match retry_after_header {
+        Option.Some { value } => match codex_parse_u64_trimmed(value) {
+            Option.Some { value: seconds } => {
+                let capped: u64 = std.num.min<u64>(seconds, CODEX_MAX_RETRY_AFTER_SECONDS)
+                Option.Some { value: capped * CODEX_MS_PER_SECOND }
+            },
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn codex_client_error_is_cancelled(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => true,
+            _ => false,
+        },
+        http.ClientError.Response { .. } => false,
+    }
+}
+
+priv fn codex_client_error_status(error: http.ClientError) -> u16 {
+    match error.status() {
+        Option.Some { value } => value,
+        Option.None => 0u16,
+    }
+}
+
+priv fn codex_client_error_message(error: http.ClientError) -> str {
+    "Request failed: ${error.describe()}"
+}
+
+priv fn codex_client_error_retryable(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. } => true,
+            http.RequestError.Dns { .. } => true,
+            http.RequestError.Timeout { .. } => true,
+            http.RequestError.Transport { .. } => true,
+            http.RequestError.BodyRead { .. } => true,
+            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
+                http.TlsErrorKind.Handshake => true,
+                http.TlsErrorKind.Closed => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => http.is_retryable_status(status),
+            _ => false,
+        },
+    }
+}
+
+priv fn codex_truncate(text: str, max_bytes: u64) -> str {
+    let bytes: [u8] = text
+    if bytes.len() <= max_bytes {
+        return text.clone()
+    }
+    let boundary: u64 = std.text.floor_char_boundary(text, max_bytes)
+    std.text.from_utf8_lossy(bytes[0..boundary])
+}
+
+priv fn codex_error_body_message(body: str) -> Option<str> fails { std.json.Bad } {
+    let bytes: [u8] = body
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => {
+            match cursor.opt_field("error")? {
+                Option.Some { value: error_cursor } => {
+                    match error_cursor.kind()? {
+                        std.json.Kind.Str => {
+                            let message: str = error_cursor.as_str()?
+                            return Option.Some { value: message }
+                        },
+                        std.json.Kind.Object => {
+                            match error_cursor.opt_str("message")? {
+                                Option.Some { value: message } => return Option.Some { value: message },
+                                Option.None => (),
+                            }
+                            match error_cursor.opt_str("code")? {
+                                Option.Some { value: code } => {
+                                    if !code.is_empty() {
+                                        return Option.Some { value: code }
+                                    }
+                                },
+                                Option.None => (),
+                            }
+                        },
+                        _ => (),
+                    }
+                },
+                Option.None => (),
+            }
+            cursor.opt_str("message")?
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn codex_parse_error_message(body: str) -> Option<str> {
+    let result: Result<Option<str>, std.json.Bad> = try {
+        Result.Ok { value: codex_error_body_message(body)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            Option.None
+        },
+    }
+}
+
+priv fn codex_format_body_detail(body: str) -> str {
+    let parsed: Option<str> = codex_parse_error_message(body)
+    let detail: str = match parsed {
+        Option.Some { value: message } => {
+            let trimmed_message: str = message.trim()
+            if trimmed_message.is_empty() {
+                codex_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+            } else {
+                codex_truncate(trimmed_message, MAX_ERROR_MESSAGE_BYTES)
+            }
+        },
+        Option.None => codex_truncate(body, MAX_ERROR_MESSAGE_BYTES),
+    }
+    detail.trim()
+}
+
+priv fn codex_format_http_error(status: u16, body: str) -> str {
+    let detail: str = codex_format_body_detail(body)
+    if detail.is_empty() {
+        "HTTP $status error"
+    } else {
+        "HTTP $status: $detail"
+    }
+}
+
+priv fn codex_format_stream_error(body: str) -> str {
+    let detail: str = codex_format_body_detail(body)
+    if detail.is_empty() {
+        "Provider returned an SSE error event"
+    } else {
+        "Provider error: $detail"
+    }
+}
+
+priv fn codex_is_terminal_rate_limit_error(error_text: str) -> bool {
+    let lower: str = std.text.lower(error_text)
+    std.text.contains(lower, "gousagelimiterror")
+        || std.text.contains(lower, "freeusagelimiterror")
+        || std.text.contains(lower, "monthly usage limit reached")
+        || std.text.contains(lower, "available balance")
+        || std.text.contains(lower, "insufficient_quota")
+        || std.text.contains(lower, "out of budget")
+        || std.text.contains(lower, "quota exceeded")
+        || std.text.contains(lower, "billing")
+}
+
+priv fn codex_text_retryable(error_text: str) -> bool {
+    let lower: str = std.text.lower(error_text)
+    std.text.contains(lower, "rate limit")
+        || std.text.contains(lower, "rate_limit")
+        || std.text.contains(lower, "rate-limit")
+        || std.text.contains(lower, "overloaded")
+        || std.text.contains(lower, "service unavailable")
+        || std.text.contains(lower, "service_unavailable")
+        || std.text.contains(lower, "upstream connect")
+        || std.text.contains(lower, "connection refused")
+}
+
+priv fn codex_http_error_retryable(status: u16, error_text: str) -> bool {
+    if status == 429u16 && codex_is_terminal_rate_limit_error(error_text) {
+        return false
+    }
+    if status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16 {
+        return true
+    }
+    codex_text_retryable(error_text)
+}
+
+priv fn codex_cost_usd(
+    billable_input_tokens: u64,
+    output_tokens: u64,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> f64 {
+    let input_cost: f64 = billable_input_tokens.to_f64() * input_cost_per_million
+    let output_cost: f64 = output_tokens.to_f64() * output_cost_per_million
+    (input_cost + output_cost) / CODEX_TOKENS_PER_MILLION
+}
+
+priv fn codex_parse_usage(
+    usage_cursor: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> TokenUsage fails { std.json.Bad } {
+    let raw_input_tokens: u64 = match usage_cursor.opt_u64("input_tokens")? {
+        Option.Some { value } => value,
+        Option.None => 0u64,
+    }
+    let output_tokens: u64 = match usage_cursor.opt_u64("output_tokens")? {
+        Option.Some { value } => value,
+        Option.None => 0u64,
+    }
+    let cached_tokens: u64 = 0u64
+    let cache_write_tokens: u64 = 0u64
+    match usage_cursor.opt_field("input_tokens_details")? {
+        Option.Some { value: details } => match details.kind()? {
+            std.json.Kind.Object => {
+                match details.opt_u64("cached_tokens")? {
+                    Option.Some { value } => cached_tokens = value,
+                    Option.None => (),
+                }
+                match details.opt_u64("cache_write_tokens")? {
+                    Option.Some { value } => cache_write_tokens = value,
+                    Option.None => (),
+                }
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    let input_tokens: u64 = if cached_tokens >= raw_input_tokens {
+        0u64
+    } else {
+        let remaining: u64 = raw_input_tokens - cached_tokens
+        if cache_write_tokens >= remaining {
+            0u64
+        } else {
+            remaining - cache_write_tokens
+        }
+    }
+    TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens: cached_tokens,
+        cache_write_tokens,
+        cost_usd: codex_cost_usd(
+            raw_input_tokens,
+            output_tokens,
+            input_cost_per_million,
+            output_cost_per_million,
+        ),
+    }
+}
+
+priv fn codex_output_index(cursor: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    match cursor.opt_u64("output_index")? {
+        Option.Some { value } => value,
+        Option.None => 0u64,
+    }
+}
+
+priv fn codex_ensure_slot(mut state: CodexStreamState, output_index: u64) {
+    let need: u64 = output_index + 1u64
+    let missing: u64 = if need > state.slots.len() { need - state.slots.len() } else { 0u64 }
+    if missing > 0u64 {
+        state.slots.reserve(missing)
+    }
+    let added: u64 = 0u64
+    while added < missing {
+        state.slots.push(CodexOutputSlot {})
+        added += 1u64
+    }
+}
+
+priv fn codex_apply_text_delta(
+    mut state: CodexStreamState,
+    delta: str,
+    on_event: ProviderEvent -> bool,
+) -> CodexDispatch {
+    if delta.is_empty() {
+        return CodexDispatch.Continue
+    }
+    state.text.push(delta)
+    state.emitted = true
+    if !on_event(ProviderEvent.TextDelta { text: delta.clone() }) {
+        return CodexDispatch.CallbackStopped
+    }
+    CodexDispatch.Continue
+}
+
+priv fn codex_apply_thinking_delta(
+    mut state: CodexStreamState,
+    delta: str,
+    on_event: ProviderEvent -> bool,
+) -> CodexDispatch {
+    if delta.is_empty() {
+        return CodexDispatch.Continue
+    }
+    state.thinking.push(delta)
+    state.emitted = true
+    if !on_event(ProviderEvent.ThinkingDelta { text: delta.clone() }) {
+        return CodexDispatch.CallbackStopped
+    }
+    CodexDispatch.Continue
+}
+
+priv fn codex_register_tool_call(
+    mut state: CodexStreamState,
+    output_index: u64,
+    call_id: str,
+    name: str,
+    initial_arguments: str,
+    on_event: ProviderEvent -> bool,
+) -> CodexDispatch {
+    codex_ensure_slot(mut state, output_index)
+    let existing_kind: CodexSlotKind = state.slots[output_index].kind
+    let existing_tool: bool = false
+    match existing_kind {
+        CodexSlotKind.ToolCall => existing_tool = true,
+        _ => (),
+    }
+    if existing_tool {
+        let tool_index: u64 = state.slots[output_index].tool_index
+        if !call_id.is_empty() && state.tool_calls[tool_index].id.is_empty() {
+            state.tool_calls[tool_index].id = call_id.clone()
+        }
+        if !name.is_empty() && state.tool_calls[tool_index].name.is_empty() {
+            state.tool_calls[tool_index].name = name.clone()
+        }
+        if !initial_arguments.is_empty() && state.slots[output_index].arguments_json.is_empty() {
+            state.slots[output_index].arguments_json = initial_arguments.clone()
+            state.tool_calls[tool_index].arguments_json = initial_arguments.clone()
+            state.emitted = true
+            if !on_event(ProviderEvent.ToolCallDelta {
+                index: tool_index,
+                id: state.tool_calls[tool_index].id.clone(),
+                name: state.tool_calls[tool_index].name.clone(),
+                arguments_delta: initial_arguments.clone(),
+            }) {
+                return CodexDispatch.CallbackStopped
+            }
+        }
+        return CodexDispatch.Continue
+    }
+    let tool_index: u64 = state.tool_calls.len()
+    if tool_index >= MAX_TOOL_CALLS {
+        return CodexDispatch.Error { message: "Codex tool call limit exceeded" }
+    }
+    state.tool_calls.push(ProviderToolCall {
+        id: call_id.clone(),
+        name: name.clone(),
+        arguments_json: initial_arguments.clone(),
+    })
+    state.slots[output_index].kind = CodexSlotKind.ToolCall
+    state.slots[output_index].tool_index = tool_index
+    state.slots[output_index].arguments_json = initial_arguments.clone()
+    if !call_id.is_empty() || !name.is_empty() || !initial_arguments.is_empty() {
+        state.emitted = true
+        if !on_event(ProviderEvent.ToolCallDelta {
+            index: tool_index,
+            id: call_id.clone(),
+            name: name.clone(),
+            arguments_delta: initial_arguments.clone(),
+        }) {
+            return CodexDispatch.CallbackStopped
+        }
+    }
+    CodexDispatch.Continue
+}
+
+priv fn codex_handle_output_item_added(
+    mut state: CodexStreamState,
+    cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> CodexDispatch fails { std.json.Bad } {
+    let output_index: u64 = codex_output_index(cursor)?
+    if output_index >= CODEX_MAX_OUTPUT_SLOTS {
+        return CodexDispatch.Error { message: "Codex output index $output_index exceeds the supported limit" }
+    }
+    let item: std.json.Cursor = match cursor.opt_field("item")? {
+        Option.Some { value } => value,
+        Option.None => return CodexDispatch.Continue,
+    }
+    match item.kind()? {
+        std.json.Kind.Object => (),
+        _ => return CodexDispatch.Continue,
+    }
+    let item_type: str = match item.opt_str("type")? {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    if item_type == "function_call" {
+        let call_id: str = match item.opt_str("call_id")? {
+            Option.Some { value } => value,
+            Option.None => match item.opt_str("id")? {
+                Option.Some { value } => value,
+                Option.None => "",
+            },
+        }
+        let name: str = match item.opt_str("name")? {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        let initial_arguments: str = match item.opt_str("arguments")? {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        return codex_register_tool_call(
+            mut state,
+            output_index,
+            call_id,
+            name,
+            initial_arguments,
+            on_event,
+        )
+    }
+    CodexDispatch.Continue
+}
+
+priv fn codex_message_text(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text: str = ""
+    match item.opt_field("content")? {
+        Option.Some { value: content } => match content.kind()? {
+            std.json.Kind.Array => {
+                let iter: std.json.Cursor = content
+                loop {
+                    let next_part: Option<std.json.Cursor> = iter.next_elem()?
+                    let part: std.json.Cursor = match next_part {
+                        Option.Some { value } => value,
+                        Option.None => break,
+                    }
+                    match part.kind()? {
+                        std.json.Kind.Object => {
+                            let part_type: str = match part.opt_str("type")? {
+                                Option.Some { value } => value,
+                                Option.None => "",
+                            }
+                            if part_type == "output_text" {
+                                match part.opt_str("text")? {
+                                    Option.Some { value } => {
+                                        if !value.is_empty() {
+                                            text.push(value)
+                                        }
+                                    },
+                                    Option.None => (),
+                                }
+                            } else if part_type == "refusal" {
+                                match part.opt_str("refusal")? {
+                                    Option.Some { value } => {
+                                        if !value.is_empty() {
+                                            text.push(value)
+                                        }
+                                    },
+                                    Option.None => (),
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    text
+}
+
+priv fn codex_join_part_text(item: std.json.Cursor, field_name: str) -> str fails { std.json.Bad } {
+    let joined: str = ""
+    match item.opt_field(field_name)? {
+        Option.Some { value: parts } => match parts.kind()? {
+            std.json.Kind.Array => {
+                let iter: std.json.Cursor = parts
+                loop {
+                    let next_part: Option<std.json.Cursor> = iter.next_elem()?
+                    let part: std.json.Cursor = match next_part {
+                        Option.Some { value } => value,
+                        Option.None => break,
+                    }
+                    match part.kind()? {
+                        std.json.Kind.Object => {
+                            match part.opt_str("text")? {
+                                Option.Some { value } => {
+                                    if !value.is_empty() {
+                                        if !joined.is_empty() {
+                                            joined.push("\n\n")
+                                        }
+                                        joined.push(value)
+                                    }
+                                },
+                                Option.None => (),
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    joined
+}
+
+priv fn codex_handle_output_item_done(
+    mut state: CodexStreamState,
+    cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> CodexDispatch fails { std.json.Bad } {
+    let output_index: u64 = codex_output_index(cursor)?
+    if output_index >= CODEX_MAX_OUTPUT_SLOTS {
+        return CodexDispatch.Error { message: "Codex output index $output_index exceeds the supported limit" }
+    }
+    let item: std.json.Cursor = match cursor.opt_field("item")? {
+        Option.Some { value } => value,
+        Option.None => return CodexDispatch.Error { message: "Codex output_item.done is missing item" },
+    }
+    match item.kind()? {
+        std.json.Kind.Object => (),
+        _ => return CodexDispatch.Error { message: "Codex output_item.done item is not a JSON object" },
+    }
+    let item_type: str = match item.opt_str("type")? {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    if item_type == "message" {
+        let text: str = codex_message_text(item)?
+        if state.text.is_empty() && !text.is_empty() {
+            let dispatch: CodexDispatch = codex_apply_text_delta(mut state, text, on_event)
+            match dispatch {
+                CodexDispatch.Continue => (),
+                other => return other,
+            }
+        }
+        return CodexDispatch.Continue
+    }
+    if item_type == "reasoning" {
+        let summary: str = codex_join_part_text(item, "summary")?
+        let content: str = codex_join_part_text(item, "content")?
+        let thinking_text: str = if !summary.is_empty() { summary } else { content }
+        if state.thinking.is_empty() && !thinking_text.is_empty() {
+            let dispatch: CodexDispatch = codex_apply_thinking_delta(mut state, thinking_text, on_event)
+            match dispatch {
+                CodexDispatch.Continue => (),
+                other => return other,
+            }
+        }
+        return CodexDispatch.Continue
+    }
+    if item_type == "function_call" {
+        let call_id: str = match item.opt_str("call_id")? {
+            Option.Some { value } => value,
+            Option.None => match item.opt_str("id")? {
+                Option.Some { value } => value,
+                Option.None => "",
+            },
+        }
+        let name: str = match item.opt_str("name")? {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        let arguments: str = match item.opt_str("arguments")? {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        let was_tool: bool = false
+        if output_index < state.slots.len() {
+            let kind: CodexSlotKind = state.slots[output_index].kind
+            match kind {
+                CodexSlotKind.ToolCall => was_tool = true,
+                _ => (),
+            }
+        }
+        let initial_arguments: str = if was_tool { "" } else { arguments.clone() }
+        let register: CodexDispatch = codex_register_tool_call(
+            mut state,
+            output_index,
+            call_id,
+            name,
+            initial_arguments,
+            on_event,
+        )
+        match register {
+            CodexDispatch.Continue => (),
+            other => return other,
+        }
+        let tool_index: u64 = state.slots[output_index].tool_index
+        if !call_id.is_empty() {
+            state.tool_calls[tool_index].id = call_id.clone()
+        }
+        if !name.is_empty() {
+            state.tool_calls[tool_index].name = name.clone()
+        }
+        if was_tool && !arguments.is_empty() {
+            let previous: str = state.slots[output_index].arguments_json.clone()
+            if previous != arguments {
+                state.slots[output_index].arguments_json = arguments.clone()
+                state.tool_calls[tool_index].arguments_json = arguments.clone()
+                if previous.is_empty() {
+                    state.emitted = true
+                    if !on_event(ProviderEvent.ToolCallDelta {
+                        index: tool_index,
+                        id: state.tool_calls[tool_index].id.clone(),
+                        name: state.tool_calls[tool_index].name.clone(),
+                        arguments_delta: arguments,
+                    }) {
+                        return CodexDispatch.CallbackStopped
+                    }
+                }
+            }
+        }
+        state.slots[output_index].closed = true
+        state.slots[output_index].finalized = true
+        return CodexDispatch.Continue
+    }
+    if output_index < state.slots.len() {
+        state.slots[output_index].closed = true
+        state.slots[output_index].finalized = true
+    }
+    CodexDispatch.Continue
+}
+
+priv fn codex_handle_tool_arguments_delta(
+    mut state: CodexStreamState,
+    cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> CodexDispatch fails { std.json.Bad } {
+    let output_index: u64 = codex_output_index(cursor)?
+    if output_index >= CODEX_MAX_OUTPUT_SLOTS {
+        return CodexDispatch.Error { message: "Codex output index $output_index exceeds the supported limit" }
+    }
+    let delta: str = match cursor.opt_str("delta")? {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    if delta.is_empty() {
+        return CodexDispatch.Continue
+    }
+    if output_index >= state.slots.len() {
+        return CodexDispatch.Continue
+    }
+    let kind: CodexSlotKind = state.slots[output_index].kind
+    match kind {
+        CodexSlotKind.ToolCall => (),
+        _ => return CodexDispatch.Continue,
+    }
+    if state.slots[output_index].closed {
+        return CodexDispatch.Continue
+    }
+    let tool_index: u64 = state.slots[output_index].tool_index
+    state.slots[output_index].arguments_json.push(delta)
+    state.tool_calls[tool_index].arguments_json.push(delta)
+    state.emitted = true
+    if !on_event(ProviderEvent.ToolCallDelta {
+        index: tool_index,
+        id: state.tool_calls[tool_index].id.clone(),
+        name: state.tool_calls[tool_index].name.clone(),
+        arguments_delta: delta,
+    }) {
+        return CodexDispatch.CallbackStopped
+    }
+    CodexDispatch.Continue
+}
+
+priv fn codex_handle_tool_arguments_done(
+    mut state: CodexStreamState,
+    cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> CodexDispatch fails { std.json.Bad } {
+    let output_index: u64 = codex_output_index(cursor)?
+    if output_index >= CODEX_MAX_OUTPUT_SLOTS {
+        return CodexDispatch.Error { message: "Codex output index $output_index exceeds the supported limit" }
+    }
+    let final_arguments: str = match cursor.opt_str("arguments")? {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    if output_index >= state.slots.len() {
+        return CodexDispatch.Continue
+    }
+    let kind: CodexSlotKind = state.slots[output_index].kind
+    match kind {
+        CodexSlotKind.ToolCall => (),
+        _ => return CodexDispatch.Continue,
+    }
+    state.slots[output_index].finalized = true
+    if state.slots[output_index].closed || final_arguments.is_empty() {
+        return CodexDispatch.Continue
+    }
+    let tool_index: u64 = state.slots[output_index].tool_index
+    let previous: str = state.slots[output_index].arguments_json.clone()
+    if previous != final_arguments {
+        state.slots[output_index].arguments_json = final_arguments.clone()
+        state.tool_calls[tool_index].arguments_json = final_arguments.clone()
+        if previous.is_empty() {
+            state.emitted = true
+            if !on_event(ProviderEvent.ToolCallDelta {
+                index: tool_index,
+                id: state.tool_calls[tool_index].id.clone(),
+                name: state.tool_calls[tool_index].name.clone(),
+                arguments_delta: final_arguments,
+            }) {
+                return CodexDispatch.CallbackStopped
+            }
+        }
+    }
+    CodexDispatch.Continue
+}
+
+priv fn codex_handle_error_event(
+    cursor: std.json.Cursor,
+    raw_data: str,
+) -> CodexDispatch fails { std.json.Bad } {
+    let code: str = ""
+    let message: str = ""
+    match cursor.opt_str("code")? {
+        Option.Some { value } => code = value,
+        Option.None => (),
+    }
+    match cursor.opt_str("message")? {
+        Option.Some { value } => message = value,
+        Option.None => (),
+    }
+    match cursor.opt_field("error")? {
+        Option.Some { value: error_cursor } => match error_cursor.kind()? {
+            std.json.Kind.Object => {
+                if message.is_empty() {
+                    match error_cursor.opt_str("message")? {
+                        Option.Some { value } => message = value,
+                        Option.None => (),
+                    }
+                }
+                if code.is_empty() {
+                    match error_cursor.opt_str("code")? {
+                        Option.Some { value } => code = value,
+                        Option.None => (),
+                    }
+                }
+            },
+            std.json.Kind.Str => {
+                if message.is_empty() {
+                    message = error_cursor.as_str()?
+                }
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    let detail: str = if !message.is_empty() {
+        message
+    } else if !code.is_empty() {
+        code
+    } else {
+        codex_truncate(raw_data, MAX_ERROR_MESSAGE_BYTES)
+    }
+    CodexDispatch.Error {
+        message: codex_truncate("Codex error: ${detail}", MAX_ERROR_MESSAGE_BYTES),
+    }
+}
+
+priv fn codex_handle_failed_event(cursor: std.json.Cursor) -> CodexDispatch fails { std.json.Bad } {
+    let message: str = ""
+    let code: str = ""
+    match cursor.opt_field("response")? {
+        Option.Some { value: response } => match response.kind()? {
+            std.json.Kind.Object => match response.opt_field("error")? {
+                Option.Some { value: error_cursor } => match error_cursor.kind()? {
+                    std.json.Kind.Object => {
+                        match error_cursor.opt_str("message")? {
+                            Option.Some { value } => message = value,
+                            Option.None => (),
+                        }
+                        match error_cursor.opt_str("code")? {
+                            Option.Some { value } => code = value,
+                            Option.None => (),
+                        }
+                    },
+                    std.json.Kind.Str => message = error_cursor.as_str()?,
+                    _ => (),
+                },
+                Option.None => (),
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    let detail: str = if !message.is_empty() {
+        message
+    } else if !code.is_empty() {
+        code
+    } else {
+        "Codex response failed"
+    }
+    CodexDispatch.Error { message: codex_truncate(detail, MAX_ERROR_MESSAGE_BYTES) }
+}
+
+priv fn codex_find_unfinished_tool_call(state: view CodexStreamState) -> Option<str> {
+    let index: u64 = 0u64
+    while index < state.slots.len() {
+        let kind: CodexSlotKind = state.slots[index].kind
+        match kind {
+            CodexSlotKind.ToolCall => {
+                if !state.slots[index].finalized {
+                    let tool_index: u64 = state.slots[index].tool_index
+                    if tool_index < state.tool_calls.len() {
+                        let name: str = state.tool_calls[tool_index].name.clone()
+                        let id: str = state.tool_calls[tool_index].id.clone()
+                        return Option.Some { value: "${name} (${id})" }
+                    }
+                    return Option.Some { value: "unfinished tool call" }
+                }
+            },
+            _ => (),
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+priv fn codex_handle_terminal_event(
+    mut state: CodexStreamState,
+    event_type: str,
+    cursor: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> CodexDispatch fails { std.json.Bad } {
+    let status: str = ""
+    let incomplete_reason: str = ""
+    let failed_message: str = ""
+    let failed_code: str = ""
+    match cursor.opt_field("response")? {
+        Option.Some { value: response } => match response.kind()? {
+            std.json.Kind.Object => {
+                match response.opt_str("status")? {
+                    Option.Some { value } => status = value,
+                    Option.None => (),
+                }
+                match response.opt_field("incomplete_details")? {
+                    Option.Some { value: details } => match details.kind()? {
+                        std.json.Kind.Object => match details.opt_str("reason")? {
+                            Option.Some { value } => incomplete_reason = value,
+                            Option.None => (),
+                        },
+                        _ => (),
+                    },
+                    Option.None => (),
+                }
+                match response.opt_field("error")? {
+                    Option.Some { value: error_cursor } => match error_cursor.kind()? {
+                        std.json.Kind.Object => {
+                            match error_cursor.opt_str("message")? {
+                                Option.Some { value } => failed_message = value,
+                                Option.None => (),
+                            }
+                            match error_cursor.opt_str("code")? {
+                                Option.Some { value } => failed_code = value,
+                                Option.None => (),
+                            }
+                        },
+                        std.json.Kind.Str => failed_message = error_cursor.as_str()?,
+                        _ => (),
+                    },
+                    Option.None => (),
+                }
+                match response.opt_field("usage")? {
+                    Option.Some { value: usage } => match usage.kind()? {
+                        std.json.Kind.Object => {
+                            state.usage = codex_parse_usage(
+                                usage,
+                                input_cost_per_million,
+                                output_cost_per_million,
+                            )?
+                        },
+                        std.json.Kind.Null => (),
+                        _ => return CodexDispatch.Error { message: "Codex response usage is not a JSON object" },
+                    },
+                    Option.None => (),
+                }
+            },
+            std.json.Kind.Null => (),
+            _ => return CodexDispatch.Error { message: "Codex response payload is not a JSON object" },
+        },
+        Option.None => (),
+    }
+    if status == "failed" || status == "cancelled" {
+        let detail: str = if !failed_message.is_empty() {
+            failed_message
+        } else if !failed_code.is_empty() {
+            failed_code
+        } else if status == "cancelled" {
+            "Codex response cancelled"
+        } else {
+            "Codex response failed"
+        }
+        return CodexDispatch.Error { message: codex_truncate(detail, MAX_ERROR_MESSAGE_BYTES) }
+    }
+    let is_incomplete: bool = status == "incomplete" || (status.is_empty() && event_type == "response.incomplete")
+    if is_incomplete {
+        if incomplete_reason == "max_output_tokens" {
+            state.stop_reason = StopReason.Length
+        } else if incomplete_reason.is_empty() {
+            return CodexDispatch.Error { message: "Response incomplete without a provider reason" }
+        } else {
+            let detail: str = codex_truncate(incomplete_reason, MAX_ERROR_MESSAGE_BYTES)
+            return CodexDispatch.Error { message: "Response incomplete: ${detail}" }
+        }
+    } else {
+        state.stop_reason = StopReason.Stop
+    }
+    if state.tool_calls.len() > 0u64 {
+        match state.stop_reason {
+            StopReason.Stop => state.stop_reason = StopReason.ToolCalls,
+            _ => (),
+        }
+    }
+    match state.stop_reason {
+        StopReason.ToolCalls => match codex_find_unfinished_tool_call(state) {
+            Option.Some { value: unfinished } => return CodexDispatch.Error {
+                message: "Codex Responses stream completed with an unfinished tool call: ${unfinished}",
+            },
+            Option.None => (),
+        },
+        _ => (),
+    }
+    state.has_terminal = true
+    CodexDispatch.Continue
+}
+
+priv fn codex_handle_sse_data_inner(
+    mut state: CodexStreamState,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> CodexDispatch fails { std.json.Bad } {
+    let bytes: [u8] = data
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return CodexDispatch.Error { message: "Codex SSE chunk is not a JSON object" },
+    }
+    let event_type: str = match cursor.opt_str("type")? {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    if event_type.is_empty() {
+        return CodexDispatch.Continue
+    }
+    if event_type == "error" {
+        return codex_handle_error_event(cursor, data)?
+    }
+    if event_type == "response.failed" {
+        return codex_handle_failed_event(cursor)?
+    }
+    if event_type == "response.output_item.added" {
+        return codex_handle_output_item_added(mut state, cursor, on_event)?
+    }
+    if event_type == "response.output_item.done" {
+        return codex_handle_output_item_done(mut state, cursor, on_event)?
+    }
+    if event_type == "response.output_text.delta" || event_type == "response.refusal.delta" {
+        let delta: str = match cursor.opt_str("delta")? {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        return codex_apply_text_delta(mut state, delta, on_event)
+    }
+    if event_type == "response.reasoning_summary_text.delta"
+        || event_type == "response.reasoning_text.delta"
+    {
+        let delta: str = match cursor.opt_str("delta")? {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        return codex_apply_thinking_delta(mut state, delta, on_event)
+    }
+    if event_type == "response.reasoning_summary_part.done" {
+        return codex_apply_thinking_delta(mut state, "\n\n", on_event)
+    }
+    if event_type == "response.function_call_arguments.delta" {
+        return codex_handle_tool_arguments_delta(mut state, cursor, on_event)?
+    }
+    if event_type == "response.function_call_arguments.done" {
+        return codex_handle_tool_arguments_done(mut state, cursor, on_event)?
+    }
+    if event_type == "response.completed"
+        || event_type == "response.incomplete"
+        || event_type == "response.done"
+    {
+        return codex_handle_terminal_event(
+            mut state,
+            event_type,
+            cursor,
+            input_cost_per_million,
+            output_cost_per_million,
+        )?
+    }
+    CodexDispatch.Continue
+}
+
+priv fn codex_handle_sse_data(
+    mut state: CodexStreamState,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> CodexDispatch {
+    let result: Result<CodexDispatch, std.json.Bad> = try {
+        Result.Ok { value: codex_handle_sse_data_inner(
+            mut state,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            CodexDispatch.Error { message: "Malformed JSON in Codex SSE stream chunk" }
+        },
+    }
+}
+
+priv fn codex_error_attempt(
+    message: str,
+    retryable: bool,
+    status_code: u16,
+    retry_after_ms: Option<u64>,
+) -> CodexAttempt {
+    CodexAttempt {
+        emitted: false,
+        retry_after_ms,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Failed,
+            stop_reason: StopReason.Error,
+            error_message: message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn codex_aborted_attempt(status_code: u16) -> CodexAttempt {
+    CodexAttempt {
+        emitted: false,
+        retry_after_ms: Option.None,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Aborted,
+            stop_reason: StopReason.Aborted,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn codex_finalize_tool_calls(tool_calls: view Vec<ProviderToolCall>) -> Vec<ProviderToolCall> {
+    let final_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    let index: u64 = 0u64
+    while index < tool_calls.len() {
+        let copy: ProviderToolCall = tool_calls[index].clone()
+        if copy.arguments_json.trim().is_empty() {
+            copy.arguments_json = "{}"
+        }
+        final_calls.push(copy)
+        index += 1u64
+    }
+    final_calls
+}
+
+priv fn codex_finish_state_attempt(
+    move state: CodexStreamState,
+    status: ProviderStatus,
+    stop_reason: StopReason,
+    error_message: str,
+    retryable: bool,
+    status_code: u16,
+) -> CodexAttempt {
+    let emitted: bool = state.emitted
+    let CodexStreamState { text, thinking, tool_calls, usage, .. } = move state
+    let final_tool_calls: Vec<ProviderToolCall> = codex_finalize_tool_calls(tool_calls)
+    CodexAttempt {
+        emitted,
+        retry_after_ms: Option.None,
+        result: ProviderStreamResult {
+            status,
+            stop_reason,
+            usage,
+            text,
+            thinking,
+            tool_calls: final_tool_calls,
+            error_message: error_message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn codex_read_body_bounded(
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+) -> CodexBodyRead needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let collected: Vec<u8> = Vec.new<u8>()
+    let reads: u64 = 0u64
+    while collected.len() < MAX_ERROR_BODY_BYTES && reads < MAX_ERROR_BODY_READS {
+        if codex_cancel_requested(cancel) {
+            return CodexBodyRead.Aborted
+        }
+        let next_result: Result<Option<Vec<u8>>, http.ClientError> = match cancel {
+            Option.Some { value: token } => try {
+                Result.Ok { value: stream.next_chunk_with_cancel(token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_chunk()? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        reads += 1u64
+        match next_result {
+            Result.Ok { value } => match value {
+                Option.Some { value: chunk } => {
+                    if chunk.len() == 0u64 {
+                        break
+                    }
+                    let left: u64 = MAX_ERROR_BODY_BYTES - collected.len()
+                    let take: u64 = std.num.min<u64>(chunk.len(), left)
+                    if take > 0u64 {
+                        let chunk_view: [u8] = chunk.view_of()
+                        collected.push_bytes(chunk_view[0..take])
+                    }
+                    if collected.len() >= MAX_ERROR_BODY_BYTES {
+                        break
+                    }
+                },
+                Option.None => break,
+            },
+            Result.Err { error } => {
+                if codex_client_error_is_cancelled(error) || codex_cancel_requested(cancel) {
+                    return CodexBodyRead.Aborted
+                }
+                break
+            },
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(collected.view_of())
+    CodexBodyRead.Text { text: codex_truncate(text, MAX_ERROR_MESSAGE_BYTES) }
+}
+
+priv fn codex_open_stream(
+    request: http.ClientRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    stream_config: http.StreamConfig,
+) -> http.HttpStream needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { http.ClientError } {
+    match cancel {
+        Option.Some { value: token } => http.HttpStream.open_with_cancel(request, stream_config, token)?,
+        Option.None => http.HttpStream.open(request, stream_config)?,
+    }
+}
+
+priv fn codex_read_sse(
+    status_code: u16,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> CodexAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let state: CodexStreamState = CodexStreamState {}
+    let parser: http.SseParser = http.SseParser.new()
+    let events_seen: u64 = 0u64
+    let saw_done: bool = false
+    loop {
+        if codex_cancel_requested(cancel) {
+            return codex_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+        }
+        let next_result: Result<Option<http.SseEvent>, http.ClientError> = match cancel {
+            Option.Some { value: token } => try {
+                Result.Ok { value: stream.next_sse_with_cancel(mut parser, token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_sse(mut parser)? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        let next_opt: Option<http.SseEvent> = match next_result {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                if codex_client_error_is_cancelled(error) || codex_cancel_requested(cancel) {
+                    return codex_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+                }
+                let message: str = codex_client_error_message(error)
+                let retryable: bool = !state.emitted && codex_client_error_retryable(error)
+                let error_status: u16 = codex_client_error_status(error)
+                return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
+            },
+        }
+        let event: http.SseEvent = match next_opt {
+            Option.Some { value } => value,
+            Option.None => break,
+        }
+        events_seen += 1u64
+        if events_seen > MAX_SSE_EVENTS {
+            return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "SSE event limit exceeded", false, status_code)
+        }
+        let http.SseEvent { event: event_name, data, .. } = event
+        if data.trim() == "[DONE]" {
+            saw_done = true
+            break
+        }
+        if std.text.eq_ignore_ascii_case(event_name, "error") {
+            let message: str = codex_format_stream_error(data)
+            return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+        }
+        if data.is_empty() {
+            continue
+        }
+        let dispatch: CodexDispatch = codex_handle_sse_data(
+            mut state,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )
+        match dispatch {
+            CodexDispatch.Continue => {
+                if state.has_terminal {
+                    break
+                }
+            },
+            CodexDispatch.CallbackStopped => {
+                return codex_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+            },
+            CodexDispatch.Error { message } => {
+                return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+            },
+        }
+    }
+    if events_seen == 0u64 && !saw_done {
+        return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Provider returned an empty response stream", true, status_code)
+    }
+    if !state.has_terminal {
+        return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Codex Responses stream ended before a terminal response event", false, status_code)
+    }
+    let stop_reason: StopReason = state.stop_reason
+    let usage: TokenUsage = state.usage
+    if !on_event(ProviderEvent.Usage { usage }) {
+        return codex_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    if !on_event(ProviderEvent.Done { stop_reason }) {
+        return codex_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    codex_finish_state_attempt(move state, ProviderStatus.Ok, stop_reason, "", false, status_code)
+}
+
+priv fn codex_run_attempt(
+    base_request: http.ClientRequest,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> CodexAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let stream_config: http.StreamConfig = codex_stream_config()
+    let request_copy: http.ClientRequest = base_request.clone()
+    let opened: Result<http.HttpStream, http.ClientError> = try {
+        Result.Ok { value: codex_open_stream(request_copy, cancel, stream_config)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let stream: http.HttpStream = match opened {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            if codex_client_error_is_cancelled(error) || codex_cancel_requested(cancel) {
+                return codex_aborted_attempt(0u16)
+            }
+            let message: str = codex_client_error_message(error)
+            let retryable: bool = codex_client_error_retryable(error)
+            let status_code: u16 = codex_client_error_status(error)
+            return codex_error_attempt(message, retryable, status_code, Option.None)
+        },
+    }
+    defer http.HttpStream.close(move stream)
+    let status_code: u16 = stream.status()
+    if status_code < 200u16 || status_code >= 300u16 {
+        let retry_after_ms_header: Option<str> = stream.header("retry-after-ms")
+        let retry_after_header: Option<str> = stream.header("retry-after")
+        let retry_after_ms: Option<u64> = codex_retry_after_delay_ms(
+            retry_after_ms_header,
+            retry_after_header,
+        )
+        let body_outcome: CodexBodyRead = codex_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            CodexBodyRead.Aborted => return codex_aborted_attempt(status_code),
+            CodexBodyRead.Text { text } => {
+                let message: str = codex_format_http_error(status_code, text)
+                let retryable: bool = codex_http_error_retryable(status_code, text)
+                return codex_error_attempt(message, retryable, status_code, retry_after_ms)
+            },
+        }
+    }
+    let content_type: str = match stream.header("content-type") {
+        Option.Some { value } => std.text.lower(value),
+        Option.None => "",
+    }
+    if std.text.contains(content_type, CODEX_JSON_CONTENT_TYPE) {
+        let body_outcome: CodexBodyRead = codex_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            CodexBodyRead.Aborted => return codex_aborted_attempt(status_code),
+            CodexBodyRead.Text { text } => {
+                let message: str = codex_format_stream_error(text)
+                return codex_error_attempt(message, false, status_code, Option.None)
+            },
+        }
+    }
+    codex_read_sse(
+        status_code,
+        input_cost_per_million,
+        output_cost_per_million,
+        mut stream,
+        cancel,
+        on_event,
+    )
+}

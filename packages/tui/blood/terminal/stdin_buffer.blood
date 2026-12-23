@@ -1,0 +1,660 @@
+namespace tui_terminal
+
+priv const DEFAULT_SEQUENCE_TIMEOUT_MS: u64 = 50
+priv const DEFAULT_ESCAPE_TIMEOUT_MS: u64 = 10
+
+/// Timing limits for splitting incomplete terminal input.
+@derive(Copy, Eq)
+pub struct StdinBufferOptions {
+    pub timeout_ms: u64 = DEFAULT_SEQUENCE_TIMEOUT_MS
+    pub escape_timeout_ms: u64 = DEFAULT_ESCAPE_TIMEOUT_MS
+}
+
+/// Input event emitted by `StdinBuffer`.
+@derive(Eq)
+pub enum StdinBufferEvent {
+    Data(str)
+    Paste(str)
+}
+
+/// Buffers stdin chunks and emits complete keyboard, mouse, and paste sequences.
+pub struct StdinBuffer {
+    buffer: str = ""
+    timeout_ms: u64 = DEFAULT_SEQUENCE_TIMEOUT_MS
+    escape_timeout_ms: u64 = DEFAULT_ESCAPE_TIMEOUT_MS
+    paste_mode: bool = false
+    paste_buffer: str = ""
+    paste_tail: str = ""
+    pending_kitty_printable: Option<u64> = .None
+    events: Vec<StdinBufferEvent> = Vec.new<StdinBufferEvent>()
+    deadline_ms: Option<u64> = .None
+    deadline_delay_ms: Option<u64> = .None
+}
+
+priv const INPUT_ESC_BYTE: u8 = 27
+priv const INPUT_BEL_BYTE: u8 = 7
+priv const INPUT_BACKSLASH_BYTE: u8 = 92
+priv const BRACKETED_PASTE_START: str = "\u{1b}[200~"
+priv const BRACKETED_PASTE_END: str = "\u{1b}[201~"
+priv const COMPLETE: u8 = 0
+priv const INCOMPLETE: u8 = 1
+priv const NOT_ESCAPE: u8 = 2
+
+/// Creates a buffer with the configured timeout limits.
+pub fn StdinBuffer.new(options: StdinBufferOptions = StdinBufferOptions {}) -> StdinBuffer {
+    StdinBuffer {
+        buffer: "",
+        timeout_ms: options.timeout_ms,
+        escape_timeout_ms: options.escape_timeout_ms,
+        paste_mode: false,
+        paste_buffer: "",
+        paste_tail: "",
+        pending_kitty_printable: .None,
+        events: Vec.new<StdinBufferEvent>(),
+        deadline_ms: .None,
+        deadline_delay_ms: .None,
+    }
+}
+
+/// Feeds a text chunk and returns the absolute timeout deadline when one is pending.
+pub fn StdinBuffer.feed(
+    mut b: StdinBuffer,
+    data: str,
+    now_ms: u64 = 0,
+) -> Option<u64> {
+    process_input(mut b, data.clone(), now_ms)
+    b.deadline_ms
+}
+
+/// Feeds raw bytes, converting a lone high byte into an ESC-prefixed key and otherwise decoding UTF-8 lossily.
+pub fn StdinBuffer.feed_bytes(
+    mut b: StdinBuffer,
+    bytes: [u8],
+    now_ms: u64 = 0,
+) -> Option<u64> {
+    if bytes.len() == 1 && bytes[0] > 127 {
+        let byte = bytes[0] & 127
+        let text = "\u{1b}"
+        std.text.push_byte(mut text, byte)
+        return b.feed(text, now_ms)
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    b.feed(text, now_ms)
+}
+
+/// Fires the pending timeout when `now_ms` reaches its deadline, returning the next deadline.
+pub fn StdinBuffer.tick(mut b: StdinBuffer, now_ms: u64) -> Option<u64> {
+    let due = match b.deadline_ms {
+        .Some(deadline) => now_ms >= deadline,
+        .None => false,
+    }
+    if due {
+        b.deadline_ms = .None
+        b.deadline_delay_ms = .None
+        let flushed = flush_sequences(mut b)
+        let index: u64 = 0
+        while index < flushed.len() {
+            let sequence = flushed[index].clone()
+            if sequence.len() > 2 && is_control_string(sequence) {
+                emit_data_sequence(mut b, sequence[0..2].clone())
+                process_input(mut b, sequence[2..sequence.len()].clone(), now_ms)
+            } else {
+                emit_data_sequence(mut b, sequence)
+            }
+            index += 1
+        }
+    }
+    b.deadline_ms
+}
+
+/// Flushes the buffered input immediately without timeout recovery.
+pub fn StdinBuffer.flush(mut b: StdinBuffer) -> Vec<str> {
+    flush_sequences(mut b)
+}
+
+/// Drains queued events in emission order.
+pub fn StdinBuffer.take_events(mut b: StdinBuffer) -> Vec<StdinBufferEvent> {
+    std.mem.take(mut b.events)
+}
+
+/// Returns the pending input buffer.
+pub fn StdinBuffer.get_buffer(b: StdinBuffer) -> str {
+    b.buffer.clone()
+}
+
+/// Returns the absolute deadline of the pending timeout, if any.
+pub fn StdinBuffer.pending_deadline_ms(b: StdinBuffer) -> Option<u64> {
+    b.deadline_ms
+}
+
+/// Returns the relative timeout delay of the pending timeout, if any.
+pub fn StdinBuffer.pending_delay_ms(b: StdinBuffer) -> Option<u64> {
+    b.deadline_delay_ms
+}
+
+/// Clears buffered input, paste state, and pending timeouts without emitting events.
+pub fn StdinBuffer.clear(mut b: StdinBuffer) {
+    b.buffer = ""
+    b.paste_mode = false
+    b.paste_buffer = ""
+    b.paste_tail = ""
+    b.pending_kitty_printable = .None
+    b.deadline_ms = .None
+    b.deadline_delay_ms = .None
+}
+
+/// Destroys the buffer, clearing all state and queued events.
+pub fn StdinBuffer.destroy(mut b: StdinBuffer) {
+    b.clear()
+}
+
+priv struct ExtractedSequences {
+    sequences: Vec<str>
+    remainder: str
+}
+
+priv fn process_input(mut b: StdinBuffer, move data: str, now_ms: u64) {
+    let queue = Vec.new<str>()
+    queue.push(data)
+    let index: u64 = 0
+    while index < queue.len() {
+        let current = queue[index].clone()
+        process_one(mut b, current, now_ms, mut queue)
+        index += 1
+    }
+}
+
+priv fn process_one(
+    mut b: StdinBuffer,
+    current: str,
+    now_ms: u64,
+    mut queue: Vec<str>,
+) {
+    b.deadline_ms = .None
+    b.deadline_delay_ms = .None
+    if current.len() == 0 && b.buffer.len() == 0 {
+        emit_data_sequence(mut b, "")
+        return
+    }
+    b.buffer.push(current)
+    if b.paste_mode {
+        let searched = b.paste_tail.clone()
+        searched.push(b.buffer)
+        let end_index: Option<u64> = match find_sub_str(searched, BRACKETED_PASTE_END, 0) {
+            .Some(found) => {
+                let base = b.paste_buffer.len() - b.paste_tail.len()
+                .Some(base + found)
+            }
+            .None => .None,
+        }
+        b.paste_buffer.push(b.buffer)
+        b.paste_tail = tail_chars(searched, BRACKETED_PASTE_END.len() - 1)
+        b.buffer = ""
+        match end_index {
+            .Some(index) => {
+                let remaining = finish_paste_at(mut b, index)
+                if remaining.len() > 0 {
+                    queue.push(remaining)
+                }
+            }
+            .None => (),
+        }
+        return
+    }
+    match find_sub_str(b.buffer, BRACKETED_PASTE_START, 0) {
+        .Some(start_index) => {
+            if start_index > 0 {
+                let before_paste = b.buffer[0..start_index].clone()
+                let result = extract_complete_sequences(before_paste)
+                let seq_index: u64 = 0
+                while seq_index < result.sequences.len() {
+                    emit_data_sequence(mut b, result.sequences[seq_index].clone())
+                    seq_index += 1
+                }
+            }
+            b.pending_kitty_printable = .None
+            let content_start = start_index + BRACKETED_PASTE_START.len()
+            let paste_content = b.buffer[content_start..b.buffer.len()].clone()
+            b.buffer = ""
+            b.paste_mode = true
+            b.paste_buffer = paste_content.clone()
+            b.paste_tail = tail_chars(paste_content, BRACKETED_PASTE_END.len() - 1)
+            match find_sub_str(b.paste_buffer, BRACKETED_PASTE_END, 0) {
+                .Some(index) => {
+                    let remaining = finish_paste_at(mut b, index)
+                    if remaining.len() > 0 {
+                        queue.push(remaining)
+                    }
+                }
+                .None => (),
+            }
+            return
+        }
+        .None => (),
+    }
+    let result = extract_complete_sequences(b.buffer)
+    b.buffer = result.remainder
+    let seq_index: u64 = 0
+    while seq_index < result.sequences.len() {
+        emit_data_sequence(mut b, result.sequences[seq_index].clone())
+        seq_index += 1
+    }
+    if b.buffer.len() > 0 {
+        if starts_terminal_reply_header(b.buffer) {
+            return
+        }
+        let delay = if b.buffer == "\u{1b}" {
+            b.escape_timeout_ms
+        } else {
+            b.timeout_ms
+        }
+        b.deadline_delay_ms = .Some(delay)
+        b.deadline_ms = .Some(now_ms + delay)
+    }
+}
+
+priv fn finish_paste_at(mut b: StdinBuffer, end_index: u64) -> str {
+    let content = b.paste_buffer[0..end_index].clone()
+    let remaining_start = end_index + BRACKETED_PASTE_END.len()
+    let remaining = b.paste_buffer[remaining_start..b.paste_buffer.len()].clone()
+    b.paste_mode = false
+    b.paste_buffer = ""
+    b.paste_tail = ""
+    b.pending_kitty_printable = .None
+    b.events.push(StdinBufferEvent.Paste(content))
+    remaining
+}
+
+priv fn flush_sequences(mut b: StdinBuffer) -> Vec<str> {
+    b.deadline_ms = .None
+    b.deadline_delay_ms = .None
+    let sequences = Vec.new<str>()
+    if b.buffer.len() == 0 {
+        return sequences
+    }
+    sequences.push(b.buffer.clone())
+    b.buffer = ""
+    b.pending_kitty_printable = .None
+    sequences
+}
+
+priv fn emit_data_sequence(mut b: StdinBuffer, sequence: str) {
+    let raw_codepoint = single_scalar(sequence)
+    let duplicate = match raw_codepoint {
+        .Some(cp) => match b.pending_kitty_printable {
+            .Some(pending) => pending == cp,
+            .None => false,
+        },
+        .None => false,
+    }
+    if duplicate {
+        b.pending_kitty_printable = .None
+        return
+    }
+    b.pending_kitty_printable = parse_unmodified_kitty_printable_codepoint(sequence)
+    b.events.push(StdinBufferEvent.Data(sequence.clone()))
+}
+
+priv fn single_scalar(text: str) -> Option<u64> {
+    if text.len() == 0 {
+        return .None
+    }
+    let decoded = std.text.decode_char(text, 0)
+    if decoded.len == text.len() && decoded.c <= 0xffff {
+        .Some(decoded.c.to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_unmodified_kitty_printable_codepoint(sequence: str) -> Option<u64> {
+    let len = sequence.len()
+    if len < 4 || sequence.byte(0) != INPUT_ESC_BYTE || sequence.byte(1) != '[' || sequence.byte(len - 1) != 'u' {
+        return .None
+    }
+    let at: u64 = 2
+    let digits_start = at
+    let value: u64 = 0
+    let overflow = false
+    while at < len - 1 {
+        let byte = sequence.byte(at)
+        if byte < '0' || byte > '9' {
+            break
+        }
+        let digit = (byte - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            overflow = true
+        } else {
+            value = value * 10 + digit
+        }
+        at += 1
+    }
+    if at == digits_start {
+        return .None
+    }
+    if at < len - 1 && sequence.byte(at) == ':' {
+        at += 1
+        while at < len - 1 {
+            let byte = sequence.byte(at)
+            if byte < '0' || byte > '9' {
+                break
+            }
+            at += 1
+        }
+    }
+    if at < len - 1 && sequence.byte(at) == ':' {
+        at += 1
+        let second_start = at
+        while at < len - 1 {
+            let byte = sequence.byte(at)
+            if byte < '0' || byte > '9' {
+                break
+            }
+            at += 1
+        }
+        if at == second_start {
+            return .None
+        }
+    }
+    if at != len - 1 {
+        return .None
+    }
+    if overflow || value < 32 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn is_control_string(data: str) -> bool {
+    if data.len() < 2 || data.byte(0) != INPUT_ESC_BYTE {
+        return false
+    }
+    let second = data.byte(1)
+    second == ']' || second == 'P' || second == '_'
+}
+
+priv fn complete_status(data: str) -> u8 {
+    if data.len() == 0 || data.byte(0) != INPUT_ESC_BYTE {
+        return NOT_ESCAPE
+    }
+    if data.len() == 1 {
+        return INCOMPLETE
+    }
+    let second = data.byte(1)
+    if second == '[' {
+        if data.len() >= 3 && data.byte(2) == 'M' {
+            if data.len() >= 6 {
+                return COMPLETE
+            }
+            return INCOMPLETE
+        }
+        return csi_status(data)
+    }
+    if second == ']' {
+        return osc_status(data)
+    }
+    if second == 'P' {
+        return dcs_status(data)
+    }
+    if second == '_' {
+        return apc_status(data)
+    }
+    if second == 'O' {
+        if data.len() >= 3 {
+            return COMPLETE
+        }
+        return INCOMPLETE
+    }
+    COMPLETE
+}
+
+priv fn csi_status(data: str) -> u8 {
+    if data.len() < 3 {
+        return INCOMPLETE
+    }
+    let last = data.byte(data.len() - 1)
+    if last >= 0x40 && last <= 0x7e {
+        if data.byte(2) == '<' {
+            if (last == 'M' || last == 'm') && is_sgr_mouse_payload(data[2..data.len()]) {
+                return COMPLETE
+            }
+            return INCOMPLETE
+        }
+        return COMPLETE
+    }
+    INCOMPLETE
+}
+
+priv fn is_sgr_mouse_payload(payload: str) -> bool {
+    let len = payload.len()
+    if len < 6 || payload.byte(0) != '<' {
+        return false
+    }
+    let last = payload.byte(len - 1)
+    if last != 'M' && last != 'm' {
+        return false
+    }
+    let end = len - 1
+    let mutating_position: u64 = 1
+    let group: u64 = 0
+    while group < 3 {
+        let start = mutating_position
+        while mutating_position < end {
+            let byte = payload.byte(mutating_position)
+            if byte >= '0' && byte <= '9' {
+                mutating_position += 1
+            } else {
+                break
+            }
+        }
+        if mutating_position == start {
+            return false
+        }
+        if group < 2 {
+            if mutating_position >= end || payload.byte(mutating_position) != ';' {
+                return false
+            }
+            mutating_position += 1
+        } else if mutating_position != end {
+            return false
+        }
+        group += 1
+    }
+    true
+}
+
+priv fn osc_status(data: str) -> u8 {
+    if data.ends_with("\u{1b}\u{5c}") || data.byte(data.len() - 1) == INPUT_BEL_BYTE {
+        return COMPLETE
+    }
+    INCOMPLETE
+}
+
+priv fn dcs_status(data: str) -> u8 {
+    if data.ends_with("\u{1b}\u{5c}") {
+        return COMPLETE
+    }
+    INCOMPLETE
+}
+
+priv fn apc_status(data: str) -> u8 {
+    if data.ends_with("\u{1b}\u{5c}") {
+        return COMPLETE
+    }
+    INCOMPLETE
+}
+
+priv fn starts_terminal_reply_header(text: str) -> bool {
+    let len = text.len()
+    if len < 2 || text.byte(0) != INPUT_ESC_BYTE {
+        return false
+    }
+    let second = text.byte(1)
+    if second == ']' {
+        let pos: u64 = 2
+        if input_starts_with_at(text, pos, "10;") || input_starts_with_at(text, pos, "11;") {
+            return true
+        }
+        if input_starts_with_at(text, pos, "7501;?") {
+            return true
+        }
+        if pos + 2 < len && text.byte(pos) == '4' && text.byte(pos + 1) == ';' {
+            let mutating = pos + 2
+            let count: u64 = 0
+            while mutating < len && count < 3 && is_digit_byte(text.byte(mutating)) {
+                mutating += 1
+                count += 1
+            }
+            if count >= 1 && mutating < len && text.byte(mutating) == ';' {
+                return true
+            }
+        }
+        return false
+    }
+    if second == 'P' {
+        return len >= 4 && text.byte(2) == '>' && text.byte(3) == '|'
+    }
+    if second == '_' {
+        if len < 4 || text.byte(2) != 'G' {
+            return false
+        }
+        let mutating = 3
+        let steps: u64 = 0
+        while steps < len {
+            if mutating >= len {
+                return false
+            }
+            let letter = text.byte(mutating)
+            if letter < 'a' || letter > 'z' {
+                return false
+            }
+            mutating += 1
+            if mutating >= len || text.byte(mutating) != '=' {
+                return false
+            }
+            mutating += 1
+            let digits_start = mutating
+            while mutating < len && is_digit_byte(text.byte(mutating)) {
+                mutating += 1
+            }
+            if mutating == digits_start || mutating >= len {
+                return false
+            }
+            let separator = text.byte(mutating)
+            if separator == ';' {
+                return true
+            }
+            if separator != ',' {
+                return false
+            }
+            mutating += 1
+            steps += 1
+        }
+        return false
+    }
+    false
+}
+
+priv fn is_digit_byte(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+priv fn input_starts_with_at(text: str, at: u64, prefix: str) -> bool {
+    if at > text.len() || prefix.len() > text.len() - at {
+        return false
+    }
+    let index: u64 = 0
+    while index < prefix.len() {
+        if text.byte(at + index) != prefix.byte(index) {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+priv fn extract_complete_sequences(buffer: str) -> ExtractedSequences {
+    let sequences = Vec.new<str>()
+    let buffer_len = buffer.len()
+    let pos: u64 = 0
+    while pos < buffer_len {
+        if buffer.byte(pos) == INPUT_ESC_BYTE {
+            let remaining_len = buffer_len - pos
+            let remaining_text = buffer[pos..buffer_len]
+            let terminal_reply =
+                is_control_string(remaining_text) && starts_terminal_reply_header(remaining_text)
+            let mutating_end: u64 = 1
+            let handled = false
+            while mutating_end <= remaining_len {
+                if terminal_reply && mutating_end > 2 {
+                    let char_byte = buffer.byte(pos + mutating_end - 1)
+                    if char_byte == 0x18 || char_byte == 0x1a {
+                        pos += mutating_end
+                        handled = true
+                        break
+                    }
+                    if char_byte == INPUT_ESC_BYTE
+                        && mutating_end < remaining_len
+                        && buffer.byte(pos + mutating_end) != INPUT_BACKSLASH_BYTE
+                    {
+                        pos += mutating_end - 1
+                        handled = true
+                        break
+                    }
+                }
+                let candidate = buffer[pos..pos + mutating_end]
+                let status = complete_status(candidate)
+                if status == COMPLETE {
+                    if candidate == "\u{1b}\u{1b}" && mutating_end < remaining_len {
+                        let next = buffer.byte(pos + mutating_end)
+                        if next == '[' || next == ']' || next == 'O' || next == 'P' || next == '_' {
+                            sequences.push("\u{1b}")
+                            pos += 1
+                            handled = true
+                            break
+                        }
+                    }
+                    sequences.push(candidate.clone())
+                    pos += mutating_end
+                    handled = true
+                    break
+                } else if status == INCOMPLETE {
+                    mutating_end += 1
+                } else {
+                    sequences.push(candidate.clone())
+                    pos += mutating_end
+                    handled = true
+                    break
+                }
+            }
+            if !handled {
+                return ExtractedSequences {
+                    sequences,
+                    remainder: buffer[pos..buffer_len].clone(),
+                }
+            }
+        } else {
+            let decoded = std.text.decode_char(buffer, pos)
+            sequences.push(buffer[pos..pos + decoded.len].clone())
+            pos += decoded.len
+        }
+    }
+    ExtractedSequences { sequences, remainder: "" }
+}
+
+priv fn find_sub_str(text: str, needle: str, from: u64) -> Option<u64> {
+    if from > text.len() {
+        return .None
+    }
+    std.text.find_sub_in(text, from, text.len(), needle)
+}
+
+priv fn tail_chars(text: str, count: u64) -> str {
+    let start = text.len()
+    let remaining = count
+    while remaining > 0 && start > 0 {
+        start = std.text.char_start_before(text, start)
+        remaining -= 1
+    }
+    text[start..text.len()].clone()
+}

@@ -1,0 +1,782 @@
+namespace pi_coding_agent
+
+pub const APP_TITLE: str = "Pi Coding Agent"
+pub const APP_HEADER_SUBTITLE: str = "Native Blood TUI · Multi-provider agent"
+pub const MAX_TOOL_ROUNDS: u64 = 16
+pub const MAX_FILE_ENTRIES: u64 = 512
+pub const MAX_FILE_SCAN_DEPTH: u64 = 5
+pub const MAX_UI_EVENTS_PER_PASS: u64 = 128
+pub const MAX_INPUT_EVENTS_PER_PASS: u64 = 1024
+pub const EVENT_POLL_INTERVAL_MS: u64 = 50
+pub const EVENT_DRAIN_MAX_MS: u64 = 1000
+pub const EVENT_DRAIN_IDLE_MS: u64 = 50
+pub const EVENT_POLL_TOKEN_STDIN: u64 = 1
+pub const SESSION_WELCOME_MARKDOWN: str = "**Pi Coding Agent**\n\nNative Blood TUI over the pure-Blood alternate-screen library. Type a prompt below, or use `/help`, `/model`, `/models`, `/settings`, `/sessions`, and `/status`.\n\nThe default provider is deterministic and offline. Use `/models` to browse all catalog providers and models, or switch to `openai-compatible` with `OPENAI_BASE_URL` / `OPENAI_API_KEY` for a custom Chat Completions endpoint. Provider credentials resolve from environment variables and the Blood `auth.json` store."
+
+pub struct CodingApp {
+    pub ui: pi_coding_ui.CodingUi,
+    pub config: pi_coding_core.AppConfig = pi_coding_core.AppConfig {},
+    pub store: pi_coding_core.SessionStore = pi_coding_core.SessionStore {},
+    pub session: pi_coding_core.AgentSession = pi_coding_core.AgentSession {},
+    pub stdin_buffer: tui_terminal.StdinBuffer,
+    pub raw: pi_tui.ProcessRawState = pi_tui.ProcessRawState {},
+    pub exit_requested: bool = false,
+    pub exit_code: u8 = 0,
+    pub busy: bool = false,
+    pub abort_requested: bool = false,
+    pub activity: str = "Ready",
+    pub last_assistant_text: str = "",
+    pub last_user_prompt: str = "",
+    pub pending_approval: Option<pi_agent_tools.ApprovalRequest> = Option.None,
+    pub approval_decision: Option<bool> = Option.None,
+    pub session_save_failed: bool = false,
+    pub url_open_failed: bool = false,
+    pub clipboard_read_failed: bool = false,
+    pub copy_write_failed: bool = false,
+    pub write_log_write_failed: bool = false,
+    pub exit_restore_sequence_registered: str = "",
+    pub last_right_click_paste_count: u64 = 0,
+    pub stream_error_message: str = "",
+    pub show_thinking: bool = true,
+    pub discovered_models: Vec<pi_provider.ModelSpec> = Vec.new<pi_provider.ModelSpec>(),
+}
+
+priv struct ScanDir {
+    path: str
+    relative: str
+    depth: u64
+}
+
+pub fn CodingApp.new(
+    move terminal: pi_tui.Terminal,
+    move config: pi_coding_core.AppConfig,
+    now_ms: u64,
+) -> CodingApp needs { std.sys.Fs, std.sys.Env } {
+    let store = pi_coding_core.SessionStore.new(config.session_dir)
+    let session_id = if config.session_id.len() > 0 {
+        config.session_id.clone()
+    } else {
+        unique_session_id(store, now_ms)
+    }
+    let session = pi_coding_core.AgentSession.new(
+        session_id,
+        config.workspace_root,
+        config.provider.model,
+        config.system_prompt,
+        now_ms,
+    )
+    let commands = ui_commands()
+    let file_entries = scan_workspace_entries(config.workspace_root)
+    let model_label = app_model_label(config)
+    let ui = pi_coding_ui.CodingUi.new(
+        move terminal,
+        config.workspace_root,
+        model_label,
+        commands,
+        file_entries,
+        now_ms,
+    )
+    let show_thinking = config.show_thinking
+    let discovered = pi_provider.load_cached_provider_models(
+        config.provider.provider_id,
+        config.provider.api,
+        config.provider.base_url,
+    )
+    let app = CodingApp {
+        ui: move ui,
+        config,
+        store,
+        session,
+        stdin_buffer: tui_terminal.StdinBuffer.new(),
+        show_thinking,
+        discovered_models: discovered,
+    }
+    app.ui.set_show_thinking(app.show_thinking)
+    app.ui.focus_editor()
+    app.ui.add_system_message(SESSION_WELCOME_MARKDOWN)
+    app.refresh_chrome()
+    app
+}
+
+pub fn provider_display_id(config: view pi_provider.ProviderConfig) -> str {
+    let configured: str = config.provider_id.trim().clone()
+    if !configured.is_empty() && configured != "faux" {
+        return configured
+    }
+    match config.kind {
+        pi_provider.ProviderKind.Faux => "faux",
+        pi_provider.ProviderKind.OpenAiCompatible => {
+            let model_provider: str = config.model.provider.trim().clone()
+            if !model_provider.is_empty() && model_provider != "faux" {
+                model_provider
+            } else {
+                "openai-compatible"
+            }
+        },
+    }
+}
+
+pub fn app_model_label(config: view pi_coding_core.AppConfig) -> str {
+    "${config.provider.model.id} · ${provider_display_id(config.provider)}"
+}
+
+pub fn format_cost(cost_usd: f64) -> str {
+    let safe = if cost_usd > 0.0 { cost_usd } else { 0.0 }
+    let scaled = (safe * 10_000.0).to_u64()
+    let _whole = scaled / 10_000
+    let fraction = scaled % 10_000
+    let padded = if fraction < 10u64 {
+        "000${fraction}"
+    } else if fraction < 100u64 {
+        "00${fraction}"
+    } else if fraction < 1000u64 {
+        "0${fraction}"
+    } else {
+        "${fraction}"
+    }
+    "$$${_whole}.${padded}"
+}
+
+pub fn ui_commands() -> Vec<pi_coding_ui.UiCommand> {
+    let builtins = pi_coding_core.builtin_commands()
+    let out = Vec.new<pi_coding_ui.UiCommand>()
+    let index: u64 = 0
+    while index < builtins.len() {
+        let item = builtins[index].clone()
+        out.push(pi_coding_ui.UiCommand {
+            name: item.name.clone(),
+            description: item.description.clone(),
+            argument_hint: item.argument_hint.clone(),
+        })
+        index += 1
+    }
+    out
+}
+
+pub fn ui_models() -> Vec<pi_coding_ui.UiModelOption> {
+    let out = Vec.new<pi_coding_ui.UiModelOption>()
+    let faux = pi_provider.faux_model()
+    out.push(pi_coding_ui.UiModelOption {
+        id: faux.id.clone(),
+        label: faux.name.clone(),
+        description: "Offline deterministic agent with streaming, tools, and reasoning",
+    })
+    out.push(pi_coding_ui.UiModelOption {
+        id: "openai-compatible/gpt-4o-mini",
+        label: "gpt-4o-mini (OpenAI-compatible)",
+        description: "Custom OpenAI-compatible Chat Completions endpoint",
+    })
+    let catalog = pi_provider.catalog_models()
+    let index: u64 = 0
+    while index < catalog.len() {
+        let item = catalog[index].clone()
+        out.push(pi_coding_ui.UiModelOption {
+            id: "${item.provider}/${item.id}",
+            label: "${item.name} (${item.provider})",
+            description: "${item.provider} · ${item.id} · in $$${item.input_cost_per_million} / out $$${item.output_cost_per_million} per 1M",
+        })
+        index += 1
+    }
+    out
+}
+
+priv fn push_setting_value(mut values: Vec<str>, value: str) {
+    let trimmed: str = value.trim().clone()
+    if trimmed.is_empty() {
+        return
+    }
+    let index: u64 = 0
+    while index < values.len() {
+        if values[index] == trimmed {
+            return
+        }
+        index += 1
+    }
+    values.push(trimmed)
+}
+
+pub fn ui_settings(config: view pi_coding_core.AppConfig, show_thinking: bool) -> Vec<pi_coding_ui.UiSettingOption> {
+    let out = Vec.new<pi_coding_ui.UiSettingOption>()
+    let provider_values = Vec.new<str>()
+    provider_values.push("faux")
+    provider_values.push("openai-compatible")
+    let profiles = pi_provider.provider_profiles()
+    let profile_index: u64 = 0
+    while profile_index < profiles.len() {
+        push_setting_value(mut provider_values, profiles[profile_index].id.clone())
+        profile_index += 1
+    }
+    out.push(pi_coding_ui.UiSettingOption {
+        id: "provider",
+        label: "Provider",
+        description: "Select faux, custom OpenAI-compatible, or a catalog provider",
+        current_value: provider_display_id(config.provider),
+        values: provider_values.clone(),
+    })
+    let model_values = Vec.new<str>()
+    push_setting_value(mut model_values, pi_provider.DEFAULT_FAUX_MODEL_ID)
+    push_setting_value(mut model_values, "openai-compatible/gpt-4o-mini")
+    push_setting_value(mut model_values, config.provider.model.id.clone())
+    if provider_display_id(config.provider) != "faux" {
+        push_setting_value(mut model_values, "${provider_display_id(config.provider)}/${config.provider.model.id}")
+    }
+    out.push(pi_coding_ui.UiSettingOption {
+        id: "model",
+        label: "Model",
+        description: "Active model id; use /models for the full catalog",
+        current_value: config.provider.model.id.clone(),
+        values: model_values.clone(),
+    })
+    let toggle_values = Vec.new<str>()
+    toggle_values.push("on")
+    toggle_values.push("off")
+    out.push(pi_coding_ui.UiSettingOption {
+        id: "show_thinking",
+        label: "Show thinking",
+        description: "Display reasoning sections in assistant cards",
+        current_value: if show_thinking { "on" } else { "off" },
+        values: toggle_values.clone(),
+    })
+    let approve_values = Vec.new<str>()
+    approve_values.push("off")
+    approve_values.push("on")
+    out.push(pi_coding_ui.UiSettingOption {
+        id: "auto_approve",
+        label: "Auto-approve tools",
+        description: "Skip confirmation prompts for write, edit, and command tools",
+        current_value: if config.auto_approve { "on" } else { "off" },
+        values: approve_values.clone(),
+    })
+    let temperature_values = Vec.new<str>()
+    temperature_values.push("default")
+    temperature_values.push("0.0")
+    temperature_values.push("0.3")
+    temperature_values.push("0.7")
+    temperature_values.push("1.0")
+    out.push(pi_coding_ui.UiSettingOption {
+        id: "temperature",
+        label: "Temperature",
+        description: "Sampling temperature sent to real providers",
+        current_value: option_f64_setting(config.provider.temperature).clone(),
+        values: temperature_values.clone(),
+    })
+    let max_token_values = Vec.new<str>()
+    max_token_values.push("default")
+    max_token_values.push("1024")
+    max_token_values.push("4096")
+    max_token_values.push("8192")
+    max_token_values.push("16384")
+    out.push(pi_coding_ui.UiSettingOption {
+        id: "max_tokens",
+        label: "Max output tokens",
+        description: "Response token cap",
+        current_value: option_u64_setting(config.provider.max_output_tokens).clone(),
+        values: max_token_values.clone(),
+    })
+    out
+}
+
+pub fn option_f64_setting(value: Option<f64>) -> str {
+    match value {
+        Option.Some(v) => if v == 0.0 { "0.0" } else if v == 0.3 { "0.3" } else if v == 0.7 { "0.7" } else if v == 1.0 { "1.0" } else { "default" },
+        Option.None => "default",
+    }
+}
+
+pub fn option_u64_setting(value: Option<u64>) -> str {
+    match value {
+        Option.Some(v) => if v == 1024u64 { "1024" } else if v == 4096u64 { "4096" } else if v == 8192u64 { "8192" } else if v == 16384u64 { "16384" } else { "default" },
+        Option.None => "default",
+    }
+}
+
+pub fn ui_sessions(store: view pi_coding_core.SessionStore) -> Vec<pi_coding_ui.UiSessionOption> needs { std.sys.Fs } {
+    let summaries = store.list()
+    let out = Vec.new<pi_coding_ui.UiSessionOption>()
+    let index: u64 = 0
+    while index < summaries.len() {
+        let item = summaries[index].clone()
+        let label = if item.title.len() > 0 { item.title.clone() } else { item.id.clone() }
+        out.push(pi_coding_ui.UiSessionOption {
+            id: item.id.clone(),
+            label,
+            description: "${item.id} · ${item.message_count} messages · ${item.model_id}",
+        })
+        index += 1
+    }
+    out
+}
+
+pub fn CodingApp.refresh_chrome(mut app: CodingApp) {
+    let status = if app.busy {
+        if app.activity.len() > 0 { app.activity.clone() } else { "Working" }
+    } else {
+        "Ready"
+    }
+    app.ui.set_header(APP_TITLE, APP_HEADER_SUBTITLE)
+    app.ui.set_footer(
+        app_model_label(app.config),
+        app.config.workspace_root.clone(),
+        status,
+        "in ${app.session.total_input_tokens} / out ${app.session.total_output_tokens}",
+        format_cost(app.session.total_cost_usd),
+        app.busy,
+    )
+}
+
+pub fn CodingApp.set_activity(mut app: CodingApp, label: str, now_ms: u64) {
+    app.activity = if label.len() > 0 { label.clone() } else { "Working" }
+    app.ui.set_busy(app.busy, app.activity.clone(), now_ms)
+    app.refresh_chrome()
+}
+
+pub fn CodingApp.begin_busy(mut app: CodingApp, label: str, now_ms: u64) {
+    app.busy = true
+    app.abort_requested = false
+    app.activity = label.clone()
+    app.ui.set_busy(true, label, now_ms)
+    app.refresh_chrome()
+}
+
+pub fn CodingApp.end_busy(mut app: CodingApp, now_ms: u64) {
+    app.busy = false
+    app.abort_requested = false
+    app.activity = "Ready"
+    app.ui.set_busy(false, "", now_ms)
+    app.refresh_chrome()
+}
+
+pub fn CodingApp.finish_exit(mut app: CodingApp, code: u8) {
+    app.exit_requested = true
+    app.exit_code = code
+}
+
+pub fn CodingApp.focus_return(mut app: CodingApp) {
+    app.ui.focus_editor()
+}
+
+pub fn CodingApp.add_welcome(mut app: CodingApp) {
+    app.ui.add_system_message(SESSION_WELCOME_MARKDOWN)
+}
+
+pub fn CodingApp.update_model(mut app: CodingApp, move model: pi_provider.ModelSpec, kind: pi_provider.ProviderKind, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let normalized: pi_provider.ModelSpec = model
+    if kind == pi_provider.ProviderKind.Faux {
+        normalized.provider = "faux"
+    } else if normalized.provider.trim().is_empty() || normalized.provider == "faux" {
+        normalized.provider = "openai-compatible"
+    }
+    app.config.provider.apply_model(normalized)
+    app.session.model = app.config.provider.model.clone()
+    app.discovered_models = pi_provider.load_cached_provider_models(
+        app.config.provider.provider_id,
+        app.config.provider.api,
+        app.config.provider.base_url,
+    )
+    app.ui.update_model_label(app_model_label(app.config))
+    app.refresh_chrome()
+    app.ui.flash("Model: ${app.session.model.id} · ${provider_display_id(app.config.provider)}", now_ms)
+}
+
+pub fn CodingApp.persist_session(mut app: CodingApp) needs { std.sys.Fs } {
+    let saved = app.store.save(app.session)
+    app.session_save_failed = !saved
+}
+
+pub fn CodingApp.mark_dirty_and_save(mut app: CodingApp) needs { std.sys.Fs, std.sys.Clock } {
+    app.session.updated_at_ms = pi_tui.runtime_now_ms()
+    app.persist_session()
+}
+
+pub fn unique_session_id(store: view pi_coding_core.SessionStore, seed: u64) -> str needs { std.sys.Fs } {
+    let base = "session-${seed}"
+    let attempt: u64 = 0
+    while attempt < 100 {
+        let candidate = if attempt == 0u64 { base.clone() } else { "${base}-${attempt}" }
+        match store.load(candidate) {
+            Option.None => return candidate,
+            Option.Some(_) => (),
+        }
+        attempt += 1
+    }
+    "${base}-${seed}"
+}
+
+pub fn CodingApp.reset_to_new_session(mut app: CodingApp, now_ms: u64, save_previous: bool) needs { std.sys.Fs } {
+    if save_previous {
+        app.persist_session()
+    }
+    let session_id = unique_session_id(app.store, now_ms + 1)
+    let session = pi_coding_core.AgentSession.new(
+        session_id,
+        app.config.workspace_root,
+        app.config.provider.model,
+        app.config.system_prompt,
+        now_ms,
+    )
+    app.session = session
+    app.last_assistant_text = ""
+    app.last_user_prompt = ""
+    app.abort_requested = false
+    app.stream_error_message = ""
+    app.ui.clear_transcript()
+    app.add_welcome()
+    app.ui.update_model_label(app_model_label(app.config))
+    app.refresh_chrome()
+    app.ui.focus_editor()
+    app.persist_session()
+    app.ui.flash("New session", now_ms)
+}
+
+pub fn CodingApp.clear_conversation(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs } {
+    app.reset_to_new_session(now_ms, true)
+}
+
+pub fn CodingApp.rebuild_transcript(mut app: CodingApp, now_ms: u64) {
+    let _ = now_ms
+    app.ui.clear_transcript()
+    app.ui.add_system_message("Session `${app.session.id}` — ${app.session.title}")
+    let index: u64 = 0
+    let last_assistant = ""
+    let last_user = ""
+    while index < app.session.messages.len() {
+        let message = app.session.messages[index].clone()
+        match message.role {
+            pi_provider.ProviderRole.User => {
+                app.ui.add_user_message(message.content)
+                last_user = message.content.clone()
+            },
+            pi_provider.ProviderRole.Assistant => {
+                app.ui.begin_assistant_message(now_ms)
+                if message.thinking.len() > 0 {
+                    app.ui.append_thinking(message.thinking)
+                }
+                if message.content.len() > 0 {
+                    app.ui.append_assistant_text(message.content)
+                    last_assistant = message.content.clone()
+                }
+                app.ui.finish_assistant_message(now_ms)
+                if message.is_error && message.error.len() > 0 {
+                    app.ui.add_error_message(message.error)
+                }
+                let call_index: u64 = 0
+                while call_index < message.tool_calls.len() {
+                    let call = message.tool_calls[call_index].clone()
+                    app.ui.add_tool_card(call.id, call.name, "Tool call", call.arguments_json)
+                    call_index += 1
+                }
+            },
+            pi_provider.ProviderRole.Tool => {
+                let result_title = match message.tool_result.clone() {
+                    Option.Some(result) => result.title.clone(),
+                    Option.None => message.tool_name.clone(),
+                }
+                let diff = match message.tool_result.clone() {
+                    Option.Some(result) => result.diff.clone(),
+                    Option.None => "",
+                }
+                let status = if message.is_error { "failed" } else { "done" }
+                app.ui.update_tool_card(
+                    message.tool_call_id,
+                    result_title,
+                    message.content,
+                    diff,
+                    message.is_error,
+                    status,
+                )
+            },
+            pi_provider.ProviderRole.System => {
+                app.ui.add_system_message(message.content)
+            },
+        }
+        index += 1
+    }
+    app.last_assistant_text = last_assistant
+    app.last_user_prompt = last_user
+}
+
+pub fn CodingApp.load_session_by_id(mut app: CodingApp, id: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match app.store.load(id) {
+        Option.None => {
+            app.ui.flash("Session not found", now_ms)
+        },
+        Option.Some(loaded) => {
+            app.session = loaded
+            app.config.provider.apply_model(app.session.model.clone())
+            app.session.model = app.config.provider.model.clone()
+            app.ui.update_model_label(app_model_label(app.config))
+            app.rebuild_transcript(now_ms)
+            app.refresh_chrome()
+            app.ui.close_overlay()
+            app.ui.focus_editor()
+            app.ui.flash("Loaded ${app.session.title}", now_ms)
+        },
+    }
+}
+
+pub fn CodingApp.apply_setting(mut app: CodingApp, id: str, value: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match id {
+        "provider" => {
+            let target: str = value.trim().clone()
+            let selected: Option<pi_provider.ModelSpec> = if target == "faux" {
+                Option.Some { value: pi_provider.faux_model() }
+            } else if target == "openai-compatible" {
+                Option.Some { value: pi_provider.openai_compatible_model_spec(pi_provider.DEFAULT_OPENAI_MODEL_ID) }
+            } else {
+                pi_provider.default_model_for_provider(target)
+            }
+            match selected {
+                Option.Some { value: model } => {
+                    let kind = if model.provider == "faux" {
+                        pi_provider.ProviderKind.Faux
+                    } else {
+                        pi_provider.ProviderKind.OpenAiCompatible
+                    }
+                    app.update_model(model, kind, now_ms)
+                    app.ui.flash("Provider: ${provider_display_id(app.config.provider)}", now_ms)
+                },
+                Option.None => {
+                    app.ui.flash("Unknown provider `${value}`", now_ms)
+                },
+            }
+        },
+        "model" => {
+            let preferred: str = provider_display_id(app.config.provider)
+            match pi_provider.resolve_model_reference(value, preferred) {
+                Option.Some { value: model } => {
+                    let kind = if model.provider == "faux" {
+                        pi_provider.ProviderKind.Faux
+                    } else {
+                        pi_provider.ProviderKind.OpenAiCompatible
+                    }
+                    app.update_model(model, kind, now_ms)
+                },
+                Option.None => {
+                    app.ui.flash("Unknown model `${value}`", now_ms)
+                },
+            }
+        },
+        "show_thinking" => {
+            let enabled = value == "on"
+            app.show_thinking = enabled
+            app.ui.set_show_thinking(enabled)
+            app.ui.flash(if enabled { "Thinking display on" } else { "Thinking display off" }, now_ms)
+        },
+        "auto_approve" => {
+            app.config.auto_approve = value == "on"
+            app.ui.flash(if app.config.auto_approve { "Auto-approve on" } else { "Auto-approve off" }, now_ms)
+        },
+        "temperature" => {
+            app.config.provider.temperature = match value {
+                "0.0" => Option.Some(0.0),
+                "0.3" => Option.Some(0.3),
+                "0.7" => Option.Some(0.7),
+                "1.0" => Option.Some(1.0),
+                _ => Option.None,
+            }
+            app.ui.flash("Temperature: ${value}", now_ms)
+        },
+        "max_tokens" => {
+            app.config.provider.max_output_tokens = match value {
+                "1024" => Option.Some(1024u64),
+                "4096" => Option.Some(4096u64),
+                "8192" => Option.Some(8192u64),
+                "16384" => Option.Some(16384u64),
+                _ => Option.None,
+            }
+            app.ui.flash("Max tokens: ${value}", now_ms)
+        },
+        _ => (),
+    }
+}
+
+pub fn CodingApp.show_settings_overlay(mut app: CodingApp) {
+    app.ui.show_settings(ui_settings(app.config, app.show_thinking))
+}
+
+pub fn CodingApp.show_models_overlay(mut app: CodingApp) {
+    let base = ui_models()
+    let options = Vec.new<pi_coding_ui.UiModelOption>()
+    let lead: u64 = if base.len() < 2u64 { base.len() } else { 2u64 }
+    let index: u64 = 0
+    while index < lead {
+        options.push(base[index].clone())
+        index += 1
+    }
+    while index < app.discovered_models.len() + lead {
+        let model_index: u64 = index - lead
+        if model_index >= app.discovered_models.len() {
+            break
+        }
+        let item = app.discovered_models[model_index].clone()
+        let catalog_known = match pi_provider.find_catalog_model(item.provider, item.id) {
+            Option.Some { value: _ } => true,
+            Option.None => false,
+        }
+        if !catalog_known {
+            options.push(pi_coding_ui.UiModelOption {
+                id: "${item.provider}/${item.id}",
+                label: "${item.name} (${item.provider})",
+                description: "${item.provider} · ${item.id} · discovered model",
+            })
+        }
+        index += 1
+    }
+    index = lead
+    while index < base.len() {
+        options.push(base[index].clone())
+        index += 1
+    }
+    app.ui.show_models(options)
+}
+
+pub fn CodingApp.refresh_models(mut app: CodingApp, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup } {
+    let provider = app.config.provider.clone()
+    if provider.api == pi_provider.ProviderApi.Faux {
+        app.ui.flash("Faux provider uses built-in models", now_ms)
+        return
+    }
+    let api_key: str = provider.effective_api_key()
+    match pi_provider.discover_and_cache_provider_models(
+        provider.provider_id,
+        provider.api,
+        provider.base_url,
+        api_key,
+    ) {
+        Result.Ok { value: models } => {
+            app.discovered_models = models
+            app.show_models_overlay()
+            app.ui.flash("Refreshed ${app.discovered_models.len()} models for ${provider.provider_id}", now_ms)
+        },
+        Result.Err { error } => {
+            let cached = pi_provider.load_cached_provider_models(
+                provider.provider_id,
+                provider.api,
+                provider.base_url,
+            )
+            if cached.len() > 0u64 {
+                app.discovered_models = cached
+                app.show_models_overlay()
+                app.ui.flash("Model refresh failed; showing cached models", now_ms)
+            } else {
+                app.ui.flash("Model refresh failed: ${error}", now_ms)
+            }
+        },
+    }
+}
+
+pub fn CodingApp.show_help_overlay(mut app: CodingApp) {
+    app.ui.show_help(ui_commands())
+}
+
+pub fn CodingApp.show_sessions_overlay(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs } {
+    let sessions = ui_sessions(app.store)
+    if sessions.len() == 0u64 {
+        app.ui.flash("No saved sessions yet", now_ms)
+    } else {
+        app.ui.show_sessions(sessions)
+    }
+}
+
+pub fn CodingApp.apply_model_selection(mut app: CodingApp, model_id: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let preferred: str = provider_display_id(app.config.provider)
+    match pi_provider.resolve_model_reference(model_id, preferred) {
+        Option.Some { value: model } => {
+            let kind = if model.provider == "faux" {
+                pi_provider.ProviderKind.Faux
+            } else {
+                pi_provider.ProviderKind.OpenAiCompatible
+            }
+            app.update_model(model, kind, now_ms)
+            app.ui.close_overlay()
+            app.ui.focus_editor()
+            app.mark_dirty_and_save()
+        },
+        Option.None => {
+            app.ui.flash("Unknown model `${model_id}`", now_ms)
+        },
+    }
+}
+
+pub fn scan_workspace_entries(root: str) -> Vec<pi_tui.FileEntry> needs { std.sys.Fs } {
+    let out = Vec.new<pi_tui.FileEntry>()
+    let stack = Vec.new<ScanDir>()
+    stack.push(ScanDir { path: root.clone(), relative: "", depth: 0u64 })
+    let steps: u64 = 0
+    while stack.len() > 0 && out.len() < MAX_FILE_ENTRIES && steps < 4096 {
+        let current = stack[stack.len() - 1].clone()
+        stack.truncate(stack.len() - 1)
+        let entries_result: Option<Vec<std.sys.DirEntry>> = try {
+            Option.Some(std.sys.Fs.list(current.path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match entries_result {
+            Option.Some(entries) => {
+                let index: u64 = 0
+                while index < entries.len() && out.len() < MAX_FILE_ENTRIES {
+                    let entry = entries[index].clone()
+                    match entry {
+                        std.sys.DirEntry { name, kind, hidden } => {
+                            if !hidden && !skip_scan_name(name) {
+                                let relative = if current.relative.len() == 0 {
+                                    name.clone()
+                                } else {
+                                    "${current.relative}/${name}"
+                                }
+                                let is_directory = match kind {
+                                    std.sys.FileKind.Dir => true,
+                                    _ => false,
+                                }
+                                out.push(pi_tui.FileEntry {
+                                    path: relative.clone(),
+                                    is_directory,
+                                })
+                                if is_directory && current.depth < MAX_FILE_SCAN_DEPTH && stack.len() < MAX_FILE_ENTRIES {
+                                    let next_path = if current.path == "." || current.path.len() == 0 {
+                                        relative.clone()
+                                    } else {
+                                        "${current.path}/${name}"
+                                    }
+                                    stack.push(ScanDir {
+                                        path: next_path,
+                                        relative,
+                                        depth: current.depth + 1,
+                                    })
+                                }
+                            }
+                        },
+                    }
+                    index += 1
+                }
+            },
+            Option.None => (),
+        }
+        steps += 1
+    }
+    sort_file_entries(mut out)
+    out
+}
+
+priv fn skip_scan_name(name: str) -> bool {
+    name == ".git"
+        || name == "node_modules"
+        || name == ".pi-coding-sessions"
+        || name == "dist"
+        || name == "target"
+        || name.starts_with(".")
+}
+
+priv fn sort_file_entries(mut entries: Vec<pi_tui.FileEntry>) {
+    let index: u64 = 1
+    while index < entries.len() {
+        let current = entries[index].clone()
+        let insert = index
+        while insert > 0u64 && entries[insert - 1].path > current.path {
+            entries[insert] = entries[insert - 1].clone()
+            insert -= 1
+        }
+        entries[insert] = current
+        index += 1
+    }
+}

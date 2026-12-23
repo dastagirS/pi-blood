@@ -1,0 +1,247 @@
+namespace pi_tui_runtime_tests
+
+test "paste input wraps content in bracketed paste sequences" {
+    let wrapped = pi_tui.paste_input_sequence("hello\nworld")
+    assert wrapped == "\u{1b}[200~hello\nworld\u{1b}[201~"
+}
+
+test "runtime cancel input recognizes escape and ctrl+c" {
+    assert pi_tui.is_runtime_cancel_input("\u{1b}")
+    assert pi_tui.is_runtime_cancel_input("\u{03}")
+    assert !pi_tui.is_runtime_cancel_input("x")
+    assert !pi_tui.is_runtime_cancel_input("\u{0d}")
+}
+
+test "runtime clock converts monotonic nanoseconds to milliseconds" {
+    provide { std.sys.Clock.Fixed } {
+        assert pi_tui.runtime_now_ms() == 0
+    }
+}
+
+test "process runtime defaults to memory-independent state and selectable timeout" {
+    let screen = pi_tui.TuiMainScreen.with_defaults(pi_tui.Terminal.memory(80, 24))
+    let runtime = pi_tui.ProcessRuntime.new(screen)
+    assert !runtime.exit_requested
+    assert runtime.exit_code == 0
+    let timeout = runtime.next_poll_timeout_ms(1000)
+    assert timeout == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+}
+
+test "process runtime can finish with an exit code" {
+    let screen = pi_tui.TuiMainScreen.with_defaults(pi_tui.Terminal.memory(80, 24))
+    let runtime = pi_tui.ProcessRuntime.new(screen)
+    runtime.finish_exit(3)
+    assert runtime.exit_requested
+    assert runtime.exit_code == 3
+}
+
+test "process runtime poll timeout respects render timer deadline" {
+    let screen = pi_tui.TuiMainScreen.with_defaults(pi_tui.Terminal.memory(80, 24))
+    let runtime = pi_tui.ProcessRuntime.new(screen)
+    runtime.screen.core.render_timer_due_ms = Option.Some(1020)
+    assert runtime.next_poll_timeout_ms(1000) == 20
+    assert runtime.next_poll_timeout_ms(1020) == 0
+}
+
+test "alt screen runtime poll timeout respects flash deadline" {
+    let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+    screen.flash_for("saved", 40, 1000)
+    let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+    assert runtime.next_poll_timeout_ms(1000) == 40
+    assert runtime.next_poll_timeout_ms(1035) == 5
+    assert runtime.next_poll_timeout_ms(1040) == 0
+}
+
+test "alt screen runtime cancel input stops the screen and exits" {
+    provide { std.sys.Clock.Fixed } {
+        let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+        let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+        runtime.handle_input("\u{03}")
+        assert runtime.exit_requested
+        assert runtime.exit_code == 0
+    }
+}
+
+test "alt screen runtime cancel input matches ctrl+c only" {
+    assert pi_tui.is_alt_runtime_cancel_input("\u{03}")
+    assert !pi_tui.is_alt_runtime_cancel_input("\u{1b}")
+    assert !pi_tui.is_alt_runtime_cancel_input("x")
+}
+
+test "process runtime writes debug redraw logs during advance" {
+    provide { std.sys.MemFs } {
+        let screen = pi_tui.TuiMainScreen.new(pi_tui.Terminal.memory(10, 3), false, "/logs")
+        screen.core.debug_redraw = true
+        let lines = Vec.new<str>()
+        lines.push("hello")
+        screen.set_raw_lines_override(Option.Some(lines))
+        screen.request_render(true)
+        let runtime = pi_tui.ProcessRuntime.new(screen)
+        assert runtime.apply_advance(0)
+        assert !runtime.debug_log_write_failed
+        let text = pi_tui.host_read_text_file("/logs/pi-tui-debug.log")
+        assert text.is_some()
+        assert runtime.screen.pending_debug_redraw_logs.len() == 0
+    }
+}
+
+test "process runtime persists crash log when rendering overflows" {
+    provide { std.sys.MemFs } {
+        let screen = pi_tui.TuiMainScreen.new(pi_tui.Terminal.memory(40, 4), false, "/logs")
+        screen.start()
+        let good = Vec.new<str>()
+        good.push("ok")
+        screen.set_raw_lines_override(Option.Some(good))
+        let runtime = pi_tui.ProcessRuntime.new(screen)
+        assert runtime.screen.render_now(false, 0).error.is_none()
+        let lines = Vec.new<str>()
+        lines.push("ok")
+        lines.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        runtime.screen.set_raw_lines_override(Option.Some(lines))
+        runtime.screen.request_render(false)
+        assert runtime.apply_advance(100)
+        assert runtime.exit_requested
+        assert runtime.last_error.is_some()
+        assert !runtime.crash_log_write_failed
+        let crash = pi_tui.host_read_text_file("/logs/pi-tui-crash.log")
+        assert crash.is_some()
+    }
+}
+
+test "process runtime poll timeout respects progress keepalive deadline" {
+    let screen = pi_tui.TuiMainScreen.with_defaults(pi_tui.Terminal.memory(80, 24))
+    let runtime = pi_tui.ProcessRuntime.new(screen)
+    runtime.screen.core.terminal.set_progress(true, 1000)
+    assert runtime.next_poll_timeout_ms(1000) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+    assert runtime.next_poll_timeout_ms(1960) == 40
+    assert runtime.next_poll_timeout_ms(1995) == 5
+    assert runtime.next_poll_timeout_ms(2000) == 0
+    assert runtime.next_poll_timeout_ms(2050) == 0
+    let _ = runtime.screen.core.terminal.take_output()
+    assert !runtime.screen.core.terminal.tick(1999)
+    assert runtime.screen.core.terminal.tick(2000)
+    assert runtime.screen.core.terminal.next_progress_keepalive_deadline_ms() == Option.Some(3000)
+    assert runtime.screen.core.terminal.take_output().contains(pi_tui.TERMINAL_PROGRESS_ACTIVE_SEQUENCE)
+    assert runtime.next_poll_timeout_ms(2960) == 40
+    runtime.screen.core.terminal.set_progress(false, 2000)
+    assert runtime.screen.core.terminal.next_progress_keepalive_deadline_ms().is_none()
+    assert runtime.next_poll_timeout_ms(2000) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+}
+
+test "process runtime apply advance keeps progress alive" {
+    provide { std.sys.MemFs } {
+        let screen = pi_tui.TuiMainScreen.with_defaults(pi_tui.Terminal.memory(80, 24))
+        let runtime = pi_tui.ProcessRuntime.new(screen)
+        runtime.screen.core.terminal.set_progress(true, 1000)
+        let _ = runtime.screen.core.terminal.take_output()
+        let _ = runtime.apply_advance(2000)
+        let output = runtime.screen.core.terminal.take_output()
+        assert output.contains(pi_tui.TERMINAL_PROGRESS_ACTIVE_SEQUENCE)
+        assert runtime.screen.core.terminal.next_progress_keepalive_deadline_ms() == Option.Some(3000)
+    }
+}
+
+test "runtime resolves configured write log path from environment" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PI_TUI_WRITE_LOG", "/logs")
+        let created: bool = try {
+            std.sys.Fs.make_dir_all("/logs")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert created
+        let path = pi_tui.runtime_resolve_write_log_path()
+        assert path.starts_with("/logs/tui-")
+        assert path.ends_with(".log")
+        std.sys.Env.Test.set("PI_TUI_WRITE_LOG", "/logs/explicit.log")
+        assert pi_tui.runtime_resolve_write_log_path() == "/logs/explicit.log"
+        std.sys.Env.Test.unset("PI_TUI_WRITE_LOG")
+        assert pi_tui.runtime_resolve_write_log_path() == ""
+    }
+}
+
+test "process runtime configures and flushes write logs" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PI_TUI_WRITE_LOG", "/logs/explicit.log")
+        let screen = pi_tui.TuiMainScreen.with_defaults(pi_tui.Terminal.memory(80, 24))
+        let runtime = pi_tui.ProcessRuntime.new(screen)
+        runtime.configure_write_log()
+        assert runtime.screen.core.terminal.write_log_path == "/logs/explicit.log"
+        runtime.screen.core.terminal.write("hello ")
+        runtime.screen.core.terminal.write("world")
+        assert runtime.flush_write_log()
+        assert pi_tui.host_read_text_file("/logs/explicit.log") == Option.Some("hello world")
+        assert runtime.flush_write_log()
+        assert pi_tui.host_read_text_file("/logs/explicit.log") == Option.Some("hello world")
+        assert !runtime.write_log_write_failed
+    }
+}
+
+test "process runtime records write log flush failure" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let screen = pi_tui.TuiMainScreen.with_defaults(pi_tui.Terminal.memory(80, 24))
+        let runtime = pi_tui.ProcessRuntime.new(screen)
+        assert pi_tui.host_write_text_file("/logs/blocker", "file")
+        runtime.screen.core.terminal.configure_write_log("/logs/blocker/out.log")
+        runtime.screen.core.terminal.write("lost")
+        assert !runtime.flush_write_log()
+        assert runtime.write_log_write_failed
+    }
+}
+
+test "process runtime enables redraw logging from environment" {
+    provide { std.sys.Env.Test } {
+        let screen = pi_tui.TuiMainScreen.new(pi_tui.Terminal.memory(80, 24), false, "/logs")
+        let runtime = pi_tui.ProcessRuntime.new(screen)
+        runtime.configure_debug_logging()
+        assert !runtime.screen.core.debug_redraw
+        std.sys.Env.Test.set("PI_TUI_DEBUG_REDRAW", "1")
+        runtime.configure_debug_logging()
+        assert runtime.screen.core.debug_redraw
+    }
+}
+
+test "process runtime registers and clears exit restore sequence" {
+    provide { tui_native.NativePlatform.Unavailable } {
+        let screen = pi_tui.TuiMainScreen.with_defaults(pi_tui.Terminal.memory(80, 24))
+        screen.start()
+        let runtime = pi_tui.ProcessRuntime.new(screen)
+        assert runtime.exit_restore_sequence_registered == ""
+        runtime.sync_exit_restore_sequence()
+        assert runtime.exit_restore_sequence_registered.len() > 0
+        assert runtime.exit_restore_sequence_registered.contains("\u{1b}[?25h")
+        runtime.screen.stop_default()
+        runtime.sync_exit_restore_sequence()
+        assert runtime.exit_restore_sequence_registered == ""
+    }
+}
+
+test "alt runtime registers and clears exit restore sequence" {
+    provide { tui_native.NativePlatform.Unavailable, std.sys.Clock.Fixed } {
+        let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+        screen.start(0)
+        let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+        runtime.sync_exit_restore_sequence()
+        assert runtime.exit_restore_sequence_registered.len() > 0
+        assert runtime.exit_restore_sequence_registered.contains("\u{1b}[?25h")
+        runtime.screen.stop(pi_tui.TuiStopOptions {}, 1)
+        runtime.sync_exit_restore_sequence()
+        assert runtime.exit_restore_sequence_registered == ""
+    }
+}
+
+test "process runtime ingests terminal negotiation replies without UI input" {
+    let screen = pi_tui.TuiMainScreen.with_defaults(pi_tui.Terminal.memory(40, 6))
+    screen.start()
+    screen.add_child(pi_tui.Component.input("> ", ""))
+    let runtime = pi_tui.ProcessRuntime.new(screen)
+    runtime.handle_input("\u{1b}[?7u")
+    assert runtime.screen.core.terminal.kitty_protocol_active
+}
+
+test "drain process input exits immediately when budget is zero" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Poll.Test } {
+        assert pi_tui.drain_process_input(0, 50) == 0
+    }
+}

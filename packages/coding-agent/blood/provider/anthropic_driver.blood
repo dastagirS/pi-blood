@@ -1,0 +1,1396 @@
+namespace pi_provider
+
+priv const anthropic_DEFAULT_BASE_URL: str = "https://api.anthropic.com"
+priv const anthropic_ENDPOINT_PATH: str = "/v1/messages"
+priv const anthropic_VERSION: str = "2023-06-01"
+priv const anthropic_DEFAULT_MODEL_ID: str = "claude-sonnet-4-5"
+priv const anthropic_DEFAULT_MAX_TOKENS: u64 = 4096u64
+priv const anthropic_MAX_TIMEOUT_MS: u64 = 3_600_000u64
+priv const anthropic_RETRY_SLICE_MS: u64 = 25u64
+priv const anthropic_MAX_BLOCKS: u64 = 512u64
+
+@derive(Copy, Eq)
+priv enum AnthropicBlockKind { Text, Thinking, ToolUse, Other }
+
+@derive(Copy, Eq)
+priv struct AnthropicBlock {
+    index: u64 = 0
+    kind: AnthropicBlockKind = AnthropicBlockKind.Other
+    tool_slot: u64 = 0
+}
+
+priv struct AnthropicStreamState {
+    text: str = ""
+    thinking: str = ""
+    tool_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    blocks: Vec<AnthropicBlock> = Vec.new<AnthropicBlock>()
+    usage: TokenUsage = TokenUsage {}
+    stop_reason: StopReason = StopReason.Stop
+    has_stop_reason: bool = false
+    error_message: str = ""
+    saw_message_start: bool = false
+    saw_message_stop: bool = false
+    emitted: bool = false
+}
+
+priv enum AnthropicDispatch {
+    Continue,
+    CallbackStopped,
+    Error { message: str, retryable: bool },
+}
+
+priv enum AnthropicBodyRead {
+    Text { text: str },
+    Aborted,
+}
+
+priv struct AnthropicAttempt {
+    result: ProviderStreamResult,
+    emitted: bool,
+}
+
+priv struct AnthropicErrorPayload {
+    message: str = ""
+    kind: str = ""
+}
+
+priv struct AnthropicErrorReport {
+    message: str = ""
+    retryable: bool = false
+}
+
+priv struct AnthropicStopMapping {
+    stop_reason: StopReason = StopReason.Stop
+    error_message: str = ""
+    is_error: bool = false
+}
+
+/// Stream an Anthropic Messages API response over SSE.
+pub fn anthropic_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let api_key: str = config.effective_api_key()
+    let endpoint: str = anthropic_endpoint(config.base_url)
+    let max_tokens: u64 = anthropic_effective_max_tokens(config, request)
+    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
+    let max_attempts: u64 = max_retries_capped + 1u64
+
+    let payload_result: Result<str, std.json.Bad> = try {
+        Result.Ok { value: anthropic_encode_request(config.model.id, request, max_tokens)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let payload: str = match payload_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            let message: str = "Failed to encode Anthropic request JSON"
+            let _ = on_event(ProviderEvent.Error {
+                message: message.clone(),
+                retryable: false,
+                status_code: 0u16,
+            })
+            return ProviderStreamResult {
+                status: ProviderStatus.Failed,
+                stop_reason: StopReason.Error,
+                error_message: message,
+                retryable: false,
+                status_code: 0u16,
+                attempts: 0u64,
+            }
+        },
+    }
+
+    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok { value: anthropic_build_request(endpoint, api_key, payload, request.timeout_ms)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let base_request: http.ClientRequest = match built_request {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            let message: str = "Invalid Anthropic request headers"
+            let _ = on_event(ProviderEvent.Error {
+                message: message.clone(),
+                retryable: false,
+                status_code: 0u16,
+            })
+            return ProviderStreamResult {
+                status: ProviderStatus.Failed,
+                stop_reason: StopReason.Error,
+                error_message: message,
+                retryable: false,
+                status_code: 0u16,
+                attempts: 0u64,
+            }
+        },
+    }
+
+    let attempt: u64 = 0u64
+    loop {
+        if anthropic_cancel_requested(cancel) {
+            return ProviderStreamResult {
+                status: ProviderStatus.Aborted,
+                stop_reason: StopReason.Aborted,
+                attempts: attempt,
+            }
+        }
+        attempt += 1u64
+        let outcome: AnthropicAttempt = anthropic_run_attempt(
+            base_request,
+            config.model.input_cost_per_million,
+            config.model.output_cost_per_million,
+            cancel,
+            on_event,
+        )
+        let emitted: bool = outcome.emitted
+        let result: ProviderStreamResult = outcome.result
+        result.attempts = attempt
+        let failed: bool = match result.status {
+            ProviderStatus.Failed => true,
+            _ => false,
+        }
+        if !failed {
+            return result
+        }
+        let retryable: bool = result.retryable
+        let status_code: u16 = result.status_code
+        let error_message: str = result.error_message.clone()
+        if !retryable || emitted || attempt >= max_attempts {
+            let _ = on_event(ProviderEvent.Error {
+                message: error_message.clone(),
+                retryable,
+                status_code,
+            })
+            return result
+        }
+        let next_attempt: u64 = attempt + 1u64
+        let delay_ms: u64 = anthropic_retry_delay_ms(attempt)
+        let retry_message: str = anthropic_retry_message(status_code, error_message, delay_ms)
+        if !on_event(ProviderEvent.Retry {
+            attempt: next_attempt,
+            message: retry_message,
+        }) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+        if !anthropic_wait_retry(delay_ms, cancel) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+    }
+}
+
+priv fn anthropic_endpoint(base_url: str) -> str {
+    let trimmed: str = base_url.trim()
+    if trimmed.is_empty() {
+        return "${anthropic_DEFAULT_BASE_URL}${anthropic_ENDPOINT_PATH}"
+    }
+    let bytes: [u8] = trimmed
+    let end: u64 = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "${anthropic_DEFAULT_BASE_URL}${anthropic_ENDPOINT_PATH}"
+    }
+    let root: str = trimmed[0..end].clone()
+    if std.text.ends_with(root, anthropic_ENDPOINT_PATH) {
+        return root
+    }
+    if std.text.ends_with(root, "/v1") {
+        root.push("/messages")
+        return root
+    }
+    root.push(anthropic_ENDPOINT_PATH)
+    root
+}
+
+priv fn anthropic_effective_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        return DEFAULT_TIMEOUT_MS
+    }
+    std.num.min<u64>(timeout_ms, anthropic_MAX_TIMEOUT_MS)
+}
+
+priv fn anthropic_effective_max_tokens(config: view ProviderConfig, request: view ProviderRequest) -> u64 {
+    match request.max_output_tokens {
+        Option.Some { value } => {
+            if value > 0u64 {
+                return value
+            }
+        },
+        Option.None => (),
+    }
+    let model_limit: u64 = config.model.max_output_tokens
+    if model_limit > 0u64 {
+        model_limit
+    } else {
+        anthropic_DEFAULT_MAX_TOKENS
+    }
+}
+
+priv fn anthropic_valid_json_object(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let bytes: [u8] = trimmed
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let result: Result<bool, std.json.Bad> = try {
+        match cursor.kind()? {
+            std.json.Kind.Object => Result.Ok { value: true },
+            _ => Result.Ok { value: false },
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => if value { trimmed } else { "{}" },
+        Result.Err { error } => {
+            let _ = error
+            "{}"
+        },
+    }
+}
+
+priv fn anthropic_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec) fails { std.json.Bad } {
+    let parameters: str = anthropic_valid_json_object(tool.parameters_json)
+    w.begin_object()
+    w.field_str("name", tool.name)
+    w.field_str("description", tool.description)
+    w.field_raw("input_schema", parameters)?
+    w.end_object()
+}
+
+priv fn anthropic_write_tool_call(mut w: std.json.Writer, call: view ProviderToolCall) fails { std.json.Bad } {
+    let arguments: str = anthropic_valid_json_object(call.arguments_json)
+    w.begin_object()
+    w.field_str("type", "tool_use")
+    w.field_str("id", call.id)
+    w.field_str("name", call.name)
+    w.field_raw("input", arguments)?
+    w.end_object()
+}
+
+priv fn anthropic_write_tool_result(mut w: std.json.Writer, message: view ProviderMessage) {
+    w.begin_object()
+    w.field_str("type", "tool_result")
+    w.field_str("tool_use_id", message.tool_call_id)
+    w.field_str("content", message.content)
+    if message.is_error {
+        w.field_bool("is_error", true)
+    }
+    w.end_object()
+}
+
+priv fn anthropic_write_conversation_message(mut w: std.json.Writer, message: view ProviderMessage) fails { std.json.Bad } {
+    match message.role {
+        ProviderRole.System => (),
+        ProviderRole.User => {
+            if !message.content.trim().is_empty() {
+                w.begin_object()
+                w.field_str("role", "user")
+                w.field_str("content", message.content)
+                w.end_object()
+            }
+        },
+        ProviderRole.Assistant => {
+            if !message.content.trim().is_empty() || message.tool_calls.len() > 0u64 {
+                w.begin_object()
+                w.field_str("role", "assistant")
+                w.key("content")
+                w.begin_array()
+                if !message.content.trim().is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "text")
+                    w.field_str("text", message.content)
+                    w.end_object()
+                }
+                for call in message.tool_calls {
+                    anthropic_write_tool_call(mut w, call)?
+                }
+                w.end_array()
+                w.end_object()
+            }
+        },
+        ProviderRole.Tool => {
+            w.begin_object()
+            w.field_str("role", "user")
+            w.key("content")
+            w.begin_array()
+            anthropic_write_tool_result(mut w, message)
+            w.end_array()
+            w.end_object()
+        },
+    }
+}
+
+priv fn anthropic_encode_request(
+    configured_model_id: str,
+    request: view ProviderRequest,
+    max_tokens: u64,
+) -> str fails { std.json.Bad } {
+    let trimmed_model: str = configured_model_id.trim()
+    let model_id: str = if trimmed_model.is_empty() { anthropic_DEFAULT_MODEL_ID.clone() } else { trimmed_model }
+    let system_text: str = request.system_prompt.clone()
+    for message in request.messages {
+        match message.role {
+            ProviderRole.System => {
+                if !message.content.trim().is_empty() {
+                    if !system_text.trim().is_empty() {
+                        system_text.push("\n\n")
+                    }
+                    system_text.push(message.content)
+                }
+            },
+            _ => (),
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model_id)
+    w.field_u64("max_tokens", max_tokens)
+    w.field_bool("stream", true)
+    if !system_text.trim().is_empty() {
+        w.field_str("system", system_text)
+    }
+    w.key("messages")
+    w.begin_array()
+    for message in request.messages {
+        anthropic_write_conversation_message(mut w, message)?
+    }
+    w.end_array()
+    match request.temperature {
+        Option.Some { value } => w.field_f64("temperature", value),
+        Option.None => (),
+    }
+    if request.tools.len() > 0u64 {
+        w.key("tools")
+        w.begin_array()
+        for tool in request.tools {
+            anthropic_write_tool(mut w, tool)?
+        }
+        w.end_array()
+        w.key("tool_choice")
+        w.begin_object()
+        w.field_str("type", "auto")
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn anthropic_build_request(
+    endpoint: str,
+    api_key: str,
+    payload: str,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let effective_timeout: u64 = anthropic_effective_timeout_ms(timeout_ms)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: effective_timeout,
+        headers_ms: effective_timeout,
+        total_ms: effective_timeout,
+        idle_ms: effective_timeout,
+    }
+    let request: http.ClientRequest = http.ClientRequest.post(endpoint)
+    let request: http.ClientRequest = request.with_timeout(timeout)
+    let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
+    let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
+    let request: http.ClientRequest = request.with_header("anthropic-version", anthropic_VERSION)?
+    let request: http.ClientRequest = if !api_key.is_empty() {
+        request.with_header("x-api-key", api_key)?
+    } else {
+        request
+    }
+    request.with_json_body(payload)
+}
+
+priv fn anthropic_stream_config() -> http.StreamConfig {
+    http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        read_chunk_bytes: STREAM_READ_CHUNK_BYTES,
+        max_head_bytes: MAX_RESPONSE_HEAD_BYTES,
+        max_body_bytes: Option.Some(MAX_RESPONSE_BYTES),
+    }
+}
+
+priv fn anthropic_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() {
+        return true
+    }
+    match cancel {
+        Option.Some { value: token } => token.is_cancelled(),
+        Option.None => false,
+    }
+}
+
+priv fn anthropic_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if anthropic_cancel_requested(cancel) {
+        return false
+    }
+    let remaining: u64 = delay_ms
+    while remaining > 0u64 {
+        let slice: u64 = std.num.min<u64>(remaining, anthropic_RETRY_SLICE_MS)
+        let waited: Result<(), std.tasks.Cancelled> = try {
+            std.tasks.sleep(std.time.millis(slice.to_i64()))?
+            Result.Ok { value: () }
+        } catch {
+            error => Result.Err { error },
+        }
+        match waited {
+            Result.Ok { value } => {
+                let _ = value
+            },
+            Result.Err { error } => {
+                let _ = error
+                return false
+            },
+        }
+        if anthropic_cancel_requested(cancel) {
+            return false
+        }
+        remaining -= slice
+    }
+    true
+}
+
+priv fn anthropic_retry_delay_ms(completed_attempt: u64) -> u64 {
+    let delay: u64 = RETRY_BASE_DELAY_MS
+    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
+    let step: u64 = 0u64
+    while step < doublings && delay < RETRY_MAX_DELAY_MS {
+        if delay > RETRY_MAX_DELAY_MS / 2u64 {
+            delay = RETRY_MAX_DELAY_MS
+        } else {
+            delay *= 2u64
+        }
+        step += 1u64
+    }
+    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
+}
+
+priv fn anthropic_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
+    let prefix: str = if status_code == 0u16 {
+        "Retrying Anthropic request"
+    } else {
+        "Retrying Anthropic request after HTTP $status_code"
+    }
+    "$prefix in ${delay_ms}ms: $error_message"
+}
+
+priv fn anthropic_client_error_is_cancelled(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => true,
+            _ => false,
+        },
+        http.ClientError.Response { .. } => false,
+    }
+}
+
+priv fn anthropic_client_error_status(error: http.ClientError) -> u16 {
+    match error.status() {
+        Option.Some { value } => value,
+        Option.None => 0u16,
+    }
+}
+
+priv fn anthropic_client_error_message(error: http.ClientError) -> str {
+    "Request failed: ${error.describe()}"
+}
+
+priv fn anthropic_client_error_retryable(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. } => true,
+            http.RequestError.Dns { .. } => true,
+            http.RequestError.Timeout { .. } => true,
+            http.RequestError.Transport { .. } => true,
+            http.RequestError.BodyRead { .. } => true,
+            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
+                http.TlsErrorKind.Handshake => true,
+                http.TlsErrorKind.Closed => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => http.is_retryable_status(status),
+            _ => false,
+        },
+    }
+}
+
+priv fn anthropic_truncate(text: str, max_bytes: u64) -> str {
+    let bytes: [u8] = text
+    if bytes.len() <= max_bytes {
+        return text.clone()
+    }
+    let boundary: u64 = std.text.floor_char_boundary(text, max_bytes)
+    std.text.from_utf8_lossy(bytes[0..boundary])
+}
+
+priv fn anthropic_error_payload_from_cursor(cursor: std.json.Cursor) -> AnthropicErrorPayload fails { std.json.Bad } {
+    let message: str = ""
+    let kind: str = ""
+    match cursor.kind()? {
+        std.json.Kind.Object => {
+            match cursor.opt_field("error")? {
+                Option.Some { value: error_cursor } => match error_cursor.kind()? {
+                    std.json.Kind.Str => {
+                        message = error_cursor.as_str()?
+                    },
+                    std.json.Kind.Object => {
+                        match error_cursor.opt_str("message")? {
+                            Option.Some { value } => message = value,
+                            Option.None => (),
+                        }
+                        match error_cursor.opt_str("type")? {
+                            Option.Some { value } => kind = value,
+                            Option.None => (),
+                        }
+                    },
+                    _ => (),
+                },
+                Option.None => (),
+            }
+            if message.is_empty() {
+                match cursor.opt_str("message")? {
+                    Option.Some { value } => message = value,
+                    Option.None => (),
+                }
+            }
+            if kind.is_empty() {
+                match cursor.opt_str("type")? {
+                    Option.Some { value } => if value != "error" { kind = value },
+                    Option.None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    AnthropicErrorPayload { message, kind }
+}
+
+priv fn anthropic_parse_error_payload(data: str) -> AnthropicErrorPayload {
+    let bytes: [u8] = data
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let result: Result<AnthropicErrorPayload, std.json.Bad> = try {
+        Result.Ok { value: anthropic_error_payload_from_cursor(cursor)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            AnthropicErrorPayload {}
+        },
+    }
+}
+
+priv fn anthropic_error_kind_retryable(kind: str) -> bool {
+    let normalized: str = std.text.lower(kind.trim())
+    normalized == "overloaded_error"
+        || normalized == "rate_limit_error"
+        || normalized == "api_error"
+        || normalized == "internal_server_error"
+        || normalized == "timeout_error"
+}
+
+priv fn anthropic_http_error_retryable(status: u16) -> bool {
+    if status == 529u16 {
+        return true
+    }
+    http.is_retryable_status(status)
+}
+
+priv fn anthropic_format_http_error(status: u16, body: str) -> str {
+    let payload: AnthropicErrorPayload = anthropic_parse_error_payload(body)
+    let raw_message: str = payload.message.trim()
+    let detail: str = if raw_message.is_empty() {
+        anthropic_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+    } else {
+        anthropic_truncate(raw_message, MAX_ERROR_MESSAGE_BYTES)
+    }
+    let trimmed_detail: str = detail.trim()
+    if trimmed_detail.is_empty() {
+        "HTTP $status error"
+    } else {
+        "HTTP $status: $trimmed_detail"
+    }
+}
+
+priv fn anthropic_format_sse_error(data: str) -> AnthropicErrorReport {
+    let payload: AnthropicErrorPayload = anthropic_parse_error_payload(data)
+    let raw_message: str = payload.message.trim()
+    let detail: str = if raw_message.is_empty() {
+        anthropic_truncate(data, MAX_ERROR_MESSAGE_BYTES)
+    } else {
+        anthropic_truncate(raw_message, MAX_ERROR_MESSAGE_BYTES)
+    }
+    let trimmed_detail: str = detail.trim()
+    let message: str = if trimmed_detail.is_empty() {
+        "Provider error: request failed"
+    } else {
+        "Provider error: $trimmed_detail"
+    }
+    AnthropicErrorReport {
+        message,
+        retryable: anthropic_error_kind_retryable(payload.kind),
+    }
+}
+
+priv fn anthropic_map_stop_reason(reason: str, explanation: str) -> AnthropicStopMapping {
+    let normalized: str = std.text.lower(reason.trim())
+    if normalized == "end_turn" || normalized == "pause_turn" || normalized == "stop_sequence" {
+        AnthropicStopMapping { stop_reason: StopReason.Stop }
+    } else if normalized == "max_tokens" {
+        AnthropicStopMapping { stop_reason: StopReason.Length }
+    } else if normalized == "tool_use" {
+        AnthropicStopMapping { stop_reason: StopReason.ToolCalls }
+    } else if normalized == "refusal" {
+        let message: str = if explanation.trim().is_empty() {
+            "The model refused to complete the request"
+        } else {
+            anthropic_truncate(explanation.trim(), MAX_ERROR_MESSAGE_BYTES)
+        }
+        AnthropicStopMapping {
+            stop_reason: StopReason.Error,
+            error_message: message,
+            is_error: true,
+        }
+    } else if normalized == "sensitive" {
+        AnthropicStopMapping {
+            stop_reason: StopReason.Error,
+            error_message: "Provider stopped with: sensitive",
+            is_error: true,
+        }
+    } else if normalized == "schema_enforcement_failed" {
+        AnthropicStopMapping {
+            stop_reason: StopReason.Error,
+            error_message: "Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again",
+            is_error: true,
+        }
+    } else if normalized == "content_filter" {
+        AnthropicStopMapping { stop_reason: StopReason.ContentFilter }
+    } else {
+        AnthropicStopMapping {
+            stop_reason: StopReason.Error,
+            error_message: "Unhandled stop reason: $reason",
+            is_error: true,
+        }
+    }
+}
+
+priv fn anthropic_cost_usd(
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> f64 {
+    let input_side: f64 = input_tokens.to_f64() + cache_read_tokens.to_f64() + cache_write_tokens.to_f64()
+    (input_side * input_cost_per_million + output_tokens.to_f64() * output_cost_per_million) / 1_000_000.0
+}
+
+priv fn anthropic_parse_usage(
+    usage_cursor: std.json.Cursor,
+    current: TokenUsage,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> TokenUsage fails { std.json.Bad } {
+    let input_tokens: u64 = current.input_tokens
+    let output_tokens: u64 = current.output_tokens
+    let cache_read_tokens: u64 = current.cache_read_tokens
+    let cache_write_tokens: u64 = current.cache_write_tokens
+    match usage_cursor.opt_u64("input_tokens")? {
+        Option.Some { value } => input_tokens = value,
+        Option.None => (),
+    }
+    match usage_cursor.opt_u64("output_tokens")? {
+        Option.Some { value } => output_tokens = value,
+        Option.None => (),
+    }
+    match usage_cursor.opt_u64("cache_read_input_tokens")? {
+        Option.Some { value } => cache_read_tokens = value,
+        Option.None => (),
+    }
+    match usage_cursor.opt_u64("cache_creation_input_tokens")? {
+        Option.Some { value } => cache_write_tokens = value,
+        Option.None => (),
+    }
+    TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        cost_usd: anthropic_cost_usd(
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            input_cost_per_million,
+            output_cost_per_million,
+        ),
+    }
+}
+
+priv fn anthropic_find_block(state: view AnthropicStreamState, index: u64) -> Option<AnthropicBlock> {
+    let cursor: u64 = 0u64
+    while cursor < state.blocks.len() {
+        let block: AnthropicBlock = state.blocks[cursor]
+        if block.index == index {
+            return Option.Some { value: block }
+        }
+        cursor += 1u64
+    }
+    Option.None
+}
+
+priv fn anthropic_emit_event(
+    mut state: AnthropicStreamState,
+    event: ProviderEvent,
+    on_event: ProviderEvent -> bool,
+) -> AnthropicDispatch {
+    state.emitted = true
+    if on_event(event) {
+        AnthropicDispatch.Continue
+    } else {
+        AnthropicDispatch.CallbackStopped
+    }
+}
+
+priv fn anthropic_handle_sse_data_inner(
+    mut state: AnthropicStreamState,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> AnthropicDispatch fails { std.json.Bad } {
+    let bytes: [u8] = data
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return AnthropicDispatch.Error { message: "Stream chunk is not a JSON object", retryable: false },
+    }
+    let event_type: str = match cursor.opt_str("type")? {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    if event_type == "error" {
+        let report: AnthropicErrorReport = anthropic_format_sse_error(data)
+        return AnthropicDispatch.Error { message: report.message, retryable: report.retryable }
+    }
+    if event_type == "message_start" {
+        state.saw_message_start = true
+        match cursor.opt_field("message")? {
+            Option.Some { value: message_cursor } => match message_cursor.kind()? {
+                std.json.Kind.Object => match message_cursor.opt_field("usage")? {
+                    Option.Some { value: usage_cursor } => match usage_cursor.kind()? {
+                        std.json.Kind.Object => {
+                            let updated: TokenUsage = anthropic_parse_usage(
+                                usage_cursor,
+                                state.usage,
+                                input_cost_per_million,
+                                output_cost_per_million,
+                            )?
+                            state.usage = updated
+                        },
+                        _ => (),
+                    },
+                    Option.None => (),
+                },
+                _ => (),
+            },
+            Option.None => (),
+        }
+        return AnthropicDispatch.Continue
+    }
+    if event_type == "content_block_start" {
+        if state.blocks.len() >= anthropic_MAX_BLOCKS {
+            return AnthropicDispatch.Error { message: "Anthropic content block limit exceeded", retryable: false }
+        }
+        let index: u64 = match cursor.opt_u64("index")? {
+            Option.Some { value } => value,
+            Option.None => 0u64,
+        }
+        let block_cursor: std.json.Cursor = match cursor.opt_field("content_block")? {
+            Option.Some { value } => value,
+            Option.None => return AnthropicDispatch.Error { message: "Anthropic content_block_start is missing content_block", retryable: false },
+        }
+        match block_cursor.kind()? {
+            std.json.Kind.Object => (),
+            _ => return AnthropicDispatch.Error { message: "Anthropic content_block is not a JSON object", retryable: false },
+        }
+        let block_type: str = match block_cursor.opt_str("type")? {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        let kind: AnthropicBlockKind = AnthropicBlockKind.Other
+        let tool_slot: u64 = 0u64
+        let initial_text: str = ""
+        let initial_thinking: str = ""
+        let tool_id: str = ""
+        let tool_name: str = ""
+        if block_type == "text" {
+            kind = AnthropicBlockKind.Text
+            match block_cursor.opt_str("text")? {
+                Option.Some { value } => initial_text = value,
+                Option.None => (),
+            }
+        } else if block_type == "thinking" {
+            kind = AnthropicBlockKind.Thinking
+            match block_cursor.opt_str("thinking")? {
+                Option.Some { value } => initial_thinking = value,
+                Option.None => (),
+            }
+        } else if block_type == "redacted_thinking" {
+            kind = AnthropicBlockKind.Thinking
+            initial_thinking = "[Reasoning redacted]"
+        } else if block_type == "tool_use" {
+            kind = AnthropicBlockKind.ToolUse
+            if state.tool_calls.len() >= MAX_TOOL_CALLS {
+                return AnthropicDispatch.Error { message: "Anthropic tool call limit exceeded", retryable: false }
+            }
+            tool_slot = state.tool_calls.len()
+            match block_cursor.opt_str("id")? {
+                Option.Some { value } => tool_id = value,
+                Option.None => (),
+            }
+            match block_cursor.opt_str("name")? {
+                Option.Some { value } => tool_name = value,
+                Option.None => (),
+            }
+            state.tool_calls.push(ProviderToolCall {
+                id: tool_id.clone(),
+                name: tool_name.clone(),
+                arguments_json: "",
+            })
+        } else if block_type == "fallback" {
+            if state.blocks.len() > 0u64 {
+                return AnthropicDispatch.Error { message: "Anthropic performed an unsupported mid-output model fallback", retryable: false }
+            }
+        }
+        state.blocks.push(AnthropicBlock { index, kind, tool_slot })
+        if kind == AnthropicBlockKind.Text {
+            if !initial_text.is_empty() {
+                state.text.push(initial_text)
+                let dispatch: AnthropicDispatch = anthropic_emit_event(
+                    mut state,
+                    ProviderEvent.TextDelta { text: initial_text },
+                    on_event,
+                )
+                match dispatch {
+                    AnthropicDispatch.Continue => (),
+                    other => return other,
+                }
+            }
+        } else if kind == AnthropicBlockKind.Thinking {
+            if !initial_thinking.is_empty() {
+                state.thinking.push(initial_thinking)
+                let dispatch: AnthropicDispatch = anthropic_emit_event(
+                    mut state,
+                    ProviderEvent.ThinkingDelta { text: initial_thinking },
+                    on_event,
+                )
+                match dispatch {
+                    AnthropicDispatch.Continue => (),
+                    other => return other,
+                }
+            }
+        } else if kind == AnthropicBlockKind.ToolUse {
+            let dispatch: AnthropicDispatch = anthropic_emit_event(
+                mut state,
+                ProviderEvent.ToolCallDelta {
+                    index: tool_slot,
+                    id: tool_id,
+                    name: tool_name,
+                    arguments_delta: "",
+                },
+                on_event,
+            )
+            match dispatch {
+                AnthropicDispatch.Continue => (),
+                other => return other,
+            }
+        }
+        return AnthropicDispatch.Continue
+    }
+    if event_type == "content_block_delta" {
+        let index: u64 = match cursor.opt_u64("index")? {
+            Option.Some { value } => value,
+            Option.None => 0u64,
+        }
+        let delta_cursor: std.json.Cursor = match cursor.opt_field("delta")? {
+            Option.Some { value } => value,
+            Option.None => return AnthropicDispatch.Continue,
+        }
+        match delta_cursor.kind()? {
+            std.json.Kind.Object => (),
+            _ => return AnthropicDispatch.Error { message: "Stream delta is not a JSON object", retryable: false },
+        }
+        let delta_type: str = match delta_cursor.opt_str("type")? {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        if delta_type == "text_delta" {
+            let text_value: str = match delta_cursor.opt_str("text")? {
+                Option.Some { value } => value,
+                Option.None => "",
+            }
+            if !text_value.is_empty() {
+                match anthropic_find_block(state, index) {
+                    Option.Some { value: block } => if block.kind == AnthropicBlockKind.Text {
+                        state.text.push(text_value)
+                        let dispatch: AnthropicDispatch = anthropic_emit_event(
+                            mut state,
+                            ProviderEvent.TextDelta { text: text_value },
+                            on_event,
+                        )
+                        match dispatch {
+                            AnthropicDispatch.Continue => (),
+                            other => return other,
+                        }
+                    },
+                    Option.None => (),
+                }
+            }
+        } else if delta_type == "thinking_delta" {
+            let thinking_value: str = match delta_cursor.opt_str("thinking")? {
+                Option.Some { value } => value,
+                Option.None => "",
+            }
+            if !thinking_value.is_empty() {
+                match anthropic_find_block(state, index) {
+                    Option.Some { value: block } => if block.kind == AnthropicBlockKind.Thinking {
+                        state.thinking.push(thinking_value)
+                        let dispatch: AnthropicDispatch = anthropic_emit_event(
+                            mut state,
+                            ProviderEvent.ThinkingDelta { text: thinking_value },
+                            on_event,
+                        )
+                        match dispatch {
+                            AnthropicDispatch.Continue => (),
+                            other => return other,
+                        }
+                    },
+                    Option.None => (),
+                }
+            }
+        } else if delta_type == "input_json_delta" {
+            let partial_json: str = match delta_cursor.opt_str("partial_json")? {
+                Option.Some { value } => value,
+                Option.None => "",
+            }
+            if !partial_json.is_empty() {
+                match anthropic_find_block(state, index) {
+                    Option.Some { value: block } => if block.kind == AnthropicBlockKind.ToolUse && block.tool_slot < state.tool_calls.len() {
+                        state.tool_calls[block.tool_slot].arguments_json.push(partial_json)
+                        let dispatch: AnthropicDispatch = anthropic_emit_event(
+                            mut state,
+                            ProviderEvent.ToolCallDelta {
+                                index: block.tool_slot,
+                                id: "",
+                                name: "",
+                                arguments_delta: partial_json,
+                            },
+                            on_event,
+                        )
+                        match dispatch {
+                            AnthropicDispatch.Continue => (),
+                            other => return other,
+                        }
+                    },
+                    Option.None => (),
+                }
+            }
+        }
+        return AnthropicDispatch.Continue
+    }
+    if event_type == "content_block_stop" {
+        return AnthropicDispatch.Continue
+    }
+    if event_type == "message_delta" {
+        match cursor.opt_field("delta")? {
+            Option.Some { value: delta_cursor } => match delta_cursor.kind()? {
+                std.json.Kind.Object => match delta_cursor.opt_str("stop_reason")? {
+                    Option.Some { value: reason } => {
+                        let explanation: str = match delta_cursor.opt_field("stop_details")? {
+                            Option.Some { value: details_cursor } => match details_cursor.kind()? {
+                                std.json.Kind.Object => match details_cursor.opt_str("explanation")? {
+                                    Option.Some { value: text } => text,
+                                    Option.None => "",
+                                },
+                                _ => "",
+                            },
+                            Option.None => "",
+                        }
+                        let mapped: AnthropicStopMapping = anthropic_map_stop_reason(reason, explanation)
+                        state.stop_reason = mapped.stop_reason
+                        state.has_stop_reason = true
+                        if mapped.is_error && !mapped.error_message.is_empty() {
+                            state.error_message = mapped.error_message
+                        }
+                    },
+                    Option.None => (),
+                },
+                _ => (),
+            },
+            Option.None => (),
+        }
+        match cursor.opt_field("usage")? {
+            Option.Some { value: usage_cursor } => match usage_cursor.kind()? {
+                std.json.Kind.Object => {
+                    let updated: TokenUsage = anthropic_parse_usage(
+                        usage_cursor,
+                        state.usage,
+                        input_cost_per_million,
+                        output_cost_per_million,
+                    )?
+                    state.usage = updated
+                },
+                _ => (),
+            },
+            Option.None => (),
+        }
+        return AnthropicDispatch.Continue
+    }
+    if event_type == "message_stop" {
+        state.saw_message_stop = true
+        return AnthropicDispatch.Continue
+    }
+    AnthropicDispatch.Continue
+}
+
+priv fn anthropic_handle_sse_data(
+    mut state: AnthropicStreamState,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> AnthropicDispatch {
+    let result: Result<AnthropicDispatch, std.json.Bad> = try {
+        Result.Ok { value: anthropic_handle_sse_data_inner(mut state, data, input_cost_per_million, output_cost_per_million, on_event)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            AnthropicDispatch.Error { message: "Malformed JSON in SSE stream chunk", retryable: false }
+        },
+    }
+}
+
+priv fn anthropic_error_attempt(message: str, retryable: bool, status_code: u16) -> AnthropicAttempt {
+    AnthropicAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Failed,
+            stop_reason: StopReason.Error,
+            error_message: message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn anthropic_aborted_attempt(status_code: u16) -> AnthropicAttempt {
+    AnthropicAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Aborted,
+            stop_reason: StopReason.Aborted,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn anthropic_finalize_tool_calls(calls: view Vec<ProviderToolCall>) -> Vec<ProviderToolCall> {
+    let final_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    let index: u64 = 0u64
+    while index < calls.len() {
+        let call: ProviderToolCall = calls[index].clone()
+        if call.arguments_json.trim().is_empty() {
+            call.arguments_json = "{}"
+        }
+        final_calls.push(call)
+        index += 1u64
+    }
+    final_calls
+}
+
+priv fn anthropic_finish_state_attempt(
+    move state: AnthropicStreamState,
+    status: ProviderStatus,
+    stop_reason: StopReason,
+    error_message: str,
+    retryable: bool,
+    status_code: u16,
+) -> AnthropicAttempt {
+    let emitted: bool = state.emitted
+    let AnthropicStreamState { text, thinking, tool_calls, usage, .. } = move state
+    let final_tool_calls: Vec<ProviderToolCall> = anthropic_finalize_tool_calls(tool_calls)
+    AnthropicAttempt {
+        emitted,
+        result: ProviderStreamResult {
+            status,
+            stop_reason,
+            usage,
+            text,
+            thinking,
+            tool_calls: final_tool_calls,
+            error_message: error_message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn anthropic_read_body_bounded(
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+) -> AnthropicBodyRead needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let collected: Vec<u8> = Vec.new<u8>()
+    let reads: u64 = 0u64
+    while collected.len() < MAX_ERROR_BODY_BYTES && reads < MAX_ERROR_BODY_READS {
+        if anthropic_cancel_requested(cancel) {
+            return AnthropicBodyRead.Aborted
+        }
+        let next_result: Result<Option<Vec<u8>>, http.ClientError> = match cancel {
+            Option.Some { value: token } => try {
+                Result.Ok { value: stream.next_chunk_with_cancel(token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_chunk()? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        reads += 1u64
+        match next_result {
+            Result.Ok { value } => match value {
+                Option.Some { value: chunk } => {
+                    if chunk.len() == 0u64 {
+                        break
+                    }
+                    let left: u64 = MAX_ERROR_BODY_BYTES - collected.len()
+                    let take: u64 = std.num.min<u64>(chunk.len(), left)
+                    if take > 0u64 {
+                        let chunk_view: [u8] = chunk.view_of()
+                        collected.push_bytes(chunk_view[0..take])
+                    }
+                    if collected.len() >= MAX_ERROR_BODY_BYTES {
+                        break
+                    }
+                },
+                Option.None => break,
+            },
+            Result.Err { error } => {
+                if anthropic_client_error_is_cancelled(error) || anthropic_cancel_requested(cancel) {
+                    return AnthropicBodyRead.Aborted
+                }
+                break
+            },
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(collected.view_of())
+    AnthropicBodyRead.Text { text: anthropic_truncate(text, MAX_ERROR_MESSAGE_BYTES) }
+}
+
+priv fn anthropic_open_stream(
+    request: http.ClientRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    stream_config: http.StreamConfig,
+) -> http.HttpStream needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { http.ClientError } {
+    match cancel {
+        Option.Some { value: token } => http.HttpStream.open_with_cancel(request, stream_config, token)?,
+        Option.None => http.HttpStream.open(request, stream_config)?,
+    }
+}
+
+priv fn anthropic_read_sse(
+    status_code: u16,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> AnthropicAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let state: AnthropicStreamState = AnthropicStreamState {}
+    let parser: http.SseParser = http.SseParser.new()
+    let events_seen: u64 = 0u64
+    loop {
+        if anthropic_cancel_requested(cancel) {
+            return anthropic_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+        }
+        let next_result: Result<Option<http.SseEvent>, http.ClientError> = match cancel {
+            Option.Some { value: token } => try {
+                Result.Ok { value: stream.next_sse_with_cancel(mut parser, token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_sse(mut parser)? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        let next_opt: Option<http.SseEvent> = match next_result {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                if anthropic_client_error_is_cancelled(error) || anthropic_cancel_requested(cancel) {
+                    return anthropic_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+                }
+                let message: str = anthropic_client_error_message(error)
+                let retryable: bool = !state.emitted && anthropic_client_error_retryable(error)
+                let error_status: u16 = anthropic_client_error_status(error)
+                return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
+            },
+        }
+        let event: http.SseEvent = match next_opt {
+            Option.Some { value } => value,
+            Option.None => break,
+        }
+        events_seen += 1u64
+        if events_seen > MAX_SSE_EVENTS {
+            return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "SSE event limit exceeded", false, status_code)
+        }
+        let http.SseEvent { event: event_name, data, .. } = event
+        if std.text.eq_ignore_ascii_case(event_name, "error") {
+            let report: AnthropicErrorReport = anthropic_format_sse_error(data)
+            let retryable: bool = !state.emitted && report.retryable
+            return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, report.message, retryable, status_code)
+        }
+        if data.len() == 0u64 {
+            continue
+        }
+        let dispatch: AnthropicDispatch = anthropic_handle_sse_data(
+            mut state,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )
+        match dispatch {
+            AnthropicDispatch.Continue => (),
+            AnthropicDispatch.CallbackStopped => {
+                return anthropic_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+            },
+            AnthropicDispatch.Error { message, retryable } => {
+                let can_retry: bool = !state.emitted && retryable
+                return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, can_retry, status_code)
+            },
+        }
+        if state.saw_message_stop {
+            break
+        }
+    }
+    if state.saw_message_start && !state.saw_message_stop {
+        let retryable: bool = !state.emitted
+        return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Anthropic stream ended before message_stop", retryable, status_code)
+    }
+    if events_seen == 0u64 {
+        return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Provider returned an empty response stream", true, status_code)
+    }
+    if state.stop_reason == StopReason.Error {
+        let message: str = if state.error_message.is_empty() {
+            "Provider stopped before completing the request"
+        } else {
+            state.error_message.clone()
+        }
+        return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+    }
+    let stop_reason: StopReason = if state.has_stop_reason {
+        state.stop_reason
+    } else if state.tool_calls.len() > 0u64 {
+        StopReason.ToolCalls
+    } else {
+        StopReason.Stop
+    }
+    if !on_event(ProviderEvent.Usage { usage: state.usage }) {
+        return anthropic_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    if !on_event(ProviderEvent.Done { stop_reason }) {
+        return anthropic_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    anthropic_finish_state_attempt(move state, ProviderStatus.Ok, stop_reason, "", false, status_code)
+}
+
+priv fn anthropic_run_attempt(
+    base_request: http.ClientRequest,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> AnthropicAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let stream_config: http.StreamConfig = anthropic_stream_config()
+    let request_copy: http.ClientRequest = base_request.clone()
+    let opened: Result<http.HttpStream, http.ClientError> = try {
+        Result.Ok { value: anthropic_open_stream(request_copy, cancel, stream_config)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let stream: http.HttpStream = match opened {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            if anthropic_client_error_is_cancelled(error) || anthropic_cancel_requested(cancel) {
+                return anthropic_aborted_attempt(0u16)
+            }
+            let message: str = anthropic_client_error_message(error)
+            let retryable: bool = anthropic_client_error_retryable(error)
+            let status_code: u16 = anthropic_client_error_status(error)
+            return anthropic_error_attempt(message, retryable, status_code)
+        },
+    }
+    defer http.HttpStream.close(move stream)
+    let status_code: u16 = stream.status()
+    if status_code < 200u16 || status_code >= 300u16 {
+        let body_outcome: AnthropicBodyRead = anthropic_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            AnthropicBodyRead.Aborted => return anthropic_aborted_attempt(status_code),
+            AnthropicBodyRead.Text { text } => {
+                let message: str = anthropic_format_http_error(status_code, text)
+                let retryable: bool = anthropic_http_error_retryable(status_code)
+                return anthropic_error_attempt(message, retryable, status_code)
+            },
+        }
+    }
+    let content_type: str = match stream.header("content-type") {
+        Option.Some { value } => std.text.lower(value),
+        Option.None => "",
+    }
+    if std.text.contains(content_type, "application/json") {
+        let body_outcome: AnthropicBodyRead = anthropic_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            AnthropicBodyRead.Aborted => return anthropic_aborted_attempt(status_code),
+            AnthropicBodyRead.Text { text } => {
+                let report: AnthropicErrorReport = anthropic_format_sse_error(text)
+                return anthropic_error_attempt(report.message, report.retryable, status_code)
+            },
+        }
+    }
+    anthropic_read_sse(status_code, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+}

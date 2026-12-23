@@ -1,0 +1,876 @@
+namespace pi_tui
+
+/// Single-line text input component with editing, cursor scrolling, kill/yank, undo, and paste handling.
+///
+/// The TypeScript `onSubmit(value)` callback maps to `pending_submit`, consumed with
+/// `take_submit`; `onEscape()` maps to `pending_escape`, consumed with `take_escape`.
+/// The TypeScript `placeholderStyle(text)` callback maps to `placeholder_style` (a concrete
+/// `tui_colors.TextStyle`) applied with `style_text` in `color_mode`.
+pub struct InputComp {
+    pub value: str = "",
+    pub cursor: u64 = 0,
+    pub prompt: str = "> ",
+    pub placeholder: str = "",
+    pub placeholder_style: Option<tui_colors.TextStyle> = .None,
+    pub color_mode: tui_colors.ColorMode = tui_colors.ColorMode.Ansi256,
+    pub focused: bool = false,
+    pub pending_submit: Option<str> = .None,
+    pub pending_escape: bool = false,
+    pub rendered_start_column: u64 = 0,
+    pub last_render_width: u64 = 0,
+    priv paste_buffer: str = "",
+    priv is_in_paste: bool = false,
+    priv kill_ring: Vec<str> = Vec.new<str>(),
+    priv last_action: InputLastAction = InputLastAction.None,
+    priv undo_stack: Vec<InputSnapshot> = Vec.new<InputSnapshot>(),
+}
+
+@derive(Copy, Eq)
+priv enum InputLastAction {
+    None,
+    Kill,
+    Yank,
+    TypeWord,
+}
+
+priv struct InputSnapshot {
+    value: str,
+    cursor: u64,
+}
+
+priv const INPUT_UNDO_LIMIT: u64 = 1000
+priv const INPUT_MAX_CHUNK_STEPS: u64 = 1024
+
+/// Creates an input with the given prompt and placeholder and default identity placeholder style.
+pub fn InputComp.new(prompt: str, placeholder: str) -> InputComp {
+    InputComp { prompt: prompt.clone(), placeholder: placeholder.clone() }
+}
+
+/// Creates an input with an explicit placeholder style and color mode.
+pub fn InputComp.with_style(
+    prompt: str,
+    placeholder: str,
+    style: Option<tui_colors.TextStyle>,
+    mode: tui_colors.ColorMode,
+) -> InputComp {
+    InputComp {
+        prompt: prompt.clone(),
+        placeholder: placeholder.clone(),
+        placeholder_style: style,
+        color_mode: mode,
+    }
+}
+
+/// Returns the current input text.
+pub fn InputComp.get_value(c: view InputComp) -> str {
+    c.value.clone()
+}
+
+/// Returns the cursor byte offset.
+pub fn InputComp.get_cursor(c: view InputComp) -> u64 {
+    c.cursor
+}
+
+/// Returns the horizontal scroll start column recorded by the last stateful render.
+pub fn InputComp.get_rendered_start_column(c: view InputComp) -> u64 {
+    c.rendered_start_column
+}
+
+/// Replaces the value, moves the cursor to its end, and records one undo step when the value changes.
+pub fn InputComp.set_value(mut c: InputComp, value: str) {
+    c.last_action = InputLastAction.None
+    if value != c.value {
+        input_push_undo(mut c)
+    }
+    c.value = value.clone()
+    c.cursor = value.len()
+}
+
+/// Replaces the prompt.
+pub fn InputComp.set_prompt(mut c: InputComp, prompt: str) {
+    c.prompt = prompt.clone()
+}
+
+/// Replaces the placeholder text.
+pub fn InputComp.set_placeholder(mut c: InputComp, placeholder: str) {
+    c.placeholder = placeholder.clone()
+}
+
+/// Replaces the placeholder style and color mode.
+pub fn InputComp.set_placeholder_style(
+    mut c: InputComp,
+    style: Option<tui_colors.TextStyle>,
+    mode: tui_colors.ColorMode,
+) {
+    c.placeholder_style = style
+    c.color_mode = mode
+}
+
+/// Sets the focus flag used for cursor markers.
+pub fn InputComp.set_focused(mut c: InputComp, focused: bool) {
+    c.focused = focused
+}
+
+/// Consumes the pending submit value, leaving the input without a submit event.
+pub fn InputComp.take_submit(mut c: InputComp) -> Option<str> {
+    std.mem.replace(mut c.pending_submit, Option.None)
+}
+
+/// Consumes the pending escape event.
+pub fn InputComp.take_escape(mut c: InputComp) -> bool {
+    let escaped = c.pending_escape
+    c.pending_escape = false
+    escaped
+}
+
+/// Clears the pending submit and escape events.
+pub fn InputComp.reset_pending(mut c: InputComp) {
+    c.pending_submit = Option.None
+    c.pending_escape = false
+}
+
+/// The input keeps no render cache; invalidation is a no-op.
+pub fn InputComp.invalidate(mut c: InputComp) {
+}
+
+/// Renders the input line without updating the recorded horizontal scroll state.
+pub fn render_input(c: view InputComp, width: u64) -> Vec<str> {
+    input_render_lines(c, width).0
+}
+
+/// Renders the input line and records the horizontal scroll start column for mouse hit-testing.
+pub fn render_input_tracking(mut c: InputComp, width: u64) -> Vec<str> {
+    let rendered = input_render_lines(c, width)
+    c.rendered_start_column = rendered.1
+    c.last_render_width = width
+    rendered.0
+}
+
+/// Handles one raw input chunk, returning the resulting key outcome.
+pub fn input_handle_input(mut c: InputComp, data: str) -> KeyOutcome {
+    let pending = Vec.new<str>()
+    pending.push(data.clone())
+    let changed = false
+    let handled = false
+    let steps: u64 = 0
+    while pending.len() > 0 && steps < INPUT_MAX_CHUNK_STEPS {
+        steps += 1
+        let chunk_opt = pending.try_pop()
+        let chunk = match chunk_opt {
+            Option.Some(value) => value,
+            Option.None => "",
+        }
+        let chunk_text = if contains_substring(chunk, "\u{1b}[200~") {
+            c.is_in_paste = true
+            c.paste_buffer = ""
+            input_replace_first(chunk, "\u{1b}[200~", "")
+        } else {
+            chunk
+        }
+        if c.is_in_paste {
+            let combined = c.paste_buffer.clone()
+            combined.push(chunk_text)
+            c.paste_buffer = combined
+            let end_index = index_of(c.paste_buffer, "\u{1b}[201~")
+            if end_index >= 0 {
+                let end_u = end_index.to_u64()
+                let paste_content = c.paste_buffer[0..end_u].clone()
+                let remaining_start = end_u + 6
+                let remaining = if remaining_start < c.paste_buffer.len() {
+                    c.paste_buffer[remaining_start..c.paste_buffer.len()].clone()
+                } else {
+                    ""
+                }
+                input_handle_paste(mut c, paste_content)
+                c.is_in_paste = false
+                c.paste_buffer = ""
+                if paste_content.len() > 0 {
+                    changed = true
+                }
+                handled = true
+                if remaining.len() > 0 {
+                    pending.push(remaining)
+                }
+                continue
+            }
+            handled = true
+            continue
+        }
+        let outcome = input_handle_key(mut c, chunk_text)
+        match outcome {
+            KeyOutcome.Submitted => return KeyOutcome.Submitted,
+            KeyOutcome.Canceled => return KeyOutcome.Canceled,
+            KeyOutcome.Changed => {
+                changed = true
+                handled = true
+            },
+            KeyOutcome.Handled => {
+                handled = true
+            },
+            KeyOutcome.Unhandled => {},
+        }
+    }
+    if changed {
+        return KeyOutcome.Changed
+    }
+    if handled {
+        return KeyOutcome.Handled
+    }
+    KeyOutcome.Unhandled
+}
+
+/// Handles a mouse click on the input line, placing the cursor at the clicked grapheme.
+pub fn input_handle_mouse(mut c: InputComp, event: MouseEvent) -> MouseResult {
+    if event.kind != MouseEventType.Press || event.button != MouseButton.Left || event.y != 0 {
+        return MouseResult {}
+    }
+    let visible_column = if event.x > 2 { event.x - 2 } else { 0 }
+    let start_column = if c.last_render_width > 0 {
+        c.rendered_start_column
+    } else if event.width > 0 && c.value.len() > 0 {
+        match input_compute_scroll_start(c, event.width) {
+            Option.Some(value) => value,
+            Option.None => c.rendered_start_column,
+        }
+    } else {
+        c.rendered_start_column
+    }
+    let target_column = start_column + visible_column
+    let current_column: u64 = 0
+    c.cursor = c.value.len()
+    let i: u64 = 0
+    while i < c.value.len() {
+        let cluster = std.text.cluster_at(c.value, i)
+        let segment = c.value[i..cluster.end]
+        let width = tui_utils.visible_width(segment)
+        let next_column = current_column + width
+        if target_column < next_column {
+            c.cursor = i
+            break
+        }
+        current_column = next_column
+        i = cluster.end
+    }
+    c.last_action = InputLastAction.None
+    MouseResult { handled: true, focus: true }
+}
+
+/// Builds an input component with the given prompt and placeholder.
+pub fn Component.input(prompt: str, placeholder: str) -> Component {
+    Component.Input(InputComp.new(prompt, placeholder))
+}
+
+priv fn input_render_lines(c: view InputComp, width: u64) -> (Vec<str>, u64) {
+    let lines = Vec.new<str>()
+    let prompt_width = tui_utils.visible_width(c.prompt)
+    if prompt_width >= width {
+        lines.push(tui_utils.truncate_to_width_with(c.prompt, width, "", false))
+        return (lines, c.rendered_start_column)
+    }
+    let available_width = width - prompt_width
+    if c.value.len() == 0 && c.placeholder.len() > 0 {
+        let placeholder = tui_utils.truncate_to_width_with(c.placeholder, available_width, "", false)
+        let at_cursor = " "
+        let after_cursor = ""
+        if placeholder.len() > 0 {
+            let cluster = std.text.cluster_at(placeholder, 0)
+            at_cursor = placeholder[0..cluster.end].clone()
+            after_cursor = placeholder[cluster.end..placeholder.len()].clone()
+        }
+        let styled_at = input_style_text(at_cursor, c.placeholder_style, c.color_mode)
+        let styled_after = input_style_text(after_cursor, c.placeholder_style, c.color_mode)
+        let cursor_char = render_fake_cursor(styled_at)
+        let marker = if c.focused { CURSOR_MARKER } else { "" }
+        let content = ""
+        content.push(marker)
+        content.push(cursor_char)
+        content.push(styled_after)
+        let text_width = tui_utils.visible_width(content)
+        let padding = if available_width > text_width { available_width - text_width } else { 0 }
+        let line = c.prompt.clone()
+        line.push(content)
+        input_push_spaces(mut line, padding)
+        lines.push(line)
+        return (lines, c.rendered_start_column)
+    }
+    let total_width = tui_utils.visible_width(c.value)
+    let visible_text = ""
+    let cursor_display = c.cursor
+    let rendered_start: u64 = 0
+    if total_width < available_width {
+        visible_text = c.value.clone()
+    } else {
+        let scroll_width = input_scroll_width(c, available_width)
+        if scroll_width > 0 {
+            let cursor_column = tui_utils.visible_width(c.value[0..c.cursor])
+            let start_column = input_scroll_start_from(cursor_column, total_width, scroll_width)
+            rendered_start = start_column
+            visible_text = tui_utils.slice_by_column_with_strict(
+                c.value,
+                start_column.to_i64(),
+                scroll_width.to_i64(),
+                true,
+            )
+            let before_width = cursor_column.to_i64() - start_column.to_i64()
+            let before_width_clamped = if before_width > 0 { before_width } else { 0 }
+            let before_cursor = tui_utils.slice_by_column_with_strict(
+                c.value,
+                start_column.to_i64(),
+                before_width_clamped,
+                true,
+            )
+            cursor_display = before_cursor.len()
+        } else {
+            visible_text = ""
+            cursor_display = 0
+        }
+    }
+    let before_text = if cursor_display > 0 && cursor_display <= visible_text.len() {
+        visible_text[0..cursor_display].clone()
+    } else {
+        ""
+    }
+    let at_cursor = " "
+    let after_text = ""
+    if cursor_display < visible_text.len() {
+        let cluster = std.text.cluster_at(visible_text, cursor_display)
+        at_cursor = visible_text[cursor_display..cluster.end].clone()
+        after_text = visible_text[cluster.end..visible_text.len()].clone()
+    }
+    let marker = if c.focused { CURSOR_MARKER } else { "" }
+    let cursor_char = render_fake_cursor(at_cursor)
+    let content = ""
+    content.push(before_text)
+    content.push(marker)
+    content.push(cursor_char)
+    content.push(after_text)
+    let text_width = tui_utils.visible_width(content)
+    let padding = if available_width > text_width { available_width - text_width } else { 0 }
+    let line = c.prompt.clone()
+    line.push(content)
+    input_push_spaces(mut line, padding)
+    lines.push(line)
+    (lines, rendered_start)
+}
+
+priv fn input_scroll_width(c: view InputComp, available_width: u64) -> u64 {
+    if c.cursor == c.value.len() {
+        if available_width > 0 { available_width - 1 } else { 0 }
+    } else {
+        available_width
+    }
+}
+
+priv fn input_scroll_start_from(cursor_column: u64, total_width: u64, scroll_width: u64) -> u64 {
+    let half_width = scroll_width / 2
+    let cursor_i = cursor_column.to_i64()
+    let total_i = total_width.to_i64()
+    let half_i = half_width.to_i64()
+    let start_i: i64 = if cursor_i < half_i {
+        0
+    } else if cursor_i > total_i - half_i {
+        let end_start = total_i - scroll_width.to_i64()
+        if end_start > 0 { end_start } else { 0 }
+    } else {
+        let middle_start = cursor_i - half_i
+        if middle_start > 0 { middle_start } else { 0 }
+    }
+    start_i.to_u64()
+}
+
+priv fn input_compute_scroll_start(c: view InputComp, width: u64) -> Option<u64> {
+    let prompt_width = tui_utils.visible_width(c.prompt)
+    if prompt_width >= width {
+        return Option.None
+    }
+    let available_width = width - prompt_width
+    let total_width = tui_utils.visible_width(c.value)
+    if total_width < available_width {
+        return Option.Some(0)
+    }
+    let scroll_width = input_scroll_width(c, available_width)
+    if scroll_width == 0 {
+        return Option.Some(0)
+    }
+    let cursor_column = tui_utils.visible_width(c.value[0..c.cursor])
+    Option.Some(input_scroll_start_from(cursor_column, total_width, scroll_width))
+}
+
+priv fn input_style_text(text: str, style: Option<tui_colors.TextStyle>, mode: tui_colors.ColorMode) -> str {
+    match style {
+        Option.Some(value) => tui_colors.style_text(text, value, mode),
+        Option.None => text.clone(),
+    }
+}
+
+priv fn input_push_spaces(mut text: str, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        text.push(" ")
+        i += 1
+    }
+}
+
+priv fn input_replace_first(text: str, needle: str, replacement: str) -> str {
+    let found = index_of(text, needle)
+    if found < 0 {
+        return text.clone()
+    }
+    let index = found.to_u64()
+    let result = ""
+    result.push(text[0..index])
+    result.push(replacement)
+    result.push(text[index + needle.len()..text.len()])
+    result
+}
+
+priv fn input_handle_key(mut c: InputComp, data: str) -> KeyOutcome {
+    let events = tui_keys.parse_input_events(data)
+    if input_matches_key(events, "escape") || input_matches_key(events, "ctrl+c") {
+        c.pending_escape = true
+        return KeyOutcome.Canceled
+    }
+    if input_matches_key(events, "ctrl+-") {
+        if input_undo(mut c) {
+            return KeyOutcome.Changed
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "enter") || data == "\n" {
+        c.pending_submit = Option.Some(c.value.clone())
+        return KeyOutcome.Submitted
+    }
+    if input_matches_key(events, "backspace") || input_matches_key(events, "shift+backspace") {
+        if input_handle_backspace(mut c) {
+            return KeyOutcome.Changed
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "delete") || input_matches_key(events, "shift+delete") ||
+        input_matches_key(events, "ctrl+d") {
+        if input_handle_forward_delete(mut c) {
+            return KeyOutcome.Changed
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "ctrl+w") || input_matches_key(events, "alt+backspace") {
+        if input_delete_word_backwards(mut c) {
+            return KeyOutcome.Changed
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "alt+d") || input_matches_key(events, "alt+delete") {
+        if input_delete_word_forward(mut c) {
+            return KeyOutcome.Changed
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "ctrl+u") {
+        if input_delete_to_line_start(mut c) {
+            return KeyOutcome.Changed
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "ctrl+k") {
+        if input_delete_to_line_end(mut c) {
+            return KeyOutcome.Changed
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "ctrl+y") {
+        if input_yank(mut c) {
+            return KeyOutcome.Changed
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "alt+y") {
+        if input_yank_pop(mut c) {
+            return KeyOutcome.Changed
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "left") || input_matches_key(events, "ctrl+b") {
+        c.last_action = InputLastAction.None
+        if c.cursor > 0 {
+            c.cursor = std.text.prev_grapheme(c.value, c.cursor)
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "right") || input_matches_key(events, "ctrl+f") {
+        c.last_action = InputLastAction.None
+        if c.cursor < c.value.len() {
+            c.cursor = std.text.next_grapheme(c.value, c.cursor)
+        }
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "home") || input_matches_key(events, "ctrl+a") {
+        c.last_action = InputLastAction.None
+        c.cursor = 0
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "end") || input_matches_key(events, "ctrl+e") {
+        c.last_action = InputLastAction.None
+        c.cursor = c.value.len()
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "alt+left") || input_matches_key(events, "ctrl+left") ||
+        input_matches_key(events, "alt+b") {
+        input_move_word_backwards(mut c)
+        return KeyOutcome.Handled
+    }
+    if input_matches_key(events, "alt+right") || input_matches_key(events, "ctrl+right") ||
+        input_matches_key(events, "alt+f") {
+        input_move_word_forwards(mut c)
+        return KeyOutcome.Handled
+    }
+    let decoded = input_decode_printable(data)
+    match decoded {
+        Option.Some(text) => {
+            input_insert_character(mut c, text)
+            return KeyOutcome.Changed
+        },
+        Option.None => {},
+    }
+    if !input_has_control_chars(data) {
+        input_insert_character(mut c, data)
+        return KeyOutcome.Changed
+    }
+    KeyOutcome.Unhandled
+}
+
+priv fn input_matches_key(events: Vec<tui_keys.KeyEvent>, spec: str) -> bool {
+    if events.len() != 1 {
+        return false
+    }
+    tui_keys.event_matches_spec(events[0], spec)
+}
+
+priv fn input_decode_printable(data: str) -> Option<str> {
+    if data.len() == 0 || data.byte(0) != 27 {
+        return Option.None
+    }
+    let events = tui_keys.parse_input_events(data)
+    if events.len() != 1 {
+        return Option.None
+    }
+    if events[0].release || events[0].text.len() == 0 {
+        return Option.None
+    }
+    if input_has_control_chars(events[0].text) {
+        return Option.None
+    }
+    Option.Some(events[0].text.clone())
+}
+
+priv fn input_has_control_chars(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let decoded = std.text.decode_char(text, i)
+        let code = decoded.c.to_u64()
+        if code < 32 || code == 127 || (code >= 128 && code <= 159) {
+            return true
+        }
+        i += decoded.len
+    }
+    false
+}
+
+priv fn input_is_whitespace_text(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let decoded = std.text.decode_char(text, i)
+        if tui_utils.is_whitespace_char(decoded.c) {
+            return true
+        }
+        i += decoded.len
+    }
+    false
+}
+
+priv fn input_insert_character(mut c: InputComp, text: str) {
+    if input_is_whitespace_text(text) || c.last_action != InputLastAction.TypeWord {
+        input_push_undo(mut c)
+    }
+    c.last_action = InputLastAction.TypeWord
+    let updated = ""
+    updated.push(c.value[0..c.cursor])
+    updated.push(text)
+    updated.push(c.value[c.cursor..c.value.len()])
+    c.value = updated
+    c.cursor += text.len()
+}
+
+priv fn input_handle_backspace(mut c: InputComp) -> bool {
+    c.last_action = InputLastAction.None
+    if c.cursor == 0 {
+        return false
+    }
+    input_push_undo(mut c)
+    let previous = std.text.prev_grapheme(c.value, c.cursor)
+    let updated = ""
+    updated.push(c.value[0..previous])
+    updated.push(c.value[c.cursor..c.value.len()])
+    c.value = updated
+    c.cursor = previous
+    true
+}
+
+priv fn input_handle_forward_delete(mut c: InputComp) -> bool {
+    c.last_action = InputLastAction.None
+    if c.cursor >= c.value.len() {
+        return false
+    }
+    input_push_undo(mut c)
+    let next = std.text.next_grapheme(c.value, c.cursor)
+    let updated = ""
+    updated.push(c.value[0..c.cursor])
+    updated.push(c.value[next..c.value.len()])
+    c.value = updated
+    true
+}
+
+priv fn input_delete_to_line_start(mut c: InputComp) -> bool {
+    if c.cursor == 0 {
+        return false
+    }
+    input_push_undo(mut c)
+    let deleted = c.value[0..c.cursor].clone()
+    let accumulate = c.last_action == InputLastAction.Kill
+    input_kill_push(mut c, deleted, true, accumulate)
+    c.last_action = InputLastAction.Kill
+    c.value = c.value[c.cursor..c.value.len()].clone()
+    c.cursor = 0
+    true
+}
+
+priv fn input_delete_to_line_end(mut c: InputComp) -> bool {
+    if c.cursor >= c.value.len() {
+        return false
+    }
+    input_push_undo(mut c)
+    let deleted = c.value[c.cursor..c.value.len()].clone()
+    let accumulate = c.last_action == InputLastAction.Kill
+    input_kill_push(mut c, deleted, false, accumulate)
+    c.last_action = InputLastAction.Kill
+    c.value = c.value[0..c.cursor].clone()
+    true
+}
+
+priv fn input_delete_word_backwards(mut c: InputComp) -> bool {
+    if c.cursor == 0 {
+        return false
+    }
+    let was_kill = c.last_action == InputLastAction.Kill
+    input_push_undo(mut c)
+    let old_cursor = c.cursor
+    input_move_word_backwards(mut c)
+    let delete_from = c.cursor
+    c.cursor = old_cursor
+    let deleted = c.value[delete_from..old_cursor].clone()
+    input_kill_push(mut c, deleted, true, was_kill)
+    c.last_action = InputLastAction.Kill
+    let updated = ""
+    updated.push(c.value[0..delete_from])
+    updated.push(c.value[old_cursor..c.value.len()])
+    c.value = updated
+    c.cursor = delete_from
+    true
+}
+
+priv fn input_delete_word_forward(mut c: InputComp) -> bool {
+    if c.cursor >= c.value.len() {
+        return false
+    }
+    let was_kill = c.last_action == InputLastAction.Kill
+    input_push_undo(mut c)
+    let old_cursor = c.cursor
+    input_move_word_forwards(mut c)
+    let delete_to = c.cursor
+    c.cursor = old_cursor
+    let deleted = c.value[old_cursor..delete_to].clone()
+    input_kill_push(mut c, deleted, false, was_kill)
+    c.last_action = InputLastAction.Kill
+    let updated = ""
+    updated.push(c.value[0..old_cursor])
+    updated.push(c.value[delete_to..c.value.len()])
+    c.value = updated
+    true
+}
+
+priv fn input_yank(mut c: InputComp) -> bool {
+    let text_opt = input_kill_peek(c)
+    let text = match text_opt {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    if text.len() == 0 {
+        return false
+    }
+    input_push_undo(mut c)
+    let updated = ""
+    updated.push(c.value[0..c.cursor])
+    updated.push(text)
+    updated.push(c.value[c.cursor..c.value.len()])
+    c.value = updated
+    c.cursor += text.len()
+    c.last_action = InputLastAction.Yank
+    true
+}
+
+priv fn input_yank_pop(mut c: InputComp) -> bool {
+    if c.last_action != InputLastAction.Yank || c.kill_ring.len() <= 1 {
+        return false
+    }
+    input_push_undo(mut c)
+    let prev_text = input_kill_peek(c) ?? ""
+    if c.cursor < prev_text.len() {
+        return false
+    }
+    let before_prev = c.cursor - prev_text.len()
+    let removed = ""
+    removed.push(c.value[0..before_prev])
+    removed.push(c.value[c.cursor..c.value.len()])
+    c.value = removed
+    c.cursor = before_prev
+    input_kill_rotate(mut c)
+    let text = input_kill_peek(c) ?? ""
+    let updated = ""
+    updated.push(c.value[0..c.cursor])
+    updated.push(text)
+    updated.push(c.value[c.cursor..c.value.len()])
+    c.value = updated
+    c.cursor += text.len()
+    c.last_action = InputLastAction.Yank
+    true
+}
+
+priv fn input_kill_push(mut c: InputComp, text: str, prepend: bool, accumulate: bool) {
+    if text.len() == 0 {
+        return
+    }
+    if accumulate && c.kill_ring.len() > 0 {
+        let last_opt = c.kill_ring.try_pop()
+        match last_opt {
+            Option.Some(last) => {
+                let combined = ""
+                if prepend {
+                    combined.push(text)
+                    combined.push(last)
+                } else {
+                    combined.push(last)
+                    combined.push(text)
+                }
+                c.kill_ring.push(combined)
+            },
+            Option.None => {
+                c.kill_ring.push(text.clone())
+            },
+        }
+    } else {
+        c.kill_ring.push(text.clone())
+    }
+}
+
+priv fn input_kill_peek(c: view InputComp) -> Option<str> {
+    if c.kill_ring.len() == 0 {
+        return Option.None
+    }
+    let last_opt = c.kill_ring.get_view(c.kill_ring.len() - 1)
+    match last_opt {
+        Option.Some(value) => Option.Some(value.to_owned()),
+        Option.None => Option.None,
+    }
+}
+
+priv fn input_kill_rotate(mut c: InputComp) {
+    if c.kill_ring.len() <= 1 {
+        return
+    }
+    let last_opt = c.kill_ring.try_pop()
+    let last = match last_opt {
+        Option.Some(value) => value,
+        Option.None => return,
+    }
+    c.kill_ring.push(last)
+    let position = c.kill_ring.len() - 1
+    while position > 0 {
+        c.kill_ring.swap(position - 1, position)
+        position -= 1
+    }
+}
+
+priv fn input_push_undo(mut c: InputComp) {
+    if c.undo_stack.len() >= INPUT_UNDO_LIMIT {
+        let _ = c.undo_stack.try_remove(0)
+    }
+    c.undo_stack.push(InputSnapshot { value: c.value.clone(), cursor: c.cursor })
+}
+
+priv fn input_undo(mut c: InputComp) -> bool {
+    let snapshot_opt = c.undo_stack.try_pop()
+    match snapshot_opt {
+        Option.Some(snapshot) => {
+            c.value = snapshot.value
+            c.cursor = snapshot.cursor
+            c.last_action = InputLastAction.None
+            true
+        },
+        Option.None => false,
+    }
+}
+
+priv fn input_move_word_backwards(mut c: InputComp) {
+    if c.cursor == 0 {
+        return
+    }
+    c.last_action = InputLastAction.None
+    c.cursor = tui_fuzzy.find_word_backward(c.value, c.cursor)
+}
+
+priv fn input_move_word_forwards(mut c: InputComp) {
+    if c.cursor >= c.value.len() {
+        return
+    }
+    c.last_action = InputLastAction.None
+    c.cursor = tui_fuzzy.find_word_forward(c.value, c.cursor)
+}
+
+priv fn input_handle_paste(mut c: InputComp, pasted_text: str) {
+    c.last_action = InputLastAction.None
+    input_push_undo(mut c)
+    let clean = input_clean_paste(pasted_text)
+    let updated = ""
+    updated.push(c.value[0..c.cursor])
+    updated.push(clean)
+    updated.push(c.value[c.cursor..c.value.len()])
+    c.value = updated
+    c.cursor += clean.len()
+}
+
+priv fn input_clean_paste(text: str) -> str {
+    let result = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 13 {
+            i += 1
+            if i < text.len() && text.byte(i) == 10 {
+                i += 1
+            }
+            continue
+        }
+        if byte == 10 {
+            i += 1
+            continue
+        }
+        if byte == 9 {
+            result.push("    ")
+            i += 1
+            continue
+        }
+        let decoded = std.text.decode_char(text, i)
+        std.text.push_char(mut result, decoded.c)
+        i += decoded.len
+    }
+    result
+}

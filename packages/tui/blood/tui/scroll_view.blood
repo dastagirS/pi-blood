@@ -1,0 +1,755 @@
+namespace pi_tui
+
+/// Follow policy for a scroll view.
+@derive(Copy, Eq)
+pub enum ScrollFollow {
+    None,
+    End,
+}
+
+/// Scrollbar visibility mode.
+@derive(Copy, Eq)
+pub enum ScrollbarMode {
+    Hidden,
+    Auto,
+    Always,
+}
+
+/// Overscroll handoff policy for nested scroll views.
+@derive(Copy, Eq)
+pub enum ScrollOverscroll {
+    Chain,
+    Contain,
+}
+
+/// Supported scroll axis.
+@derive(Copy, Eq)
+pub enum ScrollAxis {
+    Vertical,
+}
+
+/// Scrollbar glyph styling mapped from TypeScript text callbacks.
+pub struct ScrollbarStyle {
+    pub style: Option<tui_colors.TextStyle> = .None,
+    pub color_mode: tui_colors.ColorMode = tui_colors.ColorMode.Ansi256,
+    pub prefix: str = "",
+    pub suffix: str = "",
+}
+
+/// Default track style matching the TypeScript gray track callback.
+pub fn ScrollbarStyle.default_track() -> ScrollbarStyle {
+    ScrollbarStyle { prefix: "\u{1b}[90m", suffix: "\u{1b}[39m" }
+}
+
+/// Default thumb style matching the TypeScript light thumb callback.
+pub fn ScrollbarStyle.default_thumb() -> ScrollbarStyle {
+    ScrollbarStyle { prefix: "\u{1b}[37m", suffix: "\u{1b}[39m" }
+}
+
+/// Builds a style from a TextStyle and color mode.
+pub fn ScrollbarStyle.text(style: Option<tui_colors.TextStyle>, mode: tui_colors.ColorMode) -> ScrollbarStyle {
+    ScrollbarStyle { style, color_mode: mode }
+}
+
+/// Builds a style from raw ANSI prefix and suffix strings.
+pub fn ScrollbarStyle.ansi(prefix: str, suffix: str) -> ScrollbarStyle {
+    ScrollbarStyle { prefix: prefix.clone(), suffix: suffix.clone() }
+}
+
+/// Applies the scrollbar style to one glyph.
+pub fn ScrollbarStyle.apply(s: view ScrollbarStyle, text: str) -> str {
+    match s.style {
+        .Some(value) => tui_colors.style_text(text, value, s.color_mode),
+        .None => {
+            let result = s.prefix.clone()
+            result.push(text)
+            result.push(s.suffix)
+            result
+        },
+    }
+}
+
+/// Options for constructing a scroll view.
+pub struct ScrollViewOptions {
+    pub axis: ScrollAxis = ScrollAxis.Vertical,
+    pub follow: ScrollFollow = ScrollFollow.None,
+    pub primary: bool = false,
+    pub overscroll: ScrollOverscroll = ScrollOverscroll.Chain,
+    pub scrollbar: ScrollbarMode = ScrollbarMode.Hidden,
+    pub scrollbar_track_style: ScrollbarStyle = ScrollbarStyle.default_track(),
+    pub scrollbar_thumb_style: ScrollbarStyle = ScrollbarStyle.default_thumb(),
+    pub scrollbar_hide_delay_ms: u64 = 1000,
+}
+
+/// Vertically scrolling container with follow-end, anchoring, and scrollbar state.
+///
+/// TypeScript `requestRender` callbacks map to `render_requested` consumed with
+/// `take_render_request`. The scrollbar hide timer maps to `advance_time(now_ms)` using the
+/// deterministic `clock_ms` field instead of wall-clock timers.
+pub struct ScrollViewComp {
+    pub children: Vec<Component> = [],
+    pub height: u64 = 0,
+    pub scroll_top: u64 = 0,
+    pub follow_end: bool = false,
+    pub primary: bool = false,
+    pub overscroll: ScrollOverscroll = ScrollOverscroll.Chain,
+    pub scrollbar: ScrollbarMode = ScrollbarMode.Hidden,
+    pub scrollbar_track_style: ScrollbarStyle = ScrollbarStyle.default_track(),
+    pub scrollbar_thumb_style: ScrollbarStyle = ScrollbarStyle.default_thumb(),
+    pub scrollbar_hide_delay_ms: u64 = 1000,
+    pub following_end: bool = false,
+    pub follow_suppressed_at_end: bool = false,
+    pub content_height: u64 = 0,
+    pub clock_ms: u64 = 0,
+    pub transient_scrollbar_visible: bool = false,
+    pub scrollbar_active: bool = false,
+    pub scrollbar_hide_deadline_ms: Option<u64> = .None,
+    pub render_requested: bool = false,
+    pub pending_wheel_remaining: i64 = 0,
+    pub dragging_scrollbar: bool = false,
+    pub drag_grab_offset: i64 = 0,
+    priv content_lines: Option<ChildLines> = .None,
+    priv resize_anchor: Option<ChildLinesAnchor> = .None,
+}
+
+/// Creates a scroll view with default options around one child component.
+pub fn ScrollViewComp.new(child: Component) -> ScrollViewComp {
+    let comp = ScrollViewComp {}
+    comp.children.push(child.clone())
+    comp
+}
+
+/// Creates a scroll view with explicit options around one child component.
+pub fn ScrollViewComp.with_options(child: Component, options: ScrollViewOptions) -> ScrollViewComp {
+    let follow_end = match options.follow {
+        ScrollFollow.End => true,
+        ScrollFollow.None => false,
+    }
+    let comp = ScrollViewComp {
+        children: Vec.new<Component>(),
+        follow_end,
+        following_end: follow_end,
+        primary: options.primary,
+        overscroll: options.overscroll,
+        scrollbar: options.scrollbar,
+        scrollbar_track_style: options.scrollbar_track_style.clone(),
+        scrollbar_thumb_style: options.scrollbar_thumb_style.clone(),
+        scrollbar_hide_delay_ms: options.scrollbar_hide_delay_ms,
+    }
+    comp.children.push(child.clone())
+    comp
+}
+
+/// Replaces the single child component and drops stored anchor lines.
+pub fn ScrollViewComp.set_child(mut c: ScrollViewComp, child: Component) {
+    let next = Vec.new<Component>()
+    next.push(child.clone())
+    c.children = next
+    c.content_lines = .None
+    c.resize_anchor = .None
+}
+
+/// Returns the single child component, or a zero-row spacer when missing.
+pub fn scroll_view_child(c: view ScrollViewComp) -> Component {
+    if c.children.len() > 0 {
+        return c.children[0].clone()
+    }
+    Component.Spacer(SpacerComp { lines: 0 })
+}
+
+/// Sets the configured follow-end option.
+pub fn ScrollViewComp.set_follow(mut c: ScrollViewComp, follow: ScrollFollow) {
+    match follow {
+        ScrollFollow.End => {
+            c.follow_end = true
+            c.following_end = true
+            c.follow_suppressed_at_end = false
+        },
+        ScrollFollow.None => {
+            c.follow_end = false
+            c.following_end = false
+        },
+    }
+}
+
+/// Sets whether this view is the primary scroll view.
+pub fn ScrollViewComp.set_primary(mut c: ScrollViewComp, primary: bool) {
+    c.primary = primary
+}
+
+/// Sets the overscroll handoff policy.
+pub fn ScrollViewComp.set_overscroll(mut c: ScrollViewComp, overscroll: ScrollOverscroll) {
+    c.overscroll = overscroll
+}
+
+/// Sets the scrollbar visibility mode.
+pub fn ScrollViewComp.set_scrollbar(mut c: ScrollViewComp, scrollbar: ScrollbarMode) {
+    if scrollbar == c.scrollbar {
+        return
+    }
+    c.scrollbar = scrollbar
+    if scrollbar != ScrollbarMode.Auto {
+        scroll_hide_transient_scrollbar(mut c)
+    } else if c.scrollbar_active {
+        scroll_mark_scrollbar_activity(mut c)
+    }
+    c.render_requested = true
+}
+
+/// Sets scrollbar visibility from an active/inactive state.
+pub fn ScrollViewComp.set_scrollbar_active(mut c: ScrollViewComp, active: bool) {
+    if active == c.scrollbar_active {
+        return
+    }
+    c.scrollbar_active = active
+    scroll_mark_scrollbar_activity(mut c)
+    c.render_requested = true
+}
+
+/// Sets the scrollbar auto-hide delay in milliseconds.
+pub fn ScrollViewComp.set_scrollbar_hide_delay_ms(mut c: ScrollViewComp, delay_ms: u64) {
+    c.scrollbar_hide_delay_ms = delay_ms
+}
+
+/// Replaces the track style callback with a TextStyle and color mode.
+pub fn ScrollViewComp.set_scrollbar_track_style(
+    mut c: ScrollViewComp,
+    style: Option<tui_colors.TextStyle>,
+    mode: tui_colors.ColorMode,
+) {
+    c.scrollbar_track_style = ScrollbarStyle.text(style, mode)
+}
+
+/// Replaces the thumb style callback with a TextStyle and color mode.
+pub fn ScrollViewComp.set_scrollbar_thumb_style(
+    mut c: ScrollViewComp,
+    style: Option<tui_colors.TextStyle>,
+    mode: tui_colors.ColorMode,
+) {
+    c.scrollbar_thumb_style = ScrollbarStyle.text(style, mode)
+}
+
+/// Replaces the track style callback with raw ANSI prefix and suffix strings.
+pub fn ScrollViewComp.set_scrollbar_track_ansi(mut c: ScrollViewComp, prefix: str, suffix: str) {
+    c.scrollbar_track_style = ScrollbarStyle.ansi(prefix, suffix)
+}
+
+/// Replaces the thumb style callback with raw ANSI prefix and suffix strings.
+pub fn ScrollViewComp.set_scrollbar_thumb_ansi(mut c: ScrollViewComp, prefix: str, suffix: str) {
+    c.scrollbar_thumb_style = ScrollbarStyle.ansi(prefix, suffix)
+}
+
+/// Returns the current scroll top.
+pub fn ScrollViewComp.get_scroll_top(c: view ScrollViewComp) -> u64 {
+    c.scroll_top
+}
+
+/// Returns whether the view currently follows the content end.
+pub fn ScrollViewComp.is_following_end(c: view ScrollViewComp) -> bool {
+    c.following_end
+}
+
+/// Returns the last laid-out viewport height.
+pub fn ScrollViewComp.viewport_height(c: view ScrollViewComp) -> u64 {
+    c.height
+}
+
+/// Returns the current scrollbar visibility mode.
+pub fn ScrollViewComp.get_scrollbar(c: view ScrollViewComp) -> ScrollbarMode {
+    c.scrollbar
+}
+
+/// Reports whether the scrollbar is currently visible.
+pub fn ScrollViewComp.is_scrollbar_visible(c: view ScrollViewComp) -> bool {
+    if c.scrollbar == ScrollbarMode.Always {
+        return c.height > 0
+    }
+    c.scrollbar == ScrollbarMode.Auto && c.content_height > c.height && c.transient_scrollbar_visible
+}
+
+/// Reports whether the scrollbar is active (hovered or dragged).
+pub fn ScrollViewComp.is_scrollbar_active(c: view ScrollViewComp) -> bool {
+    c.scrollbar_active
+}
+
+/// Returns the content width available after reserving a permanent scrollbar column.
+pub fn ScrollViewComp.get_content_width(c: view ScrollViewComp, width: u64) -> u64 {
+    if c.scrollbar == ScrollbarMode.Always && width > 1 {
+        width - 1
+    } else {
+        width
+    }
+}
+
+/// Advances the deterministic scrollbar clock and hides an expired transient scrollbar.
+pub fn ScrollViewComp.advance_time(mut c: ScrollViewComp, now_ms: u64) -> bool {
+    if now_ms >= c.clock_ms {
+        c.clock_ms = now_ms
+    }
+    let deadline = match c.scrollbar_hide_deadline_ms {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if now_ms < deadline {
+        return false
+    }
+    scroll_hide_transient_scrollbar(mut c)
+    c.render_requested = true
+    true
+}
+
+/// Consumes and clears the pending render request flag.
+pub fn ScrollViewComp.take_render_request(mut c: ScrollViewComp) -> bool {
+    let requested = c.render_requested
+    c.render_requested = false
+    requested
+}
+
+/// Consumes and clears the rendered lines for an unhandled wheel event.
+pub fn ScrollViewComp.take_wheel_remaining(mut c: ScrollViewComp) -> i64 {
+    let remaining = c.pending_wheel_remaining
+    c.pending_wheel_remaining = 0
+    remaining
+}
+
+/// Scrolls to `scroll_top` clamped to the current content range.
+pub fn ScrollViewComp.scroll_to(mut c: ScrollViewComp, scroll_top: i64) {
+    c.scroll_to_with_options(scroll_top, false)
+}
+
+/// Scrolls to `scroll_top`, optionally suppressing follow-end at the content end.
+pub fn ScrollViewComp.scroll_to_with_options(mut c: ScrollViewComp, scroll_top: i64, disable_follow: bool) {
+    let max_scroll_top = layout_i64_from_u64(layout_saturating_sub_u64(c.content_height, c.height))
+    let requested = scroll_top
+    let next_i = layout_clamp_i64(requested, 0, max_scroll_top)
+    let next = next_i.to_u64()
+    let next_suppressed = disable_follow && next_i == max_scroll_top
+    let next_following = !next_suppressed && c.follow_end && next_i == max_scroll_top
+    if next == c.scroll_top && next_following == c.following_end &&
+        next_suppressed == c.follow_suppressed_at_end {
+        return
+    }
+    let moved = next != c.scroll_top
+    if moved {
+        c.resize_anchor = .None
+    }
+    c.scroll_top = next
+    c.following_end = next_following
+    c.follow_suppressed_at_end = next_suppressed
+    if moved {
+        scroll_mark_scrollbar_activity(mut c)
+    }
+    c.render_requested = true
+}
+
+/// Scrolls by `lines` and returns unused delta for overscroll chaining.
+pub fn ScrollViewComp.scroll_by(mut c: ScrollViewComp, lines: i64) -> i64 {
+    if lines == 0 {
+        return 0
+    }
+    let max_scroll_top = layout_i64_from_u64(layout_saturating_sub_u64(c.content_height, c.height))
+    let start = if c.following_end { max_scroll_top } else { layout_i64_from_u64(c.scroll_top) }
+    let next_i = scroll_clamp_add(start, lines, max_scroll_top)
+    let moved = next_i - start
+    let was_following = c.following_end
+    if moved != 0 {
+        c.resize_anchor = .None
+    }
+    let next = next_i.to_u64()
+    c.scroll_top = next
+    c.following_end = c.follow_end && next_i == max_scroll_top
+    c.follow_suppressed_at_end = false
+    if moved != 0 {
+        scroll_mark_scrollbar_activity(mut c)
+    }
+    if moved != 0 || c.following_end != was_following {
+        c.render_requested = true
+    }
+    lines - moved
+}
+
+/// Scrolls to the beginning of the content.
+pub fn ScrollViewComp.scroll_to_start(mut c: ScrollViewComp) {
+    let fitting_follow = c.follow_end && c.content_height <= c.height
+    let changed = c.scroll_top != 0 || c.following_end != fitting_follow
+    c.scroll_top = 0
+    c.following_end = fitting_follow
+    c.follow_suppressed_at_end = false
+    if changed {
+        c.resize_anchor = .None
+        scroll_mark_scrollbar_activity(mut c)
+        c.render_requested = true
+    }
+}
+
+/// Scrolls to the end of the content.
+pub fn ScrollViewComp.scroll_to_end(mut c: ScrollViewComp) {
+    let next = layout_saturating_sub_u64(c.content_height, c.height)
+    let changed = c.scroll_top != next || c.following_end != c.follow_end
+    c.scroll_top = next
+    c.following_end = c.follow_end
+    c.follow_suppressed_at_end = false
+    if changed {
+        c.resize_anchor = .None
+        scroll_mark_scrollbar_activity(mut c)
+        c.render_requested = true
+    }
+}
+
+/// Updates content and viewport heights and reapplies follow, clamping, and width anchoring.
+pub fn ScrollViewComp.update_layout(mut c: ScrollViewComp, content_height: u64, viewport_height: u64) {
+    c.content_height = content_height
+    c.height = viewport_height
+    let previous = c.content_lines
+    let child = scroll_view_child(c)
+    let rendered_opt = get_rendered_child_lines(child)
+    let content: Option<ChildLines> = match rendered_opt {
+        .Some(rendered) => {
+            if rendered.height == content_height {
+                Option.Some(rendered)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+    let max_scroll_top = layout_saturating_sub_u64(content_height, viewport_height)
+    let width_changed = match previous {
+        .Some(prev) => match content {
+            .Some(next) => prev.width != next.width,
+            .None => false,
+        },
+        .None => false,
+    }
+    let anchor: Option<ChildLinesAnchor> = .None
+    if c.following_end {
+        c.scroll_top = max_scroll_top
+    } else {
+        let scroll_top = c.scroll_top
+        let scroll_top_next = scroll_top
+        if width_changed {
+            let chosen: Option<ChildLinesAnchor> = match c.resize_anchor {
+                .Some(existing) => .Some(existing.clone()),
+                .None => match previous {
+                    .Some(prev) => prev.anchor_at(scroll_top),
+                    .None => .None,
+                },
+            }
+            match chosen {
+                .Some(candidate) => {
+                    let found_row: Option<u64> = match content {
+                        .Some(next) => next.row_of(candidate),
+                        .None => Option.None,
+                    }
+                    match found_row {
+                        .Some(row) => {
+                            scroll_top_next = row
+                            anchor = .Some(candidate)
+                        },
+                        .None => {
+                            anchor = .None
+                        },
+                    }
+                },
+                .None => {
+                    anchor = .None
+                },
+            }
+        }
+        let clamped = layout_clamp_i64(
+            layout_i64_from_u64(scroll_top_next),
+            0,
+            layout_i64_from_u64(max_scroll_top),
+        )
+        c.scroll_top = clamped.to_u64()
+        if anchor.is_some() && c.scroll_top == max_scroll_top {
+            c.follow_suppressed_at_end = true
+        }
+    }
+    if c.scroll_top < max_scroll_top {
+        c.follow_suppressed_at_end = false
+    }
+    if c.follow_end && c.scroll_top == max_scroll_top && !c.follow_suppressed_at_end {
+        c.following_end = true
+    }
+    if c.following_end {
+        c.content_lines = .None
+        c.resize_anchor = .None
+    } else {
+        let content_changed = match previous {
+            .Some(prev) => match content {
+                .Some(next) => !scroll_child_lines_same(prev, next),
+                .None => true,
+            },
+            .None => content.is_some(),
+        }
+        c.content_lines = content.clone()
+        if anchor.is_some() {
+            c.resize_anchor = anchor
+        } else if content_changed || width_changed {
+            c.resize_anchor = .None
+        }
+    }
+    if c.content_height <= c.height {
+        scroll_hide_transient_scrollbar(mut c)
+    }
+}
+
+/// Renders the scroll view content at `width`, reserving a column for an always-visible scrollbar.
+pub fn render_scroll_view(c: view ScrollViewComp, width: u64) -> Vec<str> {
+    let content_width = c.get_content_width(width)
+    let child = scroll_view_child(c)
+    let lines = Component.render(child, content_width)
+    if content_width == width {
+        return lines
+    }
+    let result = Vec.new<str>()
+    let index: u64 = 0
+    while index < lines.len() {
+        let line = lines[index].clone()
+        line.push(" ")
+        result.push(line)
+        index += 1
+    }
+    result
+}
+
+/// Scroll views do not consume keyboard input directly.
+pub fn scroll_view_handle_input(mut c: ScrollViewComp, data: str) -> KeyOutcome {
+    KeyOutcome.Unhandled
+}
+
+/// Handles wheel scrolling and scrollbar press, drag, and hover.
+pub fn scroll_view_handle_mouse(mut c: ScrollViewComp, event: MouseEvent) -> MouseResult {
+    match event.kind {
+        MouseEventType.Wheel => {
+            let before = c.scroll_top
+            let before_following = c.following_end
+            let before_visible = c.transient_scrollbar_visible
+            let remaining = c.scroll_by(event.wheel_delta)
+            c.pending_wheel_remaining = match c.overscroll {
+                ScrollOverscroll.Contain => 0,
+                ScrollOverscroll.Chain => remaining,
+            }
+            let changed = c.scroll_top != before || c.following_end != before_following ||
+                c.transient_scrollbar_visible != before_visible
+            MouseResult { handled: true, capture: false, focus: false, render: .Some(changed) }
+        },
+        MouseEventType.Press => scroll_handle_press(mut c, event),
+        MouseEventType.Drag => scroll_handle_drag(mut c, event),
+        MouseEventType.Release => {
+            if c.dragging_scrollbar {
+                c.dragging_scrollbar = false
+                MouseResult { handled: true, capture: false, focus: false, render: .Some(false) }
+            } else {
+                MouseResult {}
+            }
+        },
+        MouseEventType.Move => {
+            let width = if event.width > 0 { event.width } else { 1 }
+            let over = scroll_track_at(c, event.x, event.y, width, event.height, true)
+            c.set_scrollbar_active(over)
+            MouseResult {}
+        },
+        _ => MouseResult {},
+    }
+}
+
+/// Computes scrollbar geometry for a standalone scroll view at `width`.
+pub fn scroll_view_scrollbar_geometry(
+    c: view ScrollViewComp,
+    width: u64,
+    include_hidden_auto: bool,
+) -> Option<ScrollbarGeometry> {
+    scroll_geometry_with_height(c, width, c.height, include_hidden_auto)
+}
+
+priv fn scroll_geometry_with_height(
+    c: view ScrollViewComp,
+    width: u64,
+    height: u64,
+    include_hidden_auto: bool,
+) -> Option<ScrollbarGeometry> {
+    if width == 0 || height == 0 {
+        return .None
+    }
+    let visible = if c.scrollbar == ScrollbarMode.Always {
+        height > 0
+    } else {
+        c.scrollbar == ScrollbarMode.Auto && c.content_height > height && c.transient_scrollbar_visible
+    }
+    let can_reveal = include_hidden_auto && c.scrollbar == ScrollbarMode.Auto && c.content_height > height
+    if !visible && !can_reveal {
+        return .None
+    }
+    let metrics = layout_scrollbar_thumb_metrics(c.content_height, c.scroll_top, height)
+    let max_scroll_top = layout_saturating_sub_u64(c.content_height, height)
+    .Some(ScrollbarGeometry {
+        column: layout_i64_from_u64(width - 1),
+        track_top: 0,
+        track_height: layout_i64_from_u64(height),
+        thumb_top: metrics.1.to_i64(),
+        thumb_height: layout_i64_from_u64(metrics.0),
+        max_scroll_top: layout_i64_from_u64(max_scroll_top),
+    })
+}
+
+priv fn scroll_child_lines_same(a: view ChildLines, b: view ChildLines) -> bool {
+    if a.width != b.width || a.height != b.height || a.entries.len() != b.entries.len() {
+        return false
+    }
+    let index: u64 = 0
+    while index < a.entries.len() {
+        let a_height = scroll_entry_height(a.entries[index])
+        let b_height = scroll_entry_height(b.entries[index])
+        if a_height != b_height {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+priv fn scroll_entry_height(entry: view ChildEntry) -> u64 {
+    match entry {
+        ChildEntry.Lines(lines) => lines.len(),
+        ChildEntry.Nested(child_lines) => child_lines.height,
+    }
+}
+
+priv fn scroll_clamp_add(start: i64, delta: i64, max_value: i64) -> i64 {
+    if delta > 0 {
+        if start >= max_value {
+            return max_value
+        }
+        let headroom = max_value - start
+        if delta > headroom {
+            max_value
+        } else {
+            start + delta
+        }
+    } else {
+        if start <= 0 {
+            return 0
+        }
+        if delta < -start {
+            0
+        } else {
+            start + delta
+        }
+    }
+}
+
+priv fn scroll_hide_transient_scrollbar(mut c: ScrollViewComp) {
+    c.transient_scrollbar_visible = false
+    c.scrollbar_hide_deadline_ms = .None
+}
+
+priv fn scroll_mark_scrollbar_activity(mut c: ScrollViewComp) {
+    if c.scrollbar != ScrollbarMode.Auto || c.content_height <= c.height {
+        return
+    }
+    c.transient_scrollbar_visible = true
+    c.scrollbar_hide_deadline_ms = .None
+    if c.scrollbar_active {
+        return
+    }
+    c.scrollbar_hide_deadline_ms = .Some(layout_saturating_add_u64(c.clock_ms, c.scrollbar_hide_delay_ms))
+}
+
+priv fn scroll_track_at(
+    c: view ScrollViewComp,
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+    include_hidden_auto: bool,
+) -> bool {
+    if width == 0 || height == 0 {
+        return false
+    }
+    if x != width - 1 || y >= height {
+        return false
+    }
+    let track_height = if c.height > 0 { c.height } else { height }
+    if y >= track_height {
+        return false
+    }
+    let can_reveal = include_hidden_auto && c.scrollbar == ScrollbarMode.Auto && c.content_height > track_height
+    c.is_scrollbar_visible() || can_reveal
+}
+
+priv fn scroll_geometry_for_event(
+    c: view ScrollViewComp,
+    event: MouseEvent,
+) -> Option<ScrollbarGeometry> {
+    let width = if event.width > 0 { event.width } else { 1 }
+    let height = if c.height > 0 { c.height } else { event.height }
+    scroll_geometry_with_height(c, width, height, false)
+}
+
+priv fn scroll_scroll_to_pointer(
+    mut c: ScrollViewComp,
+    geometry: ScrollbarGeometry,
+    pointer_y: i64,
+    grab_offset: i64,
+) {
+    let max_thumb_offset = geometry.track_height - geometry.thumb_height
+    if max_thumb_offset <= 0 {
+        c.scroll_to(0)
+        return
+    }
+    let raw_offset = pointer_y - geometry.track_top - grab_offset
+    let thumb_offset = layout_clamp_i64(raw_offset, 0, max_thumb_offset)
+    let scroll_top = if geometry.max_scroll_top <= 0 {
+        0
+    } else {
+        ((thumb_offset.to_f64() / max_thumb_offset.to_f64()) * geometry.max_scroll_top.to_f64()).round().to_i64()
+    }
+    c.scroll_to(scroll_top)
+}
+
+priv fn scroll_handle_press(mut c: ScrollViewComp, event: MouseEvent) -> MouseResult {
+    if event.button != MouseButton.Left {
+        return MouseResult {}
+    }
+    let geometry = match scroll_geometry_for_event(c, event) {
+        .Some(value) => value,
+        .None => return MouseResult {},
+    };
+    let y = layout_i64_from_u64(event.y)
+    if layout_i64_from_u64(event.x) != geometry.column || y < geometry.track_top ||
+        y >= geometry.track_top + geometry.track_height {
+        return MouseResult {}
+    }
+    let on_thumb = y >= geometry.thumb_top && y < geometry.thumb_top + geometry.thumb_height
+    let grab_offset = if on_thumb {
+        y - geometry.thumb_top
+    } else {
+        geometry.thumb_height / 2
+    }
+    if !on_thumb {
+        scroll_scroll_to_pointer(mut c, geometry, y, grab_offset)
+    }
+    c.dragging_scrollbar = true
+    c.drag_grab_offset = grab_offset
+    c.scrollbar_active = true
+    c.transient_scrollbar_visible = true
+    c.render_requested = true
+    MouseResult { handled: true, capture: true, focus: false, render: .Some(true) }
+}
+
+priv fn scroll_handle_drag(mut c: ScrollViewComp, event: MouseEvent) -> MouseResult {
+    if !c.dragging_scrollbar {
+        return MouseResult {}
+    }
+    let geometry = match scroll_geometry_for_event(c, event) {
+        .Some(value) => value,
+        .None => return MouseResult { handled: true, capture: true, focus: false, render: .Some(false) },
+    };
+    let before = c.scroll_top
+    scroll_scroll_to_pointer(mut c, geometry, layout_i64_from_u64(event.y), c.drag_grab_offset)
+    let changed = c.scroll_top != before
+    c.render_requested = true
+    MouseResult { handled: true, capture: true, focus: false, render: .Some(changed) }
+}

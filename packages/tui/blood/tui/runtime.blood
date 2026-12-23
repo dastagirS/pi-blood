@@ -1,0 +1,555 @@
+namespace pi_tui
+
+pub const PROCESS_RUNTIME_POLL_INTERVAL_MS: i32 = 50
+const PROCESS_RUNTIME_STDIN_POLL_TOKEN: u64 = 1
+pub const PROCESS_RUNTIME_MAX_EVENTS_PER_TURN: u64 = 256
+pub const PROCESS_RUNTIME_MAX_INPUT_STEPS: u64 = 1024
+pub const PROCESS_RUNTIME_DEFAULT_EXIT_CODE: u8 = 0
+pub const PROCESS_RUNTIME_DRAIN_MAX_MS: u64 = 1000
+pub const PROCESS_RUNTIME_DRAIN_IDLE_MS: u64 = 50
+pub const PROCESS_RUNTIME_DRAIN_MAX_STEPS: u64 = 4096
+
+pub struct ProcessRuntime {
+    pub screen: TuiMainScreen,
+    pub raw: ProcessRawState = ProcessRawState {},
+    pub stdin_buffer: tui_terminal.StdinBuffer,
+    pub exit_listener_id: u64 = 0,
+    pub has_exit_listener: bool = false,
+    pub exit_requested: bool = false,
+    pub exit_code: u8 = PROCESS_RUNTIME_DEFAULT_EXIT_CODE,
+    pub last_error: Option<TuiRenderError> = Option.None,
+    pub debug_log_write_failed: bool = false,
+    pub crash_log_write_failed: bool = false,
+    pub write_log_write_failed: bool = false,
+    pub exit_restore_sequence_registered: str = "",
+}
+
+pub fn ProcessRuntime.new(move screen: TuiMainScreen) -> ProcessRuntime {
+    ProcessRuntime {
+        screen,
+        stdin_buffer: tui_terminal.StdinBuffer.new(),
+    }
+}
+
+pub fn runtime_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn runtime_term_program() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("TERM_PROGRAM") {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+}
+
+pub fn runtime_resolve_write_log_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let configured = match std.sys.Env.var_non_empty("PI_TUI_WRITE_LOG") {
+        Option.Some(value) => value,
+        Option.None => return "",
+    }
+    let stat_result: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(configured)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let is_directory = match stat_result {
+        Option.Some(stat) => match stat.kind {
+            std.sys.FileKind.Dir => true,
+            _ => false,
+        },
+        Option.None => false,
+    }
+    let wall = std.sys.Clock.wall()
+    let datetime_result: Option<std.time.DateTime> = try {
+        Option.Some(std.time.local(wall)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let datetime = match datetime_result {
+        Option.Some(value) => value,
+        Option.None => std.time.utc(wall),
+    }
+    let year_value = datetime.date.year
+    let year = if year_value < 0 { 0u64 } else { year_value.to_u64() }
+    tui_terminal.format_write_log_path(
+        configured,
+        is_directory,
+        year,
+        datetime.date.month.to_u64(),
+        datetime.date.day.to_u64(),
+        datetime.time.hour.to_u64(),
+        datetime.time.minute.to_u64(),
+        datetime.time.second.to_u64(),
+        std.os.current_pid().to_u64(),
+    )
+}
+
+pub fn ProcessRuntime.flush_output(mut rt: ProcessRuntime) -> bool needs { std.sys.Stdio } {
+    let output = rt.screen.core.terminal.take_output()
+    write_process_stdout(output)
+}
+
+pub fn ProcessRuntime.configure_write_log(mut rt: ProcessRuntime) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = runtime_resolve_write_log_path()
+    rt.screen.core.terminal.configure_write_log(path)
+}
+
+pub fn ProcessRuntime.flush_write_log(mut rt: ProcessRuntime) -> bool needs { std.sys.Fs } {
+    let path = rt.screen.core.terminal.write_log_path.clone()
+    let data = rt.screen.core.terminal.take_write_log()
+    if path.len() == 0 || data.len() == 0 {
+        return true
+    }
+    if host_append_text_file(path, data) {
+        true
+    } else {
+        rt.write_log_write_failed = true
+        false
+    }
+}
+
+pub fn ProcessRuntime.configure_native_input(mut rt: ProcessRuntime) needs { std.sys.Env, tui_native.NativePlatform } {
+    rt.screen.core.configure_native_input(std.os.macos(), runtime_term_program())
+    rt.screen.core.terminal.enable_windows_virtual_terminal_input()
+    if std.os.windows() {
+        rt.screen.core.terminal.native_shift_enter_detection = true
+    }
+}
+
+/// Registers the current exit restore sequence with the native exit hook.
+pub fn ProcessRuntime.sync_exit_restore_sequence(mut rt: ProcessRuntime) needs { tui_native.NativePlatform } {
+    let next = match rt.screen.exit_restore_sequence() {
+        Option.Some(sequence) => sequence,
+        Option.None => "",
+    }
+    if next == rt.exit_restore_sequence_registered {
+        return
+    }
+    let _ = tui_native.set_exit_restore_sequence(next)
+    rt.exit_restore_sequence_registered = next
+}
+
+/// Refreshes OS modifier state before processing terminal input.
+pub fn ProcessRuntime.refresh_native_input_state(mut rt: ProcessRuntime) needs { tui_native.NativePlatform } {
+    rt.screen.core.terminal.refresh_native_shift_pressed()
+}
+
+pub fn ProcessRuntime.configure_debug_logging(mut rt: ProcessRuntime) needs { std.sys.Env } {
+    let enabled = match std.sys.Env.var_non_empty("PI_TUI_DEBUG_REDRAW") {
+        Option.Some(value) => value == "1",
+        Option.None => false,
+    }
+    if enabled {
+        rt.screen.core.debug_redraw = true
+    }
+}
+
+pub fn ProcessRuntime.refresh_dimensions(mut rt: ProcessRuntime) -> bool needs { std.sys.Tty } {
+    let dimensions = query_process_terminal_size()
+    let cols = dimensions.0
+    let rows = dimensions.1
+    if cols == rt.screen.core.terminal.cols && rows == rt.screen.core.terminal.rows {
+        return false
+    }
+    rt.screen.core.terminal.resize(cols, rows)
+    rt.screen.request_render(true)
+    true
+}
+
+pub fn paste_input_sequence(content: str) -> str {
+    let sequence = "\u{1b}[200~"
+    sequence.push(content)
+    sequence.push("\u{1b}[201~")
+    sequence
+}
+
+pub fn is_runtime_cancel_input(data: str) -> bool {
+    if data == "\u{1b}" || data == "\u{03}" {
+        return true
+    }
+    tui_keys.matches_key(data, "escape") || tui_keys.matches_key(data, "ctrl+c")
+}
+
+pub fn ProcessRuntime.should_exit_on_input(rt: view ProcessRuntime, data: str) -> bool {
+    is_runtime_cancel_input(data)
+}
+
+pub fn ProcessRuntime.finish_exit(mut rt: ProcessRuntime, code: u8) {
+    rt.exit_requested = true
+    rt.exit_code = code
+}
+
+fn runtime_step_listener(
+    mut rt: ProcessRuntime,
+    move step: TuiInputStep,
+) -> TuiInputStep {
+    let current = step
+    let rounds: u64 = 0
+    while rounds < PROCESS_RUNTIME_MAX_INPUT_STEPS {
+        match current {
+            TuiInputStep.Complete { .. } => return current,
+            TuiInputStep.Listener { listener_id, data: listener_data } => {
+                if rt.has_exit_listener && listener_id == rt.exit_listener_id {
+                    if rt.should_exit_on_input(listener_data) {
+                        rt.screen.stop_default()
+                        rt.finish_exit(PROCESS_RUNTIME_DEFAULT_EXIT_CODE)
+                        current = rt.screen.continue_terminal_input(TuiInputListenerResult {
+                            consume: true,
+                            data: Option.None,
+                        })
+                    } else {
+                        current = rt.screen.continue_terminal_input(TuiInputListenerResult {
+                            consume: false,
+                            data: Option.None,
+                        })
+                    }
+                } else {
+                    current = rt.screen.continue_terminal_input(TuiInputListenerResult {
+                        consume: false,
+                        data: Option.None,
+                    })
+                }
+            },
+        }
+        rounds += 1
+    }
+    current
+}
+
+pub fn ProcessRuntime.handle_input(mut rt: ProcessRuntime, data: str) {
+    if rt.exit_requested || data.len() == 0 {
+        return
+    }
+    let sequences = rt.screen.core.terminal.ingest_input_sequence(data)
+    let index: u64 = 0
+    while index < sequences.len() && !rt.exit_requested {
+        let step = rt.screen.begin_terminal_input(sequences[index].clone())
+        let _ = runtime_step_listener(mut rt, move step)
+        index += 1
+    }
+}
+
+pub fn ProcessRuntime.drain_stdin_events(mut rt: ProcessRuntime, now_ms: u64) {
+    let _ = rt.stdin_buffer.tick(now_ms)
+    let events = rt.stdin_buffer.take_events()
+    let count = events.len()
+    let limit = if count > PROCESS_RUNTIME_MAX_EVENTS_PER_TURN {
+        PROCESS_RUNTIME_MAX_EVENTS_PER_TURN
+    } else {
+        count
+    }
+    let index: u64 = 0
+    while index < limit && !rt.exit_requested {
+        let event = events[index].clone()
+        match event {
+            tui_terminal.StdinBufferEvent.Data(text) => {
+                rt.handle_input(text)
+            },
+            tui_terminal.StdinBufferEvent.Paste(content) => {
+                rt.handle_input(paste_input_sequence(content))
+            },
+        }
+        index += 1
+    }
+}
+
+pub fn ProcessRuntime.settle_pending_input(mut rt: ProcessRuntime) needs { std.sys.Clock } {
+    let deadline = match rt.stdin_buffer.pending_deadline_ms() {
+        Option.Some(value) => value,
+        Option.None => return,
+    }
+    let now_ms = runtime_now_ms()
+    if deadline > now_ms {
+        let wait_ms = deadline - now_ms
+        std.time.sleep(std.time.millis(wait_ms.to_i64()))
+    }
+    rt.drain_stdin_events(runtime_now_ms())
+}
+
+pub fn ProcessRuntime.apply_advance(mut rt: ProcessRuntime, now_ms: u64) -> bool needs { std.sys.Fs } {
+    let _ = rt.screen.core.terminal.tick(now_ms)
+    let result = rt.screen.advance(now_ms)
+    let _ = rt.flush_write_log()
+    if !rt.screen.flush_debug_redraw_logs() {
+        rt.debug_log_write_failed = true
+    }
+    match result.error.clone() {
+        Option.Some(error) => {
+            let mut_error = error.clone()
+            if error.crash_log_write_failed {
+                rt.crash_log_write_failed = true
+            } else if !rt.screen.persist_render_crash_log(error) {
+                mut_error.crash_log_write_failed = true
+                rt.crash_log_write_failed = true
+            }
+            rt.last_error = Option.Some(mut_error)
+            rt.screen.stop_default()
+            rt.finish_exit(1)
+            return true
+        },
+        Option.None => (),
+    }
+    result.rendered
+}
+
+pub fn ProcessRuntime.next_poll_timeout_ms(rt: view ProcessRuntime, now_ms: u64) -> i32 {
+    let timeout: u64 = PROCESS_RUNTIME_POLL_INTERVAL_MS.to_u64()
+    let wait = runtime_timeout_until(rt.stdin_buffer.pending_deadline_ms(), now_ms, timeout)
+    let with_render = runtime_timeout_until(
+        rt.screen.render_timer_deadline_ms(),
+        now_ms,
+        wait,
+    )
+    let with_progress = runtime_timeout_until(
+        rt.screen.core.terminal.next_progress_keepalive_deadline_ms(),
+        now_ms,
+        with_render,
+    )
+    with_progress.to_i32()
+}
+
+pub fn runtime_timeout_until(
+    deadline: Option<u64>,
+    now_ms: u64,
+    timeout: u64,
+) -> u64 {
+    match deadline {
+        Option.Some(due) => {
+            if due > now_ms {
+                let diff = due - now_ms
+                if diff < timeout { diff } else { timeout }
+            } else {
+                0
+            }
+        },
+        Option.None => timeout,
+    }
+}
+
+priv fn process_poll_open() -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let result: Option<std.sys.Poller> = try {
+        Option.Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    result
+}
+
+priv fn process_poll_register_stdin(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: PROCESS_RUNTIME_STDIN_POLL_TOKEN }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let result: bool = try {
+        std.sys.Poll.register(mut poller, 0, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    result
+}
+
+priv fn process_poll_wait(
+    mut poller: std.sys.Poller,
+    timeout_ms: i32,
+) -> Option<bool> needs { std.sys.Poll } {
+    let events = Vec.new<std.sys.PollEvent>()
+    let timeout_ns = if timeout_ms <= 0 {
+        Option.Some(0u64)
+    } else {
+        Option.Some(timeout_ms.to_u64() * 1_000_000)
+    }
+    let count: Option<u64> = try {
+        Option.Some(std.sys.Poll.wait(mut poller, mut events, timeout_ns)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match count {
+        Option.Some(value) => Option.Some(value > 0),
+        Option.None => Option.None,
+    }
+}
+
+priv fn process_poll_close(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let result: bool = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = result
+}
+
+/// Drains pending stdin until idle or the time budget expires.
+pub fn drain_process_input(max_ms: u64, idle_ms: u64) -> u64 needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll } {
+    let poller = match process_poll_open() {
+        Option.Some(value) => value,
+        Option.None => return 0,
+    }
+    if !process_poll_register_stdin(mut poller) {
+        process_poll_close(mut poller)
+        return 0
+    }
+    let start = runtime_now_ms()
+    let end = if start > std.u64.MAX - max_ms { std.u64.MAX } else { start + max_ms }
+    let last_data_ms = start
+    let chunks: u64 = 0
+    let steps: u64 = 0
+    let done = false
+    while !done && steps < PROCESS_RUNTIME_DRAIN_MAX_STEPS {
+        steps += 1
+        let now = runtime_now_ms()
+        let wait = match tui_terminal.drain_input_wait_ms(now, end, last_data_ms, idle_ms) {
+            Option.Some(value) => value,
+            Option.None => break,
+        }
+        let wait_ms = if wait > 2_147_483_647 { 2_147_483_647 } else { wait }.to_i32()
+        match process_poll_wait(mut poller, wait_ms) {
+            Option.None => break,
+            Option.Some(readable) => {
+                if readable {
+                    match read_process_input_chunk() {
+                        Option.Some(_) => {
+                            chunks += 1
+                            last_data_ms = runtime_now_ms()
+                        },
+                        Option.None => break,
+                    }
+                }
+            },
+        }
+    }
+    process_poll_close(mut poller)
+    chunks
+}
+
+pub fn ProcessRuntime.read_and_queue_input(mut rt: ProcessRuntime, now_ms: u64) -> bool needs { std.sys.Stdio } {
+    match read_process_input_chunk() {
+        Option.None => {
+            rt.screen.stop_default()
+            rt.finish_exit(PROCESS_RUNTIME_DEFAULT_EXIT_CODE)
+            false
+        },
+        Option.Some(chunk) => {
+            let _ = rt.stdin_buffer.feed(chunk, now_ms)
+            true
+        },
+    }
+}
+
+pub fn ProcessRuntime.run(mut rt: ProcessRuntime) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, tui_native.NativePlatform } {
+    if !rt.raw.enter() {
+        rt.finish_exit(1)
+        return rt.exit_code
+    }
+    let _ = rt.refresh_dimensions()
+    rt.configure_native_input()
+    rt.configure_debug_logging()
+    rt.configure_write_log()
+    rt.screen.start()
+    rt.sync_exit_restore_sequence()
+    rt.has_exit_listener = true
+    rt.exit_listener_id = rt.screen.add_input_listener()
+    let start_ms = runtime_now_ms()
+    let _ = rt.screen.render_now(true, start_ms)
+    let _ = rt.flush_write_log()
+    let _ = rt.flush_output()
+    match process_poll_open() {
+        Option.Some(poller) => {
+            if process_poll_register_stdin(mut poller) {
+                rt.run_poll_loop(mut poller)
+                process_poll_close(mut poller)
+            } else {
+                process_poll_close(mut poller)
+                rt.run_blocking_loop()
+            }
+        },
+        Option.None => {
+            rt.run_blocking_loop()
+        },
+    }
+    if !rt.screen.core.base.stopped {
+        rt.screen.core.terminal.begin_drain_input()
+        let _ = drain_process_input(PROCESS_RUNTIME_DRAIN_MAX_MS, PROCESS_RUNTIME_DRAIN_IDLE_MS)
+        rt.screen.stop_default()
+    }
+    rt.sync_exit_restore_sequence()
+    let _ = rt.flush_write_log()
+    let _ = rt.flush_output()
+    rt.raw.exit()
+    rt.exit_code
+}
+
+priv fn ProcessRuntime.run_blocking_loop(mut rt: ProcessRuntime) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Fs, tui_native.NativePlatform } {
+    while !rt.exit_requested {
+        let now_ms = runtime_now_ms()
+        let _ = rt.refresh_dimensions()
+        let _ = rt.apply_advance(now_ms)
+        rt.sync_exit_restore_sequence()
+        let _ = rt.flush_output()
+        if rt.exit_requested {
+            break
+        }
+        let loop_now = runtime_now_ms()
+        rt.refresh_native_input_state()
+        if rt.read_and_queue_input(loop_now) {
+            rt.drain_stdin_events(loop_now)
+            rt.settle_pending_input()
+        }
+        if rt.exit_requested {
+            break
+        }
+        let _ = rt.refresh_dimensions()
+        let _ = rt.apply_advance(runtime_now_ms())
+        rt.sync_exit_restore_sequence()
+        let _ = rt.flush_output()
+    }
+}
+
+priv fn ProcessRuntime.run_poll_loop(
+    mut rt: ProcessRuntime,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, tui_native.NativePlatform } {
+    while !rt.exit_requested {
+        let now_ms = runtime_now_ms()
+        let _ = rt.refresh_dimensions()
+        let _ = rt.apply_advance(now_ms)
+        rt.sync_exit_restore_sequence()
+        let _ = rt.flush_output()
+        if rt.exit_requested {
+            break
+        }
+        let timeout_ms = rt.next_poll_timeout_ms(runtime_now_ms())
+        match process_poll_wait(mut poller, timeout_ms) {
+            Option.None => {
+                rt.finish_exit(1)
+                break
+            },
+            Option.Some(readable) => {
+                if readable {
+                    let loop_now = runtime_now_ms()
+                    rt.refresh_native_input_state()
+                    if rt.read_and_queue_input(loop_now) {
+                        rt.drain_stdin_events(loop_now)
+                    }
+                }
+            },
+        }
+        if rt.exit_requested {
+            break
+        }
+        let after_ms = runtime_now_ms()
+        let _ = rt.refresh_dimensions()
+        rt.refresh_native_input_state()
+        rt.drain_stdin_events(after_ms)
+        if rt.exit_requested {
+            break
+        }
+        let _ = rt.apply_advance(after_ms)
+        rt.sync_exit_restore_sequence()
+        let _ = rt.flush_output()
+    }
+}
+
+pub fn run_main_screen_process(move screen: TuiMainScreen) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, tui_native.NativePlatform } {
+    let runtime = ProcessRuntime.new(move screen)
+    runtime.run()
+}

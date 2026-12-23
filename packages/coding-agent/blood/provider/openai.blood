@@ -1,0 +1,1190 @@
+namespace pi_provider
+
+priv const OPENAI_ENDPOINT_PATH: str = "/chat/completions"
+priv const OPENAI_MAX_TIMEOUT_MS: u64 = 3_600_000u64
+priv const OPENAI_RETRY_SLICE_MS: u64 = 25u64
+priv const OPENAI_MAX_JSON_OBJECT_BYTES: u64 = 262_144u64
+
+priv struct OpenAiStreamState {
+    text: str = ""
+    thinking: str = ""
+    tool_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    tool_slots_used: Vec<bool> = Vec.new<bool>()
+    usage: TokenUsage = TokenUsage {}
+    stop_reason: StopReason = StopReason.Stop
+    has_finish_reason: bool = false
+    emitted: bool = false
+}
+
+priv enum OpenAiDispatch {
+    Continue,
+    CallbackStopped,
+    Error { message: str },
+}
+
+priv enum OpenAiBodyRead {
+    Text { text: str },
+    Aborted,
+}
+
+priv struct OpenAiAttempt {
+    result: ProviderStreamResult,
+    emitted: bool,
+}
+
+/// Attempt one streaming request using the OpenAI-compatible provider.
+priv fn openai_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let api_key: str = config.effective_api_key()
+    let endpoint: str = openai_endpoint(config.base_url)
+    let max_tokens: Option<u64> = openai_effective_max_tokens(request)
+    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
+    let max_attempts: u64 = max_retries_capped + 1u64
+
+    let payload_result: Result<str, std.json.Bad> = try {
+        Result.Ok { value: openai_encode_request(config.model.id, request, max_tokens)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let payload: str = match payload_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            let message: str = "Failed to encode OpenAI-compatible request JSON"
+            let _ = on_event(ProviderEvent.Error {
+                message: message.clone(),
+                retryable: false,
+                status_code: 0u16,
+            })
+            return ProviderStreamResult {
+                status: ProviderStatus.Failed,
+                stop_reason: StopReason.Error,
+                error_message: message,
+                retryable: false,
+                status_code: 0u16,
+                attempts: 0u64,
+            }
+        },
+    }
+
+    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok { value: openai_build_request(endpoint, api_key, payload, request.timeout_ms)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let base_request: http.ClientRequest = match built_request {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            let message: str = "Invalid OpenAI-compatible request headers"
+            let _ = on_event(ProviderEvent.Error {
+                message: message.clone(),
+                retryable: false,
+                status_code: 0u16,
+            })
+            return ProviderStreamResult {
+                status: ProviderStatus.Failed,
+                stop_reason: StopReason.Error,
+                error_message: message,
+                retryable: false,
+                status_code: 0u16,
+                attempts: 0u64,
+            }
+        },
+    }
+
+    let attempt: u64 = 0u64
+    loop {
+        if openai_cancel_requested(cancel) {
+            return ProviderStreamResult {
+                status: ProviderStatus.Aborted,
+                stop_reason: StopReason.Aborted,
+                attempts: attempt,
+            }
+        }
+        attempt += 1u64
+        let outcome: OpenAiAttempt = openai_run_attempt(
+            base_request,
+            config.model.input_cost_per_million,
+            config.model.output_cost_per_million,
+            cancel,
+            on_event,
+        )
+        let emitted: bool = outcome.emitted
+        let result: ProviderStreamResult = outcome.result
+        result.attempts = attempt
+        let failed: bool = match result.status {
+            ProviderStatus.Failed => true,
+            _ => false,
+        }
+        if !failed {
+            return result
+        }
+        let retryable: bool = result.retryable
+        let status_code: u16 = result.status_code
+        let error_message: str = result.error_message.clone()
+        if !retryable || emitted || attempt >= max_attempts {
+            let _ = on_event(ProviderEvent.Error {
+                message: error_message.clone(),
+                retryable,
+                status_code,
+            })
+            return result
+        }
+        let next_attempt: u64 = attempt + 1u64
+        let delay_ms: u64 = openai_retry_delay_ms(attempt)
+        let retry_message: str = openai_retry_message(status_code, error_message, delay_ms)
+        if !on_event(ProviderEvent.Retry {
+            attempt: next_attempt,
+            message: retry_message,
+        }) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+        if !openai_wait_retry(delay_ms, cancel) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+    }
+}
+
+priv fn openai_endpoint(base_url: str) -> str {
+    let trimmed: str = base_url.trim()
+    if trimmed.is_empty() {
+        return "${DEFAULT_OPENAI_BASE_URL}${OPENAI_ENDPOINT_PATH}"
+    }
+    let bytes: [u8] = trimmed
+    let end: u64 = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "${DEFAULT_OPENAI_BASE_URL}${OPENAI_ENDPOINT_PATH}"
+    }
+    let root: str = trimmed[0..end].clone()
+    if std.text.ends_with(root, OPENAI_ENDPOINT_PATH) {
+        return root
+    }
+    root.push(OPENAI_ENDPOINT_PATH)
+    root
+}
+
+priv fn openai_effective_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        return DEFAULT_TIMEOUT_MS
+    }
+    std.num.min<u64>(timeout_ms, OPENAI_MAX_TIMEOUT_MS)
+}
+
+priv fn openai_effective_max_tokens(request: view ProviderRequest) -> Option<u64> {
+    match request.max_output_tokens {
+        Option.Some(value) => {
+            if value == 0u64 {
+                Option.None
+            } else {
+                Option.Some(value)
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn openai_valid_json_object(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let bytes: [u8] = trimmed
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let result: Result<bool, std.json.Bad> = try {
+        match cursor.kind()? {
+            std.json.Kind.Object => Result.Ok { value: true },
+            _ => Result.Ok { value: false },
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => if value { trimmed } else { "{}" },
+        Result.Err { error } => {
+            let _ = error
+            "{}"
+        },
+    }
+}
+
+priv fn openai_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec) fails { std.json.Bad } {
+    let parameters: str = openai_valid_json_object(tool.parameters_json)
+    w.begin_object()
+    w.field_str("type", "function")
+    w.key("function")
+    w.begin_object()
+    w.field_str("name", tool.name)
+    w.field_str("description", tool.description)
+    w.field_raw("parameters", parameters)?
+    w.end_object()
+    w.end_object()
+}
+
+priv fn openai_write_tool_call(mut w: std.json.Writer, call: view ProviderToolCall) {
+    let arguments: str = if call.arguments_json.trim().is_empty() { "{}" } else { call.arguments_json.clone() }
+    w.begin_object()
+    w.field_str("id", call.id)
+    w.field_str("type", "function")
+    w.key("function")
+    w.begin_object()
+    w.field_str("name", call.name)
+    w.field_str("arguments", arguments)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn openai_write_message(mut w: std.json.Writer, message: view ProviderMessage) {
+    w.begin_object()
+    match message.role {
+        ProviderRole.System => {
+            w.field_str("role", "system")
+            w.field_str("content", message.content)
+        },
+        ProviderRole.User => {
+            w.field_str("role", "user")
+            w.field_str("content", message.content)
+        },
+        ProviderRole.Assistant => {
+            w.field_str("role", "assistant")
+            w.field_str("content", message.content)
+            if message.tool_calls.len() > 0u64 {
+                w.key("tool_calls")
+                w.begin_array()
+                for call in message.tool_calls {
+                    openai_write_tool_call(mut w, call)
+                }
+                w.end_array()
+            }
+        },
+        ProviderRole.Tool => {
+            w.field_str("role", "tool")
+            w.field_str("content", message.content)
+            if !message.tool_call_id.is_empty() {
+                w.field_str("tool_call_id", message.tool_call_id)
+            }
+            if !message.tool_name.is_empty() {
+                w.field_str("name", message.tool_name)
+            }
+        },
+    }
+    w.end_object()
+}
+
+priv fn openai_encode_request(
+    configured_model_id: str,
+    request: view ProviderRequest,
+    max_tokens: Option<u64>,
+) -> str fails { std.json.Bad } {
+    let trimmed_model: str = configured_model_id.trim()
+    let model_id: str = if trimmed_model.is_empty() { DEFAULT_OPENAI_MODEL_ID.clone() } else { trimmed_model }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model_id)
+    w.key("messages")
+    w.begin_array()
+    if !request.system_prompt.trim().is_empty() {
+        w.begin_object()
+        w.field_str("role", "system")
+        w.field_str("content", request.system_prompt)
+        w.end_object()
+    }
+    for message in request.messages {
+        openai_write_message(mut w, message)
+    }
+    w.end_array()
+    w.field_bool("stream", true)
+    w.key("stream_options")
+    w.begin_object()
+    w.field_bool("include_usage", true)
+    w.end_object()
+    match max_tokens {
+        Option.Some(value) => w.field_u64("max_tokens", value),
+        Option.None => (),
+    }
+    match request.temperature {
+        Option.Some(value) => w.field_f64("temperature", value),
+        Option.None => (),
+    }
+    if request.tools.len() > 0u64 {
+        w.key("tools")
+        w.begin_array()
+        for tool in request.tools {
+            openai_write_tool(mut w, tool)?
+        }
+        w.end_array()
+        w.field_str("tool_choice", "auto")
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn openai_build_request(
+    endpoint: str,
+    api_key: str,
+    payload: str,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let effective_timeout: u64 = openai_effective_timeout_ms(timeout_ms)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: effective_timeout,
+        headers_ms: effective_timeout,
+        total_ms: effective_timeout,
+        idle_ms: effective_timeout,
+    }
+    let request: http.ClientRequest = http.ClientRequest.post(endpoint)
+    let request: http.ClientRequest = request.with_timeout(timeout)
+    let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
+    let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
+    let request: http.ClientRequest = request.with_json_body(payload)
+    if !api_key.is_empty() {
+        return request.with_bearer(api_key)?
+    }
+    request
+}
+
+priv fn openai_stream_config() -> http.StreamConfig {
+    http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        read_chunk_bytes: STREAM_READ_CHUNK_BYTES,
+        max_head_bytes: MAX_RESPONSE_HEAD_BYTES,
+        max_body_bytes: Option.Some(MAX_RESPONSE_BYTES),
+    }
+}
+
+priv fn openai_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() {
+        return true
+    }
+    match cancel {
+        Option.Some(token) => token.is_cancelled(),
+        Option.None => false,
+    }
+}
+
+priv fn openai_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if openai_cancel_requested(cancel) {
+        return false
+    }
+    let remaining: u64 = delay_ms
+    while remaining > 0u64 {
+        let slice: u64 = std.num.min<u64>(remaining, OPENAI_RETRY_SLICE_MS)
+        let waited: Result<(), std.tasks.Cancelled> = try {
+            std.tasks.sleep(std.time.millis(slice.to_i64()))?
+            Result.Ok { value: () }
+        } catch {
+            error => Result.Err { error },
+        }
+        match waited {
+            Result.Ok { value } => {
+                let _ = value
+            },
+            Result.Err { error } => {
+                let _ = error
+                return false
+            },
+        }
+        if openai_cancel_requested(cancel) {
+            return false
+        }
+        remaining -= slice
+    }
+    true
+}
+
+priv fn openai_retry_delay_ms(completed_attempt: u64) -> u64 {
+    let delay: u64 = RETRY_BASE_DELAY_MS
+    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
+    let step: u64 = 0u64
+    while step < doublings && delay < RETRY_MAX_DELAY_MS {
+        if delay > RETRY_MAX_DELAY_MS / 2u64 {
+            delay = RETRY_MAX_DELAY_MS
+        } else {
+            delay *= 2u64
+        }
+        step += 1u64
+    }
+    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
+}
+
+priv fn openai_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
+    let prefix: str = if status_code == 0u16 {
+        "Retrying request"
+    } else {
+        "Retrying request after HTTP $status_code"
+    }
+    "$prefix in ${delay_ms}ms: $error_message"
+}
+
+priv fn openai_client_error_is_cancelled(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => true,
+            _ => false,
+        },
+        http.ClientError.Response { .. } => false,
+    }
+}
+
+priv fn openai_client_error_status(error: http.ClientError) -> u16 {
+    match error.status() {
+        Option.Some(value) => value,
+        Option.None => 0u16,
+    }
+}
+
+priv fn openai_client_error_message(error: http.ClientError) -> str {
+    "Request failed: ${error.describe()}"
+}
+
+priv fn openai_client_error_retryable(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. } => true,
+            http.RequestError.Dns { .. } => true,
+            http.RequestError.Timeout { .. } => true,
+            http.RequestError.Transport { .. } => true,
+            http.RequestError.BodyRead { .. } => true,
+            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
+                http.TlsErrorKind.Handshake => true,
+                http.TlsErrorKind.Closed => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => http.is_retryable_status(status),
+            _ => false,
+        },
+    }
+}
+
+priv fn openai_error_body_message(body: str) -> Option<str> fails { std.json.Bad } {
+    let bytes: [u8] = body
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => {
+            match cursor.opt_field("error")? {
+                Option.Some(error_cursor) => {
+                    match error_cursor.kind()? {
+                        std.json.Kind.Str => {
+                            let message: str = error_cursor.as_str()?
+                            return Option.Some(message)
+                        },
+                        std.json.Kind.Object => {
+                            match error_cursor.opt_str("message")? {
+                                Option.Some(message) => return Option.Some(message),
+                                Option.None => (),
+                            }
+                        },
+                        _ => (),
+                    }
+                },
+                Option.None => (),
+            }
+            cursor.opt_str("message")?
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn openai_parse_error_message(body: str) -> Option<str> {
+    let result: Result<Option<str>, std.json.Bad> = try {
+        Result.Ok { value: openai_error_body_message(body)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            Option.None
+        },
+    }
+}
+
+priv fn openai_truncate(text: str, max_bytes: u64) -> str {
+    let bytes: [u8] = text
+    if bytes.len() <= max_bytes {
+        return text.clone()
+    }
+    let boundary: u64 = std.text.floor_char_boundary(text, max_bytes)
+    std.text.from_utf8_lossy(bytes[0..boundary])
+}
+
+priv fn openai_format_http_error(status: u16, body: str) -> str {
+    let parsed: Option<str> = openai_parse_error_message(body)
+    let detail: str = match parsed {
+        Option.Some(message) => {
+            let trimmed_message: str = message.trim()
+            if trimmed_message.is_empty() {
+                openai_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+            } else {
+                openai_truncate(trimmed_message, MAX_ERROR_MESSAGE_BYTES)
+            }
+        },
+        Option.None => openai_truncate(body, MAX_ERROR_MESSAGE_BYTES),
+    }
+    let trimmed_detail: str = detail.trim()
+    if trimmed_detail.is_empty() {
+        "HTTP $status error"
+    } else {
+        "HTTP $status: $trimmed_detail"
+    }
+}
+
+priv fn openai_format_sse_error(body: str) -> str {
+    let parsed: Option<str> = openai_parse_error_message(body)
+    let detail: str = match parsed {
+        Option.Some(message) => {
+            let trimmed_message: str = message.trim()
+            if trimmed_message.is_empty() {
+                openai_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+            } else {
+                openai_truncate(trimmed_message, MAX_ERROR_MESSAGE_BYTES)
+            }
+        },
+        Option.None => openai_truncate(body, MAX_ERROR_MESSAGE_BYTES),
+    }
+    let trimmed_detail: str = detail.trim()
+    if trimmed_detail.is_empty() {
+        "Provider returned an SSE error event"
+    } else {
+        "Provider error: $trimmed_detail"
+    }
+}
+
+priv fn openai_map_finish_reason(reason: str) -> StopReason {
+    let normalized: str = std.text.lower(reason.trim())
+    if normalized == "stop" || normalized == "end_turn" {
+        StopReason.Stop
+    } else if normalized == "length" || normalized == "max_tokens" {
+        StopReason.Length
+    } else if normalized == "tool_calls" || normalized == "function_call" {
+        StopReason.ToolCalls
+    } else if normalized == "content_filter" {
+        StopReason.ContentFilter
+    } else {
+        StopReason.Stop
+    }
+}
+
+priv fn openai_cost_usd(
+    input_tokens: u64,
+    output_tokens: u64,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> f64 {
+    let input_cost: f64 = input_tokens.to_f64() * input_cost_per_million
+    let output_cost: f64 = output_tokens.to_f64() * output_cost_per_million
+    (input_cost + output_cost) / 1_000_000.0
+}
+
+priv fn openai_parse_usage(
+    usage_cursor: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> TokenUsage fails { std.json.Bad } {
+    let input_tokens: u64 = match usage_cursor.opt_u64("prompt_tokens")? {
+        Option.Some(value) => value,
+        Option.None => match usage_cursor.opt_u64("input_tokens")? {
+            Option.Some(value) => value,
+            Option.None => 0u64,
+        },
+    }
+    let completion_tokens: u64 = match usage_cursor.opt_u64("completion_tokens")? {
+        Option.Some(value) => value,
+        Option.None => match usage_cursor.opt_u64("output_tokens")? {
+            Option.Some(value) => value,
+            Option.None => 0u64,
+        },
+    }
+    let total_tokens: u64 = match usage_cursor.opt_u64("total_tokens")? {
+        Option.Some(value) => value,
+        Option.None => 0u64,
+    }
+    let output_tokens: u64 = if input_tokens == 0u64 && completion_tokens == 0u64 && total_tokens > 0u64 {
+        total_tokens
+    } else {
+        completion_tokens
+    }
+    let nested_cache_read: u64 = match usage_cursor.opt_field("prompt_tokens_details")? {
+        Option.Some(details) => match details.kind()? {
+            std.json.Kind.Object => match details.opt_u64("cached_tokens")? {
+                Option.Some(value) => value,
+                Option.None => 0u64,
+            },
+            _ => 0u64,
+        },
+        Option.None => 0u64,
+    }
+    let top_cache_read: u64 = match usage_cursor.opt_u64("cached_tokens")? {
+        Option.Some(value) => value,
+        Option.None => 0u64,
+    }
+    let cache_read_tokens: u64 = if nested_cache_read > 0u64 { nested_cache_read } else { top_cache_read }
+    TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens: 0u64,
+        cost_usd: openai_cost_usd(input_tokens, output_tokens, input_cost_per_million, output_cost_per_million),
+    }
+}
+
+priv fn openai_parse_function_delta(call: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let name: str = ""
+    let arguments: str = ""
+    match call.opt_field("function")? {
+        Option.Some(function_cursor) => match function_cursor.kind()? {
+            std.json.Kind.Object => {
+                match function_cursor.opt_str("name")? {
+                    Option.Some(value) => name = value,
+                    Option.None => (),
+                }
+                match function_cursor.opt_str("arguments")? {
+                    Option.Some(value) => arguments = value,
+                    Option.None => (),
+                }
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    (name, arguments)
+}
+
+priv fn openai_apply_tool_delta(
+    mut state: OpenAiStreamState,
+    mut tool_calls_cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiDispatch fails { std.json.Bad } {
+    loop {
+        let next_call: Option<std.json.Cursor> = tool_calls_cursor.next_elem()?
+        let call: std.json.Cursor = match next_call {
+            Option.Some(value) => value,
+            Option.None => break,
+        }
+        match call.kind()? {
+            std.json.Kind.Object => (),
+            _ => return OpenAiDispatch.Error { message: "Tool call delta is not a JSON object" },
+        }
+        let index: u64 = match call.opt_u64("index")? {
+            Option.Some(value) => value,
+            Option.None => 0u64,
+        }
+        if index >= MAX_TOOL_CALLS {
+            return OpenAiDispatch.Error { message: "Tool call index $index exceeds the supported limit" }
+        }
+        let id_value: str = match call.opt_str("id")? {
+            Option.Some(value) => value,
+            Option.None => "",
+        }
+        let function_values: (str, str) = openai_parse_function_delta(call)?
+        let name_value: str = function_values.0
+        let arguments_value: str = function_values.1
+        while state.tool_calls.len() <= index {
+            state.tool_calls.push(ProviderToolCall { arguments_json: "" })
+            state.tool_slots_used.push(false)
+        }
+        state.tool_slots_used[index] = true
+        if !id_value.is_empty() {
+            if state.tool_calls[index].id.is_empty() {
+                state.tool_calls[index].id = id_value.clone()
+            } else if state.tool_calls[index].id != id_value {
+                state.tool_calls[index].id.push(id_value)
+            }
+        }
+        if !name_value.is_empty() {
+            if state.tool_calls[index].name.is_empty() {
+                state.tool_calls[index].name = name_value.clone()
+            } else if state.tool_calls[index].name != name_value {
+                state.tool_calls[index].name.push(name_value)
+            }
+        }
+        if !arguments_value.is_empty() {
+            state.tool_calls[index].arguments_json.push(arguments_value)
+        }
+        if !id_value.is_empty() || !name_value.is_empty() || !arguments_value.is_empty() {
+            state.emitted = true
+            if !on_event(ProviderEvent.ToolCallDelta {
+                index,
+                id: id_value,
+                name: name_value,
+                arguments_delta: arguments_value,
+            }) {
+                return OpenAiDispatch.CallbackStopped
+            }
+        }
+    }
+    OpenAiDispatch.Continue
+}
+
+priv fn openai_apply_delta(
+    mut state: OpenAiStreamState,
+    delta: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiDispatch fails { std.json.Bad } {
+    match delta.kind()? {
+        std.json.Kind.Object => (),
+        std.json.Kind.Null => return OpenAiDispatch.Continue,
+        _ => return OpenAiDispatch.Error { message: "Stream delta is not a JSON object" },
+    }
+    let reasoning_option: Option<str> = match delta.opt_str("reasoning_content")? {
+        Option.Some(value) => Option.Some(value),
+        Option.None => delta.opt_str("reasoning")?,
+    }
+    match reasoning_option {
+        Option.Some(reasoning) => {
+            if !reasoning.is_empty() {
+                state.thinking.push(reasoning)
+                state.emitted = true
+                if !on_event(ProviderEvent.ThinkingDelta { text: reasoning }) {
+                    return OpenAiDispatch.CallbackStopped
+                }
+            }
+        },
+        Option.None => (),
+    }
+    match delta.opt_str("content")? {
+        Option.Some(content_text) => {
+            if !content_text.is_empty() {
+                state.text.push(content_text)
+                state.emitted = true
+                if !on_event(ProviderEvent.TextDelta { text: content_text }) {
+                    return OpenAiDispatch.CallbackStopped
+                }
+            }
+        },
+        Option.None => (),
+    }
+    match delta.opt_field("tool_calls")? {
+        Option.Some(tool_calls_cursor) => match tool_calls_cursor.kind()? {
+            std.json.Kind.Array => {
+                let calls_cursor: std.json.Cursor = tool_calls_cursor
+                let nested: OpenAiDispatch = openai_apply_tool_delta(mut state, mut calls_cursor, on_event)?
+                match nested {
+                    OpenAiDispatch.Continue => (),
+                    other => return other,
+                }
+            },
+            std.json.Kind.Null => (),
+            _ => return OpenAiDispatch.Error { message: "Stream tool_calls is not an array" },
+        },
+        Option.None => (),
+    }
+    OpenAiDispatch.Continue
+}
+
+priv fn openai_handle_sse_data_inner(
+    mut state: OpenAiStreamState,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiDispatch fails { std.json.Bad } {
+    let bytes: [u8] = data
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return OpenAiDispatch.Error { message: "Stream chunk is not a JSON object" },
+    }
+    match cursor.opt_field("error")? {
+        Option.Some(error_cursor) => {
+            let error_detail: Option<str> = match error_cursor.kind()? {
+                std.json.Kind.Str => Option.Some(error_cursor.as_str()?),
+                std.json.Kind.Object => error_cursor.opt_str("message")?,
+                _ => Option.None,
+            }
+            let message: str = match error_detail {
+                Option.Some(value) => "Provider error: $value",
+                Option.None => "Provider error: request failed",
+            }
+            return OpenAiDispatch.Error { message }
+        },
+        Option.None => (),
+    }
+    match cursor.opt_field("choices")? {
+        Option.Some(choices) => match choices.kind()? {
+            std.json.Kind.Array => {
+                let choice_iter: std.json.Cursor = choices
+                loop {
+                    let next_choice: Option<std.json.Cursor> = choice_iter.next_elem()?
+                    let choice: std.json.Cursor = match next_choice {
+                        Option.Some(value) => value,
+                        Option.None => break,
+                    }
+                    match choice.kind()? {
+                        std.json.Kind.Object => (),
+                        _ => return OpenAiDispatch.Error { message: "Stream choice is not a JSON object" },
+                    }
+                    match choice.opt_field("delta")? {
+                        Option.Some(delta) => {
+                            let result: OpenAiDispatch = openai_apply_delta(mut state, delta, on_event)?
+                            match result {
+                                OpenAiDispatch.Continue => (),
+                                other => return other,
+                            }
+                        },
+                        Option.None => (),
+                    }
+                    match choice.opt_str("finish_reason")? {
+                        Option.Some(reason) => {
+                            if !reason.is_empty() {
+                                state.stop_reason = openai_map_finish_reason(reason)
+                                state.has_finish_reason = true
+                            }
+                        },
+                        Option.None => (),
+                    }
+                }
+            },
+            std.json.Kind.Null => (),
+            _ => return OpenAiDispatch.Error { message: "Stream choices is not an array" },
+        },
+        Option.None => (),
+    }
+    match cursor.opt_field("usage")? {
+        Option.Some(usage_cursor) => match usage_cursor.kind()? {
+            std.json.Kind.Object => {
+                state.usage = openai_parse_usage(usage_cursor, input_cost_per_million, output_cost_per_million)?
+            },
+            std.json.Kind.Null => (),
+            _ => return OpenAiDispatch.Error { message: "Stream usage is not a JSON object" },
+        },
+        Option.None => (),
+    }
+    OpenAiDispatch.Continue
+}
+
+priv fn openai_handle_sse_data(
+    mut state: OpenAiStreamState,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiDispatch {
+    let result: Result<OpenAiDispatch, std.json.Bad> = try {
+        Result.Ok { value: openai_handle_sse_data_inner(mut state, data, input_cost_per_million, output_cost_per_million, on_event)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            OpenAiDispatch.Error { message: "Malformed JSON in SSE stream chunk" }
+        },
+    }
+}
+
+priv fn openai_error_attempt(
+    message: str,
+    retryable: bool,
+    status_code: u16,
+) -> OpenAiAttempt {
+    OpenAiAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Failed,
+            stop_reason: StopReason.Error,
+            error_message: message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn openai_aborted_attempt(status_code: u16) -> OpenAiAttempt {
+    OpenAiAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Aborted,
+            stop_reason: StopReason.Aborted,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn openai_finalize_tool_calls(
+    tool_calls: view Vec<ProviderToolCall>,
+    slots_used: view Vec<bool>,
+) -> Vec<ProviderToolCall> {
+    let final_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    let index: u64 = 0u64
+    while index < tool_calls.len() {
+        if slots_used[index] {
+            let call: ProviderToolCall = tool_calls[index].clone()
+            if call.arguments_json.is_empty() {
+                call.arguments_json = "{}"
+            }
+            final_calls.push(call)
+        }
+        index += 1u64
+    }
+    final_calls
+}
+
+priv fn openai_finish_state_attempt(
+    move state: OpenAiStreamState,
+    status: ProviderStatus,
+    stop_reason: StopReason,
+    error_message: str,
+    retryable: bool,
+    status_code: u16,
+) -> OpenAiAttempt {
+    let emitted: bool = state.emitted
+    let OpenAiStreamState { text, thinking, tool_calls, tool_slots_used, usage, .. } = move state
+    let final_tool_calls: Vec<ProviderToolCall> = openai_finalize_tool_calls(tool_calls, tool_slots_used)
+    OpenAiAttempt {
+        emitted,
+        result: ProviderStreamResult {
+            status,
+            stop_reason,
+            usage,
+            text,
+            thinking,
+            tool_calls: final_tool_calls,
+            error_message: error_message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn openai_read_body_bounded(
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+) -> OpenAiBodyRead needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let collected: Vec<u8> = Vec.new<u8>()
+    let reads: u64 = 0u64
+    while collected.len() < MAX_ERROR_BODY_BYTES && reads < MAX_ERROR_BODY_READS {
+        if openai_cancel_requested(cancel) {
+            return OpenAiBodyRead.Aborted
+        }
+        let next_result: Result<Option<Vec<u8>>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_chunk_with_cancel(token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_chunk()? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        reads += 1u64
+        match next_result {
+            Result.Ok { value } => match value {
+                Option.Some(chunk) => {
+                    if chunk.len() == 0u64 {
+                        break
+                    }
+                    let left: u64 = MAX_ERROR_BODY_BYTES - collected.len()
+                    let take: u64 = std.num.min<u64>(chunk.len(), left)
+                    if take > 0u64 {
+                        let chunk_view: [u8] = chunk.view_of()
+                        collected.push_bytes(chunk_view[0..take])
+                    }
+                    if collected.len() >= MAX_ERROR_BODY_BYTES {
+                        break
+                    }
+                },
+                Option.None => break,
+            },
+            Result.Err { error } => {
+                if openai_client_error_is_cancelled(error) || openai_cancel_requested(cancel) {
+                    return OpenAiBodyRead.Aborted
+                }
+                break
+            },
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(collected.view_of())
+    OpenAiBodyRead.Text { text: openai_truncate(text, MAX_ERROR_MESSAGE_BYTES) }
+}
+
+priv fn openai_open_stream(
+    request: http.ClientRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    stream_config: http.StreamConfig,
+) -> http.HttpStream needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { http.ClientError } {
+    match cancel {
+        Option.Some(token) => http.HttpStream.open_with_cancel(request, stream_config, token)?,
+        Option.None => http.HttpStream.open(request, stream_config)?,
+    }
+}
+
+priv fn openai_read_sse(
+    status_code: u16,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let state: OpenAiStreamState = OpenAiStreamState {}
+    let parser: http.SseParser = http.SseParser.new()
+    let events_seen: u64 = 0u64
+    let saw_done: bool = false
+    loop {
+        if openai_cancel_requested(cancel) {
+            return openai_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+        }
+        let next_result: Result<Option<http.SseEvent>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_sse_with_cancel(mut parser, token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_sse(mut parser)? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        let next_opt: Option<http.SseEvent> = match next_result {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                if openai_client_error_is_cancelled(error) || openai_cancel_requested(cancel) {
+                    return openai_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+                }
+                let message: str = openai_client_error_message(error)
+                let retryable: bool = !state.emitted && openai_client_error_retryable(error)
+                let error_status: u16 = openai_client_error_status(error)
+                return openai_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
+            },
+        }
+        let event: http.SseEvent = match next_opt {
+            Option.Some(value) => value,
+            Option.None => break,
+        }
+        events_seen += 1u64
+        if events_seen > MAX_SSE_EVENTS {
+            return openai_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "SSE event limit exceeded", false, status_code)
+        }
+        let http.SseEvent { event: event_name, data, .. } = event
+        let data_len: u64 = data.len()
+        if data_len <= 16u64 && data.trim() == "[DONE]" {
+            saw_done = true
+            break
+        }
+        if std.text.eq_ignore_ascii_case(event_name, "error") {
+            let message: str = openai_format_sse_error(data)
+            return openai_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+        }
+        if data_len == 0u64 {
+            continue
+        }
+        let dispatch: OpenAiDispatch = openai_handle_sse_data(
+            mut state,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )
+        match dispatch {
+            OpenAiDispatch.Continue => (),
+            OpenAiDispatch.CallbackStopped => {
+                return openai_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+            },
+            OpenAiDispatch.Error { message } => {
+                return openai_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+            },
+        }
+    }
+    if events_seen == 0u64 && !saw_done {
+        return openai_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Provider returned an empty response stream", true, status_code)
+    }
+    let stop_reason: StopReason = if state.has_finish_reason {
+        state.stop_reason
+    } else if state.tool_calls.len() > 0u64 {
+        StopReason.ToolCalls
+    } else {
+        StopReason.Stop
+    }
+    if !on_event(ProviderEvent.Usage { usage: state.usage }) {
+        return openai_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    if !on_event(ProviderEvent.Done { stop_reason }) {
+        return openai_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    openai_finish_state_attempt(move state, ProviderStatus.Ok, stop_reason, "", false, status_code)
+}
+
+priv fn openai_run_attempt(
+    base_request: http.ClientRequest,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> OpenAiAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let stream_config: http.StreamConfig = openai_stream_config()
+    let request_copy: http.ClientRequest = base_request.clone()
+    let opened: Result<http.HttpStream, http.ClientError> = try {
+        Result.Ok { value: openai_open_stream(request_copy, cancel, stream_config)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let stream: http.HttpStream = match opened {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            if openai_client_error_is_cancelled(error) || openai_cancel_requested(cancel) {
+                return openai_aborted_attempt(0u16)
+            }
+            let message: str = openai_client_error_message(error)
+            let retryable: bool = openai_client_error_retryable(error)
+            let status_code: u16 = openai_client_error_status(error)
+            return openai_error_attempt(message, retryable, status_code)
+        },
+    }
+    defer http.HttpStream.close(move stream)
+    let status_code: u16 = stream.status()
+    if status_code < 200u16 || status_code >= 300u16 {
+        let body_outcome: OpenAiBodyRead = openai_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            OpenAiBodyRead.Aborted => return openai_aborted_attempt(status_code),
+            OpenAiBodyRead.Text { text } => {
+                let message: str = openai_format_http_error(status_code, text)
+                let retryable: bool = http.is_retryable_status(status_code)
+                return openai_error_attempt(message, retryable, status_code)
+            },
+        }
+    }
+    let content_type: str = match stream.header("content-type") {
+        Option.Some(value) => std.text.lower(value),
+        Option.None => "",
+    }
+    if std.text.contains(content_type, "application/json") {
+        let body_outcome: OpenAiBodyRead = openai_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            OpenAiBodyRead.Aborted => return openai_aborted_attempt(status_code),
+            OpenAiBodyRead.Text { text } => {
+                let message: str = openai_format_sse_error(text)
+                return openai_error_attempt(message, false, status_code)
+            },
+        }
+    }
+    openai_read_sse(status_code, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+}

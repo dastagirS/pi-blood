@@ -1,0 +1,505 @@
+namespace tui_terminal_stdin_tests
+
+priv struct Collected {
+    data: Vec<str>
+    paste: Vec<str>
+}
+
+priv fn collect(mut buffer: tui_terminal.StdinBuffer) -> Collected {
+    let data = Vec.new<str>()
+    let paste = Vec.new<str>()
+    let events = buffer.take_events()
+    for event in events {
+        match event {
+            .Data(sequence) => data.push(sequence.clone()),
+            .Paste(content) => paste.push(content.clone()),
+        }
+    }
+    Collected { data, paste }
+}
+
+priv fn assert_texts(actual: Vec<str>, expected: [str]) {
+    assert actual.len() == expected.len()
+    let index: u64 = 0
+    while index < expected.len() {
+        assert actual[index] == expected[index]
+        index += 1
+    }
+}
+
+priv fn buffer_with(timeout_ms: u64, escape_timeout_ms: u64) -> tui_terminal.StdinBuffer {
+    tui_terminal.StdinBuffer.new(tui_terminal.StdinBufferOptions { timeout_ms, escape_timeout_ms })
+}
+
+test "regular characters pass through immediately" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("a", 0)
+    assert_texts(collect(mut buffer).data, ["a"])
+    let _ = buffer.feed("abc", 0)
+    assert_texts(collect(mut buffer).data, ["a", "b", "c"])
+    let _ = buffer.feed("hello 世界", 0)
+    assert_texts(collect(mut buffer).data, ["h", "e", "l", "l", "o", " ", "世", "界"])
+}
+
+test "complete escape sequences pass through" {
+    let buffer = buffer_with(10, 10)
+    let mouse = "\u{1b}[<35;20;5m"
+    let _ = buffer.feed(mouse, 0)
+    assert_texts(collect(mut buffer).data, [mouse])
+    let _ = buffer.feed("\u{1b}[A", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[A"])
+    let _ = buffer.feed("\u{1b}[11~", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[11~"])
+    let _ = buffer.feed("\u{1b}a", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}a"])
+    let _ = buffer.feed("\u{1b}OA", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}OA"])
+}
+
+test "partial escape sequences buffer until complete" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}", 0)
+    assert_texts(collect(mut buffer).data, [])
+    assert buffer.get_buffer() == "\u{1b}"
+    let _ = buffer.feed("[<35", 0)
+    assert_texts(collect(mut buffer).data, [])
+    assert buffer.get_buffer() == "\u{1b}[<35"
+    let _ = buffer.feed(";20;5m", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[<35;20;5m"])
+    assert buffer.get_buffer() == ""
+
+    let _ = buffer.feed("\u{1b}[", 0)
+    assert_texts(collect(mut buffer).data, [])
+    let _ = buffer.feed("1;", 0)
+    assert_texts(collect(mut buffer).data, [])
+    let _ = buffer.feed("5H", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[1;5H"])
+
+    let pieces = ["\u{1b}", "[", "<", "3", "5", ";", "2", "0", ";", "5", "m"]
+    let index: u64 = 0
+    while index < pieces.len() {
+        let _ = buffer.feed(pieces[index], 0)
+        index += 1
+    }
+    assert_texts(collect(mut buffer).data, ["\u{1b}[<35;20;5m"])
+}
+
+test "incomplete sequence flushes after timeout" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}[<35", 0)
+    assert buffer.pending_delay_ms() == .Some(10)
+    assert_texts(collect(mut buffer).data, [])
+    let _ = buffer.tick(15)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[<35"])
+    assert buffer.get_buffer() == ""
+}
+
+test "lone ESC flushes as Escape when CR arrives after timeout" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}", 0)
+    assert buffer.pending_delay_ms() == .Some(10)
+    let _ = buffer.tick(20)
+    let _ = buffer.feed("\r", 20)
+    assert_texts(collect(mut buffer).data, ["\u{1b}", "\r"])
+}
+
+test "ESC and CR merge within a larger escape timeout" {
+    let buffer = buffer_with(50, 100)
+    let _ = buffer.feed("\u{1b}", 0)
+    assert buffer.pending_delay_ms() == .Some(100)
+    let _ = buffer.tick(20)
+    assert_texts(collect(mut buffer).data, [])
+    let _ = buffer.feed("\r", 20)
+    assert_texts(collect(mut buffer).data, ["\u{1b}\r"])
+}
+
+test "lone ESC uses the escape timeout, not sequence timeout" {
+    let buffer = buffer_with(100, 10)
+    let _ = buffer.feed("\u{1b}", 0)
+    assert buffer.pending_delay_ms() == .Some(10)
+    let _ = buffer.tick(20)
+    let _ = buffer.feed("\r", 20)
+    assert_texts(collect(mut buffer).data, ["\u{1b}", "\r"])
+}
+
+test "fragmented mouse sequences stay buffered across delayed chunks" {
+    let buffer = tui_terminal.StdinBuffer.new()
+    let _ = buffer.feed("\u{1b}[", 0)
+    assert buffer.pending_delay_ms() == .Some(50)
+    let _ = buffer.tick(20)
+    assert collect(mut buffer).data.len() == 0
+    let _ = buffer.feed("<65;48;39M", 20)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[<65;48;39M"])
+}
+
+priv fn terminal_reply_pair(index: u64) -> (str, str) {
+    if index == 0 {
+        ("\u{1b}]4;1;", "\u{1b}]4;1;rgb:eaea/6c6c/6d6d\u{7}")
+    } else if index == 1 {
+        ("\u{1b}]10;", "\u{1b}]10;rgb:ffff/ffff/ffff\u{1b}\\")
+    } else if index == 2 {
+        ("\u{1b}]11;", "\u{1b}]11;rgb:0000/0000/0000\u{7}")
+    } else if index == 3 {
+        ("\u{1b}]4;1;", "\u{1b}]4;1;rgb:6464/6464/4d4d\u{7}")
+    } else if index == 4 {
+        ("\u{1b}P>|", "\u{1b}P>|Ghostty 1.3.1\u{1b}\\")
+    } else if index == 5 {
+        ("\u{1b}_Gi=1;", "\u{1b}_Gi=1;OK\u{1b}\\")
+    } else if index == 6 {
+        ("\u{1b}]7501;?", "\u{1b}]7501;?\u{1b}\\")
+    } else {
+        ("", "")
+    }
+}
+
+test "terminal replies stay intact at every split after the reply header" {
+    let checked: u64 = 0
+    let pair_index: u64 = 0
+    while pair_index < 7 {
+        let (header, reply) = terminal_reply_pair(pair_index)
+        let split = header.len()
+        while split < reply.len() {
+            let buffer = tui_terminal.StdinBuffer.new()
+            let prefix = reply[0..split].clone()
+            let suffix = reply[split..reply.len()].clone()
+            suffix.push("x")
+            let _ = buffer.feed(prefix, 0)
+            let _ = buffer.tick(5000)
+            let _ = buffer.feed(suffix, 5000)
+            let events = collect(mut buffer)
+            assert_texts(events.data, [reply.clone(), "x"])
+            checked += 1
+            split += 1
+        }
+        pair_index += 1
+    }
+    assert checked > 0
+}
+
+test "OSC reply stays buffered across multiple expired sequence timeouts" {
+    let buffer = tui_terminal.StdinBuffer.new()
+    let _ = buffer.feed("\u{1b}]4;1;rgb:eaea/6c", 0)
+    let _ = buffer.tick(100)
+    assert collect(mut buffer).data.len() == 0
+    let _ = buffer.feed("6c/6d6d", 100)
+    let _ = buffer.tick(100)
+    assert collect(mut buffer).data.len() == 0
+    let _ = buffer.feed("\u{7}", 100)
+    assert_texts(collect(mut buffer).data, ["\u{1b}]4;1;rgb:eaea/6c6c/6d6d\u{7}"])
+}
+
+test "bare string introducers time out as Alt keys" {
+    let buffer = buffer_with(10, 10)
+    let prefixes = ["\u{1b}]", "\u{1b}P", "\u{1b}_"]
+    let index: u64 = 0
+    while index < prefixes.len() {
+        let _ = buffer.feed(prefixes[index], index * 10)
+        let _ = buffer.tick(index * 10 + 10)
+        index += 1
+    }
+    assert_texts(collect(mut buffer).data, ["\u{1b}]", "\u{1b}P", "\u{1b}_"])
+}
+
+test "batched legacy Alt input recovers within the sequence timeout" {
+    let checked: u64 = 0
+    let ambiguous = [
+        "\u{1b}]a",
+        "\u{1b}]1",
+        "\u{1b}]10",
+        "\u{1b}]0;title",
+        "\u{1b}]4;",
+        "\u{1b}]4;a;",
+        "\u{1b}Pa",
+        "\u{1b}P>",
+        "\u{1b}_a",
+        "\u{1b}_G",
+        "\u{1b}_Gi=1",
+    ]
+    let case_index: u64 = 0
+    while case_index < ambiguous.len() {
+        let entry = ambiguous[case_index].clone()
+        let buffer = tui_terminal.StdinBuffer.new()
+        let _ = buffer.feed(entry, 0)
+        let _ = buffer.tick(20)
+        let _ = buffer.feed("x\r\u{3}\u{4}", 20)
+        let _ = buffer.tick(69)
+        assert collect(mut buffer).data.len() == 0
+        let _ = buffer.tick(70)
+        let expected = Vec.new<str>()
+        expected.push(entry[0..2].clone())
+        let rest = entry[2..entry.len()].clone()
+        let at: u64 = 0
+        while at < rest.len() {
+            let decoded = std.text.decode_char(rest, at)
+            expected.push(rest[at..at + decoded.len].clone())
+            at += decoded.len
+        }
+        expected.push("x")
+        expected.push("\r")
+        expected.push("\u{3}")
+        expected.push("\u{4}")
+        let actual = collect(mut buffer).data
+        assert actual.len() == expected.len()
+        let actual_index: u64 = 0
+        while actual_index < expected.len() {
+            assert actual[actual_index] == expected[actual_index]
+            actual_index += 1
+        }
+        assert buffer.get_buffer() == ""
+        let _ = buffer.feed("y\r\u{3}\u{4}", 70)
+        let events = collect(mut buffer).data
+        assert events.len() == 4
+        assert events[0] == "y"
+        assert events[1] == "\r"
+        assert events[2] == "\u{3}"
+        assert events[3] == "\u{4}"
+        checked += 1
+        case_index += 1
+    }
+    assert checked == ambiguous.len()
+}
+
+test "reply header assembled within ambiguous timeout is recognized" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}]1", 0)
+    let _ = buffer.tick(5)
+    let _ = buffer.feed("0;", 5)
+    assert buffer.pending_deadline_ms().is_none()
+    let _ = buffer.tick(5000)
+    assert collect(mut buffer).data.len() == 0
+    let _ = buffer.feed("rgb:ffff/ffff/ffff\u{1b}\\", 5000)
+    assert_texts(collect(mut buffer).data, ["\u{1b}]10;rgb:ffff/ffff/ffff\u{1b}\\"])
+}
+
+test "recovery from unterminated reply when a new escape arrives" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}]4;1;rgb:eaea/6c", 0)
+    let _ = buffer.tick(100)
+    let _ = buffer.feed("\u{1b}", 100)
+    let _ = buffer.tick(100)
+    let _ = buffer.feed("[Ahello", 200)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[A", "h", "e", "l", "l", "o"])
+}
+
+test "canceled replies discard until subsequent input" {
+    let buffer = buffer_with(10, 10)
+    for cancel in ["\u{18}", "\u{1a}"] {
+        let input = "\u{1b}]11;rgb:0000"
+        let data = ""
+        data.push(input)
+        data.push(cancel)
+        data.push("x")
+        let _ = buffer.feed(data, 0)
+    }
+    assert_texts(collect(mut buffer).data, ["x", "x"])
+}
+
+test "mixed characters and escape sequences" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("abc\u{1b}[A", 0)
+    assert_texts(collect(mut buffer).data, ["a", "b", "c", "\u{1b}[A"])
+    let _ = buffer.feed("\u{1b}[Aabc", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[A", "a", "b", "c"])
+    let _ = buffer.feed("\u{1b}[A\u{1b}[B\u{1b}[C", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[A", "\u{1b}[B", "\u{1b}[C"])
+    let _ = buffer.feed("abc\u{1b}[<35", 0)
+    assert_texts(collect(mut buffer).data, ["a", "b", "c"])
+    assert buffer.get_buffer() == "\u{1b}[<35"
+    let _ = buffer.feed(";20;5m", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[<35;20;5m"])
+}
+
+test "Kitty keyboard protocol sequences" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}[97u", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[97u"])
+    let _ = buffer.feed("\u{1b}[97;1:3u", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[97;1:3u"])
+    let _ = buffer.feed("\u{1b}[97u\u{1b}[97;1:3u", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[97u", "\u{1b}[97;1:3u"])
+    let _ = buffer.feed("\u{1b}[97u\u{1b}[97;1:3u\u{1b}[98u\u{1b}[98;1:3u", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[97u", "\u{1b}[97;1:3u", "\u{1b}[98u", "\u{1b}[98;1:3u"])
+    let _ = buffer.feed("\u{1b}[1;1:1A", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[1;1:1A"])
+    let _ = buffer.feed("\u{1b}[3;1:3~", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[3;1:3~"])
+}
+
+test "ESC ESC followed by CSI splits into Escape and the CSI sequence" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}\u{1b}[27;129:3u", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}", "\u{1b}[27;129:3u"])
+    let _ = buffer.feed("\u{1b}\u{1b}[27;1:3u", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}", "\u{1b}[27;1:3u"])
+    let _ = buffer.feed("\u{1b}\u{1b}", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}\u{1b}"])
+    let _ = buffer.feed("a\u{1b}[97;1:3u", 0)
+    assert_texts(collect(mut buffer).data, ["a", "\u{1b}[97;1:3u"])
+}
+
+test "duplicate raw character after matching Kitty printable sequence is dropped" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}[224uà", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[224u"])
+    let _ = buffer.feed("\u{1b}[64u", 0)
+    let _ = buffer.feed("@", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[64u"])
+    let _ = buffer.feed("\u{1b}[97ub", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[97u", "b"])
+    let _ = buffer.feed("\u{1b}[64;3u@", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[64;3u", "@"])
+    let _ = buffer.feed("\u{1b}[104u\u{1b}[104;1:3u\u{1b}[105u\u{1b}[105;1:3u", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[104u", "\u{1b}[104;1:3u", "\u{1b}[105u", "\u{1b}[105;1:3u"])
+}
+
+test "mouse events" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}[<0;10;5M", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[<0;10;5M"])
+    let _ = buffer.feed("\u{1b}[<0;10;5m", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[<0;10;5m"])
+    let _ = buffer.feed("\u{1b}[<35;20;5m", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[<35;20;5m"])
+    let _ = buffer.feed("\u{1b}[<3", 0)
+    let _ = buffer.feed("5;1", 0)
+    let _ = buffer.feed("5;", 0)
+    let _ = buffer.feed("10m", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[<35;15;10m"])
+    let _ = buffer.feed("\u{1b}[<35;1;1m\u{1b}[<35;2;2m\u{1b}[<35;3;3m", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[<35;1;1m", "\u{1b}[<35;2;2m", "\u{1b}[<35;3;3m"])
+}
+
+test "old-style mouse sequences" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}[M abc", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[M ab", "c"])
+    let _ = buffer.feed("\u{1b}[M", 0)
+    assert buffer.get_buffer() == "\u{1b}[M"
+    assert_texts(collect(mut buffer).data, [])
+    let _ = buffer.feed(" a", 0)
+    assert buffer.get_buffer() == "\u{1b}[M a"
+    assert_texts(collect(mut buffer).data, [])
+    let _ = buffer.feed("b", 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[M ab"])
+}
+
+test "empty input emits an empty data event" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("", 0)
+    assert_texts(collect(mut buffer).data, [""])
+}
+
+test "lone escape character timeout and flush" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}", 0)
+    assert_texts(collect(mut buffer).data, [])
+    let _ = buffer.tick(15)
+    assert_texts(collect(mut buffer).data, ["\u{1b}"])
+
+    let _ = buffer.feed("\u{1b}", 20)
+    assert_texts(collect(mut buffer).data, [])
+    let flushed = buffer.flush()
+    assert_texts(flushed, ["\u{1b}"])
+    assert buffer.get_buffer() == ""
+}
+
+test "flush returns empty when nothing is buffered" {
+    let buffer = buffer_with(10, 10)
+    assert buffer.flush().len() == 0
+}
+
+test "buffer input via feed_bytes" {
+    let buffer = buffer_with(10, 10)
+    let bytes = std.bytes.of_str("\u{1b}[A")
+    let _ = buffer.feed_bytes(bytes, 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}[A"])
+    let single = Vec.new<u8>()
+    single.push(225)
+    let _ = buffer.feed_bytes(single, 0)
+    assert_texts(collect(mut buffer).data, ["\u{1b}a"])
+}
+
+test "very long sequences are emitted whole" {
+    let buffer = buffer_with(10, 10)
+    let long_sequence = "\u{1b}["
+    let index: u64 = 0
+    while index < 50 {
+        long_sequence.push("1;")
+        index += 1
+    }
+    long_sequence.push("H")
+    let _ = buffer.feed(long_sequence, 0)
+    assert_texts(collect(mut buffer).data, [long_sequence])
+}
+
+test "clear drops buffered input without emitting" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}[<35", 0)
+    assert buffer.get_buffer() == "\u{1b}[<35"
+    buffer.clear()
+    assert buffer.get_buffer() == ""
+    assert collect(mut buffer).data.len() == 0
+}
+
+test "destroy clears buffer and cancels pending timeouts" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}[<35", 0)
+    buffer.destroy()
+    assert buffer.get_buffer() == ""
+    let _ = buffer.tick(20)
+    assert collect(mut buffer).data.len() == 0
+}
+
+test "bracketed paste emits paste events and re-parses remaining input" {
+    let buffer = buffer_with(10, 10)
+    let _ = buffer.feed("\u{1b}[200~hello world\u{1b}[201~", 0)
+    let result = collect(mut buffer)
+    assert_texts(result.data, [])
+    assert_texts(result.paste, ["hello world"])
+
+    let _ = buffer.feed("\u{1b}[200~", 0)
+    let _ = buffer.feed("hello ", 0)
+    let _ = buffer.feed("world\u{1b}[201~", 0)
+    let chunked = collect(mut buffer)
+    assert_texts(chunked.data, [])
+    assert_texts(chunked.paste, ["hello world"])
+
+    let input = "\u{1b}[200~ab\u{1b}[201~c"
+    let chunk_size: u64 = 1
+    while chunk_size <= input.len() {
+        let case_buffer = buffer_with(10, 10)
+        let offset: u64 = 0
+        while offset < input.len() {
+            let end = if offset + chunk_size < input.len() { offset + chunk_size } else { input.len() }
+            let _ = case_buffer.feed(input[offset..end], 0)
+            offset = end
+        }
+        let result = collect(mut case_buffer)
+        assert_texts(result.paste, ["ab"])
+        assert_texts(result.data, ["c"])
+        chunk_size += 1
+    }
+
+    let _ = buffer.feed("a", 0)
+    let _ = buffer.feed("\u{1b}[200~pasted\u{1b}[201~", 0)
+    let _ = buffer.feed("b", 0)
+    let mixed = collect(mut buffer)
+    assert_texts(mixed.data, ["a", "b"])
+    assert_texts(mixed.paste, ["pasted"])
+
+    let _ = buffer.feed("\u{1b}[200~line1\nline2\nline3\u{1b}[201~", 0)
+    assert_texts(collect(mut buffer).paste, ["line1\nline2\nline3"])
+    let _ = buffer.feed("\u{1b}[200~Hello 世界 🎉\u{1b}[201~", 0)
+    let unicode = collect(mut buffer)
+    assert_texts(unicode.paste, ["Hello 世界 🎉"])
+    assert_texts(unicode.data, [])
+}
+
+test "buffer options preserve defaults" {
+    let buffer = tui_terminal.StdinBuffer.new()
+    let _ = buffer.feed("\u{1b}", 0)
+    assert buffer.pending_delay_ms() == .Some(10)
+    let other = tui_terminal.StdinBuffer.new()
+    let _ = other.feed("\u{1b}[", 0)
+    assert other.pending_delay_ms() == .Some(50)
+}

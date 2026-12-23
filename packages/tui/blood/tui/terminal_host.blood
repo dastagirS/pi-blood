@@ -1,0 +1,616 @@
+namespace pi_tui
+
+@derive(Copy, Eq)
+pub enum TerminalKind {
+    Memory,
+    Process,
+}
+
+@derive(Copy, Eq)
+pub enum KeyboardProtocolNegotiation {
+    KittyFlags(u64),
+    DeviceAttributes,
+}
+
+pub const TERMINAL_KITTY_KEYBOARD_PROTOCOL_QUERY: str = "\u{1b}[>7u\u{1b}[?u"
+pub const TERMINAL_DEVICE_ATTRIBUTES_QUERY: str = "\u{1b}[c"
+pub const TERMINAL_PROGRESS_ACTIVE_SEQUENCE: str = "\u{1b}]9;4;3\u{7}"
+pub const TERMINAL_PROGRESS_CLEAR_SEQUENCE: str = "\u{1b}]9;4;0\u{7}"
+pub const TERMINAL_PROGRESS_KEEPALIVE_MS: u64 = 1000
+pub const TERMINAL_PROTOCOL_FLAGS_DISABLE: str = "\u{1b}[<u"
+pub const TERMINAL_MODIFY_OTHER_KEYS_ENABLE: str = "\u{1b}[>4;2m"
+pub const TERMINAL_MODIFY_OTHER_KEYS_DISABLE: str = "\u{1b}[>4;0m"
+pub const TERMINAL_BRACKETED_PASTE_ENABLE: str = "\u{1b}[?2004h"
+pub const TERMINAL_BRACKETED_PASTE_DISABLE: str = "\u{1b}[?2004l"
+pub const TERMINAL_NATIVE_SHIFT_ENTER_SEQUENCE: str = "\u{1b}[13;2u"
+pub const TERMINAL_DEFAULT_ESCAPE_TIMEOUT_MS: u64 = 10
+pub const TERMINAL_DEFAULT_SSH_ESCAPE_TIMEOUT_MS: u64 = 100
+pub const TERMINAL_DEFAULT_COLUMNS: u64 = 80
+pub const TERMINAL_DEFAULT_ROWS: u64 = 24
+pub const TERMINAL_WRITE_HISTORY_LIMIT: u64 = 4096
+
+pub struct Terminal {
+    pub kind: TerminalKind = TerminalKind.Memory,
+    pub cols: u64 = TERMINAL_DEFAULT_COLUMNS,
+    pub rows: u64 = TERMINAL_DEFAULT_ROWS,
+    pub started: bool = false,
+    pub kitty_protocol_active: bool = false,
+    pub modify_other_keys_active: bool = false,
+    pub keyboard_protocol_pushed: bool = false,
+    pub pending_keyboard_protocol_device_attributes: u64 = 0,
+    pub keyboard_protocol_negotiation_buffer: str = "",
+    pub program_status: Option<tui_terminal.ProgramStatus> = .None,
+    pub program_status_supported: bool = false,
+    pub program_status_query_pending: bool = false,
+    pub progress_active: bool = false,
+    pub progress_keepalive_due_ms: Option<u64> = Option.None,
+    pub output: Vec<str> = Vec.new<str>(),
+    pub written: Vec<str> = Vec.new<str>(),
+    pub write_history_limit: u64 = TERMINAL_WRITE_HISTORY_LIMIT,
+    pub raw_mode_active: bool = false,
+    pub native_shift_enter_detection: bool = false,
+    pub native_shift_pressed: bool = false,
+    pub is_apple_terminal: bool = false,
+    pub write_log_path: str = "",
+    pub windows_virtual_terminal_input_enabled: bool = false,
+    pub write_log_entries: Vec<str> = Vec.new<str>(),
+    pub record_output: bool = true,
+}
+
+pub fn Terminal.memory(cols: u64, rows: u64) -> Terminal {
+    Terminal {
+        kind: TerminalKind.Memory,
+        cols: if cols > 0 { cols } else { TERMINAL_DEFAULT_COLUMNS },
+        rows: if rows > 0 { rows } else { TERMINAL_DEFAULT_ROWS },
+    }
+}
+
+pub fn Terminal.process(cols: u64, rows: u64) -> Terminal {
+    Terminal {
+        kind: TerminalKind.Process,
+        cols: if cols > 0 { cols } else { TERMINAL_DEFAULT_COLUMNS },
+        rows: if rows > 0 { rows } else { TERMINAL_DEFAULT_ROWS },
+    }
+}
+
+/// Creates an in-memory terminal that discards writes without retaining output.
+pub fn Terminal.sink(cols: u64, rows: u64) -> Terminal {
+    Terminal {
+        kind: TerminalKind.Memory,
+        cols: if cols > 0 { cols } else { TERMINAL_DEFAULT_COLUMNS },
+        rows: if rows > 0 { rows } else { TERMINAL_DEFAULT_ROWS },
+        record_output: false,
+    }
+}
+
+pub fn Terminal.resize(mut t: Terminal, cols: u64, rows: u64) {
+    t.cols = if cols > 0 { cols } else { TERMINAL_DEFAULT_COLUMNS }
+    t.rows = if rows > 0 { rows } else { TERMINAL_DEFAULT_ROWS }
+}
+
+pub fn Terminal.record_write(mut t: Terminal, data: str) {
+    if !t.record_output {
+        return
+    }
+    t.output.push(data.clone())
+    t.written.push(data.clone())
+    if t.write_log_path.len() > 0 {
+        t.write_log_entries.push(data.clone())
+    }
+    while t.written.len() > t.write_history_limit {
+        let index: u64 = 1
+        while index < t.written.len() {
+            t.written[index - 1] = t.written[index].clone()
+            index += 1
+        }
+        t.written.pop() ?? ""
+    }
+}
+
+pub fn Terminal.write(mut t: Terminal, data: str) {
+    if data.len() == 0 {
+        return
+    }
+    t.record_write(data)
+}
+
+pub fn Terminal.take_output(mut t: Terminal) -> str {
+    let parts = std.mem.take(mut t.output)
+    std.text.join(parts, "")
+}
+
+pub fn Terminal.output_text(t: view Terminal) -> str {
+    std.text.join(t.written.clone(), "")
+}
+
+pub fn Terminal.clear_recorded_output(mut t: Terminal) {
+    t.output = Vec.new<str>()
+    t.written = Vec.new<str>()
+}
+
+/// Joins all captured write-log chunks without clearing them.
+pub fn Terminal.write_log_text(t: view Terminal) -> str {
+    std.text.join(t.write_log_entries, "")
+}
+
+/// Returns and clears pending write-log chunks.
+pub fn Terminal.take_write_log(mut t: Terminal) -> str {
+    let parts = std.mem.take(mut t.write_log_entries)
+    std.text.join(parts, "")
+}
+
+/// Configures the host write-log path used by subsequent writes.
+pub fn Terminal.configure_write_log(mut t: Terminal, path: str) {
+    t.write_log_path = path.clone()
+}
+
+/// Stops host write logging while leaving pending chunks drainable.
+pub fn Terminal.dispose(mut t: Terminal) {
+    t.write_log_path = ""
+}
+
+pub fn Terminal.move_by(mut t: Terminal, lines: i64) {
+    if lines > 0 {
+        t.write("\u{1b}[${lines}B")
+    } else if lines < 0 {
+        let up = 0 - lines
+        t.write("\u{1b}[${up}A")
+    }
+}
+
+pub fn Terminal.hide_cursor(mut t: Terminal) {
+    t.write("\u{1b}[?25l")
+}
+
+pub fn Terminal.show_cursor(mut t: Terminal) {
+    t.write("\u{1b}[?25h")
+}
+
+pub fn Terminal.clear_line(mut t: Terminal) {
+    t.write("\u{1b}[K")
+}
+
+pub fn Terminal.clear_from_cursor(mut t: Terminal) {
+    t.write("\u{1b}[J")
+}
+
+pub fn Terminal.clear_screen(mut t: Terminal) {
+    t.write("\u{1b}[2J\u{1b}[H")
+}
+
+pub fn Terminal.set_title(mut t: Terminal, title: str) {
+    let cleaned = tui_utils.replace_control_characters(title)
+    t.write("\u{1b}]0;${cleaned}\u{7}")
+}
+
+pub fn Terminal.set_screen_mode(mut t: Terminal, alternate: bool) {
+    if alternate {
+        t.write("\u{1b}[?1049h")
+    } else {
+        t.write("\u{1b}[?1049l")
+    }
+}
+
+pub fn Terminal.set_progress(mut t: Terminal, active: bool, now_ms: u64 = 0) {
+    if active {
+        t.progress_active = true
+        if t.progress_keepalive_due_ms.is_none() {
+            t.progress_keepalive_due_ms = Option.Some(now_ms + TERMINAL_PROGRESS_KEEPALIVE_MS)
+        }
+        t.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE)
+    } else {
+        t.progress_active = false
+        t.progress_keepalive_due_ms = Option.None
+        t.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE)
+    }
+}
+
+/// Re-emits active progress when the keepalive deadline is due.
+pub fn Terminal.tick(mut t: Terminal, now_ms: u64) -> bool {
+    if !t.progress_active {
+        return false
+    }
+    let due = match t.progress_keepalive_due_ms {
+        Option.Some(value) => value,
+        Option.None => {
+            t.progress_keepalive_due_ms = Option.Some(now_ms + TERMINAL_PROGRESS_KEEPALIVE_MS)
+            return false
+        },
+    }
+    if now_ms < due {
+        return false
+    }
+    t.progress_keepalive_due_ms = Option.Some(now_ms + TERMINAL_PROGRESS_KEEPALIVE_MS)
+    t.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE)
+    true
+}
+
+/// Returns the pending progress keepalive deadline while progress is active.
+pub fn Terminal.next_progress_keepalive_deadline_ms(t: view Terminal) -> Option<u64> {
+    if !t.progress_active {
+        return Option.None
+    }
+    t.progress_keepalive_due_ms
+}
+
+pub fn Terminal.set_program_status(mut t: Terminal, status: tui_terminal.ProgramStatus) {
+    if status.state == tui_terminal.ProgramStatusState.Clear {
+        t.program_status = .None
+    } else {
+        t.program_status = .Some(status.clone())
+    }
+    if t.program_status_supported {
+        t.write_program_status()
+    }
+}
+
+pub fn Terminal.write_program_status(mut t: Terminal) {
+    if !t.program_status_supported {
+        return
+    }
+    match t.program_status {
+        .Some(status) => {
+            let sequence = tui_terminal.format_program_status(status)
+            t.write(sequence)
+        }
+        .None => (),
+    }
+}
+
+pub fn Terminal.enable_modify_other_keys(mut t: Terminal) {
+    if t.kitty_protocol_active || t.modify_other_keys_active {
+        return
+    }
+    t.write(TERMINAL_MODIFY_OTHER_KEYS_ENABLE)
+    t.modify_other_keys_active = true
+}
+
+pub fn Terminal.disable_modify_other_keys(mut t: Terminal) {
+    if !t.modify_other_keys_active {
+        return
+    }
+    t.write(TERMINAL_MODIFY_OTHER_KEYS_DISABLE)
+    t.modify_other_keys_active = false
+}
+
+pub fn Terminal.start(mut t: Terminal) {
+    if t.started {
+        return
+    }
+    t.started = true
+    t.write(TERMINAL_BRACKETED_PASTE_ENABLE)
+    t.keyboard_protocol_pushed = true
+    t.pending_keyboard_protocol_device_attributes += 1
+    t.keyboard_protocol_negotiation_buffer = ""
+    t.program_status_supported = false
+    t.program_status_query_pending = true
+    t.write(TERMINAL_KITTY_KEYBOARD_PROTOCOL_QUERY)
+    t.write(tui_terminal.PROGRAM_STATUS_QUERY)
+    t.write(TERMINAL_DEVICE_ATTRIBUTES_QUERY)
+    t.write_program_status()
+}
+
+pub fn Terminal.stop(mut t: Terminal) {
+    t.progress_keepalive_due_ms = Option.None
+    if t.progress_active {
+        t.progress_active = false
+        t.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE)
+    }
+    if t.program_status_supported && t.program_status.is_some() {
+        t.write(tui_terminal.format_program_status(tui_terminal.ProgramStatus {
+            state: tui_terminal.ProgramStatusState.Clear,
+        }))
+    }
+    t.program_status_supported = false
+    t.program_status_query_pending = false
+    t.write(TERMINAL_BRACKETED_PASTE_DISABLE)
+    let should_disable_kitty = t.keyboard_protocol_pushed || t.kitty_protocol_active
+    t.keyboard_protocol_negotiation_buffer = ""
+    if should_disable_kitty {
+        t.write(TERMINAL_PROTOCOL_FLAGS_DISABLE)
+        t.keyboard_protocol_pushed = false
+        t.kitty_protocol_active = false
+    }
+    t.disable_modify_other_keys()
+    t.started = false
+}
+
+/// Disables keyboard protocols before draining pending terminal input.
+pub fn Terminal.begin_drain_input(mut t: Terminal) {
+    let should_disable_kitty = t.keyboard_protocol_pushed || t.kitty_protocol_active
+    t.keyboard_protocol_negotiation_buffer = ""
+    if should_disable_kitty {
+        t.write(TERMINAL_PROTOCOL_FLAGS_DISABLE)
+        t.keyboard_protocol_pushed = false
+        t.kitty_protocol_active = false
+    }
+    t.disable_modify_other_keys()
+}
+
+pub fn Terminal.exit_restore_sequences(t: Terminal, before: str, after: str) -> str {
+    let sequence = before.clone()
+    if t.progress_active {
+        sequence.push(TERMINAL_PROGRESS_CLEAR_SEQUENCE)
+    }
+    sequence.push(TERMINAL_BRACKETED_PASTE_DISABLE)
+    if t.keyboard_protocol_pushed || t.kitty_protocol_active {
+        sequence.push(TERMINAL_PROTOCOL_FLAGS_DISABLE)
+    }
+    if t.modify_other_keys_active {
+        sequence.push(TERMINAL_MODIFY_OTHER_KEYS_DISABLE)
+    }
+    sequence.push(after)
+    sequence
+}
+
+pub fn parse_keyboard_protocol_negotiation_sequence(
+    sequence: str,
+) -> Option<KeyboardProtocolNegotiation> {
+    let len = sequence.len()
+    if len == 0 || sequence.byte(0) != 0x1b {
+        return .None
+    }
+    if len < 2 || sequence.byte(1) != 0x5b {
+        return .None
+    }
+    if len >= 4 && sequence.byte(2) == 0x3f {
+        let last = sequence.byte(len - 1)
+        if last == 0x75 {
+            let digits = sequence[3..len - 1]
+            if digits.len() == 0 {
+                return .None
+            }
+            let parsed = parse_unsigned_decimal(digits)
+            return match parsed {
+                Option.Some(value) => Option.Some(KeyboardProtocolNegotiation.KittyFlags(value)),
+                Option.None => Option.None,
+            }
+        }
+        if last == 0x63 {
+            let body = sequence[3..len - 1]
+            if is_device_attribute_body(body) {
+                return Option.Some(KeyboardProtocolNegotiation.DeviceAttributes)
+            }
+        }
+    }
+    Option.None
+}
+
+fn parse_unsigned_decimal(text: str) -> Option<u64> {
+    if text.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    let index: u64 = 0
+    while index < text.len() {
+        let byte = text.byte(index)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        let next = value * 10 + (byte - 48).to_u64()
+        if next < value {
+            return .None
+        }
+        value = next
+        index += 1
+    }
+    Option.Some(value)
+}
+
+fn is_device_attribute_body(body: str) -> bool {
+    let index: u64 = 0
+    while index < body.len() {
+        let byte = body.byte(index)
+        if !((byte >= 48 && byte <= 57) || byte == 59) {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+pub fn is_keyboard_protocol_negotiation_prefix(sequence: str) -> bool {
+    if sequence == "\u{1b}[" {
+        return true
+    }
+    if sequence.len() < 3 || sequence.byte(0) != 0x1b || sequence.byte(1) != 0x5b || sequence.byte(2) != 0x3f {
+        return false
+    }
+    let index: u64 = 3
+    while index < sequence.len() {
+        let byte = sequence.byte(index)
+        if !((byte >= 48 && byte <= 57) || byte == 59) {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+fn clear_negotiation_buffer(mut t: Terminal) {
+    t.keyboard_protocol_negotiation_buffer = ""
+}
+
+fn handle_negotiation_sequence(
+    mut t: Terminal,
+    negotiation: KeyboardProtocolNegotiation,
+) -> bool {
+    clear_negotiation_buffer(mut t)
+    match negotiation {
+        KeyboardProtocolNegotiation.DeviceAttributes => {
+            if t.pending_keyboard_protocol_device_attributes == 0 {
+                return false
+            }
+            t.pending_keyboard_protocol_device_attributes -= 1
+            if t.pending_keyboard_protocol_device_attributes == 0 {
+                t.program_status_query_pending = false
+            }
+        },
+        KeyboardProtocolNegotiation.KittyFlags(flags) => {
+            if flags != 0 {
+                t.disable_modify_other_keys()
+                t.kitty_protocol_active = true
+            } else {
+                t.enable_modify_other_keys()
+            }
+            return true
+        },
+    }
+    if !t.kitty_protocol_active {
+        t.enable_modify_other_keys()
+    }
+    true
+}
+
+pub fn Terminal.ingest_input_sequence(mut t: Terminal, sequence: str) -> Vec<str> {
+    let forwarded = Vec.new<str>()
+    if tui_terminal.is_program_status_reply(sequence) {
+        if t.program_status_query_pending {
+            t.program_status_query_pending = false
+            t.program_status_supported = true
+            t.write_program_status()
+        }
+        return forwarded
+    }
+    let combined = if t.keyboard_protocol_negotiation_buffer.len() > 0 {
+        "${t.keyboard_protocol_negotiation_buffer}${sequence}"
+    } else {
+        sequence.clone()
+    }
+    match parse_keyboard_protocol_negotiation_sequence(combined) {
+        Option.Some(negotiation) => {
+            let _ = handle_negotiation_sequence(mut t, negotiation)
+            return forwarded
+        },
+        Option.None => (),
+    }
+    if is_keyboard_protocol_negotiation_prefix(combined) {
+        t.keyboard_protocol_negotiation_buffer = combined
+        return forwarded
+    }
+    if t.keyboard_protocol_negotiation_buffer.len() > 0 {
+        let buffered = t.keyboard_protocol_negotiation_buffer.clone()
+        clear_negotiation_buffer(mut t)
+        forwarded.push(buffered)
+    }
+    match parse_keyboard_protocol_negotiation_sequence(sequence) {
+        Option.Some(negotiation) => {
+            let _ = handle_negotiation_sequence(mut t, negotiation)
+            return forwarded
+        },
+        Option.None => (),
+    }
+    if is_keyboard_protocol_negotiation_prefix(sequence) {
+        t.keyboard_protocol_negotiation_buffer = sequence.clone()
+        return forwarded
+    }
+    let normalized = normalize_native_input(
+        sequence,
+        NativeInputState {
+            should_detect: t.native_shift_enter_detection || t.is_apple_terminal,
+            is_shift_pressed: t.native_shift_pressed,
+        },
+    )
+    forwarded.push(normalized)
+    forwarded
+}
+
+pub fn flush_negotiation_buffer_as_input(mut t: Terminal) -> Vec<str> {
+    let forwarded = Vec.new<str>()
+    if t.keyboard_protocol_negotiation_buffer.len() == 0 {
+        return forwarded
+    }
+    let buffered = t.keyboard_protocol_negotiation_buffer.clone()
+    clear_negotiation_buffer(mut t)
+    forwarded.push(buffered)
+    forwarded
+}
+
+pub fn resolve_escape_timeout_ms(configured: Option<u64>, ssh_session: bool) -> u64 {
+    match configured {
+        Option.Some(value) => {
+            if value > 0 {
+                value
+            } else if ssh_session {
+                TERMINAL_DEFAULT_SSH_ESCAPE_TIMEOUT_MS
+            } else {
+                TERMINAL_DEFAULT_ESCAPE_TIMEOUT_MS
+            }
+        },
+        Option.None => {
+            if ssh_session {
+                TERMINAL_DEFAULT_SSH_ESCAPE_TIMEOUT_MS
+            } else {
+                TERMINAL_DEFAULT_ESCAPE_TIMEOUT_MS
+            }
+        },
+    }
+}
+
+pub fn is_apple_terminal_session(platform_darwin: bool, term_program: str) -> bool {
+    platform_darwin && term_program == "Apple_Terminal"
+}
+
+/// Configures Apple Terminal and native Shift+Enter detection from explicit platform inputs.
+pub fn Terminal.configure_native_input(
+    mut t: Terminal,
+    platform_darwin: bool,
+    term_program: str,
+) {
+    let apple_terminal = is_apple_terminal_session(platform_darwin, term_program)
+    t.is_apple_terminal = apple_terminal
+    t.native_shift_enter_detection = apple_terminal
+}
+
+/// Refreshes Shift state from the native platform helper when platform detection applies.
+pub fn Terminal.refresh_native_shift_pressed(mut t: Terminal) needs { tui_native.NativePlatform } {
+    if t.native_shift_enter_detection || t.is_apple_terminal {
+        t.native_shift_pressed = tui_native.is_modifier_pressed("shift")
+    }
+}
+
+/// Enables Windows virtual terminal input for the console when supported.
+pub fn Terminal.enable_windows_virtual_terminal_input(mut t: Terminal) needs { tui_native.NativePlatform } {
+    if std.os.windows() {
+        t.windows_virtual_terminal_input_enabled = tui_native.enable_virtual_terminal_input()
+    }
+}
+
+fn is_native_shift_enter_candidate(data: str) -> bool {
+    data == "\u{0d}" || data == "\u{1b}\u{0d}"
+}
+
+/// Native Shift+Enter detection and shift-modifier flags.
+@derive(Copy, Eq)
+pub struct NativeInputState {
+    pub should_detect: bool = false,
+    pub is_shift_pressed: bool = false,
+}
+
+/// Apple Terminal detection and shift-modifier flags.
+@derive(Copy, Eq)
+pub struct AppleTerminalInputState {
+    pub is_apple_terminal: bool = false,
+    pub is_shift_pressed: bool = false,
+}
+
+pub fn normalize_native_shift_enter_input(data: str, state: NativeInputState) -> str {
+    if state.should_detect && is_native_shift_enter_candidate(data) && state.is_shift_pressed {
+        return TERMINAL_NATIVE_SHIFT_ENTER_SEQUENCE
+    }
+    data.clone()
+}
+
+pub fn normalize_apple_terminal_input(data: str, state: AppleTerminalInputState) -> str {
+    normalize_native_shift_enter_input(
+        data,
+        NativeInputState {
+            should_detect: state.is_apple_terminal,
+            is_shift_pressed: state.is_shift_pressed,
+        },
+    )
+}
+
+pub fn normalize_native_input(data: str, state: NativeInputState) -> str {
+    normalize_native_shift_enter_input(data, state)
+}

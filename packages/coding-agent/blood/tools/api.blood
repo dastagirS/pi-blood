@@ -1,0 +1,733 @@
+namespace pi_agent_tools
+
+pub struct ToolResult {
+    pub call_id: str = ""
+    pub name: str = ""
+    pub title: str = ""
+    pub output: str = ""
+    pub diff: str = ""
+    pub is_error: bool = false
+    pub exit_code: Option<i32> = .None
+    pub duration_ms: u64 = 0
+}
+
+pub struct ApprovalRequest {
+    pub call_id: str = ""
+    pub tool_name: str = ""
+    pub title: str = ""
+    pub details: str = ""
+    pub destructive: bool = false
+}
+
+pub enum ToolInvocation {
+    List { path: str },
+    Read { path: str, offset: u64, limit: u64 },
+    Write { path: str, content: str },
+    Edit { path: str, old_text: str, new_text: str },
+    RunCommand { command: str },
+}
+
+pub enum ToolPrepareResult {
+    Ready { invocation: ToolInvocation, approval: Option<ApprovalRequest> },
+    Invalid { call_id: str, name: str, message: str },
+}
+
+priv struct ToolContext {
+    call_id: str,
+    name: str,
+    workspace_root: str,
+}
+
+priv const MAX_LIST_ENTRIES: u64 = 500
+priv const MAX_OUTPUT_BYTES: u64 = 65_536
+priv const MAX_READ_LINES: u64 = 2_000
+priv const MAX_FILE_BYTES: u64 = 4_194_304
+priv const MAX_COMMAND_OUTPUT_BYTES: u64 = 65_536
+priv const COMMAND_TIMEOUT_NS: u64 = 10_000_000_000
+priv const NANOS_PER_MILLI: u64 = 1_000_000
+priv const NOTICE_RESERVE_BYTES: u64 = 256
+
+pub fn tool_specs() -> Vec<pi_provider.ProviderToolSpec> {
+    let specs = Vec.new<pi_provider.ProviderToolSpec>()
+    specs.push(pi_provider.ProviderToolSpec {
+        name: "list",
+        description: "List directory entries inside the workspace. Returns sorted entry names with a trailing slash for directories, bounded to 500 entries and 64KB.",
+        parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Directory path relative to the workspace root. Defaults to the workspace root."}},"additionalProperties":false}"#,
+    })
+    specs.push(pi_provider.ProviderToolSpec {
+        name: "read",
+        description: "Read a UTF-8 text file inside the workspace with 1-indexed line offset and limit. Output is bounded to 2000 lines and 64KB.",
+        parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path relative to the workspace root."},"offset":{"type":"integer","minimum":1,"description":"1-indexed line number to start reading from."},"limit":{"type":"integer","minimum":1,"description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}"#,
+    })
+    specs.push(pi_provider.ProviderToolSpec {
+        name: "write",
+        description: "Create or overwrite a file inside the workspace, creating parent directories as needed.",
+        parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path relative to the workspace root."},"content":{"type":"string","description":"Full file content to write."}},"required":["path","content"],"additionalProperties":false}"#,
+    })
+    specs.push(pi_provider.ProviderToolSpec {
+        name: "edit",
+        description: "Replace one unique exact text match in a UTF-8 file inside the workspace and return a unified diff.",
+        parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path relative to the workspace root."},"old_text":{"type":"string","description":"Exact text to replace; must occur exactly once."},"new_text":{"type":"string","description":"Replacement text."}},"required":["path","old_text","new_text"],"additionalProperties":false}"#,
+    })
+    specs.push(pi_provider.ProviderToolSpec {
+        name: "run_command",
+        description: "Run a shell command inside the workspace root with a 10 second timeout and bounded output.",
+        parameters_json: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run with sh -c or cmd /C."}},"required":["command"],"additionalProperties":false}"#,
+    })
+    specs
+}
+
+pub fn prepare_tool_call(call: pi_provider.ProviderToolCall) -> ToolPrepareResult {
+    let arguments: [u8] = call.arguments_json
+    let scan: std.json.Cursor = std.json.Cursor.new(arguments)
+    let doc_opt: Option<std.json.Cursor> = scan.next_doc() catch {
+        std.json.Bad { .. } => { return prepare_invalid(call.id, call.name, "invalid JSON arguments") },
+    }
+    let doc = match doc_opt {
+        .None => { return prepare_invalid(call.id, call.name, "arguments must be a JSON object") },
+        .Some(c) => c,
+    }
+    let kind = doc.kind() catch {
+        std.json.Bad { .. } => { return prepare_invalid(call.id, call.name, "invalid JSON arguments") },
+    }
+    if !(kind is .Object) {
+        return prepare_invalid(call.id, call.name, "arguments must be a JSON object")
+    }
+    let trail_scan: std.json.Cursor = std.json.Cursor.new(arguments)
+    let first_trail: Option<std.json.Cursor> = trail_scan.next_doc() catch {
+        std.json.Bad { .. } => { return prepare_invalid(call.id, call.name, "invalid JSON arguments") },
+    }
+    if first_trail is .None {
+        return prepare_invalid(call.id, call.name, "arguments must be a JSON object")
+    }
+    let second_trail: Option<std.json.Cursor> = trail_scan.next_doc() catch {
+        std.json.Bad { .. } => { return prepare_invalid(call.id, call.name, "invalid trailing JSON data") },
+    }
+    if second_trail is .Some(_) {
+        return prepare_invalid(call.id, call.name, "arguments must contain exactly one JSON object")
+    }
+    if call.name == "list" { return prepare_list(doc, call.id, call.name) }
+    if call.name == "read" { return prepare_read(doc, call.id, call.name) }
+    if call.name == "write" { return prepare_write(doc, call.id, call.name) }
+    if call.name == "edit" { return prepare_edit(doc, call.id, call.name) }
+    if call.name == "run_command" { return prepare_run_command(doc, call.id, call.name) }
+    prepare_invalid(call.id, call.name, "unknown tool: ${call.name}")
+}
+
+pub fn invalid_tool_result(call_id: str, name: str, message: str) -> ToolResult {
+    ToolResult { call_id: call_id.clone(), name: name.clone(), title: "Invalid tool call", output: message.clone(), is_error: true }
+}
+
+pub fn execute_tool(
+    call_id: str,
+    name: str,
+    invocation: ToolInvocation,
+    workspace_root: str,
+    approved: bool,
+) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    let context = ToolContext {
+        call_id: call_id.clone(),
+        name: name.clone(),
+        workspace_root: workspace_root.clone(),
+    }
+    let result: ToolResult = match invocation {
+        ToolInvocation.List { path } => execute_list(context, path),
+        ToolInvocation.Read { path, offset, limit } => execute_read(context, path, offset, limit),
+        ToolInvocation.Write { path, content } => if approved {
+            execute_write(context, path, content)
+        } else {
+            approval_denied(context, "write")
+        },
+        ToolInvocation.Edit { path, old_text, new_text } => if approved {
+            execute_edit(context, path, old_text, new_text)
+        } else {
+            approval_denied(context, "edit")
+        },
+        ToolInvocation.RunCommand { command } => if approved {
+            execute_run_command(context, command)
+        } else {
+            approval_denied(context, "run_command")
+        },
+    }
+    let finished_ns = std.sys.Clock.now()
+    let elapsed_ns = if finished_ns >= started_ns { finished_ns - started_ns } else { 0 }
+    result.duration_ms = elapsed_ns / NANOS_PER_MILLI
+    result
+}
+
+priv fn prepare_invalid(call_id: str, tool_name: str, message: str) -> ToolPrepareResult {
+    ToolPrepareResult.Invalid { call_id: call_id.clone(), name: tool_name.clone(), message: message.clone() }
+}
+
+priv fn field_str(c: std.json.Cursor, key: str) -> Result<str, str> {
+    let value: Option<str> = c.opt_str(key) catch {
+        std.json.Bad { .. } => { return Result.Err("argument '${key}' must be a string") },
+    }
+    match value {
+        .Some(text) => Result.Ok(text),
+        .None => Result.Err("missing required argument '${key}'"),
+    }
+}
+
+priv fn field_str_opt(c: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let value: Option<str> = c.opt_str(key) catch {
+        std.json.Bad { .. } => { return Result.Err("argument '${key}' must be a string") },
+    }
+    Result.Ok(value)
+}
+
+priv fn field_u64(c: std.json.Cursor, key: str) -> Result<Option<u64>, str> {
+    let value: Option<u64> = c.opt_u64(key) catch {
+        std.json.Bad { .. } => { return Result.Err("argument '${key}' must be a non-negative integer") },
+    }
+    Result.Ok(value)
+}
+
+priv fn prepare_list(c: std.json.Cursor, call_id: str, tool_name: str) -> ToolPrepareResult {
+    let path_value: Result<Option<str>, str> = field_str_opt(c, "path")
+    let path_opt = match path_value {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    let path = match path_opt {
+        .Some(v) => if v.trim().len() == 0 { "." } else { v },
+        .None => ".",
+    }
+    ToolPrepareResult.Ready {
+        invocation: ToolInvocation.List { path: path },
+        approval: Option.None,
+    }
+}
+
+priv fn prepare_read(c: std.json.Cursor, call_id: str, tool_name: str) -> ToolPrepareResult {
+    let path_value: Result<str, str> = field_str(c, "path")
+    let path = match path_value {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    if path.trim().len() == 0 {
+        return prepare_invalid(call_id, tool_name, "argument 'path' must not be empty")
+    }
+    let offset_value: Result<Option<u64>, str> = field_u64(c, "offset")
+    let offset_opt = match offset_value {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    let limit_value: Result<Option<u64>, str> = field_u64(c, "limit")
+    let limit_opt = match limit_value {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    let offset = match offset_opt { .Some(v) => v, .None => 1 }
+    let limit = match limit_opt { .Some(v) => v, .None => 0 }
+    ToolPrepareResult.Ready {
+        invocation: ToolInvocation.Read { path: path, offset: offset, limit: limit },
+        approval: Option.None,
+    }
+}
+
+priv fn prepare_write(c: std.json.Cursor, call_id: str, tool_name: str) -> ToolPrepareResult {
+    let path_value: Result<str, str> = field_str(c, "path")
+    let path = match path_value {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    if path.trim().len() == 0 {
+        return prepare_invalid(call_id, tool_name, "argument 'path' must not be empty")
+    }
+    let content_value: Result<str, str> = field_str(c, "content")
+    let content = match content_value {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    let approval = ApprovalRequest {
+        call_id: call_id.clone(),
+        tool_name: tool_name.clone(),
+        title: "Write ${path}",
+        details: "Write ${content.len()} bytes to ${path}",
+        destructive: true,
+    }
+    ToolPrepareResult.Ready {
+        invocation: ToolInvocation.Write { path: path, content: content },
+        approval: Option.Some(approval),
+    }
+}
+
+priv fn prepare_edit(c: std.json.Cursor, call_id: str, tool_name: str) -> ToolPrepareResult {
+    let path_value: Result<str, str> = field_str(c, "path")
+    let path = match path_value {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    if path.trim().len() == 0 {
+        return prepare_invalid(call_id, tool_name, "argument 'path' must not be empty")
+    }
+    let old_primary: Result<Option<str>, str> = field_str_opt(c, "old_text")
+    let old_opt = match old_primary {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    let old_opt = match old_opt {
+        .Some(v) => Option.Some(v),
+        .None => match field_str_opt(c, "oldText") {
+            .Ok(v) => v,
+            .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+        },
+    }
+    let old_text = match old_opt {
+        .Some(v) => v,
+        .None => { return prepare_invalid(call_id, tool_name, "missing required argument 'old_text'") },
+    }
+    if old_text.len() == 0 {
+        return prepare_invalid(call_id, tool_name, "argument 'old_text' must not be empty")
+    }
+    let new_primary: Result<Option<str>, str> = field_str_opt(c, "new_text")
+    let new_opt = match new_primary {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    let new_opt = match new_opt {
+        .Some(v) => Option.Some(v),
+        .None => match field_str_opt(c, "newText") {
+            .Ok(v) => v,
+            .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+        },
+    }
+    let new_text = match new_opt {
+        .Some(v) => v,
+        .None => { return prepare_invalid(call_id, tool_name, "missing required argument 'new_text'") },
+    }
+    let approval = ApprovalRequest {
+        call_id: call_id.clone(),
+        tool_name: tool_name.clone(),
+        title: "Edit ${path}",
+        details: "Replace text in ${path}",
+        destructive: true,
+    }
+    ToolPrepareResult.Ready {
+        invocation: ToolInvocation.Edit { path: path, old_text: old_text, new_text: new_text },
+        approval: Option.Some(approval),
+    }
+}
+
+priv fn prepare_run_command(c: std.json.Cursor, call_id: str, tool_name: str) -> ToolPrepareResult {
+    let command_value: Result<str, str> = field_str(c, "command")
+    let command = match command_value {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    if command.trim().len() == 0 {
+        return prepare_invalid(call_id, tool_name, "argument 'command' must not be empty")
+    }
+    let approval = ApprovalRequest {
+        call_id: call_id.clone(),
+        tool_name: tool_name.clone(),
+        title: "Run command",
+        details: command.clone(),
+        destructive: true,
+    }
+    ToolPrepareResult.Ready {
+        invocation: ToolInvocation.RunCommand { command: command },
+        approval: Option.Some(approval),
+    }
+}
+
+priv fn tool_error(ctx: ToolContext, title: str, message: str) -> ToolResult {
+    ToolResult {
+        call_id: ctx.call_id.clone(),
+        name: ctx.name.clone(),
+        title: title.clone(),
+        output: message.clone(),
+        is_error: true,
+    }
+}
+
+priv fn approval_denied(ctx: ToolContext, action: str) -> ToolResult {
+    tool_error(ctx, "Approval required", "${action} requires approval before it can run")
+}
+
+priv fn confine_path(workspace_root: str, requested: str) -> Result<str, str> needs { std.sys.Fs } {
+    if requested.trim().len() == 0 {
+        return Result.Err("path must not be empty")
+    }
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, requested) {
+        return Result.Err("absolute paths are not allowed: ${requested}")
+    }
+    if std.path.has_win_prefix(requested) {
+        return Result.Err("prefixed paths are not allowed: ${requested}")
+    }
+    let relative = std.path.normalize_in(flavor, requested)
+    if relative == ".." || relative.starts_with("../") || relative.starts_with("..\\") {
+        return Result.Err("path escapes workspace root: ${requested}")
+    }
+    let joined = std.path.join_in(flavor, workspace_root, relative)
+    let normalized = std.path.normalize_in(flavor, joined)
+    let root_real: Option<str> = try {
+        Option.Some(std.path.resolve(workspace_root)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let target_real: Option<str> = try {
+        Option.Some(std.path.resolve(normalized)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if root_real is .Some(real_root) && target_real is .Some(real_target) {
+        if real_target != real_root && !std.path.is_under_in(flavor, real_target, real_root) {
+            return Result.Err("path escapes workspace root: ${requested}")
+        }
+    }
+    Result.Ok(normalized)
+}
+
+priv fn execute_list(ctx: ToolContext, requested_path: str) -> ToolResult needs { std.sys.Fs } {
+    let effective_path = if requested_path.trim().len() == 0 { "." } else { requested_path }
+    let title = "List ${effective_path}"
+    let confined = match confine_path(ctx.workspace_root, effective_path) {
+        .Ok(v) => v,
+        .Err(message) => { return tool_error(ctx, title, message) },
+    }
+    let entries = std.sys.Fs.list(confined) catch {
+        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to list ${effective_path}: ${kind.message()}") },
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let total = entries.len()
+    if total == 0 {
+        return ToolResult {
+            call_id: ctx.call_id.clone(),
+            name: ctx.name.clone(),
+            title: title.clone(),
+            output: "(empty directory)",
+            is_error: false,
+        }
+    }
+    let limit = if total < MAX_LIST_ENTRIES { total } else { MAX_LIST_ENTRIES }
+    let output = ""
+    let index: u64 = 0
+    let bytes_hit: bool = false
+    while index < limit {
+        let entry_name = entries[index].name
+        let rendered = if entries[index].kind is .Dir { "${entry_name}/" } else { entry_name.clone() }
+        let separator: u64 = if output.len() == 0 { 0 } else { 1 }
+        if output.len() + separator + rendered.len() > MAX_OUTPUT_BYTES - NOTICE_RESERVE_BYTES {
+            bytes_hit = true
+            break
+        }
+        if separator == 1 {
+            output.push("\n")
+        }
+        output.push(rendered)
+        index += 1
+    }
+    if bytes_hit {
+        output.push("\n\n[listing truncated at ${MAX_OUTPUT_BYTES} bytes]")
+    } else if total > limit {
+        output.push("\n\n[${limit} of ${total} entries shown; listing truncated]")
+    }
+    ToolResult {
+        call_id: ctx.call_id.clone(),
+        name: ctx.name.clone(),
+        title: title.clone(),
+        output: output,
+        is_error: false,
+    }
+}
+
+priv fn execute_read(
+    ctx: ToolContext,
+    requested_path: str,
+    offset: u64,
+    limit: u64,
+) -> ToolResult needs { std.sys.Fs } {
+    let title = "Read ${requested_path}"
+    let confined = match confine_path(ctx.workspace_root, requested_path) {
+        .Ok(v) => v,
+        .Err(message) => { return tool_error(ctx, title, message) },
+    }
+    let stat = std.sys.Fs.stat(confined) catch {
+        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to read ${requested_path}: ${kind.message()}") },
+    }
+    if stat.kind is .Dir {
+        return tool_error(ctx, title, "Cannot read directory: ${requested_path}")
+    }
+    if stat.len > MAX_FILE_BYTES {
+        return tool_error(ctx, title, "File is too large to read: ${requested_path}")
+    }
+    let bytes = std.sys.Fs.read(confined) catch {
+        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to read ${requested_path}: ${kind.message()}") },
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let lines = std.text.split(text, "\n")
+    let total = lines.len()
+    let start: u64 = if offset <= 1 { 0 } else { offset - 1 }
+    if start >= total {
+        return tool_error(ctx, title, "Offset ${offset} is beyond end of file (${total} lines total)")
+    }
+    let line_limit = if limit == 0 || limit > MAX_READ_LINES { MAX_READ_LINES } else { limit }
+    let output = ""
+    let index = start
+    let shown: u64 = 0
+    let bytes_hit: bool = false
+    while index < total && shown < line_limit {
+        let line = lines[index]
+        let separator: u64 = if output.len() == 0 { 0 } else { 1 }
+        if output.len() + separator + line.len() > MAX_OUTPUT_BYTES - NOTICE_RESERVE_BYTES {
+            if output.len() == 0 && line.len() > 0 {
+                let cut = std.text.floor_char_boundary(line, MAX_OUTPUT_BYTES - NOTICE_RESERVE_BYTES)
+                output.push(line[0..cut])
+            }
+            bytes_hit = true
+            break
+        }
+        if separator == 1 {
+            output.push("\n")
+        }
+        output.push(line)
+        shown += 1
+        index += 1
+    }
+    if bytes_hit || index < total {
+        let next_offset = start + shown + 1
+        output.push("\n\n[truncated: ${shown} lines shown from line ${start + 1} of ${total}; use offset=${next_offset} to continue]")
+    }
+    ToolResult {
+        call_id: ctx.call_id.clone(),
+        name: ctx.name.clone(),
+        title: title.clone(),
+        output: output,
+        is_error: false,
+    }
+}
+
+priv fn execute_write(ctx: ToolContext, requested_path: str, content: str) -> ToolResult needs { std.sys.Fs } {
+    let title = "Write ${requested_path}"
+    if content.len() > MAX_FILE_BYTES {
+        return tool_error(ctx, title, "Content is too large to write: ${requested_path}")
+    }
+    let confined = match confine_path(ctx.workspace_root, requested_path) {
+        .Ok(v) => v,
+        .Err(message) => { return tool_error(ctx, title, message) },
+    }
+    let flavor = std.path.host_flavor()
+    let parent_result: Result<str, str> = try {
+        Result.Ok(std.path.parent_in(flavor, confined)?)
+    } catch {
+        NotFound { .. } => Result.Err("invalid file path: ${requested_path}"),
+    }
+    let parent_path = match parent_result {
+        .Ok(v) => v,
+        .Err(message) => { return tool_error(ctx, title, message) },
+    }
+    std.sys.Fs.make_dir_all(parent_path) catch {
+        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to create parent directory for ${requested_path}: ${kind.message()}") },
+    }
+    std.sys.write_text(confined, content) catch {
+        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to write ${requested_path}: ${kind.message()}") },
+    }
+    ToolResult {
+        call_id: ctx.call_id.clone(),
+        name: ctx.name.clone(),
+        title: title.clone(),
+        output: "Wrote ${content.len()} bytes to ${requested_path}",
+        is_error: false,
+    }
+}
+
+priv fn execute_edit(
+    ctx: ToolContext,
+    requested_path: str,
+    old_text: str,
+    new_text: str,
+) -> ToolResult needs { std.sys.Fs } {
+    let title = "Edit ${requested_path}"
+    if old_text.len() == 0 {
+        return tool_error(ctx, title, "old_text must not be empty")
+    }
+    let confined = match confine_path(ctx.workspace_root, requested_path) {
+        .Ok(v) => v,
+        .Err(message) => { return tool_error(ctx, title, message) },
+    }
+    let stat = std.sys.Fs.stat(confined) catch {
+        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to read ${requested_path}: ${kind.message()}") },
+    }
+    if stat.kind is .Dir {
+        return tool_error(ctx, title, "Cannot edit directory: ${requested_path}")
+    }
+    if stat.len > MAX_FILE_BYTES {
+        return tool_error(ctx, title, "File is too large to edit: ${requested_path}")
+    }
+    let bytes = std.sys.Fs.read(confined) catch {
+        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to read ${requested_path}: ${kind.message()}") },
+    }
+    let content_opt: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let content = match content_opt {
+        .Some(v) => v,
+        .None => { return tool_error(ctx, title, "File is not valid UTF-8: ${requested_path}") },
+    }
+    let occurrences = std.text.count(content, old_text)
+    if occurrences == 0 {
+        return tool_error(ctx, title, "old_text not found in ${requested_path}")
+    }
+    if occurrences > 1 {
+        return tool_error(ctx, title, "old_text matched ${occurrences} times in ${requested_path}; it must be unique")
+    }
+    let position = std.text.find(content, old_text) catch {
+        NotFound { .. } => { return tool_error(ctx, title, "old_text not found in ${requested_path}") },
+    }
+    let new_content = "${content[0..position]}${new_text}${content[position + old_text.len()..content.len()]}"
+    if new_content.len() > MAX_FILE_BYTES {
+        return tool_error(ctx, title, "Edited file is too large: ${requested_path}")
+    }
+    let diff = build_edit_diff(requested_path, content, position, old_text.len(), new_text, new_content)
+    std.sys.write_text(confined, new_content) catch {
+        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to write ${requested_path}: ${kind.message()}") },
+    }
+    ToolResult {
+        call_id: ctx.call_id.clone(),
+        name: ctx.name.clone(),
+        title: title.clone(),
+        output: "Edited ${requested_path}",
+        diff: diff,
+        is_error: false,
+    }
+}
+
+priv fn line_start_before(text: str, at: u64) -> u64 {
+    let index = if at <= text.len() { at } else { text.len() }
+    while index > 0 {
+        if text.byte(index - 1) == '\n' {
+            return index
+        }
+        index -= 1
+    }
+    0
+}
+
+priv fn line_end_after(text: str, at: u64) -> u64 {
+    let index = if at <= text.len() { at } else { text.len() }
+    while index < text.len() {
+        if text.byte(index) == '\n' {
+            return index
+        }
+        index += 1
+    }
+    text.len()
+}
+
+priv fn count_newlines_before(text: str, at: u64) -> u64 {
+    let index: u64 = 0
+    let count: u64 = 0
+    let stop = if at <= text.len() { at } else { text.len() }
+    while index < stop {
+        if text.byte(index) == '\n' {
+            count += 1
+        }
+        index += 1
+    }
+    count
+}
+
+priv fn build_edit_diff(
+    display_path: str,
+    old_content: str,
+    position: u64,
+    old_length: u64,
+    new_text: str,
+    new_content: str,
+) -> str {
+    let line_start = line_start_before(old_content, position)
+    let old_line_end = line_end_after(old_content, position + old_length)
+    let old_block: str = old_content[line_start..old_line_end].clone()
+    let new_replacement_end = line_start + (position - line_start) + new_text.len()
+    let new_line_end = line_end_after(new_content, new_replacement_end)
+    let new_block: str = new_content[line_start..new_line_end].clone()
+    let start_line = count_newlines_before(old_content, line_start) + 1
+    let old_lines = std.text.split(old_block, "\n")
+    let new_lines = std.text.split(new_block, "\n")
+    let diff = "--- a/${display_path}\n+++ b/${display_path}\n@@ -${start_line},${old_lines.len()} +${start_line},${new_lines.len()} @@"
+    let index: u64 = 0
+    while index < old_lines.len() {
+        diff.push("\n-")
+        diff.push(old_lines[index])
+        index += 1
+    }
+    index = 0
+    while index < new_lines.len() {
+        diff.push("\n+")
+        diff.push(new_lines[index])
+        index += 1
+    }
+    diff
+}
+
+priv fn execute_run_command(ctx: ToolContext, command: str) -> ToolResult needs { std.sys.Process } {
+    let title = "Run command"
+    if command.trim().len() == 0 {
+        return tool_error(ctx, title, "command must not be empty")
+    }
+    let cmd: std.sys.Command = if std.os.windows() {
+        let shell = std.sys.command("cmd.exe")
+        std.sys.arg(mut shell, "/C")
+        std.sys.arg(mut shell, command)
+        shell
+    } else {
+        let shell = std.sys.command("/bin/sh")
+        std.sys.arg(mut shell, "-c")
+        std.sys.arg(mut shell, command)
+        shell
+    }
+    std.sys.in_dir(mut cmd, ctx.workspace_root)
+    std.sys.timeout(mut cmd, COMMAND_TIMEOUT_NS)
+    let output: std.sys.Output = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to run command: ${kind.message()}") },
+    }
+    let exit_code: Option<i32> = match output.status {
+        std.sys.Exit.Code { code } => Option.Some(code.to_i32()),
+        _ => Option.None,
+    }
+    let failed = match output.status {
+        std.sys.Exit.Code { code } => code != 0,
+        _ => true,
+    }
+    let timed_out = output.timed_out
+    let combined = ""
+    combined.push(output.stdout)
+    if output.stderr.len() > 0 {
+        if combined.len() > 0 {
+            combined.push("\n")
+        }
+        combined.push(output.stderr)
+    }
+    if timed_out {
+        if combined.len() > 0 {
+            combined.push("\n")
+        }
+        combined.push("[command timed out]")
+    } else if failed && exit_code is .None {
+        if combined.len() > 0 {
+            combined.push("\n")
+        }
+        combined.push("[command terminated abnormally]")
+    }
+    let final_output = if combined.len() > MAX_COMMAND_OUTPUT_BYTES {
+        let suffix = "\n[output truncated]"
+        let cut = std.text.floor_char_boundary(combined, MAX_COMMAND_OUTPUT_BYTES - suffix.len())
+        "${combined[0..cut]}${suffix}"
+    } else {
+        combined
+    }
+    ToolResult {
+        call_id: ctx.call_id.clone(),
+        name: ctx.name.clone(),
+        title: title.clone(),
+        output: final_output,
+        is_error: failed || timed_out,
+        exit_code: exit_code,
+    }
+}

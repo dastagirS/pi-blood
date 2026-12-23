@@ -1,0 +1,1430 @@
+namespace pi_tui
+
+/// One autocomplete suggestion item.
+pub struct AutocompleteItem {
+    pub value: str = ""
+    pub label: str = ""
+    pub description: str = ""
+    pub trigger: str = ""
+}
+
+/// One grouped set of suggestions and the prefix they replace.
+pub struct AutocompleteSuggestions {
+    pub items: Vec<AutocompleteItem> = Vec.new<AutocompleteItem>()
+    pub prefix: str = ""
+}
+
+/// One slash command completion source.
+pub struct SlashCommand {
+    pub name: str = ""
+    pub description: str = ""
+    pub argument_hint: str = ""
+    pub argument_items: Vec<AutocompleteItem> = Vec.new<AutocompleteItem>()
+    pub has_argument_completions: bool = false
+}
+
+/// One directory entry in the provider's pure file search index.
+@derive(Eq)
+pub struct FileEntry {
+    pub path: str = ""
+    pub is_directory: bool = false
+}
+
+/// When a forced Tab completion is allowed to run.
+pub enum AutocompleteTriggerRule {
+    Always
+    NotSlashCommandName
+    TextStartsWith(str)
+    Never
+}
+
+/// Result of applying an autocomplete item to edited lines.
+pub struct AppliedCompletion {
+    pub lines: Vec<str> = Vec.new<str>()
+    pub cursor_line: u64 = 0
+    pub cursor_col: u64 = 0
+}
+
+/// Pure provider for slash commands, path completion, and fuzzy file suggestions.
+pub struct AutocompleteProvider {
+    pub trigger_characters: Vec<str> = Vec.new<str>()
+    pub commands: Vec<SlashCommand> = Vec.new<SlashCommand>()
+    pub base_path: str = ""
+    pub entries: Vec<FileEntry> = Vec.new<FileEntry>()
+    pub home_path: str = ""
+    pub file_search_enabled: bool = true
+    pub trigger_rule: AutocompleteTriggerRule = AutocompleteTriggerRule.Always
+}
+
+priv struct PathPrefix {
+    raw_prefix: str
+    is_at_prefix: bool
+    is_quoted_prefix: bool
+}
+
+priv struct ScopedEntry {
+    path: str
+    remainder: str
+    is_directory: bool
+    score: i64
+}
+
+/// Creates a provider with commands and a base path.
+pub fn AutocompleteProvider.new(commands: Vec<SlashCommand>, base_path: str) -> AutocompleteProvider {
+    AutocompleteProvider {
+        commands: commands.clone(),
+        base_path: base_path.clone(),
+        trigger_rule: AutocompleteTriggerRule.NotSlashCommandName,
+    }
+}
+
+/// Creates a provider with an explicit pure directory entry index.
+pub fn AutocompleteProvider.with_entries(
+    commands: Vec<SlashCommand>,
+    base_path: str,
+    entries: Vec<FileEntry>,
+) -> AutocompleteProvider {
+    AutocompleteProvider {
+        commands: commands.clone(),
+        base_path: base_path.clone(),
+        entries: entries.clone(),
+        trigger_rule: AutocompleteTriggerRule.NotSlashCommandName,
+    }
+}
+
+/// Creates a provider for Tab-only file completion with no slash commands.
+pub fn AutocompleteProvider.paths(base_path: str, entries: Vec<FileEntry>) -> AutocompleteProvider {
+    AutocompleteProvider {
+        base_path: base_path.clone(),
+        entries: entries.clone(),
+        trigger_rule: AutocompleteTriggerRule.NotSlashCommandName,
+    }
+}
+
+/// Reports whether forced file completion is allowed for the cursor context.
+pub fn AutocompleteProvider.should_trigger_file_completion(
+    p: view AutocompleteProvider,
+    lines: Vec<str>,
+    cursor_line: u64,
+    cursor_col: u64,
+) -> bool {
+    match p.trigger_rule {
+        AutocompleteTriggerRule.Always => true,
+        AutocompleteTriggerRule.Never => false,
+        AutocompleteTriggerRule.NotSlashCommandName => {
+            if cursor_line >= lines.len() {
+                return true
+            }
+            let line = lines[cursor_line]
+            let col = if cursor_col > line.len() { line.len() } else { cursor_col }
+            let text = std.text.trim(line[0..col])
+            !(text.starts_with("/") && !text.contains(" "))
+        },
+        AutocompleteTriggerRule.TextStartsWith(prefix) => {
+            if cursor_line >= lines.len() {
+                return false
+            }
+            let line = lines[cursor_line]
+            let col = if cursor_col > line.len() { line.len() } else { cursor_col }
+            line[0..col].starts_with(prefix)
+        },
+    }
+}
+
+/// Returns provider suggestions for the current lines and cursor position.
+pub fn AutocompleteProvider.get_suggestions(
+    p: view AutocompleteProvider,
+    lines: Vec<str>,
+    cursor_line: u64,
+    cursor_col: u64,
+    force: bool,
+) -> Option<AutocompleteSuggestions> {
+    let current_line = if cursor_line < lines.len() { lines[cursor_line] } else { "" }
+    let col = if cursor_col > current_line.len() { current_line.len() } else { cursor_col }
+    let text_before = current_line[0..col].clone()
+    match autocomplete_extract_at_prefix(text_before) {
+        Option.Some(at_prefix) => {
+            let parsed = autocomplete_parse_path_prefix(at_prefix)
+            let suggestions = autocomplete_fuzzy_file_suggestions(
+                p,
+                parsed.raw_prefix,
+                parsed.is_quoted_prefix,
+            )
+            if suggestions.len() == 0 {
+                return Option.None
+            }
+            return Option.Some(AutocompleteSuggestions { items: suggestions, prefix: at_prefix.clone() })
+        },
+        Option.None => {},
+    }
+    let command_text = std.text.trim_start(text_before)
+    if !force && command_text.starts_with("/") {
+        let space_index = autocomplete_index_of_byte(command_text, 32)
+        if space_index < 0 {
+            let prefix = command_text[1..command_text.len()].clone()
+            let command_items = Vec.new<AutocompleteItem>()
+            let names = Vec.new<str>()
+            let index: u64 = 0
+            while index < p.commands.len() {
+                let command = p.commands[index]
+                let hint = command.argument_hint.clone()
+                let desc = command.description.clone()
+                let full_desc = if hint.len() > 0 {
+                    if desc.len() > 0 {
+                        let combined = ""
+                        combined.push(hint)
+                        combined.push(" — ")
+                        combined.push(desc)
+                        combined
+                    } else {
+                        hint
+                    }
+                } else {
+                    desc
+                }
+                command_items.push(AutocompleteItem {
+                    value: command.name.clone(),
+                    label: command.name.clone(),
+                    description: full_desc,
+                    trigger: "",
+                })
+                names.push(command.name.clone())
+                index += 1
+            }
+            let bare_keys = Vec.new<str>()
+            index = 0
+            while index < names.len() {
+                let name = names[index]
+                if name.starts_with("skill:") {
+                    bare_keys.push(name[6..name.len()].clone())
+                } else {
+                    bare_keys.push(name.clone())
+                }
+                index += 1
+            }
+            let bare_matches = tui_fuzzy.fuzzy_filter_indexed(prefix, bare_keys)
+            let matched_bare = Vec.new<u64>()
+            for entry in bare_matches {
+                matched_bare.push(entry.index)
+            }
+            let full_candidates = Vec.new<str>()
+            let full_indices = Vec.new<u64>()
+            index = 0
+            while index < names.len() {
+                let name = names[index]
+                let already = matched_bare.contains(index)
+                if name.starts_with("skill:") && !already {
+                    full_candidates.push(name.clone())
+                    full_indices.push(index)
+                }
+                index += 1
+            }
+            let full_matches = tui_fuzzy.fuzzy_filter_indexed(prefix, full_candidates)
+            let filtered = Vec.new<AutocompleteItem>()
+            for entry in bare_matches {
+                if entry.index < command_items.len() {
+                    let item = command_items[entry.index].clone()
+                    filtered.push(item)
+                }
+            }
+            for entry in full_matches {
+                if entry.index < full_indices.len() {
+                    let original = full_indices[entry.index]
+                    if original < command_items.len() {
+                        let item = command_items[original].clone()
+                        filtered.push(item)
+                    }
+                }
+            }
+            if filtered.len() == 0 {
+                return Option.None
+            }
+            return Option.Some(AutocompleteSuggestions { items: filtered, prefix: command_text.clone() })
+        }
+        let command_name = command_text[1..space_index.to_u64()].clone()
+        let argument_text = command_text[space_index.to_u64() + 1..command_text.len()].clone()
+        let index: u64 = 0
+        let found: Option<SlashCommand> = Option.None
+        while index < p.commands.len() {
+            let command = p.commands[index]
+            if command.name == command_name {
+                found = Option.Some(command.clone())
+            }
+            index += 1
+        }
+        match found {
+            Option.Some(command) => {
+                if !command.has_argument_completions || command.argument_items.len() == 0 {
+                    return Option.None
+                }
+                let argument_items = Vec.new<AutocompleteItem>()
+                let item_index: u64 = 0
+                while item_index < command.argument_items.len() {
+                    let item = command.argument_items[item_index]
+                    if argument_text.len() == 0 || item.value.starts_with(argument_text) {
+                        argument_items.push(item.clone())
+                    }
+                    item_index += 1
+                }
+                if argument_items.len() == 0 {
+                    return Option.None
+                }
+                return Option.Some(AutocompleteSuggestions {
+                    items: argument_items,
+                    prefix: argument_text,
+                })
+            },
+            Option.None => return Option.None,
+        }
+    }
+    let path_match_opt = autocomplete_extract_path_prefix(text_before, force)
+    let path_match = match path_match_opt {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    if !p.file_search_enabled {
+        return Option.None
+    }
+    let suggestions = autocomplete_file_suggestions(p, path_match)
+    if suggestions.len() == 0 {
+        return Option.None
+    }
+    Option.Some(AutocompleteSuggestions { items: suggestions, prefix: path_match })
+}
+
+/// Applies an item to the lines and returns the resulting text and cursor.
+pub fn AutocompleteProvider.apply_completion(
+    p: view AutocompleteProvider,
+    lines: Vec<str>,
+    cursor_line: u64,
+    cursor_col: u64,
+    item: AutocompleteItem,
+    prefix: str,
+) -> AppliedCompletion {
+    let _ = p
+    let current_line = if cursor_line < lines.len() { lines[cursor_line].clone() } else { "" }
+    let col = if cursor_col > current_line.len() { current_line.len() } else { cursor_col }
+    let prefix_len = prefix.len()
+    let before_len = if col >= prefix_len { col - prefix_len } else { 0 }
+    let before_prefix = current_line[0..before_len]
+    let after_cursor = current_line[col..current_line.len()].clone()
+    let is_quoted_prefix = prefix.starts_with("\"") || prefix.starts_with("@\"")
+    let has_leading_quote_after = after_cursor.starts_with("\"")
+    let has_trailing_quote_item = item.value.ends_with("\"")
+    let adjusted_after = if is_quoted_prefix && has_trailing_quote_item && has_leading_quote_after {
+        after_cursor[1..after_cursor.len()].clone()
+    } else {
+        after_cursor.clone()
+    }
+    let is_slash_command = prefix.starts_with("/")
+        && std.text.trim(before_prefix).len() == 0
+        && !prefix[1..prefix.len()].contains("/")
+    if is_slash_command {
+        let new_line = ""
+        new_line.push(before_prefix)
+        new_line.push("/")
+        new_line.push(item.value)
+        new_line.push(" ")
+        new_line.push(adjusted_after)
+        let new_lines = lines.clone()
+        if cursor_line < new_lines.len() {
+            new_lines[cursor_line] = new_line
+        }
+        return AppliedCompletion {
+            lines: new_lines,
+            cursor_line,
+            cursor_col: before_prefix.len() + item.value.len() + 2,
+        }
+    }
+    let is_directory = item.label.ends_with("/")
+    let has_trailing_quote = item.value.ends_with("\"")
+    let cursor_offset = if is_directory && has_trailing_quote {
+        item.value.len() - 1
+    } else {
+        item.value.len()
+    }
+    if prefix.starts_with("@") {
+        let suffix = if is_directory { "" } else { " " }
+        let new_line = ""
+        new_line.push(before_prefix)
+        new_line.push(item.value)
+        new_line.push(suffix)
+        new_line.push(adjusted_after)
+        let new_lines = lines.clone()
+        if cursor_line < new_lines.len() {
+            new_lines[cursor_line] = new_line
+        }
+        return AppliedCompletion {
+            lines: new_lines,
+            cursor_line,
+            cursor_col: before_prefix.len() + cursor_offset + suffix.len(),
+        }
+    }
+    let text_before_cursor = current_line[0..col]
+    if text_before_cursor.contains("/") && text_before_cursor.contains(" ") {
+        let new_line = ""
+        new_line.push(before_prefix)
+        new_line.push(item.value)
+        new_line.push(adjusted_after)
+        let new_lines = lines.clone()
+        if cursor_line < new_lines.len() {
+            new_lines[cursor_line] = new_line
+        }
+        return AppliedCompletion {
+            lines: new_lines,
+            cursor_line,
+            cursor_col: before_prefix.len() + cursor_offset,
+        }
+    }
+    let new_line = ""
+    new_line.push(before_prefix)
+    new_line.push(item.value)
+    new_line.push(adjusted_after)
+    let new_lines = lines.clone()
+    if cursor_line < new_lines.len() {
+        new_lines[cursor_line] = new_line
+    }
+    AppliedCompletion {
+        lines: new_lines,
+        cursor_line,
+        cursor_col: before_prefix.len() + cursor_offset,
+    }
+}
+
+/// Returns the extracted path-like prefix for forced or natural Tab completion.
+pub fn autocomplete_extract_path_prefix(text: str, force_extract: bool) -> Option<str> {
+    match autocomplete_extract_quoted_prefix(text) {
+        Option.Some(quoted) => return Option.Some(quoted),
+        Option.None => {},
+    }
+    let token = match autocomplete_find_last_delimiter_end(text) {
+        Option.Some(end) => autocomplete_strip_leading_wrappers(text[end..text.len()].clone()),
+        Option.None => autocomplete_strip_leading_wrappers(text),
+    }
+    if force_extract {
+        return Option.Some(token)
+    }
+    if token.contains("/") || token.starts_with(".") || token.starts_with("~/") {
+        return Option.Some(token)
+    }
+    if token.len() == 0 && text.len() > 0 && autocomplete_is_token_start_end(text) {
+        return Option.Some(token)
+    }
+    Option.None
+}
+
+/// Returns the extracted `@` reference prefix at the end of the text.
+pub fn autocomplete_extract_at_prefix(text: str) -> Option<str> {
+    match autocomplete_extract_quoted_prefix(text) {
+        Option.Some(quoted) => {
+            if quoted.starts_with("@\"") {
+                return Option.Some(quoted)
+            }
+        },
+        Option.None => {},
+    }
+    let token = match autocomplete_find_last_delimiter_end(text) {
+        Option.Some(end) => autocomplete_strip_leading_wrappers(text[end..text.len()].clone()),
+        Option.None => autocomplete_strip_leading_wrappers(text),
+    }
+    if token.starts_with("@") {
+        return Option.Some(token)
+    }
+    Option.None
+}
+
+/// Builds the fd regex query for a file search path, normalizing display separators.
+pub fn autocomplete_build_fd_path_query(query: str) -> str {
+    let normalized = autocomplete_to_display_path(query)
+    if !normalized.contains("/") {
+        return autocomplete_escape_regex(normalized)
+    }
+    let has_trailing = normalized.ends_with("/")
+    let trimmed = autocomplete_trim_slashes(normalized)
+    if trimmed.len() == 0 {
+        return normalized
+    }
+    let segments = std.text.split(trimmed, "/")
+    let parts = Vec.new<str>()
+    for segment in segments {
+        if segment.len() > 0 {
+            parts.push(autocomplete_escape_regex(segment))
+        }
+    }
+    let pattern = std.text.join(parts, "[\\\\/]")
+    if has_trailing {
+        pattern.push("[\\\\/]")
+    }
+    pattern
+}
+
+/// Converts backslashes in a path to forward slashes for display.
+pub fn autocomplete_to_display_path(value: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == 92 {
+            out.push("/")
+        } else {
+            out.push(value[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+/// Escapes regex metacharacters in a literal query segment.
+pub fn autocomplete_escape_regex(value: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        let escape = b == 92
+            || b == 46
+            || b == 42
+            || b == 43
+            || b == 63
+            || b == 94
+            || b == 36
+            || b == 123
+            || b == 125
+            || b == 40
+            || b == 41
+            || b == 124
+            || b == 91
+            || b == 93
+        if escape {
+            out.push("\\")
+        }
+        out.push(value[i..i + 1])
+        i += 1
+    }
+    out
+}
+
+priv fn autocomplete_trim_slashes(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && text.byte(start) == 47 {
+        start += 1
+    }
+    let end = text.len()
+    while end > start && text.byte(end - 1) == 47 {
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+priv fn autocomplete_index_of_byte(text: str, byte_value: u8) -> i64 {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == byte_value {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn autocomplete_is_regex_special(byte_value: u8) -> bool {
+    byte_value == 92
+        || byte_value == 46
+        || byte_value == 42
+        || byte_value == 43
+        || byte_value == 63
+        || byte_value == 40
+        || byte_value == 41
+        || byte_value == 91
+        || byte_value == 93
+        || byte_value == 123
+        || byte_value == 125
+        || byte_value == 124
+}
+
+priv fn autocomplete_previous_scalar(text: str, at: u64) -> Option<u32> {
+    if at == 0 || at > text.len() {
+        return Option.None
+    }
+    let bounded = std.text.floor_char_boundary(text, at)
+    if bounded == 0 {
+        return Option.None
+    }
+    let start = std.text.char_start_before(text, bounded)
+    Option.Some(std.text.scalar_at(text, start))
+}
+
+priv fn autocomplete_is_path_delimiter_scalar(c: u32) -> bool {
+    c == 32 || c == 9 || c == 34 || c == 39 || c == 61
+}
+
+priv fn autocomplete_is_boundary_before(text: str, index: u64) -> bool {
+    if index == 0 {
+        return true
+    }
+    match autocomplete_previous_scalar(text, index) {
+        Option.Some(c) => tui_utils.is_autocomplete_separator_char(c),
+        Option.None => false,
+    }
+}
+
+priv fn autocomplete_is_token_start_end(text: str) -> bool {
+    if text.len() == 0 {
+        return true
+    }
+    match autocomplete_previous_scalar(text, text.len()) {
+        Option.Some(c) => tui_utils.is_autocomplete_separator_char(c),
+        Option.None => false,
+    }
+}
+
+priv fn autocomplete_is_wrapper_open(byte_value: u8) -> bool {
+    byte_value == 40 || byte_value == 91 || byte_value == 123 || byte_value == 60 || byte_value == 96
+}
+
+priv fn autocomplete_wrapper_closer(byte_value: u8) -> u8 {
+    if byte_value == 40 {
+        41
+    } else if byte_value == 91 {
+        93
+    } else if byte_value == 123 {
+        125
+    } else if byte_value == 60 {
+        62
+    } else if byte_value == 96 {
+        96
+    } else {
+        0
+    }
+}
+
+priv fn autocomplete_contains_from(text: str, needle: str, from: u64) -> bool {
+    if from > text.len() {
+        return false
+    }
+    match std.text.find_sub_in(text, from, text.len(), needle) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+priv fn autocomplete_strip_leading_wrappers(token: str) -> str {
+    let result = token.clone()
+    let running = true
+    while running && result.len() > 0 {
+        let first = result.byte(0)
+        let closer_byte = autocomplete_wrapper_closer(first)
+        if closer_byte == 0 {
+            running = false
+            break
+        }
+        let closer = ""
+        closer.push(std.text.from_scalar(closer_byte.to_u32()))
+        if autocomplete_contains_from(result, closer, 1) {
+            running = false
+            break
+        }
+        result = result[1..result.len()].clone()
+    }
+    result
+}
+
+priv fn autocomplete_find_last_delimiter_end(text: str) -> Option<u64> {
+    let last: Option<u64> = Option.None
+    for item in text.char_indices() {
+        let offset = item.0
+        let scalar = item.1
+        let byte_len = std.text.scalar_len(text.byte(offset))
+        if autocomplete_is_path_delimiter_scalar(scalar)
+            || tui_utils.is_autocomplete_separator_char(scalar)
+        {
+            last = Option.Some(offset + byte_len)
+        }
+    }
+    last
+}
+
+priv fn autocomplete_find_unclosed_quote_start(text: str) -> Option<u64> {
+    let in_quotes = false
+    let quote_start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 34 {
+            in_quotes = !in_quotes
+            if in_quotes {
+                quote_start = i
+            }
+        }
+        i += 1
+    }
+    if in_quotes {
+        Option.Some(quote_start)
+    } else {
+        Option.None
+    }
+}
+
+priv fn autocomplete_is_token_start(text: str, index: u64) -> bool {
+    let start = index
+    let running = true
+    while running && start > 0 {
+        if autocomplete_is_wrapper_open(text.byte(start - 1)) {
+            start -= 1
+        } else {
+            running = false
+        }
+    }
+    if start > 0 {
+        let previous = text.byte(start - 1).to_u32()
+        if autocomplete_is_path_delimiter_scalar(previous) {
+            return true
+        }
+    }
+    if start == 0 {
+        return true
+    }
+    match autocomplete_previous_scalar(text, start) {
+        Option.Some(c) => tui_utils.is_autocomplete_separator_char(c),
+        Option.None => false,
+    }
+}
+
+priv fn autocomplete_extract_quoted_prefix(text: str) -> Option<str> {
+    let quote_start = match autocomplete_find_unclosed_quote_start(text) {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    if quote_start > 0 && text.byte(quote_start - 1) == 64 {
+        if !autocomplete_is_token_start(text, quote_start - 1) {
+            return Option.None
+        }
+        return Option.Some(text[quote_start - 1..text.len()].clone())
+    }
+    if !autocomplete_is_token_start(text, quote_start) {
+        return Option.None
+    }
+    Option.Some(text[quote_start..text.len()].clone())
+}
+
+priv fn autocomplete_parse_path_prefix(prefix: str) -> PathPrefix {
+    if prefix.starts_with("@\"") {
+        return PathPrefix {
+            raw_prefix: prefix[2..prefix.len()].clone(),
+            is_at_prefix: true,
+            is_quoted_prefix: true,
+        }
+    }
+    if prefix.starts_with("\"") {
+        return PathPrefix {
+            raw_prefix: prefix[1..prefix.len()].clone(),
+            is_at_prefix: false,
+            is_quoted_prefix: true,
+        }
+    }
+    if prefix.starts_with("@") {
+        return PathPrefix {
+            raw_prefix: prefix[1..prefix.len()].clone(),
+            is_at_prefix: true,
+            is_quoted_prefix: false,
+        }
+    }
+    PathPrefix {
+        raw_prefix: prefix.clone(),
+        is_at_prefix: false,
+        is_quoted_prefix: false,
+    }
+}
+
+priv fn autocomplete_build_completion_value(
+    path: str,
+    is_directory: bool,
+    is_at_prefix: bool,
+    is_quoted_prefix: bool,
+) -> str {
+    let prefix = if is_at_prefix { "@" } else { "" }
+    let text = if is_at_prefix && path.starts_with("!") {
+        "./${path}"
+    } else {
+        path.clone()
+    }
+    let single_segment_absolute = is_at_prefix
+        && text.starts_with("/")
+        && text.len() > 1
+        && !text[1..text.len()].contains("/")
+    let needs_quotes = is_quoted_prefix
+        || autocomplete_text_has_separator(text)
+        || single_segment_absolute
+    let _ = is_directory
+    if !needs_quotes {
+        return "${prefix}${text}"
+    }
+    let out = "${prefix}\""
+    out.push(text)
+    out.push("\"")
+    out
+}
+
+priv fn autocomplete_text_has_separator(text: str) -> bool {
+    for c: u32 in text.chars() {
+        if tui_utils.is_autocomplete_separator_char(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn autocomplete_trim_trailing_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == 47 {
+        end -= 1
+    }
+    if end == 0 && text.len() > 0 {
+        "/"
+    } else {
+        text[0..end].clone()
+    }
+}
+
+priv fn autocomplete_provider_relative_prefix(p: view AutocompleteProvider, raw: str) -> str {
+    let base = autocomplete_trim_trailing_slashes(p.base_path)
+    if base.len() > 0 && base != "/" {
+        if raw == base {
+            return ""
+        }
+        if raw.starts_with(base) && raw.len() > base.len() && raw.byte(base.len()) == 47 {
+            return raw[base.len() + 1..raw.len()].clone()
+        }
+    }
+    if raw.starts_with("/") {
+        return raw[1..raw.len()].clone()
+    }
+    raw.clone()
+}
+
+priv fn autocomplete_display_join(display_prefix: str, name: str) -> str {
+    if display_prefix.len() == 0 {
+        return name.clone()
+    }
+    if display_prefix.ends_with("/") {
+        let out = display_prefix.clone()
+        out.push(name)
+        return out
+    }
+    if display_prefix == "~" {
+        return "~/${name}"
+    }
+    let last_slash = autocomplete_index_of_last_byte(display_prefix, 47)
+    if last_slash < 0 {
+        return name.clone()
+    }
+    let slash_u = last_slash.to_u64()
+    let dir = display_prefix[0..slash_u]
+    if dir.len() == 0 {
+        return "/${name}"
+    }
+    if display_prefix.starts_with("./") && dir == "." {
+        return "./${name}"
+    }
+    let out = ""
+    out.push(dir)
+    out.push("/")
+    out.push(name)
+    out
+}
+
+priv fn autocomplete_index_of_last_byte(text: str, byte_value: u8) -> i64 {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == byte_value {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn autocomplete_entry_basename(path: str) -> str {
+    let last = autocomplete_index_of_last_byte(path, 47)
+    if last < 0 {
+        return path.clone()
+    }
+    let start = last.to_u64() + 1
+    path[start..path.len()].clone()
+}
+
+priv fn autocomplete_entry_parent(path: str) -> str {
+    let last = autocomplete_index_of_last_byte(path, 47)
+    if last < 0 {
+        return ""
+    }
+    path[0..last.to_u64()].clone()
+}
+
+priv fn autocomplete_norm_dir(path: str) -> str {
+    let result = path.clone()
+    if result.starts_with("./") {
+        result = result[2..result.len()].clone()
+    }
+    while result.len() > 1 && result.ends_with("/") {
+        result = result[0..result.len() - 1].clone()
+    }
+    result
+}
+
+priv fn autocomplete_entry_matches_dir(entry_path: str, scope_dir: str) -> bool {
+    if scope_dir.len() == 0 {
+        return !entry_path.contains("/")
+    }
+    if !entry_path.starts_with(scope_dir) || entry_path.len() <= scope_dir.len() {
+        return false
+    }
+    entry_path.byte(scope_dir.len()) == 47
+        && !entry_path[scope_dir.len() + 1..entry_path.len()].contains("/")
+}
+
+priv fn autocomplete_lower_compare(a: str, b: str) -> i64 {
+    let lower_a = std.text.lower(a)
+    let lower_b = std.text.lower(b)
+    if lower_a.len() < lower_b.len() {
+        let limit = lower_a.len()
+        let index: u64 = 0
+        while index < limit {
+            let ba = lower_a.byte(index)
+            let bb = lower_b.byte(index)
+            if ba < bb {
+                return -1
+            }
+            if ba > bb {
+                return 1
+            }
+            index += 1
+        }
+        return -1
+    }
+    let limit = lower_b.len()
+    let index: u64 = 0
+    while index < limit {
+        let ba = lower_a.byte(index)
+        let bb = lower_b.byte(index)
+        if ba < bb {
+            return -1
+        }
+        if ba > bb {
+            return 1
+        }
+        index += 1
+    }
+    if lower_a.len() > lower_b.len() {
+        return 1
+    }
+    0
+}
+
+priv fn autocomplete_file_suggestions(
+    p: view AutocompleteProvider,
+    prefix: str,
+) -> Vec<AutocompleteItem> {
+    let parsed = autocomplete_parse_path_prefix(prefix)
+    let raw_prefix = parsed.raw_prefix
+    let rel_raw = autocomplete_provider_relative_prefix(p, raw_prefix)
+    let rootish = rel_raw.len() == 0
+        || rel_raw == "./"
+        || rel_raw == "../"
+        || rel_raw == "~"
+        || rel_raw == "~/"
+        || rel_raw == "/"
+        || (parsed.is_at_prefix && rel_raw.len() == 0)
+    let search_dir_raw = ""
+    let search_prefix = ""
+    if rootish {
+        search_dir_raw = ""
+        search_prefix = ""
+    } else if rel_raw.ends_with("/") {
+        search_dir_raw = rel_raw[0..rel_raw.len() - 1].clone()
+        search_prefix = ""
+    } else {
+        let last = autocomplete_index_of_last_byte(rel_raw, 47)
+        if last < 0 {
+            search_dir_raw = ""
+            search_prefix = rel_raw.clone()
+        } else {
+            search_dir_raw = rel_raw[0..last.to_u64()].clone()
+            search_prefix = rel_raw[last.to_u64() + 1..rel_raw.len()].clone()
+        }
+    }
+    let scope_dir = autocomplete_norm_dir(search_dir_raw)
+    let search_prefix_lower = std.text.lower(search_prefix)
+    let suggestions = Vec.new<AutocompleteItem>()
+    let index: u64 = 0
+    while index < p.entries.len() {
+        let entry = p.entries[index]
+        if autocomplete_entry_matches_dir(entry.path, scope_dir) {
+            let name = autocomplete_entry_basename(entry.path)
+            if std.text.lower(name).starts_with(search_prefix_lower) {
+                let display_path = autocomplete_display_join(raw_prefix, name)
+                let path_value = if entry.is_directory { "${display_path}/" } else { display_path }
+                let value = autocomplete_build_completion_value(
+                    path_value,
+                    entry.is_directory,
+                    parsed.is_at_prefix,
+                    parsed.is_quoted_prefix,
+                )
+                let label = if entry.is_directory { "${name}/" } else { name.clone() }
+                suggestions.push(AutocompleteItem {
+                    value,
+                    label,
+                    description: "",
+                    trigger: if parsed.is_at_prefix { "@" } else { "" },
+                })
+            }
+        }
+        index += 1
+    }
+    let sorted = Vec.new<AutocompleteItem>()
+    while suggestions.len() > 0 {
+        let mut_index: u64 = 0
+        let best_index: u64 = 0
+        let scan: u64 = 1
+        while scan < suggestions.len() {
+            let candidate = suggestions[scan]
+            let best = suggestions[best_index]
+            let candidate_dir = candidate.label.ends_with("/")
+            let best_dir = best.label.ends_with("/")
+            let better = if candidate_dir && !best_dir {
+                true
+            } else if !candidate_dir && best_dir {
+                false
+            } else {
+                autocomplete_lower_compare(candidate.label, best.label) < 0
+            }
+            if better {
+                best_index = scan
+            }
+            scan += 1
+        }
+        let _ = mut_index
+        let chosen = match suggestions.try_remove(best_index) {
+            Option.Some(value) => value,
+            Option.None => continue,
+        }
+        sorted.push(chosen)
+    }
+    sorted
+}
+
+priv fn autocomplete_score_entry(file_path: str, query: str, is_directory: bool) -> i64 {
+    let file_name = autocomplete_entry_basename(file_path)
+    let lower_name = std.text.lower(file_name)
+    let lower_query = std.text.lower(query)
+    let score: i64 = if lower_name == lower_query {
+        100
+    } else if lower_name.starts_with(lower_query) {
+        80
+    } else if lower_name.contains(lower_query) {
+        50
+    } else if std.text.lower(file_path).contains(lower_query) {
+        30
+    } else {
+        0
+    }
+    if is_directory && score > 0 {
+        score + 10
+    } else {
+        score
+    }
+}
+
+priv fn autocomplete_entry_depth(path: str) -> u64 {
+    let depth: u64 = 0
+    let index: u64 = 0
+    let in_segment = false
+    while index < path.len() {
+        if path.byte(index) == 47 {
+            if in_segment {
+                depth += 1
+            }
+            in_segment = false
+        } else {
+            in_segment = true
+        }
+        index += 1
+    }
+    if in_segment {
+        depth += 1
+    }
+    depth
+}
+
+priv fn autocomplete_fuzzy_file_suggestions(
+    p: view AutocompleteProvider,
+    raw_query: str,
+    is_quoted_prefix: bool,
+) -> Vec<AutocompleteItem> {
+    if !p.file_search_enabled {
+        return Vec.new<AutocompleteItem>()
+    }
+    let rel_query = autocomplete_provider_relative_prefix(p, raw_query)
+    let raw_slash = autocomplete_index_of_last_byte(raw_query, 47)
+    let rel_slash = autocomplete_index_of_last_byte(rel_query, 47)
+    let display_base = if raw_slash >= 0 {
+        raw_query[0..raw_slash.to_u64() + 1].clone()
+    } else {
+        ""
+    }
+    let rel_base = if rel_slash >= 0 {
+        rel_query[0..rel_slash.to_u64()].clone()
+    } else {
+        ""
+    }
+    let query = if rel_slash >= 0 {
+        rel_query[rel_slash.to_u64() + 1..rel_query.len()].clone()
+    } else {
+        rel_query.clone()
+    }
+    let scored = Vec.new<ScopedEntry>()
+    let index: u64 = 0
+    while index < p.entries.len() {
+        let entry = p.entries[index]
+        if entry.path == ".git"
+            || entry.path.starts_with(".git/")
+            || entry.path.contains("/.git/")
+            || entry.path.ends_with("/.git")
+        {
+            index += 1
+            continue
+        }
+        let accepted = if rel_base.len() == 0 {
+            true
+        } else if entry.path == rel_base {
+            false
+        } else {
+            entry.path.starts_with(rel_base)
+                && entry.path.len() > rel_base.len()
+                && entry.path.byte(rel_base.len()) == 47
+        }
+        if accepted {
+            let remainder = if rel_base.len() == 0 {
+                entry.path.clone()
+            } else {
+                entry.path[rel_base.len() + 1..entry.path.len()].clone()
+            }
+            if remainder.len() > 0 {
+                let score = if query.len() > 0 {
+                    autocomplete_score_entry(remainder, query, entry.is_directory)
+                } else {
+                    1
+                }
+                if score > 0 {
+                    scored.push(ScopedEntry {
+                        path: entry.path.clone(),
+                        remainder,
+                        is_directory: entry.is_directory,
+                        score,
+                    })
+                }
+            }
+        }
+        index += 1
+    }
+    let sorted = Vec.new<ScopedEntry>()
+    while scored.len() > 0 {
+        let best_index: u64 = 0
+        let scan: u64 = 1
+        while scan < scored.len() {
+            let candidate = scored[scan]
+            let best = scored[best_index]
+            let score_diff = candidate.score - best.score
+            let better = if score_diff != 0 {
+                score_diff > 0
+            } else {
+                let candidate_depth = autocomplete_entry_depth(candidate.remainder)
+                let best_depth = autocomplete_entry_depth(best.remainder)
+                if candidate_depth != best_depth {
+                    candidate_depth < best_depth
+                } else {
+                    let candidate_len = candidate.remainder.len()
+                    let best_len = best.remainder.len()
+                    if candidate_len != best_len {
+                        candidate_len < best_len
+                    } else {
+                        autocomplete_lower_compare(candidate.remainder, best.remainder) < 0
+                    }
+                }
+            }
+            if better {
+                best_index = scan
+            }
+            scan += 1
+        }
+        let chosen = match scored.try_remove(best_index) {
+            Option.Some(value) => value,
+            Option.None => continue,
+        }
+        sorted.push(chosen)
+    }
+    let suggestions = Vec.new<AutocompleteItem>()
+    let limit = if sorted.len() > 20 { 20 } else { sorted.len() }
+    let position: u64 = 0
+    while position < limit {
+        let entry = sorted[position]
+        let path_no_slash = entry.remainder.clone()
+        let display_path = "${display_base}${path_no_slash}"
+        let entry_name = autocomplete_entry_basename(path_no_slash)
+        let completion_path = if entry.is_directory { "${display_path}/" } else { display_path.clone() }
+        let value = autocomplete_build_completion_value(
+            completion_path,
+            entry.is_directory,
+            true,
+            is_quoted_prefix,
+        )
+        let label = if entry.is_directory { "${entry_name}/" } else { entry_name.clone() }
+        suggestions.push(AutocompleteItem {
+            value,
+            label,
+            description: display_path,
+            trigger: "@",
+        })
+        let _ = entry.path
+        position += 1
+    }
+    suggestions
+}
+
+/// Returns the length of the terminal-aware long token prefix, used for trigger checks.
+pub fn autocomplete_separator_byte_width(c: u32) -> u64 {
+    if tui_utils.is_autocomplete_separator_char(c) { 1 } else { 0 }
+}
+
+/// Returns whether the text ends after a boundary with a trigger token for the given characters.
+pub fn autocomplete_matches_trigger_context(text: str, triggers: Vec<str>) -> bool {
+    autocomplete_matches_pattern(text, triggers, true)
+}
+
+/// Returns whether the text ends after a boundary with a debounced trigger token.
+pub fn autocomplete_matches_debounce_context(text: str, triggers: Vec<str>) -> bool {
+    autocomplete_matches_pattern(text, triggers, false)
+}
+
+priv fn autocomplete_unquoted_suffix_valid(text: str, from: u64) -> bool {
+    let i = from
+    while i < text.len() {
+        let decoded = std.text.decode_char(text, i)
+        if tui_utils.is_autocomplete_separator_char(decoded.c) {
+            return false
+        }
+        i += decoded.len
+    }
+    true
+}
+
+priv fn autocomplete_quoted_suffix_valid(text: str, from: u64) -> bool {
+    let i = from
+    while i < text.len() {
+        if text.byte(i) == 34 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn autocomplete_triggers_contain(triggers: Vec<str>, ch: str) -> bool {
+    let i: u64 = 0
+    while i < triggers.len() {
+        if triggers[i] == ch {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn autocomplete_matches_pattern_at(
+    text: str,
+    start: u64,
+    triggers: Vec<str>,
+    include_at_quoted: bool,
+) -> bool {
+    let position = start
+    let running = true
+    while running && position < text.len() {
+        if autocomplete_is_wrapper_open(text.byte(position)) {
+            position += 1
+        } else {
+            running = false
+        }
+    }
+    if position >= text.len() {
+        return false
+    }
+    let byte_value = text.byte(position)
+    if byte_value == 64 {
+        if position + 1 < text.len() && text.byte(position + 1) == 34 {
+            return autocomplete_quoted_suffix_valid(text, position + 2)
+        }
+        return autocomplete_unquoted_suffix_valid(text, position + 1)
+    }
+    let decoded = std.text.decode_char(text, position)
+    let next = position + decoded.len
+    let ch = text[position..next].clone()
+    if autocomplete_triggers_contain(triggers, ch) {
+        return autocomplete_unquoted_suffix_valid(text, next)
+    }
+    let _ = include_at_quoted
+    false
+}
+
+priv fn autocomplete_matches_pattern(text: str, triggers: Vec<str>, include_at_quoted: bool) -> bool {
+    let candidates = Vec.new<u64>()
+    if text.len() == 0 {
+        return false
+    }
+    let mut_previous_boundary: u64 = 0
+    if autocomplete_is_boundary_before(text, 0) {
+        candidates.push(0)
+    }
+    let index: u64 = 0
+    while index < text.len() {
+        let decoded = std.text.decode_char(text, index)
+        let end = index + decoded.len
+        if tui_utils.is_autocomplete_separator_char(decoded.c) && end <= text.len() {
+            candidates.push(end)
+        }
+        index = end
+    }
+    let scan: u64 = 0
+    while scan < candidates.len() {
+        if autocomplete_matches_pattern_at(text, candidates[scan], triggers, include_at_quoted) {
+            return true
+        }
+        scan += 1
+    }
+    let _ = mut_previous_boundary
+    false
+}
+
+/// Returns whether `text` contains a complete paste marker and its id, if parseable.
+pub fn autocomplete_parse_paste_marker(text: str, at: u64) -> Option<(u64, u64)> {
+    if at + 9 > text.len() {
+        return Option.None
+    }
+    if text[at..at + 8] != "[paste #" {
+        return Option.None
+    }
+    let digits_start = at + 8
+    let mut_pos = digits_start
+    let mut_id: u64 = 0
+    let mut_digits: u64 = 0
+    let mut_overflow = false
+    while mut_pos < text.len() {
+        let b = text.byte(mut_pos)
+        if b >= 48 && b <= 57 {
+            let digit = (b - 48).to_u64()
+            if mut_id > (std.u64.MAX - digit) / 10 {
+                mut_overflow = true
+            } else {
+                mut_id = mut_id * 10 + digit
+            }
+            mut_digits += 1
+            mut_pos += 1
+        } else {
+            break
+        }
+    }
+    if mut_digits == 0 || mut_overflow {
+        return Option.None
+    }
+    let mut_end = mut_pos
+    if mut_end < text.len() && text.byte(mut_end) == 32 {
+        let after_space = mut_end + 1
+        if after_space < text.len() && text.byte(after_space) == 43 {
+            let number_pos = after_space + 1
+            let number_digits: u64 = 0
+            while number_pos < text.len() && text.byte(number_pos) >= 48 && text.byte(number_pos) <= 57 {
+                number_digits += 1
+                number_pos += 1
+            }
+            if number_digits > 0 && number_pos + 6 <= text.len() && text[number_pos..number_pos + 6] == " lines" {
+                let close_pos = number_pos + 6
+                if close_pos < text.len() && text.byte(close_pos) == 93 {
+                    mut_end = close_pos + 1
+                } else {
+                    return Option.None
+                }
+            } else {
+                return Option.None
+            }
+        } else {
+            let number_pos = after_space
+            let number_digits: u64 = 0
+            while number_pos < text.len() && text.byte(number_pos) >= 48 && text.byte(number_pos) <= 57 {
+                number_digits += 1
+                number_pos += 1
+            }
+            if number_digits > 0 && number_pos + 6 <= text.len() && text[number_pos..number_pos + 6] == " chars" {
+                let close_pos = number_pos + 6
+                if close_pos < text.len() && text.byte(close_pos) == 93 {
+                    mut_end = close_pos + 1
+                } else {
+                    return Option.None
+                }
+            } else {
+                return Option.None
+            }
+        }
+    } else if mut_end < text.len() && text.byte(mut_end) == 93 {
+        mut_end += 1
+    } else {
+        return Option.None
+    }
+    Option.Some((mut_end, mut_id))
+}
+
+/// Reports whether a segment is a complete paste marker of at least ten bytes.
+pub fn autocomplete_is_paste_marker(segment: str) -> bool {
+    if segment.len() < 10 {
+        return false
+    }
+    match autocomplete_parse_paste_marker(segment, 0) {
+        Option.Some(parsed) => parsed.0 == segment.len(),
+        Option.None => false,
+    }
+}
+
+/// Renumbers paste markers whose id is greater than `removed_id` down by one.
+pub fn autocomplete_renumber_paste_markers(text: str, removed_id: u64) -> str {
+    let out = ""
+    let index: u64 = 0
+    while index < text.len() {
+        if index + 8 <= text.len() && text[index..index + 8] == "[paste #" {
+            match autocomplete_parse_paste_marker(text, index) {
+                Option.Some(parsed) => {
+                    let end = parsed.0
+                    let marker_id = parsed.1
+                    if marker_id > removed_id {
+                        let id_digits_end = autocomplete_paste_marker_id_end(text, index)
+                        out.push("[paste #")
+                        let new_id = marker_id - 1
+                        std.text.push_u64(mut out, new_id)
+                        out.push(text[id_digits_end..end])
+                    } else {
+                        out.push(text[index..end])
+                    }
+                    index = end
+                    continue
+                },
+                Option.None => {},
+            }
+        }
+        let decoded = std.text.decode_char(text, index)
+        std.text.push_char(mut out, decoded.c)
+        index += decoded.len
+    }
+    out
+}
+
+priv fn autocomplete_paste_marker_id_end(text: str, at: u64) -> u64 {
+    let pos = at + 8
+    while pos < text.len() && text.byte(pos) >= 48 && text.byte(pos) <= 57 {
+        pos += 1
+    }
+    pos
+}

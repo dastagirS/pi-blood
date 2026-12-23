@@ -1,0 +1,1459 @@
+namespace pi_tui
+
+/// Minimum interval between rendered frames.
+pub const TUI_MIN_RENDER_INTERVAL_MS: u64 = 16
+/// Maximum interval between rendered frames.
+pub const TUI_MAX_RENDER_INTERVAL_MS: u64 = 100
+/// Number of ANSI palette colors queried by `queryTerminalColors`.
+pub const TUI_TERMINAL_PALETTE_SIZE: u64 = 16
+/// OSC 10, OSC 11, palette replies, and the DA1 marker.
+pub const TUI_TERMINAL_COLOR_REPLY_COUNT: u64 = 2 + TUI_TERMINAL_PALETTE_SIZE
+/// Debug overlay typeahead key handled before focused input.
+pub const TUI_DEBUG_KEY: str = "shift+ctrl+d"
+
+@derive(Copy, Eq)
+priv enum TuiNextTickKind {
+    ScheduleRender,
+    ImmediateRender,
+}
+
+@derive(Copy, Eq)
+pub enum TuiTickAction {
+    None,
+    ScheduleOnly,
+    RenderNow,
+}
+
+pub struct TuiInputListenerResult {
+    pub consume: bool = false,
+    pub data: Option<str> = .None,
+}
+
+pub enum TuiInputStep {
+    Complete { consumed: bool },
+    Listener { listener_id: u64, data: str },
+}
+
+pub struct TuiTerminalColorQueryResult {
+    pub query_id: u64 = 0,
+    pub colors: tui_colors.TerminalColors = tui_colors.TerminalColors {},
+    pub late: bool = false,
+}
+
+pub struct TuiDebugRedrawLog {
+    pub path: str = "",
+    pub message: str = "",
+    pub reason: str = "",
+    pub previous_lines: u64 = 0,
+    pub new_lines: u64 = 0,
+    pub height: u64 = 0,
+}
+
+@derive(Copy)
+pub struct TuiOverlayMouseHit {
+    pub hit: bool = false,
+    pub result: MouseResult = MouseResult {},
+    pub overlay_id: Option<u64> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum TuiColorQueryPhase {
+    Waiting,
+    LateWaiting,
+    Closed,
+}
+
+priv struct PendingTuiInput {
+    data: str = "",
+    listener_index: u64 = 0,
+}
+
+priv struct PendingTuiColorQuery {
+    id: u64 = 0,
+    foreground: Option<tui_colors.RgbColor> = .None,
+    background: Option<tui_colors.RgbColor> = .None,
+    palette: Vec<Option<tui_colors.RgbColor>> = Vec.new<Option<tui_colors.RgbColor>>(),
+    replied_keys: Vec<str> = Vec.new<str>(),
+    phase: TuiColorQueryPhase = TuiColorQueryPhase.Waiting,
+}
+
+pub struct Tui {
+    pub terminal: Terminal = Terminal {},
+    pub base: TuiBaseState = TuiBaseState {},
+    pub roots: Vec<Component> = Vec.new<Component>(),
+    pub input_listener_ids: Vec<u64> = Vec.new<u64>(),
+    priv next_input_listener_id: u64 = 0,
+    priv pending_input: Option<PendingTuiInput> = .None,
+    pub debug_handler_enabled: bool = false,
+    pub pending_debug_key_count: u64 = 0,
+    pub color_scheme_listener_ids: Vec<u64> = Vec.new<u64>(),
+    priv next_color_scheme_listener_id: u64 = 0,
+    pub pending_color_scheme_notifications: Vec<tui_colors.TerminalColorScheme> = Vec.new<tui_colors.TerminalColorScheme>(),
+    priv pending_color_queries: Vec<PendingTuiColorQuery> = Vec.new<PendingTuiColorQuery>(),
+    pub pending_color_query_results: Vec<TuiTerminalColorQueryResult> = Vec.new<TuiTerminalColorQueryResult>(),
+    priv next_color_query_id: u64 = 1,
+    priv next_tick_queue: Vec<TuiNextTickKind> = Vec.new<TuiNextTickKind>(),
+    pub render_timer_due_ms: Option<u64> = .None,
+    pub pending_suspend_requests: u64 = 0,
+    pub image_state: tui_terminal.TerminalImageState = tui_terminal.TerminalImageState {},
+    pub crash_log_failure: Option<str> = .None,
+    pub fallback_log_directory: str = "/tmp",
+    pub termux_session: bool = false,
+    pub debug_redraw: bool = false,
+    pub debug_render: bool = false,
+}
+
+/// Creates central TUI orchestration over a queued-output terminal.
+pub fn Tui.new(
+    move terminal: Terminal,
+    show_hardware_cursor: bool,
+    log_directory: str,
+) -> Tui {
+    Tui {
+        terminal,
+        base: TuiBaseState.new(show_hardware_cursor, log_directory),
+    }
+}
+
+/// Returns the number of pending render timers (0 or 1).
+pub fn Tui.has_render_timer(t: view Tui) -> bool {
+    t.render_timer_due_ms.is_some()
+}
+
+/// Returns the scheduled render timer deadline in milliseconds.
+pub fn Tui.render_timer_deadline_ms(t: view Tui) -> Option<u64> {
+    t.render_timer_due_ms
+}
+
+/// Returns whether a render was requested with keyboard latency priority.
+pub fn Tui.immediate_render_scheduled(t: view Tui) -> bool {
+    t.base.immediate_render_scheduled
+}
+
+/// Returns whether any visible overlay is mounted.
+pub fn Tui.has_overlay(t: view Tui) -> bool {
+    t.base.has_overlay()
+}
+
+/// Returns whether overlays are mounted, visible or hidden.
+pub fn Tui.has_overlay_entries(t: view Tui) -> bool {
+    t.base.overlay_stack.len() > 0
+}
+
+/// Returns the full-redraw count.
+pub fn Tui.full_redraws(t: view Tui) -> u64 {
+    t.base.full_redraw_count
+}
+
+/// Returns the configured hardware cursor visibility.
+pub fn Tui.get_show_hardware_cursor(t: view Tui) -> bool {
+    t.base.show_hardware_cursor
+}
+
+/// Sets hardware cursor visibility and requests a render when it changes.
+pub fn Tui.set_show_hardware_cursor(mut t: Tui, enabled: bool) {
+    if t.base.show_hardware_cursor == enabled {
+        return
+    }
+    t.base.show_hardware_cursor = enabled
+    if !enabled {
+        t.hide_terminal_cursor()
+    }
+    t.request_render(false)
+}
+
+/// Returns whether full redraws clear rows after content shrinks.
+pub fn Tui.get_clear_on_shrink(t: view Tui) -> bool {
+    t.base.clear_on_shrink
+}
+
+/// Sets whether content shrinkage triggers a full redraw.
+pub fn Tui.set_clear_on_shrink(mut t: Tui, enabled: bool) {
+    t.base.clear_on_shrink = enabled
+}
+
+/// Returns the mounted root components.
+pub fn Tui.root_count(t: view Tui) -> u64 {
+    t.roots.len()
+}
+
+/// Returns a cloned root component at `index`.
+pub fn Tui.root(t: view Tui, index: u64) -> Option<Component> {
+    if index >= t.roots.len() {
+        return Option.None
+    }
+    Option.Some(t.roots[index].clone())
+}
+
+/// Replaces the root component at `index`.
+pub fn Tui.set_root(mut t: Tui, index: u64, component: Component) -> bool {
+    if index >= t.roots.len() {
+        return false
+    }
+    t.roots[index] = component.clone()
+    true
+}
+
+/// Appends a root component.
+pub fn Tui.add_child(mut t: Tui, component: Component) {
+    t.roots.push(component.clone())
+}
+
+/// Removes the root component at `index`.
+pub fn Tui.remove_child_at(mut t: Tui, index: u64) -> bool {
+    let removed = t.roots.try_remove(index)
+    match removed {
+        Option.Some(_) => {
+            let child = t.base.focused
+            match child {
+                FocusRef.Child(focus_index) => {
+                    if focus_index == index {
+                        t.base.focused = FocusRef.None
+                    } else if focus_index > index {
+                        t.base.focused = FocusRef.Child(focus_index - 1)
+                    }
+                },
+                _ => (),
+            }
+            true
+        },
+        Option.None => false,
+    }
+}
+
+/// Removes every root component.
+pub fn Tui.clear_children(mut t: Tui) {
+    t.roots = Vec.new<Component>()
+    let focused = t.base.focused
+    match focused {
+        FocusRef.Child(_) => {
+            t.base.focused = FocusRef.None
+        },
+        _ => (),
+    }
+}
+
+/// Renders the root components at `width` into lines.
+pub fn Tui.render_lines(t: view Tui, width: u64) -> Vec<str> {
+    let layout = render_child_lines(t.roots.clone(), width)
+    layout.join_lines()
+}
+
+/// Invalidates root and overlay components.
+pub fn Tui.invalidate(mut t: Tui) {
+    let root_count = t.roots.len()
+    let root_index: u64 = 0
+    while root_index < root_count {
+        let component = t.roots[root_index].clone()
+        let next = component
+        Component.invalidate(mut next)
+        t.roots[root_index] = next
+        root_index += 1
+    }
+    let overlay_count = t.base.overlay_stack.len()
+    let overlay_index: u64 = 0
+    while overlay_index < overlay_count {
+        let entry = t.base.overlay_stack[overlay_index].clone()
+        let component = entry.component.clone()
+        Component.invalidate(mut component)
+        let updated = entry.clone()
+        updated.component = component
+        t.base.overlay_stack[overlay_index] = updated
+        overlay_index += 1
+    }
+}
+
+/// Returns the focused component, resolving root and overlay focus references.
+pub fn Tui.focused_component(t: view Tui) -> Option<Component> {
+    match t.base.focused {
+        FocusRef.None => Option.None,
+        FocusRef.Child(index) => {
+            if index < t.roots.len() {
+                Option.Some(t.roots[index].clone())
+            } else {
+                Option.None
+            }
+        },
+        FocusRef.Overlay(id) => match t.base.overlay_entry(id) {
+            Option.Some(entry) => Option.Some(entry.component),
+            Option.None => Option.None,
+        },
+    }
+}
+
+/// Focuses a root child, overlay, or clears focus.
+pub fn Tui.set_focus_ref(mut t: Tui, target: FocusRef) -> FocusRef {
+    let previous = t.base.focused
+    let child_count = t.roots.len()
+    let next = t.base.set_focus_internal(target, OverlayFocusRestorePolicy.Clear, child_count)
+    sync_focus_flags(mut t, previous)
+    next
+}
+
+/// Focuses the root child at `index`.
+pub fn Tui.set_focus_child(mut t: Tui, index: u64) -> FocusRef {
+    t.set_focus_ref(FocusRef.Child(index))
+}
+
+/// Focuses the overlay with `id`.
+pub fn Tui.set_focus_overlay(mut t: Tui, id: u64) -> FocusRef {
+    t.set_focus_ref(FocusRef.Overlay(id))
+}
+
+/// Clears keyboard focus.
+pub fn Tui.set_focus_none(mut t: Tui) -> FocusRef {
+    t.set_focus_ref(FocusRef.None)
+}
+
+priv fn component_set_focused(mut c: Component, focused: bool) {
+    match c {
+        Component.Input(s) => {
+            let next = s.clone()
+            InputComp.set_focused(mut next, focused)
+            c = Component.Input(next)
+        },
+        Component.Editor(s) => {
+            let next = s.clone()
+            next.focused = focused
+            c = Component.Editor(next)
+        },
+        Component.SelectList(s) => {
+            let next = s.clone()
+            next.focused = focused
+            c = Component.SelectList(next)
+        },
+        Component.SettingsList(s) => {
+            let next = s.clone()
+            next.focused = focused
+            c = Component.SettingsList(next)
+        },
+        _ => (),
+    }
+}
+
+priv fn set_focus_flag_in_roots(mut roots: Vec<Component>, index: u64, focused: bool) {
+    if index >= roots.len() {
+        return
+    }
+    let component = roots[index].clone()
+    let next = component
+    component_set_focused(mut next, focused)
+    roots[index] = next
+}
+
+priv fn set_focus_flag(mut t: Tui, target: FocusRef, focused: bool) {
+    match target {
+        FocusRef.None => (),
+        FocusRef.Child(index) => {
+            set_focus_flag_in_roots(mut t.roots, index, focused)
+        },
+        FocusRef.Overlay(id) => {
+            let index_opt = t.base.overlay_index(id)
+            match index_opt {
+                Option.Some(index) => {
+                    let entry = t.base.overlay_stack[index].clone()
+                    let component = entry.component.clone()
+                    component_set_focused(mut component, focused)
+                    let updated = entry.clone()
+                    updated.component = component
+                    t.base.overlay_stack[index] = updated
+                },
+                Option.None => (),
+            }
+        },
+    }
+}
+
+priv fn sync_focus_flags(mut t: Tui, previous: FocusRef) {
+    let current = t.base.focused
+    if previous == current {
+        set_focus_flag(mut t, current, true)
+        return
+    }
+    set_focus_flag(mut t, previous, false)
+    set_focus_flag(mut t, current, true)
+}
+
+priv fn Tui.write_focused_component(mut t: Tui, component: Component) {
+    match t.base.focused {
+        FocusRef.None => (),
+        FocusRef.Child(index) => {
+            if index < t.roots.len() {
+                t.roots[index] = component.clone()
+            }
+        },
+        FocusRef.Overlay(id) => {
+            let index_opt = t.base.overlay_index(id)
+            match index_opt {
+                Option.Some(index) => {
+                    let entry = t.base.overlay_stack[index].clone()
+                    let updated = entry
+                    updated.component = component.clone()
+                    t.base.overlay_stack[index] = updated
+                },
+                Option.None => (),
+            }
+        },
+    }
+}
+
+/// Shows an overlay and returns its stable id.
+pub fn Tui.show_overlay(
+    mut t: Tui,
+    component: Component,
+    options: OverlayOptions,
+) -> u64 {
+    let previous_focus = t.base.focused
+    let was_requested = t.base.render_requested
+    let child_count = t.roots.len()
+    let id = t.base.show_overlay_entry(component, options, child_count)
+    sync_focus_flags(mut t, previous_focus)
+    t.base.content_changed = true
+    ensure_state_render_requested(mut t, was_requested)
+    t.hide_terminal_cursor()
+    id
+}
+
+/// Hides and removes an overlay by id.
+pub fn Tui.hide_overlay_by_id(mut t: Tui, id: u64) {
+    if !t.base.overlay_mounted(id) {
+        return
+    }
+    let previous_focus = t.base.focused
+    let was_requested = t.base.render_requested
+    let child_count = t.roots.len()
+    t.base.hide_overlay_by_id(id, child_count)
+    sync_focus_flags(mut t, previous_focus)
+    t.base.content_changed = true
+    ensure_state_render_requested(mut t, was_requested)
+    if t.base.overlay_stack.len() == 0 {
+        t.hide_terminal_cursor()
+    }
+}
+
+/// Hides and removes the topmost overlay entry.
+pub fn Tui.hide_top_overlay(mut t: Tui) {
+    if t.base.overlay_stack.len() == 0 {
+        return
+    }
+    let last_index = t.base.overlay_stack.len() - 1
+    let id = t.base.overlay_stack[last_index].id
+    t.hide_overlay_by_id(id)
+}
+
+/// Temporarily hides or shows an overlay by id.
+pub fn Tui.set_overlay_hidden(mut t: Tui, id: u64, hidden: bool) -> bool {
+    let index_opt = t.base.overlay_index(id)
+    let index = match index_opt {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    let entry = t.base.overlay_stack[index].clone()
+    if entry.hidden == hidden {
+        return false
+    }
+    let previous_focus = t.base.focused
+    let was_requested = t.base.render_requested
+    let child_count = t.roots.len()
+    t.base.set_overlay_hidden(id, hidden, child_count)
+    sync_focus_flags(mut t, previous_focus)
+    t.base.content_changed = true
+    ensure_state_render_requested(mut t, was_requested)
+    true
+}
+
+/// Returns whether an overlay entry is hidden.
+pub fn Tui.overlay_is_hidden(t: view Tui, id: u64) -> bool {
+    match t.base.overlay_entry(id) {
+        Option.Some(entry) => entry.hidden,
+        Option.None => false,
+    }
+}
+
+/// Focuses a visible overlay and raises its focus order.
+pub fn Tui.focus_overlay_by_id(mut t: Tui, id: u64) -> bool {
+    if !t.base.is_overlay_visible_by_id(id) {
+        return false
+    }
+    let previous_focus = t.base.focused
+    let was_requested = t.base.render_requested
+    let child_count = t.roots.len()
+    t.base.focus_overlay_by_id(id, child_count)
+    sync_focus_flags(mut t, previous_focus)
+    t.base.content_changed = true
+    ensure_state_render_requested(mut t, was_requested)
+    true
+}
+
+/// Releases focus from an overlay, optionally to an explicit target.
+pub fn Tui.unfocus_overlay_by_id(mut t: Tui, id: u64, target: Option<FocusRef>) {
+    let previous_focus = t.base.focused
+    let was_requested = t.base.render_requested
+    let child_count = t.roots.len()
+    t.base.unfocus_overlay_by_id(id, target, child_count)
+    sync_focus_flags(mut t, previous_focus)
+    t.base.content_changed = true
+    ensure_state_render_requested(mut t, was_requested)
+}
+
+/// Reports whether an overlay currently has focus.
+pub fn Tui.is_overlay_focused(t: view Tui, id: u64) -> bool {
+    t.base.focused == FocusRef.Overlay(id)
+}
+
+/// Returns the last rendered bounds for a visible overlay.
+pub fn Tui.overlay_bounds(t: view Tui, id: u64) -> Option<OverlayBounds> {
+    t.base.overlay_has_bounds(id)
+}
+
+/// Returns the topmost visible capturing overlay id.
+pub fn Tui.topmost_visible_overlay(t: view Tui) -> Option<u64> {
+    t.base.topmost_visible_overlay()
+}
+
+/// Composites visible overlays into lines using the shared image registry.
+pub fn Tui.composite_overlays(
+    mut t: Tui,
+    lines: Vec<str>,
+    width: u64,
+    height: u64,
+) -> Vec<str> {
+    composite_overlay_lines(
+        mut t.base,
+        lines,
+        width,
+        height,
+        t.image_state.registry.clone(),
+    )
+}
+
+/// Dispatches a terminal event to the topmost visible overlay covering the pointer.
+pub fn Tui.dispatch_mouse_to_overlay(
+    mut t: Tui,
+    event: MouseEvent,
+) -> TuiOverlayMouseHit {
+    let best_index: Option<u64> = Option.None
+    let best_order: u64 = 0
+    let index: u64 = 0
+    while index < t.base.overlay_stack.len() {
+        let entry = t.base.overlay_stack[index].clone()
+        if t.base.overlay_is_visible(entry) && entry.has_bounds {
+            let bounds = entry.bounds
+            let col_u = if bounds.col > 0 { bounds.col.to_u64() } else { 0 }
+            let row_u = if bounds.row > 0 { bounds.row.to_u64() } else { 0 }
+            let inside = event.screen_x >= col_u &&
+                event.screen_x < col_u + bounds.width &&
+                event.screen_y >= row_u &&
+                event.screen_y < row_u + bounds.height
+            if inside {
+                let is_better = match best_index {
+                    Option.None => true,
+                    Option.Some(_) => entry.focus_order > best_order,
+                }
+                if is_better {
+                    best_index = Option.Some(index)
+                    best_order = entry.focus_order
+                }
+            }
+        }
+        index += 1
+    }
+    let found_index = match best_index {
+        Option.Some(value) => value,
+        Option.None => return TuiOverlayMouseHit {},
+    }
+    let entry = t.base.overlay_stack[found_index].clone()
+    let bounds = entry.bounds
+    let col_u = if bounds.col > 0 { bounds.col.to_u64() } else { 0 }
+    let row_u = if bounds.row > 0 { bounds.row.to_u64() } else { 0 }
+    let local = event
+    local.x = event.screen_x - col_u
+    local.y = event.screen_y - row_u
+    local.width = bounds.width
+    local.height = bounds.height
+    let component = entry.component.clone()
+    let result = Component.handle_mouse(mut component, local)
+    let updated = entry.clone()
+    updated.component = component
+    t.base.overlay_stack[found_index] = updated
+    TuiOverlayMouseHit {
+        hit: true,
+        result,
+        overlay_id: Option.Some(entry.id),
+    }
+}
+
+/// Dispatches a mouse event to the root component tree.
+pub fn Tui.handle_mouse(mut t: Tui, event: MouseEvent) -> MouseResult {
+    let container = Component.container(t.roots)
+    let result = Component.handle_mouse(mut container, event)
+    match container {
+        Component.Container(next) => {
+            t.roots = next.children
+        },
+        _ => (),
+    }
+    result
+}
+
+/// Registers an input listener id.
+pub fn Tui.add_input_listener(mut t: Tui) -> u64 {
+    let id = t.next_input_listener_id
+    t.next_input_listener_id += 1
+    t.input_listener_ids.push(id)
+    id
+}
+
+/// Removes an input listener id.
+pub fn Tui.remove_input_listener(mut t: Tui, id: u64) -> bool {
+    let kept = Vec.new<u64>()
+    let removed = false
+    let index: u64 = 0
+    while index < t.input_listener_ids.len() {
+        let value = t.input_listener_ids[index]
+        if value == id {
+            removed = true
+        } else {
+            kept.push(value)
+        }
+        index += 1
+    }
+    t.input_listener_ids = kept
+    removed
+}
+
+/// Registers a terminal color scheme listener id.
+pub fn Tui.add_terminal_color_scheme_listener(mut t: Tui) -> u64 {
+    let id = t.next_color_scheme_listener_id
+    t.next_color_scheme_listener_id += 1
+    t.color_scheme_listener_ids.push(id)
+    id
+}
+
+/// Removes a terminal color scheme listener id.
+pub fn Tui.remove_terminal_color_scheme_listener(mut t: Tui, id: u64) -> bool {
+    let kept = Vec.new<u64>()
+    let removed = false
+    let index: u64 = 0
+    while index < t.color_scheme_listener_ids.len() {
+        let value = t.color_scheme_listener_ids[index]
+        if value == id {
+            removed = true
+        } else {
+            kept.push(value)
+        }
+        index += 1
+    }
+    t.color_scheme_listener_ids = kept
+    removed
+}
+
+/// Drains queued terminal color scheme notifications.
+pub fn Tui.take_color_scheme_notifications(
+    mut t: Tui,
+) -> Vec<tui_colors.TerminalColorScheme> {
+    let notifications = t.pending_color_scheme_notifications.clone()
+    t.pending_color_scheme_notifications = Vec.new<tui_colors.TerminalColorScheme>()
+    notifications
+}
+
+/// Enables or disables terminal color scheme report handling.
+pub fn Tui.set_terminal_color_scheme_notifications(mut t: Tui, enabled: bool) {
+    if t.base.terminal_color_scheme_notifications_enabled == enabled {
+        return
+    }
+    t.base.terminal_color_scheme_notifications_enabled = enabled
+    if !t.base.stopped {
+        if enabled {
+            t.terminal.write("\u{1b}[?2031h")
+        } else {
+            t.terminal.write("\u{1b}[?2031l")
+        }
+    }
+}
+
+/// Enables or disables the debug key pending-result path.
+pub fn Tui.set_debug_handler(mut t: Tui, enabled: bool) {
+    t.debug_handler_enabled = enabled
+}
+
+/// Consumes queued debug key requests.
+pub fn Tui.take_debug_key_requests(mut t: Tui) -> u64 {
+    let count = t.pending_debug_key_count
+    t.pending_debug_key_count = 0
+    count
+}
+
+/// Configures Apple Terminal and native Shift+Enter detection from explicit platform inputs.
+pub fn Tui.configure_native_input(
+    mut t: Tui,
+    platform_darwin: bool,
+    term_program: str,
+) {
+    t.terminal.configure_native_input(platform_darwin, term_program)
+}
+
+/// Enables or disables the SIGTSTP handler flag.
+pub fn Tui.set_suspend_signal_handler(mut t: Tui, enabled: bool) {
+    t.base.suspend_signal_handler_set = enabled
+    update_suspend_signal_listening(mut t)
+}
+
+/// Returns whether the host should listen for SIGTSTP.
+pub fn Tui.suspend_signal_listening(t: view Tui) -> bool {
+    t.base.suspend_signal_listening
+}
+
+/// Records a suspend signal when the host listener is active.
+pub fn Tui.request_suspend(mut t: Tui) -> bool {
+    if t.base.suspend_signal_listening && t.base.suspend_signal_handler_set {
+        t.pending_suspend_requests += 1
+        true
+    } else {
+        false
+    }
+}
+
+/// Drains queued suspend requests.
+pub fn Tui.take_suspend_requests(mut t: Tui) -> u64 {
+    let count = t.pending_suspend_requests
+    t.pending_suspend_requests = 0
+    count
+}
+
+priv fn Tui.update_suspend_signal_listening(mut t: Tui) {
+    let should_listen = t.base.owns_terminal && t.base.suspend_signal_handler_set
+    if should_listen == t.base.suspend_signal_listening {
+        return
+    }
+    t.base.suspend_signal_listening = should_listen
+}
+
+/// Performs the pre-terminal part of starting a TUI.
+pub fn Tui.start_pre(mut t: Tui) {
+    t.base.stopped = false
+    t.base.started = true
+    t.base.owns_terminal = true
+    update_suspend_signal_listening(mut t)
+}
+
+/// Starts the underlying terminal transport sequences.
+pub fn Tui.start_terminal(mut t: Tui) {
+    t.terminal.start()
+}
+
+/// Performs post-terminal start output, cursor queries, and initial render request.
+pub fn Tui.start_post(mut t: Tui) {
+    t.terminal.hide_cursor()
+    if t.base.terminal_color_scheme_notifications_enabled {
+        t.terminal.write("\u{1b}[?2031h")
+    }
+    t.query_cell_size()
+    t.request_render(false)
+}
+
+/// Starts the TUI lifecycle.
+pub fn Tui.start(mut t: Tui) {
+    t.start_pre()
+    t.start_terminal()
+    t.start_post()
+}
+
+/// Performs the pre-terminal part of stopping a TUI.
+pub fn Tui.stop_begin(mut t: Tui) {
+    t.base.stopped = true
+    t.base.started = false
+    t.cancel_render_timer()
+    if t.base.terminal_color_scheme_notifications_enabled {
+        t.terminal.write("\u{1b}[?2031l")
+    }
+}
+
+/// Restores cursor visibility and stops the underlying terminal.
+pub fn Tui.stop_terminal(mut t: Tui) {
+    t.terminal.show_cursor()
+    t.terminal.stop()
+}
+
+/// Finishes terminal ownership teardown.
+pub fn Tui.stop_finish(mut t: Tui) {
+    t.base.owns_terminal = false
+    update_suspend_signal_listening(mut t)
+}
+
+/// Stops the TUI lifecycle.
+pub fn Tui.stop(mut t: Tui) {
+    t.stop_begin()
+    t.stop_terminal()
+    t.stop_finish()
+}
+
+/// Returns the mode reset prefix written if the process exits without stop().
+pub fn Tui.get_exit_restore_prefix(t: view Tui) -> str {
+    let prefix = ""
+    if t.base.terminal_color_scheme_notifications_enabled {
+        prefix.push("\u{1b}[?2031l")
+    }
+    prefix.push("\u{1b}[?25h")
+    prefix
+}
+
+/// Returns the mode reset suffix written if the process exits without stop().
+pub fn Tui.get_exit_restore_suffix(t: view Tui) -> str {
+    ""
+}
+
+/// Returns the escape sequence a host restores on process exit, when running.
+pub fn Tui.exit_restore_sequence(t: view Tui) -> Option<str> {
+    if t.base.stopped {
+        return Option.None
+    }
+    let prefix = t.get_exit_restore_prefix()
+    let suffix = t.get_exit_restore_suffix()
+    Option.Some(Terminal.exit_restore_sequences(t.terminal, prefix, suffix))
+}
+
+priv fn Tui.query_cell_size(mut t: Tui) {
+    match t.image_state.cached_capabilities {
+        Option.Some(capabilities) => {
+            if capabilities.images != tui_terminal.ImageProtocol.None {
+                t.terminal.write("\u{1b}[16t")
+            }
+        },
+        Option.None => (),
+    }
+}
+
+priv fn Tui.hide_terminal_cursor(mut t: Tui) {
+    if !t.base.stopped {
+        t.terminal.hide_cursor()
+    }
+}
+
+/// Schedules a render at the minimum interval.
+pub fn Tui.request_render(mut t: Tui, force: bool) {
+    if force {
+        t.request_immediate_render()
+        return
+    }
+    t.base.content_changed = true
+    t.request_frame()
+}
+
+/// Schedules a frame for a view-only change at the minimum interval.
+pub fn Tui.request_view_render(mut t: Tui, now_ms: u64) {
+    t.base.view_change_requested = true
+    if t.render_timer_due_ms.is_some() {
+        t.cancel_render_timer()
+        t.schedule_render(now_ms)
+        return
+    }
+    t.request_frame()
+}
+
+/// Requests a frame with keyboard-latency priority.
+pub fn Tui.request_immediate_render(mut t: Tui) {
+    t.base.content_changed = true
+    t.cancel_render_timer()
+    t.base.render_requested = true
+    if t.base.immediate_render_scheduled {
+        return
+    }
+    t.base.immediate_render_scheduled = true
+    t.next_tick_queue.push(TuiNextTickKind.ImmediateRender)
+}
+
+priv fn Tui.request_frame(mut t: Tui) {
+    if t.base.render_requested {
+        return
+    }
+    t.base.render_requested = true
+    t.next_tick_queue.push(TuiNextTickKind.ScheduleRender)
+}
+
+priv fn Tui.ensure_state_render_requested(mut t: Tui, was_requested: bool) {
+    if !was_requested && t.base.render_requested {
+        t.next_tick_queue.push(TuiNextTickKind.ScheduleRender)
+    }
+}
+
+priv fn Tui.schedule_render(mut t: Tui, now_ms: u64) {
+    if t.base.stopped || t.render_timer_due_ms.is_some() || !t.base.render_requested {
+        return
+    }
+    let interval = t.base.render_interval_ms()
+    let elapsed = if now_ms > t.base.last_render_at_ms {
+        now_ms - t.base.last_render_at_ms
+    } else {
+        0
+    }
+    let delay = if interval > elapsed { interval - elapsed } else { 0 }
+    t.render_timer_due_ms = Option.Some(now_ms + delay)
+}
+
+/// Cancels the pending render timer.
+pub fn Tui.cancel_render_timer(mut t: Tui) {
+    t.render_timer_due_ms = Option.None
+}
+
+/// Processes one queued next-tick scheduler callback.
+pub fn Tui.process_next_tick(mut t: Tui, now_ms: u64) -> TuiTickAction {
+    if t.next_tick_queue.len() == 0 {
+        return TuiTickAction.None
+    }
+    let kind = t.next_tick_queue[0]
+    let rest = Vec.new<TuiNextTickKind>()
+    let index: u64 = 1
+    while index < t.next_tick_queue.len() {
+        rest.push(t.next_tick_queue[index])
+        index += 1
+    }
+    t.next_tick_queue = rest
+    match kind {
+        TuiNextTickKind.ScheduleRender => {
+            t.schedule_render(now_ms)
+            TuiTickAction.ScheduleOnly
+        },
+        TuiNextTickKind.ImmediateRender => {
+            t.base.immediate_render_scheduled = false
+            if t.base.stopped || !t.base.render_requested {
+                return TuiTickAction.ScheduleOnly
+            }
+            t.cancel_render_timer()
+            t.base.render_requested = false
+            TuiTickAction.RenderNow
+        },
+    }
+}
+
+/// Consumes the render timer when it is due, reporting whether a render should run.
+pub fn Tui.take_due_timer(mut t: Tui, now_ms: u64) -> bool {
+    let due = match t.render_timer_due_ms {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    if due > now_ms {
+        return false
+    }
+    t.render_timer_due_ms = Option.None
+    if t.base.stopped || !t.base.render_requested {
+        return false
+    }
+    t.base.render_requested = false
+    true
+}
+
+/// Schedules another render when the timer callback's frame requested one.
+pub fn Tui.after_timer_render(mut t: Tui, now_ms: u64) {
+    if t.base.render_requested {
+        t.schedule_render(now_ms)
+    }
+}
+
+/// Begins renderNow() frame preparation.
+pub fn Tui.begin_render_now(mut t: Tui, now_ms: u64) -> bool {
+    t.base.content_changed = true
+    t.base.render_requested = false
+    t.cancel_render_timer()
+    t.begin_render_frame(now_ms)
+}
+
+/// Begins a scheduled frame and returns whether content may have changed.
+pub fn Tui.begin_render_frame(mut t: Tui, now_ms: u64) -> bool {
+    let measured = t.base.content_changed
+    t.base.view_change_requested = false
+    t.base.last_render_at_ms = now_ms
+    measured
+}
+
+/// Records a frame's cost in microseconds when content was measured.
+pub fn Tui.finish_render_frame(mut t: Tui, measured: bool, end_ms: u64) {
+    if !measured {
+        return
+    }
+    let elapsed = if end_ms > t.base.last_render_at_ms {
+        end_ms - t.base.last_render_at_ms
+    } else {
+        0
+    }
+    t.base.record_frame_cost(elapsed * 1000)
+}
+
+/// Returns the currently computed render interval in milliseconds.
+pub fn Tui.render_interval_ms(t: view Tui) -> u64 {
+    t.base.render_interval_ms()
+}
+
+/// Begins processing a terminal input sequence through the listener pipeline.
+pub fn Tui.begin_terminal_input(mut t: Tui, data: str) -> TuiInputStep {
+    if t.consume_terminal_color_response(data) {
+        return TuiInputStep.Complete { consumed: true }
+    }
+    if t.consume_terminal_color_scheme_report(data) {
+        return TuiInputStep.Complete { consumed: true }
+    }
+    if t.input_listener_ids.len() > 0 {
+        let listener_id = t.input_listener_ids[0]
+        t.pending_input = Option.Some(PendingTuiInput {
+            data: data.clone(),
+            listener_index: 0,
+        })
+        return TuiInputStep.Listener { listener_id, data: data.clone() }
+    }
+    let consumed = t.process_input_after_listeners(data)
+    TuiInputStep.Complete { consumed }
+}
+
+/// Continues input processing with one listener's result.
+pub fn Tui.continue_terminal_input(
+    mut t: Tui,
+    result: TuiInputListenerResult,
+) -> TuiInputStep {
+    let pending_opt = t.pending_input.clone()
+    t.pending_input = Option.None
+    let pending = match pending_opt {
+        Option.Some(value) => value,
+        Option.None => return TuiInputStep.Complete { consumed: true },
+    }
+    if result.consume {
+        return TuiInputStep.Complete { consumed: true }
+    }
+    let current = pending.data.clone()
+    let updated = match result.data.clone() {
+        Option.Some(value) => value,
+        Option.None => current,
+    }
+    let next_index = pending.listener_index + 1
+    if next_index < t.input_listener_ids.len() {
+        let listener_id = t.input_listener_ids[next_index]
+        t.pending_input = Option.Some(PendingTuiInput {
+            data: updated.clone(),
+            listener_index: next_index,
+        })
+        return TuiInputStep.Listener { listener_id, data: updated }
+    }
+    if updated.len() == 0 {
+        return TuiInputStep.Complete { consumed: true }
+    }
+    let consumed = t.process_input_after_listeners(updated)
+    TuiInputStep.Complete { consumed }
+}
+
+/// Convenience input entry point for callers without listener interceptors.
+pub fn Tui.handle_terminal_input(mut t: Tui, data: str) -> TuiInputStep {
+    t.begin_terminal_input(data)
+}
+
+priv fn Tui.process_input_after_listeners(mut t: Tui, data: str) -> bool {
+    if t.consume_cell_size_response(data) {
+        return true
+    }
+    if t.debug_handler_enabled && tui_keys.matches_key(data, TUI_DEBUG_KEY) {
+        t.pending_debug_key_count += 1
+        return true
+    }
+    t.ensure_focused_overlay_visible()
+    t.restore_overlay_focus_for_input()
+    t.forward_input_to_focused_component(data)
+    false
+}
+
+priv fn Tui.ensure_focused_overlay_visible(mut t: Tui) {
+    let focused = t.base.focused
+    match focused {
+        FocusRef.Overlay(id) => {
+            let entry_opt = t.base.overlay_entry(id)
+            match entry_opt {
+                Option.Some(entry) => {
+                    if !t.base.is_overlay_visible_by_id(id) {
+                        match t.base.topmost_visible_overlay() {
+                            Option.Some(top) => {
+                                let _ = t.set_focus_ref(FocusRef.Overlay(top))
+                            },
+                            Option.None => {
+                                let previous = t.base.focused
+                                let child_count = t.roots.len()
+                                let _ = t.base.set_focus_internal(
+                                    entry.pre_focus,
+                                    OverlayFocusRestorePolicy.Preserve,
+                                    child_count,
+                                )
+                                sync_focus_flags(mut t, previous)
+                            },
+                        }
+                    }
+                },
+                Option.None => (),
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn Tui.restore_overlay_focus_for_input(mut t: Tui) {
+    let focus_is_overlay = match t.base.focused {
+        FocusRef.Overlay(id) => t.base.overlay_mounted(id),
+        _ => false,
+    }
+    if focus_is_overlay {
+        return
+    }
+    let restore_state = t.base.visible_focus_restore()
+    match restore_state {
+        OverlayFocusRestoreState.Inactive => (),
+        OverlayFocusRestoreState.Eligible(id) => {
+            let _ = t.set_focus_ref(FocusRef.Overlay(id))
+        },
+        OverlayFocusRestoreState.Blocked(id, blocked_by, resume) => {
+            if blocked_by == t.base.focused {
+                return
+            }
+            match resume {
+                FocusRestoreResume.RestoreOverlay => {
+                    let _ = t.set_focus_ref(FocusRef.Overlay(id))
+                },
+                FocusRestoreResume.FocusTarget(target) => {
+                    t.base.clear_overlay_focus_restore()
+                    let _ = t.set_focus_ref(target)
+                },
+            }
+        },
+    }
+}
+
+priv fn Tui.forward_input_to_focused_component(mut t: Tui, data: str) {
+    let focused_opt = t.focused_component()
+    let component = match focused_opt {
+        Option.Some(value) => value,
+        Option.None => return,
+    }
+    if tui_keys.is_key_release(data) {
+        return
+    }
+    let next = component
+    let _ = Component.handle_input(mut next, data)
+    t.write_focused_component(next)
+    t.request_immediate_render()
+}
+
+priv fn is_da1_response(data: str) -> bool {
+    let len = data.len()
+    if len < 4 || data.byte(0) != 0x1b || data.byte(1) != 0x5b || data.byte(2) != 0x3f {
+        return false
+    }
+    if data.byte(len - 1) != 0x63 {
+        return false
+    }
+    let index: u64 = 3
+    while index < len - 1 {
+        let byte = data.byte(index)
+        if !((byte >= 0x30 && byte <= 0x39) || byte == 0x3b) {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+priv fn target_reply_key(target: tui_colors.OscColorTarget) -> str {
+    match target {
+        tui_colors.OscColorTarget.Foreground => "fg",
+        tui_colors.OscColorTarget.Background => "bg",
+        tui_colors.OscColorTarget.Palette(index) => {
+            let key = "p"
+            std.text.push_u64(mut key, index)
+            key
+        },
+    }
+}
+
+priv fn color_query_result(query: view PendingTuiColorQuery) -> tui_colors.TerminalColors {
+    let all_present = true
+    let palette = Vec.new<tui_colors.RgbColor>()
+    let index: u64 = 0
+    while index < query.palette.len() {
+        match query.palette[index] {
+            Option.Some(color) => palette.push(color),
+            Option.None => {
+                all_present = false
+                break
+            },
+        }
+        index += 1
+    }
+    let palette_option: Option<Vec<tui_colors.RgbColor>> = if all_present && index == TUI_TERMINAL_PALETTE_SIZE {
+        Option.Some(palette)
+    } else {
+        Option.None
+    }
+    tui_colors.TerminalColors {
+        foreground: query.foreground,
+        background: query.background,
+        palette: palette_option,
+    }
+}
+
+priv fn emit_color_query_completion(mut t: Tui, query_index: u64) {
+    let query_opt = t.pending_color_queries.get_view(query_index)
+    let phase = match query_opt {
+        Option.Some(query) => query.phase,
+        Option.None => return,
+    }
+    match phase {
+        TuiColorQueryPhase.Waiting => {
+            let query = t.pending_color_queries[query_index].clone()
+            let result = TuiTerminalColorQueryResult {
+                query_id: query.id,
+                colors: color_query_result(query),
+                late: false,
+            }
+            let updated = query
+            updated.phase = TuiColorQueryPhase.Closed
+            t.pending_color_queries[query_index] = updated
+            t.pending_color_query_results.push(result)
+        },
+        TuiColorQueryPhase.LateWaiting => {
+            let query = t.pending_color_queries[query_index].clone()
+            let result = TuiTerminalColorQueryResult {
+                query_id: query.id,
+                colors: color_query_result(query),
+                late: true,
+            }
+            let updated = query
+            updated.phase = TuiColorQueryPhase.Closed
+            t.pending_color_queries[query_index] = updated
+            t.pending_color_query_results.push(result)
+        },
+        TuiColorQueryPhase.Closed => (),
+    }
+}
+
+priv fn remove_color_query_at(mut t: Tui, index: u64) {
+    let remaining = Vec.new<PendingTuiColorQuery>()
+    let current: u64 = 0
+    while current < t.pending_color_queries.len() {
+        if current != index {
+            remaining.push(t.pending_color_queries[current].clone())
+        }
+        current += 1
+    }
+    t.pending_color_queries = remaining
+}
+
+priv fn Tui.consume_terminal_color_response(mut t: Tui, data: str) -> bool {
+    if t.pending_color_queries.len() == 0 {
+        return false
+    }
+    if is_da1_response(data) {
+        emit_color_query_completion(mut t, 0)
+        remove_color_query_at(mut t, 0)
+        return true
+    }
+    let parsed = tui_colors.parse_osc_color_response(data)
+    let response = match parsed {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    let query = t.pending_color_queries[0].clone()
+    if query.phase == TuiColorQueryPhase.Closed {
+        return true
+    }
+    let key = target_reply_key(response.target)
+    let index: u64 = 0
+    while index < query.replied_keys.len() {
+        if query.replied_keys[index] == key {
+            return true
+        }
+        index += 1
+    }
+    let updated = query
+    updated.replied_keys.push(key.clone())
+    match response.target {
+        tui_colors.OscColorTarget.Foreground => {
+            updated.foreground = response.rgb
+        },
+        tui_colors.OscColorTarget.Background => {
+            updated.background = response.rgb
+        },
+        tui_colors.OscColorTarget.Palette(palette_index) => {
+            if palette_index < TUI_TERMINAL_PALETTE_SIZE && palette_index < updated.palette.len() {
+                updated.palette[palette_index] = response.rgb
+            }
+        },
+    }
+    let reply_count = updated.replied_keys.len()
+    t.pending_color_queries[0] = updated
+    if reply_count == TUI_TERMINAL_COLOR_REPLY_COUNT {
+        emit_color_query_completion(mut t, 0)
+    }
+    true
+}
+
+priv fn Tui.consume_terminal_color_scheme_report(mut t: Tui, data: str) -> bool {
+    let parsed = tui_colors.parse_terminal_color_scheme_report(data)
+    let scheme = match parsed {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    if t.color_scheme_listener_ids.len() > 0 {
+        t.pending_color_scheme_notifications.push(scheme)
+    }
+    true
+}
+
+priv fn parse_cell_size_response(data: str) -> Option<tui_terminal.CellDimensions> {
+    let len = data.len()
+    if len < 10 || data.byte(0) != 0x1b || data.byte(1) != 0x5b || data.byte(2) != 0x36 ||
+        data.byte(3) != 0x3b || data.byte(len - 1) != 0x74 {
+        return Option.None
+    }
+    let first_start: u64 = 4
+    let pos: u64 = first_start
+    let first_value: u64 = 0
+    let first_digits: u64 = 0
+    while pos < len - 1 {
+        let byte = data.byte(pos)
+        if byte >= 0x30 && byte <= 0x39 {
+            first_value = first_value * 10 + (byte - 0x30).to_u64()
+            first_digits += 1
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if first_digits == 0 || pos >= len - 1 || data.byte(pos) != 0x3b {
+        return Option.None
+    }
+    pos += 1
+    let second_value: u64 = 0
+    let second_digits: u64 = 0
+    while pos < len - 1 {
+        let byte = data.byte(pos)
+        if byte >= 0x30 && byte <= 0x39 {
+            second_value = second_value * 10 + (byte - 0x30).to_u64()
+            second_digits += 1
+            pos += 1
+        } else {
+            return Option.None
+        }
+    }
+    if second_digits == 0 {
+        return Option.None
+    }
+    Option.Some(tui_terminal.CellDimensions {
+        width_px: second_value,
+        height_px: first_value,
+    })
+}
+
+priv fn Tui.consume_cell_size_response(mut t: Tui, data: str) -> bool {
+    let parsed = parse_cell_size_response(data)
+    let dimensions = match parsed {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    if dimensions.height_px == 0 || dimensions.width_px == 0 {
+        return true
+    }
+    t.image_state.cell_dimensions = dimensions
+    t.invalidate()
+    t.request_render(false)
+    true
+}
+
+/// Builds the OSC 10/11/4 query plus DA1 terminator written by a color query.
+pub fn terminal_color_query_sequence() -> str {
+    let query = "\u{1b}]10;?\u{7}\u{1b}]11;?\u{7}"
+    let index: u64 = 0
+    while index < TUI_TERMINAL_PALETTE_SIZE {
+        query.push("\u{1b}]4;")
+        std.text.push_u64(mut query, index)
+        query.push(";?\u{7}")
+        index += 1
+    }
+    query.push("\u{1b}[c")
+    query
+}
+
+/// Starts a terminal color query and writes its OSC requests to the terminal.
+pub fn Tui.begin_terminal_color_query(mut t: Tui) -> u64 {
+    let id = t.next_color_query_id
+    t.next_color_query_id += 1
+    let palette = Vec.new<Option<tui_colors.RgbColor>>()
+    let index: u64 = 0
+    while index < TUI_TERMINAL_PALETTE_SIZE {
+        palette.push(Option.None)
+        index += 1
+    }
+    t.pending_color_queries.push(PendingTuiColorQuery {
+        id,
+        palette,
+    })
+    t.terminal.write(terminal_color_query_sequence())
+    id
+}
+
+/// Times out a pending query and returns the replies gathered so far.
+pub fn Tui.timeout_terminal_color_query(
+    mut t: Tui,
+    query_id: u64,
+    keep_late_reply: bool,
+) -> Option<tui_colors.TerminalColors> {
+    let index: u64 = 0
+    while index < t.pending_color_queries.len() {
+        let query = t.pending_color_queries[index].clone()
+        if query.id == query_id {
+            if query.phase != TuiColorQueryPhase.Waiting {
+                return Option.None
+            }
+            let result = color_query_result(query)
+            let updated = query
+            updated.phase = if keep_late_reply {
+                TuiColorQueryPhase.LateWaiting
+            } else {
+                TuiColorQueryPhase.Closed
+            }
+            t.pending_color_queries[index] = updated
+            return Option.Some(result)
+        }
+        index += 1
+    }
+    Option.None
+}
+
+/// Drains completed color query results, distinguishing immediate and late deliveries.
+pub fn Tui.take_terminal_color_query_results(
+    mut t: Tui,
+) -> Vec<TuiTerminalColorQueryResult> {
+    let results = t.pending_color_query_results.clone()
+    t.pending_color_query_results = Vec.new<TuiTerminalColorQueryResult>()
+    results
+}
+
+/// Returns the number of color queries still collecting replies.
+pub fn Tui.pending_terminal_color_query_count(t: view Tui) -> u64 {
+    t.pending_color_queries.len()
+}
+
+/// Registers Kitty image metadata in the TUI image state.
+pub fn Tui.register_kitty_image_metadata(
+    mut t: Tui,
+    metadata: tui_terminal.KittyImageMetadata,
+) {
+    tui_terminal.register_kitty_image_metadata(mut t.image_state.registry, metadata)
+}
+
+/// Overrides cached terminal image capabilities.
+pub fn Tui.set_capabilities(mut t: Tui, capabilities: tui_terminal.TerminalCapabilities) {
+    t.image_state.cached_capabilities = Option.Some(capabilities)
+}
+
+/// Sets terminal cell dimensions used for image sizing.
+pub fn Tui.set_cell_dimensions(mut t: Tui, dimensions: tui_terminal.CellDimensions) {
+    t.image_state.cell_dimensions = dimensions
+}
+
+/// Returns the current cell dimensions.
+pub fn Tui.cell_dimensions(t: view Tui) -> tui_terminal.CellDimensions {
+    t.image_state.cell_dimensions
+}

@@ -1,0 +1,492 @@
+namespace pi_coding_agent
+
+priv fn test_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let result: bool = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    result
+}
+
+priv fn test_mkdir(path: str) -> bool needs { std.sys.Fs } {
+    let result: bool = try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    result
+}
+
+priv fn has_setting(settings: Vec<pi_coding_ui.UiSettingOption>, id: str) -> bool {
+    let index: u64 = 0
+    let found = false
+    while index < settings.len() {
+        if settings[index].id == id {
+            found = true
+        }
+        index += 1
+    }
+    found
+}
+
+priv fn setting_value(settings: Vec<pi_coding_ui.UiSettingOption>, id: str) -> str {
+    let index: u64 = 0
+    while index < settings.len() {
+        if settings[index].id == id {
+            return settings[index].current_value.clone()
+        }
+        index += 1
+    }
+    ""
+}
+
+priv fn has_entry(entries: Vec<pi_tui.FileEntry>, path: str, is_directory: bool) -> bool {
+    let index: u64 = 0
+    let found = false
+    while index < entries.len() {
+        if entries[index].path == path && entries[index].is_directory == is_directory {
+            found = true
+        }
+        index += 1
+    }
+    found
+}
+
+test "coding agent formats cost and normalizes command labels" {
+    assert format_cost(0.0) == "$0.0000"
+    assert format_cost(0.1234) == "$0.1234"
+    assert format_cost(1.5) == "$1.5000"
+    assert format_cost(-3.0) == "$0.0000"
+    assert normalize_command_name("/model") == "model"
+    assert normalize_command_name("/help") == "help"
+    assert normalize_command_name("settings") == "settings"
+    assert option_f64_setting(Option.Some(0.3)) == "0.3"
+    assert option_f64_setting(Option.None) == "default"
+    assert option_u64_setting(Option.Some(4096u64)) == "4096"
+    assert option_u64_setting(Option.None) == "default"
+}
+
+test "coding agent builds commands models and settings" {
+    let commands = ui_commands()
+    assert commands.len() == 12u64
+    let models = ui_models()
+    assert models.len() >= 2u64
+    assert models[0].id == "faux-coding-model"
+    let config = pi_coding_core.AppConfig.default("/workspace")
+    config.provider.kind = pi_provider.ProviderKind.OpenAiCompatible
+    config.provider.model = pi_provider.openai_model("gpt-4o-mini")
+    config.auto_approve = true
+    config.provider.temperature = Option.Some(0.7)
+    config.provider.max_output_tokens = Option.Some(4096u64)
+    let settings = ui_settings(config, false)
+    assert settings.len() == 6u64
+    assert has_setting(settings, "provider")
+    assert has_setting(settings, "model")
+    assert has_setting(settings, "show_thinking")
+    assert has_setting(settings, "auto_approve")
+    assert has_setting(settings, "temperature")
+    assert has_setting(settings, "max_tokens")
+    assert setting_value(settings, "provider") == "openai-compatible"
+    assert setting_value(settings, "model") == "gpt-4o-mini"
+    assert setting_value(settings, "show_thinking") == "off"
+    assert setting_value(settings, "auto_approve") == "on"
+    assert setting_value(settings, "temperature") == "0.7"
+    assert setting_value(settings, "max_tokens") == "4096"
+}
+
+test "coding agent scans workspace entries skipping hidden directories" {
+    provide { std.sys.MemFs } {
+        assert test_mkdir("/ws")
+        assert test_mkdir("/ws/src")
+        assert test_mkdir("/ws/.git")
+        assert test_mkdir("/ws/node_modules")
+        assert test_write("/ws/README.md", "readme")
+        assert test_write("/ws/src/main.ts", "main")
+        assert test_write("/ws/.git/config", "x")
+        assert test_write("/ws/node_modules/pkg.js", "x")
+        let entries = scan_workspace_entries("/ws")
+        assert has_entry(entries, "README.md", false)
+        assert has_entry(entries, "src", true)
+        assert has_entry(entries, "src/main.ts", false)
+        assert !has_entry(entries, ".git", true)
+        assert !has_entry(entries, "node_modules", true)
+        assert !has_entry(entries, ".git/config", false)
+    }
+}
+
+test "coding agent session store persists and reloads sessions" {
+    provide { std.sys.MemFs } {
+        let store = pi_coding_core.SessionStore.new("/sessions")
+        let session = pi_coding_core.AgentSession.new(
+            "session-one",
+            "/workspace",
+            pi_provider.faux_model(),
+            "system prompt",
+            10u64,
+        )
+        session.record_user_message("Hello world from the coding agent", 11u64)
+        let result = pi_provider.ProviderStreamResult {
+            status: pi_provider.ProviderStatus.Ok,
+            stop_reason: pi_provider.StopReason.Stop,
+            usage: pi_provider.TokenUsage {
+                input_tokens: 12u64,
+                output_tokens: 8u64,
+                cost_usd: 0.01,
+            },
+            text: "Hello!",
+        }
+        let calls = session.record_assistant_result(result, 12u64)
+        assert calls.len() == 0u64
+        assert session.title == "Hello world from the coding agent"
+        assert session.total_input_tokens == 12u64
+        assert session.total_output_tokens == 8u64
+        assert store.save(session)
+        let loaded = store.load("session-one")
+        assert loaded.is_some()
+        match loaded {
+            Option.Some(value) => {
+                assert value.id == "session-one"
+                assert value.messages.len() == 2u64
+                assert value.messages[1].content == "Hello!"
+                assert value.total_cost_usd > 0.0
+            },
+            Option.None => assert false,
+        }
+        let summaries = store.list()
+        assert summaries.len() == 1u64
+        assert summaries[0].id == "session-one"
+        assert store.delete("session-one")
+        assert store.load("session-one").is_none()
+    }
+}
+
+test "coding agent tools write edit read and list within workspace" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let write_call = pi_provider.ProviderToolCall {
+            id: "call-1",
+            name: "write",
+            arguments_json: "{\"path\":\"src/hello.txt\",\"content\":\"first\\nsecond\\n\"}",
+        }
+        match pi_agent_tools.prepare_tool_call(write_call) {
+            pi_agent_tools.ToolPrepareResult.Ready { invocation, approval } => {
+                assert approval.is_some()
+                let result = pi_agent_tools.execute_tool(
+                    "call-1",
+                    "write",
+                    invocation,
+                    "/ws",
+                    true,
+                )
+                assert !result.is_error
+            },
+            pi_agent_tools.ToolPrepareResult.Invalid { .. } => assert false,
+        }
+        assert has_entry(scan_workspace_entries("/ws"), "src/hello.txt", false)
+        let read_call = pi_provider.ProviderToolCall {
+            id: "call-2",
+            name: "read",
+            arguments_json: "{\"path\":\"src/hello.txt\",\"offset\":2,\"limit\":1}",
+        }
+        match pi_agent_tools.prepare_tool_call(read_call) {
+            pi_agent_tools.ToolPrepareResult.Ready { invocation, .. } => {
+                let result = pi_agent_tools.execute_tool(
+                    "call-2",
+                    "read",
+                    invocation,
+                    "/ws",
+                    true,
+                )
+                assert !result.is_error
+                assert result.output.contains("second")
+            },
+            pi_agent_tools.ToolPrepareResult.Invalid { .. } => assert false,
+        }
+        let edit_call = pi_provider.ProviderToolCall {
+            id: "call-3",
+            name: "edit",
+            arguments_json: "{\"path\":\"src/hello.txt\",\"old_text\":\"second\",\"new_text\":\"SECOND\"}",
+        }
+        match pi_agent_tools.prepare_tool_call(edit_call) {
+            pi_agent_tools.ToolPrepareResult.Ready { invocation, .. } => {
+                let result = pi_agent_tools.execute_tool(
+                    "call-3",
+                    "edit",
+                    invocation,
+                    "/ws",
+                    true,
+                )
+                assert !result.is_error
+                assert result.diff.contains("+SECOND")
+            },
+            pi_agent_tools.ToolPrepareResult.Invalid { .. } => assert false,
+        }
+        let escape_call = pi_provider.ProviderToolCall {
+            id: "call-4",
+            name: "read",
+            arguments_json: "{\"path\":\"../secret.txt\"}",
+        }
+        match pi_agent_tools.prepare_tool_call(escape_call) {
+            pi_agent_tools.ToolPrepareResult.Ready { invocation, .. } => {
+                let result = pi_agent_tools.execute_tool(
+                    "call-4",
+                    "read",
+                    invocation,
+                    "/ws",
+                    true,
+                )
+                assert result.is_error
+            },
+            pi_agent_tools.ToolPrepareResult.Invalid { .. } => assert false,
+        }
+    }
+}
+
+test "coding agent faux provider streams tool calls and summarizes tool results" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live
+    } {
+        let config = pi_provider.ProviderConfig {
+            kind: pi_provider.ProviderKind.Faux,
+            model: pi_provider.faux_model(),
+            faux_scenario: pi_provider.FauxScenario.ToolApproval,
+            faux_chunk_delay_ms: 0u64,
+        }
+        let messages = Vec.new<pi_provider.ProviderMessage>()
+        messages.push(pi_provider.ProviderMessage {
+            role: pi_provider.ProviderRole.User,
+            content: "Please use a tool",
+        })
+        let request = pi_provider.build_request(
+            config,
+            messages,
+            pi_agent_tools.tool_specs(),
+            "system prompt",
+        )
+        let result = pi_provider.stream_provider(
+            config,
+            request,
+            Option.None,
+            |_event: pi_provider.ProviderEvent| -> bool { true },
+        )
+        assert result.status == pi_provider.ProviderStatus.Ok
+        assert result.stop_reason == pi_provider.StopReason.ToolCalls
+        assert result.tool_calls.len() == 1u64
+        assert result.tool_calls[0].name == "write"
+        assert result.text.contains("write")
+        let next_messages = Vec.new<pi_provider.ProviderMessage>()
+        next_messages.push(pi_provider.ProviderMessage {
+            role: pi_provider.ProviderRole.User,
+            content: "Please use a tool",
+        })
+        next_messages.push(pi_provider.ProviderMessage {
+            role: pi_provider.ProviderRole.Assistant,
+            content: result.text.clone(),
+            tool_calls: result.tool_calls.clone(),
+        })
+        next_messages.push(pi_provider.ProviderMessage {
+            role: pi_provider.ProviderRole.Tool,
+            content: "Wrote faux-demo.txt",
+            tool_call_id: result.tool_calls[0].id.clone(),
+            tool_name: "write",
+        })
+        let next_request = pi_provider.build_request(
+            config,
+            next_messages,
+            pi_agent_tools.tool_specs(),
+            "system prompt",
+        )
+        let next_result = pi_provider.stream_provider(
+            config,
+            next_request,
+            Option.None,
+            |_event: pi_provider.ProviderEvent| -> bool { true },
+        )
+        assert next_result.status == pi_provider.ProviderStatus.Ok
+        assert next_result.tool_calls.len() == 0u64
+        assert next_result.text.contains("Tool result summary")
+    }
+}
+
+test "coding agent faux provider honors callback cancellation" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live
+    } {
+        let config = pi_provider.ProviderConfig {
+            kind: pi_provider.ProviderKind.Faux,
+            model: pi_provider.faux_model(),
+            faux_scenario: pi_provider.FauxScenario.Welcome,
+            faux_chunk_delay_ms: 0u64,
+        }
+        let messages = Vec.new<pi_provider.ProviderMessage>()
+        messages.push(pi_provider.ProviderMessage {
+            role: pi_provider.ProviderRole.User,
+            content: "hello",
+        })
+        let request = pi_provider.build_request(config, messages, Vec.new(), "system")
+        let result = pi_provider.stream_provider(
+            config,
+            request,
+            Option.None,
+            |_event: pi_provider.ProviderEvent| -> bool { false },
+        )
+        assert result.status == pi_provider.ProviderStatus.Aborted
+        assert result.stop_reason == pi_provider.StopReason.Aborted
+    }
+}
+
+test "coding agent resolves multi-provider references and neutral metadata" {
+    match pi_provider.resolve_model_reference("openai/gpt-4o-mini", "faux") {
+        Option.Some { value: model } => {
+            assert model.provider == "openai"
+            assert model.api == pi_provider.ProviderApi.OpenAiResponses
+            assert model.base_url == "https://api.openai.com/v1"
+            assert model.input_cost_per_million == 0.15
+        },
+        Option.None => assert false,
+    }
+    match pi_provider.resolve_model_reference("openai-compatible/gpt-4o-mini", "faux") {
+        Option.Some { value: model } => {
+            assert model.provider == "openai-compatible"
+            assert model.api == pi_provider.ProviderApi.OpenAiCompletions
+            assert model.input_cost_per_million == 0.0
+        },
+        Option.None => assert false,
+    }
+    match pi_provider.resolve_model_reference("anthropic/claude-sonnet-5", "faux") {
+        Option.Some { value: model } => {
+            assert model.provider == "anthropic"
+            assert model.api == pi_provider.ProviderApi.AnthropicMessages
+        },
+        Option.None => assert false,
+    }
+    match pi_provider.resolve_model_reference("google/gemini-2.5-pro", "faux") {
+        Option.Some { value: model } => {
+            assert model.provider == "google"
+            assert model.api == pi_provider.ProviderApi.GoogleGenerativeAi
+        },
+        Option.None => assert false,
+    }
+    match pi_provider.resolve_model_reference("mistral/mistral-medium-latest", "faux") {
+        Option.Some { value: model } => {
+            assert model.provider == "mistral"
+            assert model.api == pi_provider.ProviderApi.MistralConversations
+        },
+        Option.None => assert false,
+    }
+    match pi_provider.resolve_model_reference("radius/claude-sonnet-5", "faux") {
+        Option.Some { value: model } => {
+            assert model.provider == "radius"
+            assert model.api == pi_provider.ProviderApi.PiMessages
+        },
+        Option.None => assert false,
+    }
+    match pi_provider.resolve_model_reference("amazon-bedrock/anthropic.claude-sonnet-4-6", "faux") {
+        Option.Some { value: model } => {
+            assert model.provider == "amazon-bedrock"
+            assert model.api == pi_provider.ProviderApi.BedrockConverseStream
+        },
+        Option.None => assert false,
+    }
+    match pi_provider.resolve_model_reference("unknown-custom-model", "openai") {
+        Option.Some { value: model } => {
+            assert model.provider == "openai"
+            assert model.api == pi_provider.ProviderApi.OpenAiResponses
+            assert model.input_cost_per_million == 0.0
+            assert model.output_cost_per_million == 0.0
+        },
+        Option.None => assert false,
+    }
+    let models = ui_models()
+    assert models.len() > 1700u64
+    assert models[0].id == "faux-coding-model"
+    assert models[1].id == "openai-compatible/gpt-4o-mini"
+}
+
+test "coding agent provider config resolves env and stored auth" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg")
+        std.sys.Env.Test.set("PI_CODING_PROVIDER", "anthropic")
+        std.sys.Env.Test.set("PI_CODING_MODEL", "claude-sonnet-5")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "env-anthropic-key")
+        let config = pi_provider.ProviderConfig.from_env()
+        assert config.provider_id == "anthropic"
+        assert config.api == pi_provider.ProviderApi.AnthropicMessages
+        assert config.model.id == "claude-sonnet-5"
+        assert config.base_url == "https://api.anthropic.com"
+        assert config.config_error == ""
+        assert config.effective_api_key() == "env-anthropic-key"
+        std.sys.Env.Test.unset("ANTHROPIC_API_KEY")
+        let credential = pi_provider.Credential.api_key("anthropic", "stored-anthropic-key")
+        match pi_provider.set_auth_credential_at("/cfg/auth.json", credential) {
+            Result.Ok { value: _ } => (),
+            Result.Err { error: _ } => assert false,
+        }
+        let stored = pi_provider.ProviderConfig.from_env()
+        assert stored.effective_api_key() == "stored-anthropic-key"
+        std.sys.Env.Test.set("PI_CODING_PROVIDER", "google")
+        std.sys.Env.Test.set("PI_CODING_MODEL", "gemini-2.5-pro")
+        std.sys.Env.Test.set("GOOGLE_API_KEY", "env-google-key")
+        let google = pi_provider.ProviderConfig.from_env()
+        assert google.provider_id == "google"
+        assert google.api == pi_provider.ProviderApi.GoogleGenerativeAi
+        assert google.base_url == "https://generativelanguage.googleapis.com/v1beta"
+        assert google.effective_api_key() == "env-google-key"
+        std.sys.Env.Test.set("PI_CODING_PROVIDER", "openai-compatible")
+        std.sys.Env.Test.set("PI_CODING_MODEL", "custom-chat-model")
+        std.sys.Env.Test.set("OPENAI_BASE_URL", "http://127.0.0.1:9999/v1")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "env-openai-key")
+        let compatible = pi_provider.ProviderConfig.from_env()
+        assert compatible.provider_id == "openai-compatible"
+        assert compatible.api == pi_provider.ProviderApi.OpenAiCompletions
+        assert compatible.model.id == "custom-chat-model"
+        assert compatible.base_url == "http://127.0.0.1:9999/v1"
+        assert compatible.effective_api_key() == "env-openai-key"
+        assert compatible.model.input_cost_per_million == 0.0
+    }
+}
+
+test "coding agent parses model discovery responses and caches identifiers" {
+    match pi_provider.parse_model_ids("{\"data\":[{\"id\":\"alpha\"},{\"id\":\"beta\"},{\"id\":\"alpha\"}]}") {
+        Result.Ok { value: ids } => {
+            assert ids.len() == 2u64
+            assert ids[0] == "alpha"
+            assert ids[1] == "beta"
+        },
+        Result.Err { error: _ } => assert false,
+    }
+    match pi_provider.parse_model_ids("{\"models\":[{\"name\":\"models/gemini-test\"},{\"name\":\"models/gemini-two\"}]}") {
+        Result.Ok { value: ids } => {
+            assert ids.len() == 2u64
+            assert ids[0] == "gemini-test"
+            assert ids[1] == "gemini-two"
+        },
+        Result.Err { error: _ } => assert false,
+    }
+    match pi_provider.parse_model_ids("not-json") {
+        Result.Ok { value: _ } => assert false,
+        Result.Err { error: message } => assert message == "Model discovery response is not valid JSON",
+    }
+    assert pi_provider.provider_supports_model_discovery("openai-compatible", pi_provider.ProviderApi.OpenAiCompletions, "http://127.0.0.1:9999/v1")
+    assert !pi_provider.provider_supports_model_discovery("faux", pi_provider.ProviderApi.Faux, "")
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/cfg-discovery")
+        let specs = Vec.new<pi_provider.ModelSpec>()
+        specs.push(pi_provider.neutral_model_spec("openai-compatible", "model-a", pi_provider.ProviderApi.OpenAiCompletions, "http://localhost/v1"))
+        specs.push(pi_provider.neutral_model_spec("openai-compatible", "model-b", pi_provider.ProviderApi.OpenAiCompletions, "http://localhost/v1"))
+        assert pi_provider.save_cached_provider_models("openai-compatible", specs)
+        let loaded = pi_provider.load_cached_provider_models("openai-compatible", pi_provider.ProviderApi.OpenAiCompletions, "http://localhost/v1")
+        assert loaded.len() == 2u64
+        assert loaded[0].id == "model-a"
+        assert loaded[1].id == "model-b"
+        assert loaded[0].provider == "openai-compatible"
+    }
+}

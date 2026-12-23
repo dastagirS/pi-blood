@@ -1,0 +1,732 @@
+namespace pi_provider
+
+/// OpenRouter's default API base URL.
+pub const OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+
+/// Timeout used by OpenRouter's per-key model list request.
+pub const OPENROUTER_USER_MODELS_TIMEOUT_MS: u64 = 15_000u64
+
+priv const COMPAT_AZURE_DEFAULT_API_VERSION: str = "v1"
+priv const COMPAT_OPENCODE_SESSION_HEADER: str = "x-opencode-session"
+priv const COMPAT_CLOUDFLARE_ACCOUNT_PLACEHOLDER: str = "{CLOUDFLARE_ACCOUNT_ID}"
+priv const COMPAT_CLOUDFLARE_GATEWAY_PLACEHOLDER: str = "{CLOUDFLARE_GATEWAY_ID}"
+priv const COMPAT_BYTE_SLASH: u8 = 47u8
+priv const COMPAT_BYTE_QUESTION: u8 = 63u8
+priv const COMPAT_BYTE_HASH: u8 = 35u8
+priv const COMPAT_BYTE_COLON: u8 = 58u8
+priv const COMPAT_BYTE_AT: u8 = 64u8
+
+/// One provider request header operation; `None` clears an inherited header.
+@derive(Eq, std.Json)
+pub struct CompatHeader {
+    pub name: str = ""
+    pub value: Option<str> = .None
+}
+
+/// Inputs for resolving an Azure OpenAI endpoint, deployment, and API version.
+@derive(Eq, std.Json)
+pub struct AzureConfigInput {
+    pub model_id: str = ""
+    pub model_base_url: str = ""
+    pub azure_base_url: Option<str> = .None
+    pub azure_resource_name: Option<str> = .None
+    pub azure_api_version: Option<str> = .None
+    pub azure_deployment_name: Option<str> = .None
+    pub env_base_url: Option<str> = .None
+    pub env_resource_name: Option<str> = .None
+    pub env_api_version: Option<str> = .None
+    pub env_deployment_name_map: Option<str> = .None
+}
+
+/// Resolved Azure OpenAI endpoint details.
+@derive(Eq, std.Json)
+pub struct AzureResolvedConfig {
+    pub base_url: str = ""
+    pub api_version: str = ""
+    pub deployment_name: str = ""
+}
+
+/// Credential fields merged ahead of ambient Cloudflare environment values.
+@derive(Eq, std.Json)
+pub struct CloudflareCredential {
+    pub api_key: Option<str> = .None
+    pub account_id: Option<str> = .None
+    pub gateway_id: Option<str> = .None
+}
+
+/// Ambient Cloudflare environment values used when credential fields are absent.
+@derive(Eq, std.Json)
+pub struct CloudflareEnvValues {
+    pub api_key: Option<str> = .None
+    pub account_id: Option<str> = .None
+    pub gateway_id: Option<str> = .None
+}
+
+/// Cloudflare provider flavor selecting which credentials and headers are required.
+@derive(Eq, Copy, std.Json)
+pub enum CloudflareAuthKind { WorkersAi, AiGateway }
+
+/// Resolved Cloudflare authentication, values, and request headers.
+@derive(Eq, std.Json)
+pub struct CloudflareAuthResult {
+    pub api_key: str = ""
+    pub account_id: str = ""
+    pub gateway_id: str = ""
+    pub source: str = ""
+    pub headers: Vec<CompatHeader> = Vec.new<CompatHeader>()
+}
+
+/// Summary of one message for Copilot dynamic header selection.
+@derive(Eq, Copy, std.Json)
+pub struct CopilotMessageSummary {
+    pub role: ProviderRole = ProviderRole.User
+    pub has_image: bool = false
+}
+
+/// Build one header pair that sets `name` to `value`.
+pub fn compat_header(name: str, value: str) -> CompatHeader {
+    CompatHeader {
+        name: name.clone(),
+        value: Option.Some { value: value.clone() },
+    }
+}
+
+/// Build one header pair that clears any inherited value of `name`.
+pub fn compat_clear_header(name: str) -> CompatHeader {
+    CompatHeader {
+        name: name.clone(),
+        value: Option.None,
+    }
+}
+
+/// Return whether any header in `headers` matches `name`, ignoring ASCII case.
+pub fn compat_headers_has(headers: view Vec<CompatHeader>, name: str) -> bool {
+    let index: u64 = 0u64
+    while index < headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[index].name, name) {
+            return true
+        }
+        index += 1u64
+    }
+    false
+}
+
+/// Append `name: value` unless a header named `name` is already present.
+pub fn compat_headers_append_once(headers: view Vec<CompatHeader>, name: str, value: str) -> Vec<CompatHeader> {
+    let result: Vec<CompatHeader> = compat_clone_headers(headers)
+    if !compat_headers_has(headers, name) {
+        result.push(compat_header(name, value))
+    }
+    result
+}
+
+/// Trim whitespace, drop trailing slashes, and fall back to `fallback` when empty.
+pub fn compat_base_url(base_url: str, fallback: str) -> str {
+    let trimmed: str = compat_trim_trailing_slashes(std.text.trim(base_url))
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    compat_trim_trailing_slashes(std.text.trim(fallback))
+}
+
+/// Join a base URL and an endpoint path without duplicating the path suffix.
+pub fn compat_endpoint_url(base_url: str, fallback: str, endpoint_path: str) -> str {
+    let root: str = compat_base_url(base_url, fallback)
+    let normalized_path: str = if endpoint_path.is_empty() {
+        ""
+    } else if std.text.starts_with(endpoint_path, "/") {
+        endpoint_path.clone()
+    } else {
+        "/${endpoint_path}"
+    }
+    if normalized_path.is_empty() || std.text.ends_with(root, normalized_path) {
+        return root
+    }
+    root.push(normalized_path)
+    root
+}
+
+/// Strip trailing `/` bytes from `text`.
+pub fn compat_trim_trailing_slashes(text: str) -> str {
+    let bytes: [u8] = text
+    let end: u64 = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == COMPAT_BYTE_SLASH {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    text[0..end].clone()
+}
+
+/// Build `Authorization: Bearer <api_key>` when `api_key` is non-empty.
+pub fn compat_bearer_header(api_key: str) -> Option<CompatHeader> {
+    if api_key.is_empty() {
+        return Option.None
+    }
+    Option.Some {
+        value: compat_header("Authorization", "Bearer ${api_key}"),
+    }
+}
+
+/// Fill the Azure environment fields of an input from `AZURE_OPENAI_*` variables.
+pub fn azure_config_input_from_env(model_id: str, model_base_url: str) -> AzureConfigInput needs { std.sys.Env } {
+    AzureConfigInput {
+        model_id: model_id.clone(),
+        model_base_url: model_base_url.clone(),
+        azure_base_url: Option.None,
+        azure_resource_name: Option.None,
+        azure_api_version: Option.None,
+        azure_deployment_name: Option.None,
+        env_base_url: compat_env_value("AZURE_OPENAI_BASE_URL"),
+        env_resource_name: compat_env_value("AZURE_OPENAI_RESOURCE_NAME"),
+        env_api_version: compat_env_value("AZURE_OPENAI_API_VERSION"),
+        env_deployment_name_map: compat_env_value("AZURE_OPENAI_DEPLOYMENT_NAME_MAP"),
+    }
+}
+
+/// Resolve the Azure deployment name from an explicit value, the env map, or the model id.
+pub fn azure_deployment_name(input: view AzureConfigInput) -> str {
+    match input.azure_deployment_name {
+        Option.Some(value) => {
+            if !value.is_empty() {
+                return value.clone()
+            }
+        },
+        Option.None => (),
+    }
+    let deployment_map: str = match input.env_deployment_name_map {
+        Option.Some(value) => value.clone(),
+        Option.None => "",
+    }
+    let mapped: str = ""
+    if !deployment_map.is_empty() {
+        let entries: Vec<str> = std.text.split(deployment_map, ",")
+        for entry in entries {
+            let trimmed_entry: str = std.text.trim(entry)
+            if trimmed_entry.is_empty() {
+                continue
+            }
+            let parts: Vec<str> = std.text.split(trimmed_entry, "=")
+            if parts.len() < 2u64 {
+                continue
+            }
+            let model_key: str = std.text.trim(parts[0])
+            let deployment: str = std.text.trim(parts[1])
+            if model_key.is_empty() || deployment.is_empty() {
+                continue
+            }
+            if model_key == input.model_id {
+                mapped = deployment.clone()
+            }
+        }
+    }
+    if !mapped.is_empty() {
+        return mapped
+    }
+    input.model_id.clone()
+}
+
+/// Resolve the Azure API version from options, `AZURE_OPENAI_API_VERSION`, or `v1`.
+pub fn azure_api_version(input: view AzureConfigInput) -> str {
+    match input.azure_api_version {
+        Option.Some(value) => {
+            if !value.is_empty() {
+                return value.clone()
+            }
+        },
+        Option.None => (),
+    }
+    match input.env_api_version {
+        Option.Some(value) => {
+            if !value.is_empty() {
+                return value.clone()
+            }
+        },
+        Option.None => (),
+    }
+    COMPAT_AZURE_DEFAULT_API_VERSION.clone()
+}
+
+/// Resolve and normalize the Azure OpenAI base URL from options, env, resource name, or model.
+pub fn azure_resolve_base_url(input: view AzureConfigInput) -> Result<str, str> {
+    let explicit: str = match input.azure_base_url {
+        Option.Some(value) => std.text.trim(value),
+        Option.None => "",
+    }
+    let env_value: str = match input.env_base_url {
+        Option.Some(value) => std.text.trim(value),
+        Option.None => "",
+    }
+    let base_url: str = if !explicit.is_empty() { explicit } else { env_value }
+    let explicit_resource: str = match input.azure_resource_name {
+        Option.Some(value) => value.clone(),
+        Option.None => "",
+    }
+    let env_resource: str = match input.env_resource_name {
+        Option.Some(value) => value.clone(),
+        Option.None => "",
+    }
+    let resource_name: str = if !explicit_resource.is_empty() {
+        explicit_resource
+    } else {
+        env_resource
+    }
+    let resolved: str = if !base_url.is_empty() {
+        base_url
+    } else if !resource_name.is_empty() {
+        "https://${resource_name}.openai.azure.com/openai/v1"
+    } else if !input.model_base_url.is_empty() {
+        input.model_base_url.clone()
+    } else {
+        return Result.Err {
+            error: "Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.",
+        }
+    }
+    compat_azure_normalize_base_url(resolved)
+}
+
+/// Resolve the Azure base URL, API version, and deployment name together.
+pub fn azure_resolve_config(input: view AzureConfigInput) -> Result<AzureResolvedConfig, str> {
+    let base_url: str = match azure_resolve_base_url(input) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    Result.Ok {
+        value: AzureResolvedConfig {
+            base_url,
+            api_version: azure_api_version(input),
+            deployment_name: azure_deployment_name(input),
+        },
+    }
+}
+
+/// Resolve Azure OpenAI config from environment variables and model identity.
+pub fn azure_resolve_config_from_env(
+    model_id: str,
+    model_base_url: str,
+) -> Result<AzureResolvedConfig, str> needs { std.sys.Env } {
+    let input: AzureConfigInput = azure_config_input_from_env(model_id, model_base_url)
+    azure_resolve_config(input)
+}
+
+/// Read Cloudflare credential environment values.
+pub fn cloudflare_env_values() -> CloudflareEnvValues needs { std.sys.Env } {
+    CloudflareEnvValues {
+        api_key: compat_env_value("CLOUDFLARE_API_KEY"),
+        account_id: compat_env_value("CLOUDFLARE_ACCOUNT_ID"),
+        gateway_id: compat_env_value("CLOUDFLARE_GATEWAY_ID"),
+    }
+}
+
+/// Resolve Cloudflare auth per field, preferring credential values over ambient env.
+pub fn cloudflare_resolve_auth(
+    kind: CloudflareAuthKind,
+    credential: Option<CloudflareCredential>,
+    env: CloudflareEnvValues,
+) -> Option<CloudflareAuthResult> {
+    let credential_present: bool = false
+    let credential_key: Option<str> = Option.None
+    let credential_account: Option<str> = Option.None
+    let credential_gateway: Option<str> = Option.None
+    match credential {
+        Option.Some(value) => {
+            credential_present = true
+            credential_key = compat_clone_option(value.api_key)
+            credential_account = compat_clone_option(value.account_id)
+            credential_gateway = compat_clone_option(value.gateway_id)
+        },
+        Option.None => (),
+    }
+    let env_key: Option<str> = compat_clone_option(env.api_key)
+    let env_account: Option<str> = compat_clone_option(env.account_id)
+    let env_gateway: Option<str> = compat_clone_option(env.gateway_id)
+    let api_key: str = match compat_choose_value(credential_key, env_key) {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    if api_key.is_empty() {
+        return Option.None
+    }
+    let account_id: str = match compat_choose_value(credential_account, env_account) {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    if account_id.is_empty() {
+        return Option.None
+    }
+    let raw_gateway: Option<str> = compat_choose_value(credential_gateway, env_gateway)
+    let gateway_id: str = match kind {
+        CloudflareAuthKind.WorkersAi => "",
+        CloudflareAuthKind.AiGateway => match raw_gateway {
+            Option.Some(value) => {
+                if value.is_empty() {
+                    return Option.None
+                }
+                value
+            },
+            Option.None => return Option.None,
+        },
+    }
+    let headers: Vec<CompatHeader> = Vec.new<CompatHeader>()
+    match kind {
+        CloudflareAuthKind.WorkersAi => (),
+        CloudflareAuthKind.AiGateway => {
+            headers.push(compat_header("cf-aig-authorization", "Bearer ${api_key}"))
+            headers.push(compat_clear_header("Authorization"))
+            headers.push(compat_clear_header("x-api-key"))
+        },
+    }
+    let source: str = if credential_present {
+        "stored credential"
+    } else {
+        "CLOUDFLARE_API_KEY"
+    }
+    Option.Some {
+        value: CloudflareAuthResult {
+            api_key,
+            account_id,
+            gateway_id,
+            source,
+            headers,
+        },
+    }
+}
+
+/// Resolve Cloudflare auth using process environment values only.
+pub fn cloudflare_auth_from_env(kind: CloudflareAuthKind) -> Option<CloudflareAuthResult> needs { std.sys.Env } {
+    cloudflare_resolve_auth(kind, Option.None, cloudflare_env_values())
+}
+
+/// Resolve Cloudflare auth merging one stored credential over process env values.
+pub fn cloudflare_auth_from_env_with_credential(
+    kind: CloudflareAuthKind,
+    credential: CloudflareCredential,
+) -> Option<CloudflareAuthResult> needs { std.sys.Env } {
+    cloudflare_resolve_auth(kind, Option.Some { value: credential.clone() }, cloudflare_env_values())
+}
+
+/// Materialize Cloudflare account and gateway placeholders in a base URL.
+pub fn cloudflare_resolve_base_url(
+    base_url: str,
+    account_id: Option<str>,
+    gateway_id: Option<str>,
+) -> str {
+    let with_account: str = match account_id {
+        Option.Some(value) => compat_replace_all(base_url, COMPAT_CLOUDFLARE_ACCOUNT_PLACEHOLDER, value),
+        Option.None => base_url.clone(),
+    }
+    match gateway_id {
+        Option.Some(value) => compat_replace_all(with_account, COMPAT_CLOUDFLARE_GATEWAY_PLACEHOLDER, value),
+        Option.None => with_account,
+    }
+}
+
+/// Materialize a model base URL using resolved auth fields for the chosen flavor.
+pub fn cloudflare_model_base_url(
+    base_url: str,
+    auth: view CloudflareAuthResult,
+    kind: CloudflareAuthKind,
+) -> str {
+    let account_id: Option<str> = if auth.account_id.is_empty() {
+        Option.None
+    } else {
+        Option.Some { value: auth.account_id.clone() }
+    }
+    let gateway_id: Option<str> = match kind {
+        CloudflareAuthKind.WorkersAi => Option.None,
+        CloudflareAuthKind.AiGateway => if auth.gateway_id.is_empty() {
+            Option.None
+        } else {
+            Option.Some { value: auth.gateway_id.clone() }
+        },
+    }
+    cloudflare_resolve_base_url(base_url, account_id, gateway_id)
+}
+
+/// Add `x-opencode-session` when a session id is present and the header is absent.
+pub fn opencode_session_headers(headers: view Vec<CompatHeader>, session_id: str) -> Vec<CompatHeader> {
+    if session_id.is_empty() {
+        return compat_clone_headers(headers)
+    }
+    compat_headers_append_once(headers, COMPAT_OPENCODE_SESSION_HEADER, session_id)
+}
+
+/// Infer Copilot's `X-Initiator` value from the last message role.
+pub fn copilot_infer_initiator(messages: view Vec<ProviderMessage>) -> str {
+    let last_role: ProviderRole = ProviderRole.User
+    let index: u64 = 0u64
+    while index < messages.len() {
+        last_role = messages[index].role
+        index += 1u64
+    }
+    if last_role != ProviderRole.User {
+        "agent"
+    } else {
+        "user"
+    }
+}
+
+/// Return whether a user or tool message summary carries an image part.
+pub fn copilot_has_vision_input(messages: view Vec<CopilotMessageSummary>) -> bool {
+    let index: u64 = 0u64
+    while index < messages.len() {
+        let message: view CopilotMessageSummary = messages[index]
+        if message.has_image && (message.role == ProviderRole.User || message.role == ProviderRole.Tool) {
+            return true
+        }
+        index += 1u64
+    }
+    false
+}
+
+/// Build Copilot's dynamic request headers (`X-Initiator`, intent, and optional vision).
+pub fn copilot_dynamic_headers(messages: view Vec<ProviderMessage>, has_images: bool) -> Vec<CompatHeader> {
+    let headers: Vec<CompatHeader> = Vec.new<CompatHeader>()
+    headers.push(compat_header("X-Initiator", copilot_infer_initiator(messages)))
+    headers.push(compat_header("Openai-Intent", "conversation-edits"))
+    if has_images {
+        headers.push(compat_header("Copilot-Vision-Request", "true"))
+    }
+    headers
+}
+
+/// Resolve an OpenRouter base URL, using the provider default when absent and dropping trailing slashes.
+pub fn openrouter_base_url(base_url: Option<str>) -> str {
+    match base_url {
+        Option.Some(value) => compat_trim_trailing_slashes(value),
+        Option.None => OPENROUTER_BASE_URL.clone(),
+    }
+}
+
+/// Build the OpenRouter per-key model list URL under the configured base URL.
+pub fn openrouter_user_models_url(base_url: Option<str>) -> str {
+    let root: str = openrouter_base_url(base_url)
+    "${root}/models/user"
+}
+
+/// Build headers for OpenRouter's per-key `GET /models/user` request; authorization is included when `api_key` is non-empty.
+pub fn openrouter_user_models_headers(api_key: str) -> Vec<CompatHeader> {
+    let headers: Vec<CompatHeader> = Vec.new<CompatHeader>()
+    headers.push(compat_header("accept", "application/json"))
+    if !api_key.is_empty() {
+        headers.push(compat_header("authorization", "Bearer ${api_key}"))
+    }
+    headers
+}
+
+/// Build OpenRouter attribution headers from an app identity.
+pub fn openrouter_attribution_headers(name: str, url: str, categories: view Vec<str>) -> Vec<CompatHeader> {
+    let headers: Vec<CompatHeader> = Vec.new<CompatHeader>()
+    headers.push(compat_header("HTTP-Referer", url))
+    headers.push(compat_header("X-OpenRouter-Title", name))
+    if categories.len() > 0u64 {
+        let joined: str = ""
+        let index: u64 = 0u64
+        while index < categories.len() {
+            if index > 0u64 {
+                joined.push(",")
+            }
+            joined.push(categories[index].clone())
+            index += 1u64
+        }
+        headers.push(compat_header("X-OpenRouter-Categories", joined))
+    }
+    headers
+}
+
+/// Build OpenRouter's session affinity header when a session id is present.
+pub fn openrouter_session_headers(session_id: str) -> Vec<CompatHeader> {
+    let headers: Vec<CompatHeader> = Vec.new<CompatHeader>()
+    if !session_id.is_empty() {
+        headers.push(compat_header("x-session-id", session_id))
+    }
+    headers
+}
+
+/// Return whether a provider id or base URL targets OpenRouter.
+pub fn openrouter_is_target(provider_id: str, base_url: str) -> bool {
+    provider_id == "openrouter" || std.text.contains(base_url, "openrouter.ai")
+}
+
+priv fn compat_clone_headers(headers: view Vec<CompatHeader>) -> Vec<CompatHeader> {
+    let result: Vec<CompatHeader> = Vec.new<CompatHeader>()
+    let index: u64 = 0u64
+    while index < headers.len() {
+        let header: view CompatHeader = headers[index]
+        result.push(CompatHeader {
+            name: header.name.clone(),
+            value: compat_clone_option(header.value),
+        })
+        index += 1u64
+    }
+    result
+}
+
+priv fn compat_clone_option(value: view Option<str>) -> Option<str> {
+    match value {
+        Option.Some(text) => Option.Some { value: text.clone() },
+        Option.None => Option.None,
+    }
+}
+
+priv fn compat_choose_value(primary: Option<str>, fallback: Option<str>) -> Option<str> {
+    match primary {
+        Option.Some(value) => Option.Some { value: value.clone() },
+        Option.None => fallback.clone(),
+    }
+}
+
+priv fn compat_env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some(value) => if value.is_empty() {
+            Option.None
+        } else {
+            Option.Some { value }
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn compat_replace_all(text: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() {
+        return text.clone()
+    }
+    let result: str = ""
+    let cursor: u64 = 0u64
+    let searching: bool = true
+    while searching {
+        let found: Option<u64> = try {
+            Option.Some { value: std.text.find_from(text, needle, cursor)? }
+        } catch {
+            std.NotFound { .. } => Option.None,
+        }
+        match found {
+            Option.Some(index) => {
+                if index > cursor {
+                    result.push(text[cursor..index].clone())
+                }
+                result.push(replacement)
+                cursor = index + needle.len()
+            },
+            Option.None => searching = false,
+        }
+    }
+    if cursor < text.len() {
+        result.push(text[cursor..text.len()].clone())
+    }
+    result
+}
+
+priv fn compat_find_byte(bytes: [u8], byte: u8, start: u64) -> u64 {
+    let index: u64 = start
+    while index < bytes.len() {
+        if bytes[index] == byte {
+            return index
+        }
+        index += 1u64
+    }
+    bytes.len()
+}
+
+priv fn compat_find_url_delimiter(bytes: [u8], start: u64) -> u64 {
+    let index: u64 = start
+    while index < bytes.len() {
+        let byte: u8 = bytes[index]
+        if byte == COMPAT_BYTE_SLASH || byte == COMPAT_BYTE_QUESTION || byte == COMPAT_BYTE_HASH {
+            return index
+        }
+        index += 1u64
+    }
+    bytes.len()
+}
+
+priv fn compat_find_path_end(bytes: [u8], start: u64) -> u64 {
+    let index: u64 = start
+    while index < bytes.len() {
+        let byte: u8 = bytes[index]
+        if byte == COMPAT_BYTE_QUESTION || byte == COMPAT_BYTE_HASH {
+            return index
+        }
+        index += 1u64
+    }
+    bytes.len()
+}
+
+priv fn compat_url_origin_host_path(href: str) -> Option<(str, str, str)> {
+    let bytes: [u8] = href
+    let scheme_end: u64 = compat_find_byte(bytes, COMPAT_BYTE_COLON, 0u64)
+    if scheme_end + 2u64 >= bytes.len()
+        || bytes[scheme_end + 1u64] != COMPAT_BYTE_SLASH
+        || bytes[scheme_end + 2u64] != COMPAT_BYTE_SLASH {
+        return Option.None
+    }
+    let authority_start: u64 = scheme_end + 3u64
+    let authority_end: u64 = compat_find_url_delimiter(bytes, authority_start)
+    let host_start: u64 = authority_start
+    let scan: u64 = authority_start
+    while scan < authority_end {
+        if bytes[scan] == COMPAT_BYTE_AT {
+            host_start = scan + 1u64
+        }
+        scan += 1u64
+    }
+    let host_end_raw: u64 = compat_find_byte(bytes, COMPAT_BYTE_COLON, host_start)
+    let host_end: u64 = if host_end_raw < authority_end { host_end_raw } else { authority_end }
+    let origin: str = href[0..authority_end].clone()
+    let host: str = href[host_start..host_end].clone()
+    let path_end: u64 = compat_find_path_end(bytes, authority_end)
+    let path: str = if authority_end < path_end {
+        href[authority_end..path_end].clone()
+    } else {
+        ""
+    }
+    Option.Some((origin, host, path))
+}
+
+priv fn compat_url_fragment(href: str) -> str {
+    let bytes: [u8] = href
+    let hash: u64 = compat_find_byte(bytes, COMPAT_BYTE_HASH, 0u64)
+    if hash < bytes.len() {
+        href[hash..bytes.len()].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn compat_azure_normalize_base_url(base_url: str) -> Result<str, str> {
+    let trimmed: str = compat_trim_trailing_slashes(std.text.trim(base_url))
+    if trimmed.is_empty() {
+        return Result.Err { error: "Invalid Azure OpenAI base URL: ${base_url}" }
+    }
+    let parsed_result: Result<std.url.Url, str> = try {
+        Result.Ok { value: std.url.parse(trimmed)? }
+    } catch {
+        std.Malformed { .. } => Result.Err { error: "Invalid Azure OpenAI base URL: ${base_url}" },
+    }
+    let parsed: std.url.Url = match parsed_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let href: str = std.url.Url.href(parsed)
+    let parts: Option<(str, str, str)> = compat_url_origin_host_path(href)
+    let (origin, host, path): (str, str, str) = match parts {
+        Option.Some(value) => value,
+        Option.None => return Result.Ok { value: compat_trim_trailing_slashes(href) },
+    }
+    let host_lower: str = std.text.lower(host)
+    let is_azure_host: bool = std.text.ends_with(host_lower, ".openai.azure.com")
+        || std.text.ends_with(host_lower, ".cognitiveservices.azure.com")
+        || std.text.ends_with(host_lower, ".ai.azure.com")
+    let normalized_path: str = compat_trim_trailing_slashes(path)
+    let is_azure_root: bool = normalized_path.is_empty()
+        || normalized_path == "/"
+        || normalized_path == "/openai"
+        || normalized_path == "/openai/v1/responses"
+    if is_azure_host && is_azure_root {
+        let fragment: str = compat_url_fragment(href)
+        let rebuilt: str = "${origin}/openai/v1${fragment}"
+        return Result.Ok { value: compat_trim_trailing_slashes(rebuilt) }
+    }
+    Result.Ok { value: compat_trim_trailing_slashes(href) }
+}

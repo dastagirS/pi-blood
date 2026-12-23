@@ -1,0 +1,2146 @@
+namespace pi_provider
+
+priv const bedrock_DEFAULT_REGION: str = "us-east-1"
+priv const bedrock_SERVICE: str = "bedrock"
+priv const bedrock_ALGORITHM: str = "AWS4-HMAC-SHA256"
+priv const bedrock_TERMINATOR: str = "aws4_request"
+priv const bedrock_EVENTSTREAM_CONTENT_TYPE: str = "application/vnd.amazon.eventstream"
+priv const bedrock_MAX_TIMEOUT_MS: u64 = 3_600_000u64
+priv const bedrock_RETRY_SLICE_MS: u64 = 25u64
+priv const bedrock_MAX_EVENT_MESSAGE_BYTES: u64 = 8_388_608u64
+priv const bedrock_MAX_EVENT_BUFFER_BYTES: u64 = 16_777_216u64
+priv const bedrock_MAX_EVENT_MESSAGES: u64 = 1_000_000u64
+priv const bedrock_MAX_CONTENT_BLOCKS: u64 = 1_024u64
+priv const bedrock_MAX_CREDENTIAL_FILE_BYTES: u64 = 131_072u64
+priv const bedrock_EMPTY_TEXT: str = "<empty>"
+priv const bedrock_REDACTED_THINKING: str = "[Reasoning redacted]"
+
+@derive(Copy, Eq)
+priv enum BedrockBlockKind { None, Text, Thinking, ToolUse }
+
+@derive(Copy, Eq)
+priv struct BedrockBlock {
+    kind: BedrockBlockKind = BedrockBlockKind.None
+    tool_index: u64 = 0u64
+    redacted_emitted: bool = false
+    closed: bool = false
+}
+
+priv struct BedrockStreamState {
+    text: str = ""
+    thinking: str = ""
+    tool_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    blocks: Vec<BedrockBlock> = Vec.new<BedrockBlock>()
+    usage: TokenUsage = TokenUsage {}
+    stop_reason: StopReason = StopReason.Stop
+    has_stop_reason: bool = false
+    events_seen: u64 = 0u64
+    emitted: bool = false
+}
+
+priv enum BedrockDispatch {
+    Continue,
+    CallbackStopped,
+    Error { message: str, retryable: bool },
+}
+
+priv enum BedrockBodyRead {
+    Text { text: str },
+    Aborted,
+}
+
+priv struct BedrockAttempt {
+    result: ProviderStreamResult,
+    emitted: bool,
+}
+
+priv enum BedrockParseStep {
+    Continue { consumed: u64 },
+    CallbackStopped { consumed: u64 },
+    Error { message: str, retryable: bool, consumed: u64 },
+}
+
+priv struct BedrockMessageHeaders {
+    message_type: str = ""
+    event_type: str = ""
+    exception_type: str = ""
+}
+
+priv enum BedrockHeadersResult {
+    Parsed { headers: BedrockMessageHeaders },
+    Malformed { message: str },
+}
+
+priv struct BedrockProfile {
+    aws_region: str = ""
+    access_key: str = ""
+    secret_key: str = ""
+    session_token: str = ""
+}
+
+priv enum BedrockAuth {
+    Bearer { token: str },
+    SigV4 { access_key: str, secret_key: str, session_token: str },
+}
+
+priv enum BedrockAuthResolution {
+    Resolved { auth: BedrockAuth },
+    Missing { message: str },
+}
+
+priv enum BedrockBuild {
+    Built { request: http.ClientRequest },
+    Failed { message: str },
+}
+
+priv struct BedrockSignedHeaders {
+    amz_date: str = ""
+    content_sha256: str = ""
+    authorization: str = ""
+}
+
+priv struct BedrockSignInput {
+    endpoint: str = ""
+    payload: str = ""
+    access_key: str = ""
+    secret_key: str = ""
+    aws_region: str = ""
+    session_token: str = ""
+}
+
+priv struct BedrockErrorReport {
+    message: str = ""
+    retryable: bool = false
+}
+
+/// Stream an Amazon Bedrock ConverseStream response using bearer-token or AWS SigV4 authentication.
+pub fn bedrock_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let model_id: str = config.model.id.trim()
+    if model_id.is_empty() {
+        return bedrock_failure_result("Missing Amazon Bedrock model id", on_event)
+    }
+    let payload_result: Result<str, std.json.Bad> = try {
+        Result.Ok { value: bedrock_encode_request(config.model, request)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let payload: str = match payload_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            return bedrock_failure_result("Failed to encode Amazon Bedrock request JSON", on_event)
+        },
+    }
+    let profile_name: str = bedrock_profile_name()
+    let profile: BedrockProfile = bedrock_load_profile(profile_name)
+    let aws_region: str = bedrock_resolve_region(model_id, config.base_url, profile.aws_region)
+    let endpoint: str = bedrock_endpoint(config.base_url, model_id, aws_region)
+    let auth_resolution: BedrockAuthResolution = bedrock_resolve_auth(config, profile)
+    let auth: BedrockAuth = match auth_resolution {
+        BedrockAuthResolution.Resolved { auth } => auth,
+        BedrockAuthResolution.Missing { message } => {
+            return bedrock_failure_result(message, on_event)
+        },
+    }
+    let built: BedrockBuild = bedrock_build_request(endpoint, aws_region, auth, payload, request.timeout_ms)
+    let base_request: http.ClientRequest = match built {
+        BedrockBuild.Built { request: built_request } => built_request,
+        BedrockBuild.Failed { message } => {
+            return bedrock_failure_result(message, on_event)
+        },
+    }
+    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
+    let max_attempts: u64 = max_retries_capped + 1u64
+    let attempt: u64 = 0u64
+    loop {
+        if bedrock_cancel_requested(cancel) {
+            return ProviderStreamResult {
+                status: ProviderStatus.Aborted,
+                stop_reason: StopReason.Aborted,
+                attempts: attempt,
+            }
+        }
+        attempt += 1u64
+        let outcome: BedrockAttempt = bedrock_run_attempt(
+            base_request,
+            config.model.input_cost_per_million,
+            config.model.output_cost_per_million,
+            cancel,
+            on_event,
+        )
+        let emitted: bool = outcome.emitted
+        let result: ProviderStreamResult = outcome.result
+        result.attempts = attempt
+        let failed: bool = match result.status {
+            ProviderStatus.Failed => true,
+            _ => false,
+        }
+        if !failed {
+            return result
+        }
+        let retryable: bool = result.retryable
+        let status_code: u16 = result.status_code
+        let error_message: str = result.error_message.clone()
+        if !retryable || emitted || attempt >= max_attempts {
+            let _ = on_event(ProviderEvent.Error {
+                message: error_message.clone(),
+                retryable,
+                status_code,
+            })
+            return result
+        }
+        let next_attempt: u64 = attempt + 1u64
+        let delay_ms: u64 = bedrock_retry_delay_ms(attempt)
+        let retry_message: str = bedrock_retry_message(status_code, error_message, delay_ms)
+        if !on_event(ProviderEvent.Retry {
+            attempt: next_attempt,
+            message: retry_message,
+        }) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+        if !bedrock_wait_retry(delay_ms, cancel) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+    }
+}
+
+/// Alias for [[bedrock_stream]] named after the Amazon Bedrock ConverseStream API.
+pub fn bedrock_converse_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    bedrock_stream(config, request, cancel, on_event)
+}
+
+priv fn bedrock_failure_result(message: str, on_event: ProviderEvent -> bool) -> ProviderStreamResult {
+    let _ = on_event(ProviderEvent.Error {
+        message: message.clone(),
+        retryable: false,
+        status_code: 0u16,
+    })
+    ProviderStreamResult {
+        status: ProviderStatus.Failed,
+        stop_reason: StopReason.Error,
+        error_message: message.clone(),
+        retryable: false,
+        status_code: 0u16,
+        attempts: 0u64,
+    }
+}
+
+priv fn bedrock_env_trimmed(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some(value) => value.trim(),
+        Option.None => "",
+    }
+}
+
+priv fn bedrock_profile_name() -> str needs { std.sys.Env } {
+    let profile: str = bedrock_env_trimmed("AWS_PROFILE")
+    if !profile.is_empty() {
+        return profile
+    }
+    bedrock_env_trimmed("AWS_DEFAULT_PROFILE")
+}
+
+priv fn bedrock_credentials_file() -> str needs { std.sys.Env } {
+    let configured: str = bedrock_env_trimmed("AWS_SHARED_CREDENTIALS_FILE")
+    if !configured.is_empty() {
+        return configured
+    }
+    let home: str = bedrock_env_trimmed("HOME")
+    if home.is_empty() {
+        return ""
+    }
+    std.path.join(home, ".aws/credentials")
+}
+
+priv fn bedrock_config_file() -> str needs { std.sys.Env } {
+    let configured: str = bedrock_env_trimmed("AWS_CONFIG_FILE")
+    if !configured.is_empty() {
+        return configured
+    }
+    let home: str = bedrock_env_trimmed("HOME")
+    if home.is_empty() {
+        return ""
+    }
+    std.path.join(home, ".aws/config")
+}
+
+priv fn bedrock_read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return Option.None
+    }
+    let text: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    match text {
+        Option.Some(value) => if value.len() > bedrock_MAX_CREDENTIAL_FILE_BYTES {
+            Option.None
+        } else {
+            Option.Some(value)
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn bedrock_find_byte(text: str, target: u8) -> Option<u64> {
+    let bytes: [u8] = text
+    let index: u64 = 0u64
+    while index < bytes.len {
+        if bytes[index] == target {
+            return Option.Some(index)
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+priv fn bedrock_profile_header_matches(header: str, profile_name: str, is_config: bool) -> bool {
+    let trimmed: str = header.trim()
+    if is_config && std.text.starts_with(trimmed, "profile ") {
+        let rest: str = trimmed[8..].trim()
+        return rest == profile_name
+    }
+    trimmed == profile_name
+}
+
+priv fn bedrock_parse_profile_file(
+    mut profile: BedrockProfile,
+    text: str,
+    profile_name: str,
+    is_config: bool,
+) {
+    if text.is_empty() {
+        return
+    }
+    let in_section: bool = false
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with(";") {
+            continue
+        }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            in_section = bedrock_profile_header_matches(trimmed[1..trimmed.len() - 1u64], profile_name, is_config)
+            continue
+        }
+        if !in_section {
+            continue
+        }
+        if bedrock_find_byte(trimmed, 61u8) is Option.Some(eq) {
+            let key: str = trimmed[0..eq].trim()
+            let value: str = trimmed[eq + 1u64..].trim()
+            if value.is_empty() {
+                continue
+            }
+            if key == "aws_access_key_id" {
+                profile.access_key = value.clone()
+            } else if key == "aws_secret_access_key" {
+                profile.secret_key = value.clone()
+            } else if key == "aws_session_token" {
+                profile.session_token = value.clone()
+            } else if key == "region" {
+                profile.aws_region = value.clone()
+            }
+        }
+    }
+}
+
+priv fn bedrock_load_profile(profile_name: str) -> BedrockProfile needs { std.sys.Env, std.sys.Fs } {
+    let name: str = if profile_name.is_empty() { "default" } else { profile_name.clone() }
+    let profile: BedrockProfile = BedrockProfile {}
+    let credentials_text: str = bedrock_read_optional_file(bedrock_credentials_file()) ?? ""
+    bedrock_parse_profile_file(mut profile, credentials_text, name, false)
+    let config_text: str = bedrock_read_optional_file(bedrock_config_file()) ?? ""
+    bedrock_parse_profile_file(mut profile, config_text, name, true)
+    profile
+}
+
+priv fn bedrock_resolve_auth(
+    config: view ProviderConfig,
+    profile: view BedrockProfile,
+) -> BedrockAuthResolution needs { std.sys.Env } {
+    if bedrock_env_trimmed("AWS_BEDROCK_SKIP_AUTH") == "1" {
+        return BedrockAuthResolution.Resolved {
+            auth: BedrockAuth.SigV4 {
+                access_key: "dummy-access-key",
+                secret_key: "dummy-secret-key",
+                session_token: "",
+            },
+        }
+    }
+    let configured_key: str = config.effective_api_key()
+    let bearer: str = if configured_key.is_empty() {
+        bedrock_env_trimmed("AWS_BEARER_TOKEN_BEDROCK")
+    } else {
+        configured_key
+    }
+    if !bearer.is_empty() {
+        return BedrockAuthResolution.Resolved { auth: BedrockAuth.Bearer { token: bearer } }
+    }
+    let profile_selected: bool = !bedrock_profile_name().is_empty()
+    if profile_selected && !profile.access_key.is_empty() && !profile.secret_key.is_empty() {
+        return BedrockAuthResolution.Resolved {
+            auth: BedrockAuth.SigV4 {
+                access_key: profile.access_key.clone(),
+                secret_key: profile.secret_key.clone(),
+                session_token: profile.session_token.clone(),
+            },
+        }
+    }
+    let env_access: str = bedrock_env_trimmed("AWS_ACCESS_KEY_ID")
+    let env_secret: str = bedrock_env_trimmed("AWS_SECRET_ACCESS_KEY")
+    if !env_access.is_empty() && !env_secret.is_empty() {
+        return BedrockAuthResolution.Resolved {
+            auth: BedrockAuth.SigV4 {
+                access_key: env_access,
+                secret_key: env_secret,
+                session_token: bedrock_env_trimmed("AWS_SESSION_TOKEN"),
+            },
+        }
+    }
+    if !profile.access_key.is_empty() && !profile.secret_key.is_empty() {
+        return BedrockAuthResolution.Resolved {
+            auth: BedrockAuth.SigV4 {
+                access_key: profile.access_key.clone(),
+                secret_key: profile.secret_key.clone(),
+                session_token: profile.session_token.clone(),
+            },
+        }
+    }
+    BedrockAuthResolution.Missing {
+        message: "Missing AWS credentials: set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, AWS_PROFILE, or AWS_BEDROCK_SKIP_AUTH=1",
+    }
+}
+
+priv fn bedrock_arn_region(model_id: str) -> Option<str> {
+    let trimmed: str = model_id.trim()
+    if !std.text.starts_with(trimmed, "arn:") {
+        return Option.None
+    }
+    let parts: Vec<str> = trimmed.split(":")
+    if parts.len() < 4u64 {
+        return Option.None
+    }
+    if parts[0] != "arn" || parts[2] != "bedrock" {
+        return Option.None
+    }
+    if !std.text.starts_with(parts[1], "aws") {
+        return Option.None
+    }
+    let aws_region: str = parts[3].trim().clone()
+    if aws_region.is_empty() {
+        Option.None
+    } else {
+        Option.Some(aws_region)
+    }
+}
+
+priv fn bedrock_standard_endpoint_region(base_url: str) -> Option<str> {
+    let trimmed: str = base_url.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let view: std.url.UrlView = try {
+        std.url.parse_view(trimmed)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    let host: str = std.text.lower(view.host)
+    let parts: Vec<str> = host.split(".")
+    if parts.len() < 4u64 || parts.len() > 5u64 {
+        return Option.None
+    }
+    if parts[0] != "bedrock-runtime" && parts[0] != "bedrock-runtime-fips" {
+        return Option.None
+    }
+    if parts[2] != "amazonaws" || parts[3] != "com" {
+        return Option.None
+    }
+    if parts.len() == 5u64 && parts[4] != "cn" {
+        return Option.None
+    }
+    let aws_region: str = parts[1].trim().clone()
+    if aws_region.is_empty() {
+        Option.None
+    } else {
+        Option.Some(aws_region)
+    }
+}
+
+priv fn bedrock_resolve_region(model_id: str, base_url: str, profile_region: str) -> str needs { std.sys.Env } {
+    match bedrock_arn_region(model_id) {
+        Option.Some(aws_region) => return aws_region,
+        Option.None => (),
+    }
+    let env_region: str = bedrock_env_trimmed("AWS_REGION")
+    if !env_region.is_empty() {
+        return env_region
+    }
+    let default_region: str = bedrock_env_trimmed("AWS_DEFAULT_REGION")
+    if !default_region.is_empty() {
+        return default_region
+    }
+    if !profile_region.is_empty() {
+        return profile_region.clone()
+    }
+    match bedrock_standard_endpoint_region(base_url) {
+        Option.Some(aws_region) => return aws_region,
+        Option.None => (),
+    }
+    bedrock_DEFAULT_REGION.clone()
+}
+
+priv fn bedrock_is_unreserved(byte: u8) -> bool {
+    (byte >= 'A' && byte <= 'Z')
+        || (byte >= 'a' && byte <= 'z')
+        || (byte >= '0' && byte <= '9')
+        || byte == '-'
+        || byte == '_'
+        || byte == '.'
+        || byte == '~'
+}
+
+priv fn bedrock_percent_encode(text: str, keep_slash: bool) -> str {
+    let bytes: [u8] = text
+    let out: str = std.text.with_capacity(bytes.len)
+    let digits: str = "0123456789ABCDEF"
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let byte: u8 = bytes[i]
+        if bedrock_is_unreserved(byte) || (keep_slash && byte == '/') {
+            out.push(text[i..i + 1u64])
+        } else {
+            out.push("%")
+            let hi: u64 = byte.to_u64() >> 4u64
+            let lo: u64 = byte.to_u64() & 15u64
+            out.push(digits[hi..hi + 1u64])
+            out.push(digits[lo..lo + 1u64])
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn bedrock_endpoint(base_url: str, model_id: str, aws_region: str) -> str {
+    let encoded_model: str = bedrock_percent_encode(model_id, false)
+    let path: str = "/model/${encoded_model}/converse-stream"
+    let trimmed: str = base_url.trim()
+    let root: str = ""
+    if trimmed.is_empty() {
+        let domain: str = if std.text.starts_with(aws_region, "cn-") {
+            "amazonaws.com.cn"
+        } else {
+            "amazonaws.com"
+        }
+        root = "https://bedrock-runtime.${aws_region}.${domain}"
+    } else {
+        let bytes: [u8] = trimmed
+        let end: u64 = bytes.len()
+        while end > 0u64 && bytes[end - 1u64] == 47u8 {
+            end -= 1u64
+        }
+        if end == 0u64 {
+            let domain: str = if std.text.starts_with(aws_region, "cn-") {
+                "amazonaws.com.cn"
+            } else {
+                "amazonaws.com"
+            }
+            root = "https://bedrock-runtime.${aws_region}.${domain}"
+        } else {
+            root = trimmed[0..end].clone()
+        }
+    }
+    if std.text.ends_with(root, "/converse-stream") {
+        return root
+    }
+    root.push(path)
+    root
+}
+
+priv fn bedrock_build_request(
+    endpoint: str,
+    aws_region: str,
+    auth: BedrockAuth,
+    payload: str,
+    timeout_ms: u64,
+) -> BedrockBuild needs { std.sys.Clock } {
+    match auth {
+        BedrockAuth.Bearer { token } => {
+            let built: Result<http.ClientRequest, http.InvalidHeader> = try {
+                Result.Ok { value: bedrock_bearer_request(endpoint, payload, timeout_ms, token)? }
+            } catch {
+                error => Result.Err { error },
+            }
+            match built {
+                Result.Ok { value } => BedrockBuild.Built { request: value },
+                Result.Err { error } => {
+                    let _ = error
+                    BedrockBuild.Failed { message: "Invalid Amazon Bedrock bearer token or request header" }
+                },
+            }
+        },
+        BedrockAuth.SigV4 { access_key, secret_key, session_token } => {
+            let sign_input: BedrockSignInput = BedrockSignInput {
+                endpoint: endpoint.clone(),
+                payload: payload.clone(),
+                access_key: access_key.clone(),
+                secret_key: secret_key.clone(),
+                aws_region: aws_region.clone(),
+                session_token: session_token.clone(),
+            }
+            let signed_opt: Option<BedrockSignedHeaders> = bedrock_sign_v4(sign_input)
+            let signed: BedrockSignedHeaders = match signed_opt {
+                Option.Some(value) => value,
+                Option.None => {
+                    return BedrockBuild.Failed { message: "Invalid Amazon Bedrock endpoint URL" }
+                },
+            }
+            let built: Result<http.ClientRequest, http.InvalidHeader> = try {
+                Result.Ok {
+                    value: bedrock_sigv4_request(endpoint, payload, timeout_ms, signed, session_token)?,
+                }
+            } catch {
+                error => Result.Err { error },
+            }
+            match built {
+                Result.Ok { value } => BedrockBuild.Built { request: value },
+                Result.Err { error } => {
+                    let _ = error
+                    BedrockBuild.Failed { message: "Invalid Amazon Bedrock signed request headers" }
+                },
+            }
+        },
+    }
+}
+
+priv fn bedrock_prepare_request(
+    endpoint: str,
+    payload: str,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let effective_timeout: u64 = bedrock_effective_timeout_ms(timeout_ms)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: effective_timeout,
+        headers_ms: effective_timeout,
+        total_ms: effective_timeout,
+        idle_ms: effective_timeout,
+    }
+    let request: http.ClientRequest = http.ClientRequest.post(endpoint)
+    let request: http.ClientRequest = request.with_timeout(timeout)
+    let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request.with_header("Accept", bedrock_EVENTSTREAM_CONTENT_TYPE)?
+    let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
+    request.with_json_body(payload)
+}
+
+priv fn bedrock_bearer_request(
+    endpoint: str,
+    payload: str,
+    timeout_ms: u64,
+    token: str,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let request: http.ClientRequest = bedrock_prepare_request(endpoint, payload, timeout_ms)?
+    request.with_bearer(token)?
+}
+
+priv fn bedrock_sigv4_request(
+    endpoint: str,
+    payload: str,
+    timeout_ms: u64,
+    signed: view BedrockSignedHeaders,
+    session_token: str,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let request: http.ClientRequest = bedrock_prepare_request(endpoint, payload, timeout_ms)?
+    let request: http.ClientRequest = request.with_header("X-Amz-Date", signed.amz_date)?
+    let request: http.ClientRequest = request.with_header("X-Amz-Content-Sha256", signed.content_sha256)?
+    if !session_token.is_empty() {
+        request = request.with_header("X-Amz-Security-Token", session_token)?
+    }
+    request.with_header("Authorization", signed.authorization)?
+}
+
+priv fn bedrock_sign_v4(input: view BedrockSignInput) -> Option<BedrockSignedHeaders> needs { std.sys.Clock } {
+    let view: std.url.UrlView = try {
+        std.url.parse_view(input.endpoint)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    let is_https: bool = std.text.eq_ignore_ascii_case(view.scheme, "https")
+    let is_http: bool = std.text.eq_ignore_ascii_case(view.scheme, "http")
+    if !is_https && !is_http {
+        return Option.None
+    }
+    if view.host.len() == 0u64 {
+        return Option.None
+    }
+    let host: str = std.text.lower(view.host)
+    match view.port {
+        Option.Some(port) => {
+            let default_port: u16 = if is_https { 443u16 } else { 80u16 }
+            if port != default_port {
+                host.push(":")
+                std.text.push_u64(mut host, port.to_u64())
+            }
+        },
+        Option.None => (),
+    }
+    let path: str = view.path.to_owned()
+    let canonical_uri: str = bedrock_percent_encode(path, true)
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let datetime: std.time.DateTime = std.time.utc(now)
+    let amz_date: str = std.time.format_civil(datetime, "%Y%m%dT%H%M%SZ")
+    let datestamp: str = std.time.format_civil(datetime, "%Y%m%d")
+    let payload_bytes: [u8] = input.payload
+    let payload_digest: [u8; 32] = std.crypto.sha256(payload_bytes)
+    let payload_hash: str = std.enc.hex_32(payload_digest)
+    let canonical_headers: str = "content-type:application/json\nhost:${host}\nx-amz-content-sha256:${payload_hash}\nx-amz-date:${amz_date}\n"
+    let signed_headers: str = "content-type;host;x-amz-content-sha256;x-amz-date"
+    if !input.session_token.is_empty() {
+        canonical_headers.push("x-amz-security-token:")
+        canonical_headers.push(input.session_token)
+        canonical_headers.push("\n")
+        signed_headers.push(";x-amz-security-token")
+    }
+    let canonical_request: str = "POST\n${canonical_uri}\n\n${canonical_headers}\n${signed_headers}\n${payload_hash}"
+    let canonical_bytes: [u8] = canonical_request
+    let canonical_digest: [u8; 32] = std.crypto.sha256(canonical_bytes)
+    let canonical_hash: str = std.enc.hex_32(canonical_digest)
+    let scope: str = "${datestamp}/${input.aws_region}/${bedrock_SERVICE}/${bedrock_TERMINATOR}"
+    let string_to_sign: str = "${bedrock_ALGORITHM}\n${amz_date}\n${scope}\n${canonical_hash}"
+    let signing_prefix: str = "AWS4${input.secret_key}"
+    let signing_prefix_bytes: [u8] = signing_prefix
+    let datestamp_bytes: [u8] = datestamp
+    let region_bytes: [u8] = input.aws_region
+    let service_bytes: [u8] = bedrock_SERVICE
+    let terminator_bytes: [u8] = bedrock_TERMINATOR
+    let string_to_sign_bytes: [u8] = string_to_sign
+    let k_date: [u8; 32] = std.crypto.hmac_sha256(signing_prefix_bytes, datestamp_bytes)
+    let k_region: [u8; 32] = std.crypto.hmac_sha256(k_date, region_bytes)
+    let k_service: [u8; 32] = std.crypto.hmac_sha256(k_region, service_bytes)
+    let k_signing: [u8; 32] = std.crypto.hmac_sha256(k_service, terminator_bytes)
+    let signature_digest: [u8; 32] = std.crypto.hmac_sha256(k_signing, string_to_sign_bytes)
+    let signature: str = std.enc.hex_32(signature_digest)
+    let authorization: str = "${bedrock_ALGORITHM} Credential=${input.access_key}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
+    Option.Some(BedrockSignedHeaders {
+        amz_date,
+        content_sha256: payload_hash,
+        authorization,
+    })
+}
+
+priv fn bedrock_effective_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        return DEFAULT_TIMEOUT_MS
+    }
+    std.num.min<u64>(timeout_ms, bedrock_MAX_TIMEOUT_MS)
+}
+
+priv fn bedrock_valid_json_object(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let bytes: [u8] = trimmed
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let result: Result<bool, std.json.Bad> = try {
+        match cursor.kind()? {
+            std.json.Kind.Object => Result.Ok { value: true },
+            _ => Result.Ok { value: false },
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => if value { trimmed } else { "{}" },
+        Result.Err { error } => {
+            let _ = error
+            "{}"
+        },
+    }
+}
+
+priv fn bedrock_is_claude(model: view ModelSpec) -> bool {
+    let id_lower: str = std.text.lower(model.id)
+    let name_lower: str = std.text.lower(model.name)
+    std.text.contains(id_lower, "claude") || std.text.contains(name_lower, "claude")
+}
+
+priv fn bedrock_effective_max_tokens(model: view ModelSpec, request: view ProviderRequest) -> Option<u64> {
+    match request.max_output_tokens {
+        Option.Some(value) => {
+            if value > 0u64 {
+                return Option.Some(value)
+            }
+        },
+        Option.None => (),
+    }
+    if bedrock_is_claude(model) && model.max_output_tokens > 0u64 {
+        return Option.Some(model.max_output_tokens)
+    }
+    Option.None
+}
+
+priv fn bedrock_write_text_block(mut w: std.json.Writer, text: str) {
+    w.begin_object()
+    w.field_str("text", text)
+    w.end_object()
+}
+
+priv fn bedrock_write_required_text_block(mut w: std.json.Writer, text: str) {
+    let content: str = if text.trim().is_empty() { bedrock_EMPTY_TEXT.clone() } else { text.clone() }
+    bedrock_write_text_block(mut w, content)
+}
+
+priv fn bedrock_write_tool_use(mut w: std.json.Writer, call: view ProviderToolCall) fails { std.json.Bad } {
+    let input: str = bedrock_valid_json_object(call.arguments_json)
+    w.begin_object()
+    w.key("toolUse")
+    w.begin_object()
+    w.field_str("toolUseId", call.id)
+    w.field_str("name", call.name)
+    w.field_raw("input", input)?
+    w.end_object()
+    w.end_object()
+}
+
+priv fn bedrock_write_tool_result(mut w: std.json.Writer, message: view ProviderMessage) {
+    let content: str = if message.content.trim().is_empty() { bedrock_EMPTY_TEXT.clone() } else { message.content.clone() }
+    let status: str = if message.is_error { "error" } else { "success" }
+    w.begin_object()
+    w.key("toolResult")
+    w.begin_object()
+    w.field_str("toolUseId", message.tool_call_id)
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("text", content)
+    w.end_object()
+    w.end_array()
+    w.field_str("status", status)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn bedrock_write_assistant_message(
+    mut w: std.json.Writer,
+    model: view ModelSpec,
+    message: view ProviderMessage,
+) fails { std.json.Bad } {
+    let has_text: bool = !message.content.trim().is_empty()
+    let has_thinking: bool = !message.thinking.trim().is_empty()
+    let has_calls: bool = message.tool_calls.len() > 0u64
+    if !has_text && !has_thinking && !has_calls {
+        return
+    }
+    let is_claude: bool = bedrock_is_claude(model)
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    if has_thinking {
+        if is_claude {
+            bedrock_write_text_block(mut w, message.thinking)
+        } else {
+            w.begin_object()
+            w.key("reasoningContent")
+            w.begin_object()
+            w.key("reasoningText")
+            w.begin_object()
+            w.field_str("text", message.thinking)
+            w.end_object()
+            w.end_object()
+            w.end_object()
+        }
+    }
+    if has_text {
+        bedrock_write_text_block(mut w, message.content)
+    }
+    for call in message.tool_calls {
+        bedrock_write_tool_use(mut w, call)?
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn bedrock_write_system(mut w: std.json.Writer, request: view ProviderRequest) {
+    let has_system_prompt: bool = !request.system_prompt.trim().is_empty()
+    let has_system_messages: bool = false
+    for message in request.messages {
+        if message.role == ProviderRole.System && !message.content.trim().is_empty() {
+            has_system_messages = true
+        }
+    }
+    if !has_system_prompt && !has_system_messages {
+        return
+    }
+    w.key("system")
+    w.begin_array()
+    if has_system_prompt {
+        bedrock_write_text_block(mut w, request.system_prompt)
+    }
+    for message in request.messages {
+        if message.role == ProviderRole.System && !message.content.trim().is_empty() {
+            bedrock_write_text_block(mut w, message.content)
+        }
+    }
+    w.end_array()
+}
+
+priv fn bedrock_write_messages(
+    mut w: std.json.Writer,
+    model: view ModelSpec,
+    request: view ProviderRequest,
+) fails { std.json.Bad } {
+    let in_tool_group: bool = false
+    w.key("messages")
+    w.begin_array()
+    for message in request.messages {
+        if message.role == ProviderRole.System {
+            ()
+        } else if message.role == ProviderRole.Tool {
+            if !in_tool_group {
+                w.begin_object()
+                w.field_str("role", "user")
+                w.key("content")
+                w.begin_array()
+                in_tool_group = true
+            }
+            bedrock_write_tool_result(mut w, message)
+        } else {
+            if in_tool_group {
+                w.end_array()
+                w.end_object()
+                in_tool_group = false
+            }
+            if message.role == ProviderRole.User {
+                w.begin_object()
+                w.field_str("role", "user")
+                w.key("content")
+                w.begin_array()
+                bedrock_write_required_text_block(mut w, message.content)
+                w.end_array()
+                w.end_object()
+            } else if message.role == ProviderRole.Assistant {
+                bedrock_write_assistant_message(mut w, model, message)?
+            }
+        }
+    }
+    if in_tool_group {
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn bedrock_write_tools(mut w: std.json.Writer, request: view ProviderRequest) fails { std.json.Bad } {
+    w.key("toolConfig")
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    for tool in request.tools {
+        let parameters: str = bedrock_valid_json_object(tool.parameters_json)
+        w.begin_object()
+        w.key("toolSpec")
+        w.begin_object()
+        w.field_str("name", tool.name)
+        w.field_str("description", tool.description)
+        w.key("inputSchema")
+        w.begin_object()
+        w.field_raw("json", parameters)?
+        w.end_object()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn bedrock_write_inference(
+    mut w: std.json.Writer,
+    model: view ModelSpec,
+    request: view ProviderRequest,
+) {
+    let max_tokens: Option<u64> = bedrock_effective_max_tokens(model, request)
+    let temperature: Option<f64> = request.temperature
+    if max_tokens.is_none() && temperature.is_none() {
+        return
+    }
+    w.key("inferenceConfig")
+    w.begin_object()
+    match max_tokens {
+        Option.Some(value) => w.field_u64("maxTokens", value),
+        Option.None => (),
+    }
+    match temperature {
+        Option.Some(value) => w.field_f64("temperature", value),
+        Option.None => (),
+    }
+    w.end_object()
+}
+
+priv fn bedrock_encode_request(
+    model: view ModelSpec,
+    request: view ProviderRequest,
+) -> str fails { std.json.Bad } {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    bedrock_write_system(mut w, request)
+    bedrock_write_messages(mut w, model, request)?
+    if request.tools.len() > 0u64 {
+        bedrock_write_tools(mut w, request)?
+    }
+    bedrock_write_inference(mut w, model, request)
+    w.end_object()
+    w.finish()
+}
+
+priv fn bedrock_ensure_block(mut state: BedrockStreamState, index: u64) {
+    let need: u64 = index + 1u64
+    let current: u64 = state.blocks.len()
+    if need > current {
+        state.blocks.reserve(need - current)
+        for _ in current..need {
+            state.blocks.push(BedrockBlock {})
+        }
+    }
+}
+
+priv fn bedrock_cursor_u64(cursor: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    match cursor.opt_u64(key)? {
+        Option.Some(value) => value,
+        Option.None => 0u64,
+    }
+}
+
+priv fn bedrock_cursor_str(cursor: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match cursor.opt_str(key)? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+}
+
+priv fn bedrock_cost_usd(
+    input_tokens: u64,
+    output_tokens: u64,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> f64 {
+    let input_cost: f64 = input_tokens.to_f64() * input_cost_per_million
+    let output_cost: f64 = output_tokens.to_f64() * output_cost_per_million
+    (input_cost + output_cost) / 1_000_000.0
+}
+
+priv fn bedrock_map_stop_reason(reason: str) -> Option<StopReason> {
+    let normalized: str = std.text.lower(reason.trim())
+    if normalized == "end_turn" || normalized == "stop_sequence" {
+        Option.Some(StopReason.Stop)
+    } else if normalized == "max_tokens" || normalized == "model_context_window_exceeded" {
+        Option.Some(StopReason.Length)
+    } else if normalized == "tool_use" {
+        Option.Some(StopReason.ToolCalls)
+    } else if normalized == "content_filtered" || normalized == "guardrail_intervened" {
+        Option.Some(StopReason.ContentFilter)
+    } else {
+        Option.None
+    }
+}
+
+priv fn bedrock_apply_reasoning_delta(
+    mut state: BedrockStreamState,
+    index: u64,
+    reasoning: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> BedrockDispatch fails { std.json.Bad } {
+    match reasoning.opt_str("text")? {
+        Option.Some(text) => {
+            if !text.is_empty() {
+                if state.blocks[index].kind == BedrockBlockKind.None {
+                    state.blocks[index].kind = BedrockBlockKind.Thinking
+                }
+                if state.blocks[index].kind == BedrockBlockKind.Thinking {
+                    state.thinking.push(text)
+                    state.emitted = true
+                    if !on_event(ProviderEvent.ThinkingDelta { text }) {
+                        return BedrockDispatch.CallbackStopped
+                    }
+                }
+            }
+        },
+        Option.None => (),
+    }
+    match reasoning.opt_str("redactedContent")? {
+        Option.Some(redacted) => {
+            if !redacted.is_empty() {
+                if state.blocks[index].kind == BedrockBlockKind.None {
+                    state.blocks[index].kind = BedrockBlockKind.Thinking
+                }
+                if state.blocks[index].kind == BedrockBlockKind.Thinking && !state.blocks[index].redacted_emitted {
+                    state.blocks[index].redacted_emitted = true
+                    let placeholder: str = bedrock_REDACTED_THINKING.clone()
+                    state.thinking.push(placeholder)
+                    state.emitted = true
+                    if !on_event(ProviderEvent.ThinkingDelta { text: placeholder }) {
+                        return BedrockDispatch.CallbackStopped
+                    }
+                }
+            }
+        },
+        Option.None => (),
+    }
+    BedrockDispatch.Continue
+}
+
+priv fn bedrock_apply_delta(
+    mut state: BedrockStreamState,
+    index: u64,
+    delta: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> BedrockDispatch fails { std.json.Bad } {
+    match delta.opt_str("text")? {
+        Option.Some(text) => {
+            if !text.is_empty() {
+                if state.blocks[index].kind == BedrockBlockKind.None {
+                    state.blocks[index].kind = BedrockBlockKind.Text
+                }
+                if state.blocks[index].kind == BedrockBlockKind.Text {
+                    state.text.push(text)
+                    state.emitted = true
+                    if !on_event(ProviderEvent.TextDelta { text }) {
+                        return BedrockDispatch.CallbackStopped
+                    }
+                }
+            }
+        },
+        Option.None => (),
+    }
+    match delta.opt_field("toolUse")? {
+        Option.Some(tool_use) => match tool_use.kind()? {
+            std.json.Kind.Object => match tool_use.opt_str("input")? {
+                Option.Some(input) => {
+                    if !input.is_empty() && state.blocks[index].kind == BedrockBlockKind.ToolUse {
+                        let tool_index: u64 = state.blocks[index].tool_index
+                        if tool_index < state.tool_calls.len() {
+                            state.tool_calls[tool_index].arguments_json.push(input)
+                            state.emitted = true
+                            if !on_event(ProviderEvent.ToolCallDelta {
+                                index: tool_index,
+                                id: "",
+                                name: "",
+                                arguments_delta: input,
+                            }) {
+                                return BedrockDispatch.CallbackStopped
+                            }
+                        }
+                    }
+                },
+                Option.None => (),
+            },
+            std.json.Kind.Null => (),
+            _ => return BedrockDispatch.Error { message: "Bedrock tool use delta is not a JSON object", retryable: false },
+        },
+        Option.None => (),
+    }
+    match delta.opt_field("reasoningContent")? {
+        Option.Some(reasoning) => match reasoning.kind()? {
+            std.json.Kind.Object => {
+                let dispatch: BedrockDispatch = bedrock_apply_reasoning_delta(mut state, index, reasoning, on_event)?
+                match dispatch {
+                    BedrockDispatch.Continue => (),
+                    other => return other,
+                }
+            },
+            std.json.Kind.Null => (),
+            _ => return BedrockDispatch.Error { message: "Bedrock reasoning delta is not a JSON object", retryable: false },
+        },
+        Option.None => (),
+    }
+    BedrockDispatch.Continue
+}
+
+priv fn bedrock_handle_event(
+    mut state: BedrockStreamState,
+    event_type: str,
+    payload: [u8],
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> BedrockDispatch fails { std.json.Bad } {
+    if payload.len() == 0u64 {
+        return BedrockDispatch.Continue
+    }
+    let cursor: std.json.Cursor = std.json.Cursor.new(payload)
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return BedrockDispatch.Error { message: "Bedrock event payload is not a JSON object", retryable: false },
+    }
+    if event_type == "messageStart" {
+        let role: str = bedrock_cursor_str(cursor, "role")?
+        if !role.is_empty() && !std.text.eq_ignore_ascii_case(role, "assistant") {
+            return BedrockDispatch.Error { message: "Unexpected assistant message start but got $role message start instead", retryable: false }
+        }
+        return BedrockDispatch.Continue
+    }
+    if event_type == "contentBlockStart" {
+        let index: u64 = bedrock_cursor_u64(cursor, "contentBlockIndex")?
+        if index >= bedrock_MAX_CONTENT_BLOCKS {
+            return BedrockDispatch.Error { message: "Bedrock content block index $index exceeds the supported limit", retryable: false }
+        }
+        bedrock_ensure_block(mut state, index)
+        match cursor.opt_field("start")? {
+            Option.Some(start) => match start.kind()? {
+                std.json.Kind.Object => match start.opt_field("toolUse")? {
+                    Option.Some(tool_use) => match tool_use.kind()? {
+                        std.json.Kind.Object => {
+                            let tool_id: str = bedrock_cursor_str(tool_use, "toolUseId")?
+                            let name: str = bedrock_cursor_str(tool_use, "name")?
+                            if state.tool_calls.len() >= MAX_TOOL_CALLS {
+                                return BedrockDispatch.Error { message: "Bedrock tool call limit exceeded", retryable: false }
+                            }
+                            let tool_index: u64 = state.tool_calls.len()
+                            state.tool_calls.push(ProviderToolCall {
+                                id: tool_id.clone(),
+                                name: name.clone(),
+                                arguments_json: "",
+                            })
+                            state.blocks[index].kind = BedrockBlockKind.ToolUse
+                            state.blocks[index].tool_index = tool_index
+                            state.blocks[index].closed = false
+                            state.emitted = true
+                            if !on_event(ProviderEvent.ToolCallDelta {
+                                index: tool_index,
+                                id: tool_id,
+                                name,
+                                arguments_delta: "",
+                            }) {
+                                return BedrockDispatch.CallbackStopped
+                            }
+                        },
+                        _ => return BedrockDispatch.Error { message: "Bedrock tool use start is not a JSON object", retryable: false },
+                    },
+                    Option.None => (),
+                },
+                _ => (),
+            },
+            Option.None => (),
+        }
+        return BedrockDispatch.Continue
+    }
+    if event_type == "contentBlockDelta" {
+        let index: u64 = bedrock_cursor_u64(cursor, "contentBlockIndex")?
+        if index >= bedrock_MAX_CONTENT_BLOCKS {
+            return BedrockDispatch.Error { message: "Bedrock content block index $index exceeds the supported limit", retryable: false }
+        }
+        bedrock_ensure_block(mut state, index)
+        match cursor.opt_field("delta")? {
+            Option.Some(delta) => match delta.kind()? {
+                std.json.Kind.Object => {
+                    let dispatch: BedrockDispatch = bedrock_apply_delta(mut state, index, delta, on_event)?
+                    match dispatch {
+                        BedrockDispatch.Continue => (),
+                        other => return other,
+                    }
+                },
+                std.json.Kind.Null => (),
+                _ => return BedrockDispatch.Error { message: "Bedrock content block delta is not a JSON object", retryable: false },
+            },
+            Option.None => (),
+        }
+        return BedrockDispatch.Continue
+    }
+    if event_type == "contentBlockStop" {
+        let index: u64 = bedrock_cursor_u64(cursor, "contentBlockIndex")?
+        if index < state.blocks.len() {
+            state.blocks[index].closed = true
+        }
+        return BedrockDispatch.Continue
+    }
+    if event_type == "messageStop" {
+        match cursor.opt_str("stopReason")? {
+            Option.Some(reason) => match bedrock_map_stop_reason(reason) {
+                Option.Some(mapped) => {
+                    state.stop_reason = mapped
+                    state.has_stop_reason = true
+                },
+                Option.None => return BedrockDispatch.Error { message: "Provider stopped with: $reason", retryable: false },
+            },
+            Option.None => return BedrockDispatch.Error { message: "Bedrock messageStop event is missing stopReason", retryable: false },
+        }
+        return BedrockDispatch.Continue
+    }
+    if event_type == "metadata" {
+        match cursor.opt_field("usage")? {
+            Option.Some(usage) => match usage.kind()? {
+                std.json.Kind.Object => {
+                    let input_tokens: u64 = bedrock_cursor_u64(usage, "inputTokens")?
+                    let output_tokens: u64 = bedrock_cursor_u64(usage, "outputTokens")?
+                    let cache_read_tokens: u64 = bedrock_cursor_u64(usage, "cacheReadInputTokens")?
+                    let cache_write_tokens: u64 = bedrock_cursor_u64(usage, "cacheWriteInputTokens")?
+                    state.usage = TokenUsage {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        cost_usd: bedrock_cost_usd(input_tokens, output_tokens, input_cost_per_million, output_cost_per_million),
+                    }
+                },
+                std.json.Kind.Null => (),
+                _ => return BedrockDispatch.Error { message: "Bedrock metadata usage is not a JSON object", retryable: false },
+            },
+            Option.None => (),
+        }
+        return BedrockDispatch.Continue
+    }
+    BedrockDispatch.Continue
+}
+
+priv fn bedrock_handle_event_safe(
+    mut state: BedrockStreamState,
+    event_type: str,
+    payload: [u8],
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> BedrockDispatch {
+    let result: Result<BedrockDispatch, std.json.Bad> = try {
+        Result.Ok { value: bedrock_handle_event(mut state, event_type, payload, input_cost_per_million, output_cost_per_million, on_event)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            BedrockDispatch.Error { message: "Malformed JSON in Bedrock event stream event", retryable: false }
+        },
+    }
+}
+
+priv fn bedrock_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    let i: u64 = 0u64
+    while i < data.len {
+        crc = crc ^ data[i].to_u32()
+        let bit: u32 = 0u32
+        while bit < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            bit += 1u32
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn bedrock_parse_headers(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+) -> BedrockHeadersResult {
+    let at: u64 = start
+    let headers: BedrockMessageHeaders = BedrockMessageHeaders {}
+    while at < end {
+        if end - at < 1u64 {
+            return BedrockHeadersResult.Malformed { message: "Truncated Bedrock event stream header name length" }
+        }
+        let name_len: u64 = bytes[at].to_u64()
+        at += 1u64
+        if at + name_len > end {
+            return BedrockHeadersResult.Malformed { message: "Truncated Bedrock event stream header name" }
+        }
+        let name: str = std.text.from_utf8_lossy(bytes[at..at + name_len])
+        at += name_len
+        if end - at < 1u64 {
+            return BedrockHeadersResult.Malformed { message: "Truncated Bedrock event stream header type" }
+        }
+        let value_type: u8 = bytes[at]
+        at += 1u64
+        if value_type == 7u8 {
+            if end - at < 2u64 {
+                return BedrockHeadersResult.Malformed { message: "Truncated Bedrock event stream header value length" }
+            }
+            let value_len: u64 = std.bytes.load_u16_be(bytes, at).to_u64()
+            at += 2u64
+            if value_len > end - at {
+                return BedrockHeadersResult.Malformed { message: "Truncated Bedrock event stream header value" }
+            }
+            let value: str = std.text.from_utf8_lossy(bytes[at..at + value_len])
+            if name == ":message-type" {
+                headers.message_type = value
+            } else if name == ":event-type" {
+                headers.event_type = value
+            } else if name == ":exception-type" {
+                headers.exception_type = value
+            }
+            at += value_len
+        } else if value_type == 6u8 {
+            if end - at < 2u64 {
+                return BedrockHeadersResult.Malformed { message: "Truncated Bedrock event stream header byte-array length" }
+            }
+            let value_len: u64 = std.bytes.load_u16_be(bytes, at).to_u64()
+            at += 2u64
+            if value_len > end - at {
+                return BedrockHeadersResult.Malformed { message: "Truncated Bedrock event stream header byte array" }
+            }
+            at += value_len
+        } else {
+            let value_len: u64 = if value_type == 0u8 || value_type == 1u8 {
+                0u64
+            } else if value_type == 2u8 {
+                1u64
+            } else if value_type == 3u8 {
+                2u64
+            } else if value_type == 4u8 {
+                4u64
+            } else if value_type == 5u8 || value_type == 8u8 {
+                8u64
+            } else if value_type == 9u8 {
+                16u64
+            } else {
+                return BedrockHeadersResult.Malformed { message: "Unsupported Bedrock event stream header value type" }
+            }
+            if value_len > end - at {
+                return BedrockHeadersResult.Malformed { message: "Truncated Bedrock event stream header value" }
+            }
+            at += value_len
+        }
+    }
+    BedrockHeadersResult.Parsed { headers }
+}
+
+priv fn bedrock_known_exception_name(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if std.text.contains(trimmed, "InternalServerException") {
+        return "InternalServerException"
+    }
+    if std.text.contains(trimmed, "ModelStreamErrorException") {
+        return "ModelStreamErrorException"
+    }
+    if std.text.contains(trimmed, "ValidationException") {
+        return "ValidationException"
+    }
+    if std.text.contains(trimmed, "ThrottlingException") {
+        return "ThrottlingException"
+    }
+    if std.text.contains(trimmed, "ServiceUnavailableException") {
+        return "ServiceUnavailableException"
+    }
+    trimmed
+}
+
+priv fn bedrock_exception_prefix(name: str) -> str {
+    if name == "InternalServerException" {
+        "Internal server error"
+    } else if name == "ModelStreamErrorException" {
+        "Model stream error"
+    } else if name == "ValidationException" {
+        "Validation error"
+    } else if name == "ThrottlingException" {
+        "Throttling error"
+    } else if name == "ServiceUnavailableException" {
+        "Service unavailable"
+    } else {
+        ""
+    }
+}
+
+priv fn bedrock_exception_retryable(name: str) -> bool {
+    name == "InternalServerException"
+        || name == "ModelStreamErrorException"
+        || name == "ThrottlingException"
+        || name == "ServiceUnavailableException"
+}
+
+priv fn bedrock_is_exception_name(name: str) -> bool {
+    if name == "InternalServerException"
+        || name == "ModelStreamErrorException"
+        || name == "ValidationException"
+        || name == "ThrottlingException"
+        || name == "ServiceUnavailableException" {
+        return true
+    }
+    std.text.ends_with(name, "Exception")
+}
+
+priv fn bedrock_is_exception_message(message_type: str, event_type: str, exception_type: str) -> bool {
+    if !exception_type.is_empty() {
+        return true
+    }
+    if message_type == "exception" || message_type == "error" {
+        return true
+    }
+    bedrock_is_exception_name(event_type)
+}
+
+priv fn bedrock_error_body_message(body: str) -> Option<str> fails { std.json.Bad } {
+    let bytes: [u8] = body
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return Option.None,
+    }
+    match cursor.opt_str("message")? {
+        Option.Some(message) => return Option.Some(message),
+        Option.None => (),
+    }
+    match cursor.opt_str("Message")? {
+        Option.Some(message) => return Option.Some(message),
+        Option.None => (),
+    }
+    match cursor.opt_str("errorMessage")? {
+        Option.Some(message) => return Option.Some(message),
+        Option.None => (),
+    }
+    match cursor.opt_field("error")? {
+        Option.Some(error_cursor) => match error_cursor.kind()? {
+            std.json.Kind.Str => return Option.Some(error_cursor.as_str()?),
+            std.json.Kind.Object => match error_cursor.opt_str("message")? {
+                Option.Some(message) => return Option.Some(message),
+                Option.None => (),
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    Option.None
+}
+
+priv fn bedrock_parse_error_message(body: str) -> Option<str> {
+    let result: Result<Option<str>, std.json.Bad> = try {
+        Result.Ok { value: bedrock_error_body_message(body)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            Option.None
+        },
+    }
+}
+
+priv fn bedrock_truncate(text: str, max_bytes: u64) -> str {
+    let bytes: [u8] = text
+    if bytes.len <= max_bytes {
+        return text.clone()
+    }
+    let boundary: u64 = std.text.floor_char_boundary(text, max_bytes)
+    std.text.from_utf8_lossy(bytes[0..boundary])
+}
+
+priv fn bedrock_format_http_error(status: u16, body: str, exception_name: str) -> str {
+    let name: str = bedrock_known_exception_name(exception_name)
+    let prefix: str = bedrock_exception_prefix(name)
+    let parsed: Option<str> = bedrock_parse_error_message(body)
+    let trimmed_body: str = body.trim()
+    let detail_source: str = match parsed {
+        Option.Some(message) => message.trim(),
+        Option.None => trimmed_body,
+    }
+    let detail: str = if detail_source.is_empty() {
+        ""
+    } else {
+        bedrock_truncate(detail_source, MAX_ERROR_MESSAGE_BYTES)
+    }
+    let out: str = "HTTP $status"
+    if !prefix.is_empty() {
+        out.push(": ")
+        out.push(prefix)
+    }
+    if !detail.is_empty() {
+        out.push(": ")
+        out.push(detail)
+    }
+    if prefix.is_empty() && detail.is_empty() {
+        out.push(" error")
+    }
+    out
+}
+
+priv fn bedrock_format_json_error(body: str) -> str {
+    let parsed: Option<str> = bedrock_parse_error_message(body)
+    let detail: str = match parsed {
+        Option.Some(message) => {
+            let trimmed: str = message.trim()
+            if trimmed.is_empty() {
+                bedrock_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+            } else {
+                bedrock_truncate(trimmed, MAX_ERROR_MESSAGE_BYTES)
+            }
+        },
+        Option.None => bedrock_truncate(body, MAX_ERROR_MESSAGE_BYTES),
+    }
+    let trimmed_detail: str = detail.trim()
+    if trimmed_detail.is_empty() {
+        "Provider returned an error response"
+    } else {
+        "Provider error: $trimmed_detail"
+    }
+}
+
+priv fn bedrock_exception_report(
+    exception_type: str,
+    event_type: str,
+    payload: [u8],
+) -> BedrockErrorReport {
+    let raw_name: str = if !exception_type.is_empty() { exception_type } else { event_type }
+    let name: str = bedrock_known_exception_name(raw_name)
+    let payload_text: str = std.text.from_utf8_lossy(payload)
+    let parsed: Option<str> = bedrock_parse_error_message(payload_text)
+    let detail_source: str = match parsed {
+        Option.Some(message) => message.trim(),
+        Option.None => payload_text.trim(),
+    }
+    let detail: str = if detail_source.is_empty() {
+        ""
+    } else {
+        bedrock_truncate(detail_source, MAX_ERROR_MESSAGE_BYTES)
+    }
+    let prefix: str = bedrock_exception_prefix(name)
+    let core: str = if !detail.is_empty() {
+        detail
+    } else if !name.is_empty() {
+        name.clone()
+    } else {
+        "Bedrock stream error"
+    }
+    let message: str = if !prefix.is_empty() {
+        "${prefix}: ${core}"
+    } else {
+        core
+    }
+    BedrockErrorReport { message, retryable: bedrock_exception_retryable(name) }
+}
+
+priv fn bedrock_parse_buffered(
+    mut state: BedrockStreamState,
+    data: [u8],
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> BedrockParseStep {
+    let offset: u64 = 0u64
+    while data.len() - offset >= 12u64 {
+        let total_len_u32: u32 = std.bytes.load_u32_be(data, offset)
+        let total_len: u64 = total_len_u32.to_u64()
+        if total_len < 16u64 || total_len > bedrock_MAX_EVENT_MESSAGE_BYTES {
+            return BedrockParseStep.Error {
+                message: "Invalid Bedrock event stream message length $total_len",
+                retryable: false,
+                consumed: offset,
+            }
+        }
+        if total_len > data.len() - offset {
+            return BedrockParseStep.Continue { consumed: offset }
+        }
+        let headers_len: u64 = std.bytes.load_u32_be(data, offset + 4u64).to_u64()
+        if headers_len > total_len - 16u64 {
+            return BedrockParseStep.Error {
+                message: "Invalid Bedrock event stream headers length $headers_len",
+                retryable: false,
+                consumed: offset,
+            }
+        }
+        let prelude_crc: u32 = std.bytes.load_u32_be(data, offset + 8u64)
+        let expected_prelude_crc: u32 = bedrock_crc32(data[offset..offset + 8u64])
+        if prelude_crc != expected_prelude_crc {
+            return BedrockParseStep.Error {
+                message: "Bedrock event stream prelude CRC mismatch",
+                retryable: false,
+                consumed: offset,
+            }
+        }
+        let message_end: u64 = offset + total_len
+        let message_crc: u32 = std.bytes.load_u32_be(data, message_end - 4u64)
+        let expected_message_crc: u32 = bedrock_crc32(data[offset..message_end - 4u64])
+        if message_crc != expected_message_crc {
+            return BedrockParseStep.Error {
+                message: "Bedrock event stream message CRC mismatch",
+                retryable: false,
+                consumed: offset,
+            }
+        }
+        let headers_start: u64 = offset + 12u64
+        let headers_end: u64 = headers_start + headers_len
+        let payload_start: u64 = headers_end
+        let payload_end: u64 = message_end - 4u64
+        match bedrock_parse_headers(data, headers_start, headers_end) {
+            BedrockHeadersResult.Parsed { headers } => {
+                state.events_seen += 1u64
+                if state.events_seen > bedrock_MAX_EVENT_MESSAGES {
+                    return BedrockParseStep.Error {
+                        message: "Bedrock event stream message limit exceeded",
+                        retryable: false,
+                        consumed: offset,
+                    }
+                }
+                let BedrockMessageHeaders { message_type, event_type, exception_type } = headers
+                if bedrock_is_exception_message(message_type, event_type, exception_type) {
+                    let report: BedrockErrorReport = bedrock_exception_report(
+                        exception_type,
+                        event_type,
+                        data[payload_start..payload_end],
+                    )
+                    let retryable: bool = !state.emitted && report.retryable
+                    return BedrockParseStep.Error {
+                        message: report.message,
+                        retryable,
+                        consumed: offset,
+                    }
+                }
+                let dispatch: BedrockDispatch = bedrock_handle_event_safe(
+                    mut state,
+                    event_type,
+                    data[payload_start..payload_end],
+                    input_cost_per_million,
+                    output_cost_per_million,
+                    on_event,
+                )
+                match dispatch {
+                    BedrockDispatch.Continue => {
+                        offset = message_end
+                    },
+                    BedrockDispatch.CallbackStopped => {
+                        return BedrockParseStep.CallbackStopped { consumed: offset }
+                    },
+                    BedrockDispatch.Error { message, retryable } => {
+                        return BedrockParseStep.Error { message, retryable, consumed: offset }
+                    },
+                }
+            },
+            BedrockHeadersResult.Malformed { message } => {
+                return BedrockParseStep.Error { message, retryable: false, consumed: offset }
+            },
+        }
+    }
+    BedrockParseStep.Continue { consumed: offset }
+}
+
+priv fn bedrock_finalize_tool_calls(calls: view Vec<ProviderToolCall>) -> Vec<ProviderToolCall> {
+    let out: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    let index: u64 = 0u64
+    while index < calls.len() {
+        let call: ProviderToolCall = calls[index].clone()
+        if call.arguments_json.trim().is_empty() {
+            call.arguments_json = "{}"
+        }
+        out.push(call)
+        index += 1u64
+    }
+    out
+}
+
+priv fn bedrock_finish_state_attempt(
+    move state: BedrockStreamState,
+    status: ProviderStatus,
+    stop_reason: StopReason,
+    error_message: str,
+    retryable: bool,
+    status_code: u16,
+) -> BedrockAttempt {
+    let emitted: bool = state.emitted
+    let BedrockStreamState { text, thinking, tool_calls, usage, .. } = move state
+    let final_tool_calls: Vec<ProviderToolCall> = bedrock_finalize_tool_calls(tool_calls)
+    BedrockAttempt {
+        emitted,
+        result: ProviderStreamResult {
+            status,
+            stop_reason,
+            usage,
+            text,
+            thinking,
+            tool_calls: final_tool_calls,
+            error_message: error_message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn bedrock_error_attempt(message: str, retryable: bool, status_code: u16) -> BedrockAttempt {
+    BedrockAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Failed,
+            stop_reason: StopReason.Error,
+            error_message: message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn bedrock_aborted_attempt(status_code: u16) -> BedrockAttempt {
+    BedrockAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Aborted,
+            stop_reason: StopReason.Aborted,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn bedrock_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() {
+        return true
+    }
+    match cancel {
+        Option.Some(token) => token.is_cancelled(),
+        Option.None => false,
+    }
+}
+
+priv fn bedrock_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if bedrock_cancel_requested(cancel) {
+        return false
+    }
+    let remaining: u64 = delay_ms
+    while remaining > 0u64 {
+        let slice: u64 = std.num.min<u64>(remaining, bedrock_RETRY_SLICE_MS)
+        let waited: Result<(), std.tasks.Cancelled> = try {
+            std.tasks.sleep(std.time.millis(slice.to_i64()))?
+            Result.Ok { value: () }
+        } catch {
+            error => Result.Err { error },
+        }
+        match waited {
+            Result.Ok { value } => {
+                let _ = value
+            },
+            Result.Err { error } => {
+                let _ = error
+                return false
+            },
+        }
+        if bedrock_cancel_requested(cancel) {
+            return false
+        }
+        remaining -= slice
+    }
+    true
+}
+
+priv fn bedrock_retry_delay_ms(completed_attempt: u64) -> u64 {
+    let delay: u64 = RETRY_BASE_DELAY_MS
+    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
+    let step: u64 = 0u64
+    while step < doublings && delay < RETRY_MAX_DELAY_MS {
+        if delay > RETRY_MAX_DELAY_MS / 2u64 {
+            delay = RETRY_MAX_DELAY_MS
+        } else {
+            delay *= 2u64
+        }
+        step += 1u64
+    }
+    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
+}
+
+priv fn bedrock_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
+    let prefix: str = if status_code == 0u16 {
+        "Retrying request"
+    } else {
+        "Retrying request after HTTP $status_code"
+    }
+    "$prefix in ${delay_ms}ms: $error_message"
+}
+
+priv fn bedrock_client_error_is_cancelled(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => true,
+            _ => false,
+        },
+        http.ClientError.Response { .. } => false,
+    }
+}
+
+priv fn bedrock_client_error_status(error: http.ClientError) -> u16 {
+    match error.status() {
+        Option.Some(value) => value,
+        Option.None => 0u16,
+    }
+}
+
+priv fn bedrock_client_error_message(error: http.ClientError) -> str {
+    "Request failed: ${error.describe()}"
+}
+
+priv fn bedrock_client_error_retryable(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. } => true,
+            http.RequestError.Dns { .. } => true,
+            http.RequestError.Timeout { .. } => true,
+            http.RequestError.Transport { .. } => true,
+            http.RequestError.BodyRead { .. } => true,
+            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
+                http.TlsErrorKind.Handshake => true,
+                http.TlsErrorKind.Closed => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => http.is_retryable_status(status),
+            _ => false,
+        },
+    }
+}
+
+priv fn bedrock_read_body_bounded(
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+) -> BedrockBodyRead needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let collected: Vec<u8> = Vec.new<u8>()
+    let reads: u64 = 0u64
+    while collected.len() < MAX_ERROR_BODY_BYTES && reads < MAX_ERROR_BODY_READS {
+        if bedrock_cancel_requested(cancel) {
+            return BedrockBodyRead.Aborted
+        }
+        let next_result: Result<Option<Vec<u8>>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_chunk_with_cancel(token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_chunk()? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        reads += 1u64
+        match next_result {
+            Result.Ok { value } => match value {
+                Option.Some(chunk) => {
+                    if chunk.len() == 0u64 {
+                        break
+                    }
+                    let left: u64 = MAX_ERROR_BODY_BYTES - collected.len()
+                    let take: u64 = std.num.min<u64>(chunk.len(), left)
+                    if take > 0u64 {
+                        let chunk_view: [u8] = chunk.view_of()
+                        collected.push_bytes(chunk_view[0..take])
+                    }
+                    if collected.len() >= MAX_ERROR_BODY_BYTES {
+                        break
+                    }
+                },
+                Option.None => break,
+            },
+            Result.Err { error } => {
+                if bedrock_client_error_is_cancelled(error) || bedrock_cancel_requested(cancel) {
+                    return BedrockBodyRead.Aborted
+                }
+                break
+            },
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(collected.view_of())
+    BedrockBodyRead.Text { text: bedrock_truncate(text, MAX_ERROR_MESSAGE_BYTES) }
+}
+
+priv fn bedrock_open_stream(
+    request: http.ClientRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    stream_config: http.StreamConfig,
+) -> http.HttpStream needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { http.ClientError } {
+    match cancel {
+        Option.Some(token) => http.HttpStream.open_with_cancel(request, stream_config, token)?,
+        Option.None => http.HttpStream.open(request, stream_config)?,
+    }
+}
+
+priv fn bedrock_stream_config() -> http.StreamConfig {
+    http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        read_chunk_bytes: STREAM_READ_CHUNK_BYTES,
+        max_head_bytes: MAX_RESPONSE_HEAD_BYTES,
+        max_body_bytes: Option.Some(MAX_RESPONSE_BYTES),
+    }
+}
+
+priv fn bedrock_read_event_stream(
+    status_code: u16,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> BedrockAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let state: BedrockStreamState = BedrockStreamState {}
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if bedrock_cancel_requested(cancel) {
+            return bedrock_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+        }
+        let next_result: Result<Option<Vec<u8>>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_chunk_with_cancel(token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_chunk()? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        let next_opt: Option<Vec<u8>> = match next_result {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                if bedrock_client_error_is_cancelled(error) || bedrock_cancel_requested(cancel) {
+                    return bedrock_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+                }
+                let message: str = bedrock_client_error_message(error)
+                let retryable: bool = !state.emitted && bedrock_client_error_retryable(error)
+                let error_status: u16 = bedrock_client_error_status(error)
+                return bedrock_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
+            },
+        }
+        let chunk: Vec<u8> = match next_opt {
+            Option.Some(value) => value,
+            Option.None => break,
+        }
+        let chunk_view: [u8] = chunk.view_of()
+        if chunk_view.len > 0u64 {
+            buffer.push_bytes(chunk_view)
+        }
+        if buffer.len() > bedrock_MAX_EVENT_BUFFER_BYTES {
+            return bedrock_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Bedrock event stream buffer limit exceeded", false, status_code)
+        }
+        let data: [u8] = buffer.view_of()
+        let step: BedrockParseStep = bedrock_parse_buffered(
+            mut state,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )
+        match step {
+            BedrockParseStep.Continue { consumed } => {
+                if consumed > 0u64 {
+                    buffer.consume(consumed)
+                }
+            },
+            BedrockParseStep.CallbackStopped { .. } => {
+                return bedrock_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+            },
+            BedrockParseStep.Error { message, retryable, .. } => {
+                return bedrock_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, status_code)
+            },
+        }
+    }
+    if state.events_seen == 0u64 {
+        let retryable: bool = !state.emitted
+        return bedrock_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Provider returned an empty response stream", retryable, status_code)
+    }
+    if !state.has_stop_reason {
+        let retryable: bool = !state.emitted
+        return bedrock_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Bedrock stream ended without a stop reason", retryable, status_code)
+    }
+    let stop_reason: StopReason = state.stop_reason
+    if !on_event(ProviderEvent.Usage { usage: state.usage }) {
+        return bedrock_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    if !on_event(ProviderEvent.Done { stop_reason }) {
+        return bedrock_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    bedrock_finish_state_attempt(move state, ProviderStatus.Ok, stop_reason, "", false, status_code)
+}
+
+priv fn bedrock_run_attempt(
+    base_request: http.ClientRequest,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> BedrockAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let stream_config: http.StreamConfig = bedrock_stream_config()
+    let request_copy: http.ClientRequest = base_request.clone()
+    let opened: Result<http.HttpStream, http.ClientError> = try {
+        Result.Ok { value: bedrock_open_stream(request_copy, cancel, stream_config)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let stream: http.HttpStream = match opened {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            if bedrock_client_error_is_cancelled(error) || bedrock_cancel_requested(cancel) {
+                return bedrock_aborted_attempt(0u16)
+            }
+            let message: str = bedrock_client_error_message(error)
+            let retryable: bool = bedrock_client_error_retryable(error)
+            let status_code: u16 = bedrock_client_error_status(error)
+            return bedrock_error_attempt(message, retryable, status_code)
+        },
+    }
+    defer http.HttpStream.close(move stream)
+    let status_code: u16 = stream.status()
+    if status_code < 200u16 || status_code >= 300u16 {
+        let exception_type: str = match stream.header("x-amzn-errortype") {
+            Option.Some(value) => value,
+            Option.None => "",
+        }
+        let body_outcome: BedrockBodyRead = bedrock_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            BedrockBodyRead.Aborted => return bedrock_aborted_attempt(status_code),
+            BedrockBodyRead.Text { text } => {
+                let name: str = bedrock_known_exception_name(exception_type)
+                let message: str = bedrock_format_http_error(status_code, text, name)
+                let retryable: bool = http.is_retryable_status(status_code) || bedrock_exception_retryable(name)
+                return bedrock_error_attempt(message, retryable, status_code)
+            },
+        }
+    }
+    let content_type: str = match stream.header("content-type") {
+        Option.Some(value) => std.text.lower(value),
+        Option.None => "",
+    }
+    if std.text.contains(content_type, "application/json") {
+        let body_outcome: BedrockBodyRead = bedrock_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            BedrockBodyRead.Aborted => return bedrock_aborted_attempt(status_code),
+            BedrockBodyRead.Text { text } => {
+                let message: str = bedrock_format_json_error(text)
+                return bedrock_error_attempt(message, false, status_code)
+            },
+        }
+    }
+    bedrock_read_event_stream(
+        status_code,
+        input_cost_per_million,
+        output_cost_per_million,
+        mut stream,
+        cancel,
+        on_event,
+    )
+}

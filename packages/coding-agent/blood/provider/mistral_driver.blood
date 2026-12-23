@@ -1,0 +1,1696 @@
+namespace pi_provider
+
+priv const mistral_DEFAULT_BASE_URL: str = "https://api.mistral.ai"
+priv const mistral_ENDPOINT_PATH: str = "/v1/conversations"
+priv const mistral_DEFAULT_MODEL_ID: str = "mistral-small-latest"
+priv const mistral_MAX_TIMEOUT_MS: u64 = 3_600_000u64
+priv const mistral_RETRY_SLICE_MS: u64 = 25u64
+priv const mistral_MAX_CONTENT_CHUNKS: u64 = 1_024u64
+
+priv struct MistralStreamState {
+    text: str = ""
+    thinking: str = ""
+    tool_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    tool_slots_used: Vec<bool> = Vec.new<bool>()
+    usage: TokenUsage = TokenUsage {}
+    stop_reason: StopReason = StopReason.Stop
+    has_finish_reason: bool = false
+    saw_done: bool = false
+    emitted: bool = false
+}
+
+priv enum MistralDispatch {
+    Continue,
+    CallbackStopped,
+    Error { message: str, retryable: bool },
+}
+
+priv enum MistralBodyRead {
+    Text { text: str },
+    Aborted,
+}
+
+priv struct MistralAttempt {
+    result: ProviderStreamResult,
+    emitted: bool,
+}
+
+/// Stream a Mistral Conversations API response over SSE.
+pub fn mistral_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let api_key: str = config.effective_api_key()
+    let endpoint: str = mistral_endpoint(config.base_url)
+    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
+    let max_attempts: u64 = max_retries_capped + 1u64
+
+    let payload_result: Result<str, std.json.Bad> = try {
+        Result.Ok { value: mistral_encode_request(config.model.id, request)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let payload: str = match payload_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            let message: str = "Failed to encode Mistral request JSON"
+            let _ = on_event(ProviderEvent.Error {
+                message: message.clone(),
+                retryable: false,
+                status_code: 0u16,
+            })
+            return ProviderStreamResult {
+                status: ProviderStatus.Failed,
+                stop_reason: StopReason.Error,
+                error_message: message,
+                retryable: false,
+                status_code: 0u16,
+                attempts: 0u64,
+            }
+        },
+    }
+
+    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok { value: mistral_build_request(endpoint, api_key, payload, request.timeout_ms)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let base_request: http.ClientRequest = match built_request {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            let message: str = "Invalid Mistral request headers"
+            let _ = on_event(ProviderEvent.Error {
+                message: message.clone(),
+                retryable: false,
+                status_code: 0u16,
+            })
+            return ProviderStreamResult {
+                status: ProviderStatus.Failed,
+                stop_reason: StopReason.Error,
+                error_message: message,
+                retryable: false,
+                status_code: 0u16,
+                attempts: 0u64,
+            }
+        },
+    }
+
+    let attempt: u64 = 0u64
+    loop {
+        if mistral_cancel_requested(cancel) {
+            return ProviderStreamResult {
+                status: ProviderStatus.Aborted,
+                stop_reason: StopReason.Aborted,
+                attempts: attempt,
+            }
+        }
+        attempt += 1u64
+        let outcome: MistralAttempt = mistral_run_attempt(
+            base_request,
+            config.model.input_cost_per_million,
+            config.model.output_cost_per_million,
+            cancel,
+            on_event,
+        )
+        let emitted: bool = outcome.emitted
+        let result: ProviderStreamResult = outcome.result
+        result.attempts = attempt
+        let failed: bool = match result.status {
+            ProviderStatus.Failed => true,
+            _ => false,
+        }
+        if !failed {
+            return result
+        }
+        let retryable: bool = result.retryable
+        let status_code: u16 = result.status_code
+        let error_message: str = result.error_message.clone()
+        if !retryable || emitted || attempt >= max_attempts {
+            let _ = on_event(ProviderEvent.Error {
+                message: error_message.clone(),
+                retryable,
+                status_code,
+            })
+            return result
+        }
+        let next_attempt: u64 = attempt + 1u64
+        let delay_ms: u64 = mistral_retry_delay_ms(attempt)
+        let retry_message: str = mistral_retry_message(status_code, error_message, delay_ms)
+        if !on_event(ProviderEvent.Retry {
+            attempt: next_attempt,
+            message: retry_message,
+        }) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+        if !mistral_wait_retry(delay_ms, cancel) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+    }
+}
+
+priv fn mistral_endpoint(base_url: str) -> str {
+    let trimmed: str = base_url.trim()
+    if trimmed.is_empty() {
+        return "${mistral_DEFAULT_BASE_URL}${mistral_ENDPOINT_PATH}"
+    }
+    let bytes: [u8] = trimmed
+    let end: u64 = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "${mistral_DEFAULT_BASE_URL}${mistral_ENDPOINT_PATH}"
+    }
+    let root: str = trimmed[0..end].clone()
+    if std.text.ends_with(root, mistral_ENDPOINT_PATH) {
+        return root
+    }
+    if std.text.ends_with(root, "/conversations") {
+        return root
+    }
+    if std.text.ends_with(root, "/v1") {
+        root.push("/conversations")
+        return root
+    }
+    root.push(mistral_ENDPOINT_PATH)
+    root
+}
+
+priv fn mistral_effective_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        return DEFAULT_TIMEOUT_MS
+    }
+    std.num.min<u64>(timeout_ms, mistral_MAX_TIMEOUT_MS)
+}
+
+priv fn mistral_valid_json_object(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let bytes: [u8] = trimmed
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let result: Result<bool, std.json.Bad> = try {
+        match cursor.kind()? {
+            std.json.Kind.Object => Result.Ok { value: true },
+            _ => Result.Ok { value: false },
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => if value { trimmed } else { "{}" },
+        Result.Err { error } => {
+            let _ = error
+            "{}"
+        },
+    }
+}
+
+priv fn mistral_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec) fails { std.json.Bad } {
+    let parameters: str = mistral_valid_json_object(tool.parameters_json)
+    w.begin_object()
+    w.field_str("type", "function")
+    w.key("function")
+    w.begin_object()
+    w.field_str("name", tool.name)
+    w.field_str("description", tool.description)
+    w.field_raw("parameters", parameters)?
+    w.end_object()
+    w.end_object()
+}
+
+priv fn mistral_write_message_entry(mut w: std.json.Writer, role: str, content: str) {
+    w.begin_object()
+    w.field_str("role", role)
+    w.field_str("content", content)
+    w.end_object()
+}
+
+priv fn mistral_write_assistant_entry(mut w: std.json.Writer, message: view ProviderMessage) {
+    if message.thinking.trim().is_empty() {
+        mistral_write_message_entry(mut w, "assistant", message.content)
+        return
+    }
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "thinking")
+    w.key("thinking")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", message.thinking)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    if !message.content.trim().is_empty() {
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", message.content)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn mistral_write_function_call_entry(mut w: std.json.Writer, call: view ProviderToolCall) fails { std.json.Bad } {
+    let arguments: str = mistral_valid_json_object(call.arguments_json)
+    w.begin_object()
+    w.field_str("type", "function.call")
+    w.field_str("tool_call_id", call.id)
+    w.field_str("name", call.name)
+    w.field_raw("arguments", arguments)?
+    w.end_object()
+}
+
+priv fn mistral_write_function_result_entry(mut w: std.json.Writer, message: view ProviderMessage) {
+    let trimmed: str = message.content.trim()
+    let result_text: str = if message.is_error {
+        if trimmed.is_empty() {
+            "[tool error] (no tool output)"
+        } else {
+            "[tool error] $trimmed"
+        }
+    } else if trimmed.is_empty() {
+        "(no tool output)"
+    } else {
+        trimmed.clone()
+    }
+    w.begin_object()
+    w.field_str("type", "function.result")
+    w.field_str("tool_call_id", message.tool_call_id)
+    w.field_str("result", result_text)
+    w.end_object()
+}
+
+priv fn mistral_write_input_entry(mut w: std.json.Writer, message: view ProviderMessage) fails { std.json.Bad } {
+    match message.role {
+        ProviderRole.System => (),
+        ProviderRole.User => mistral_write_message_entry(mut w, "user", message.content),
+        ProviderRole.Assistant => {
+            if !message.content.trim().is_empty() || !message.thinking.trim().is_empty() {
+                mistral_write_assistant_entry(mut w, message)
+            }
+            for call in message.tool_calls {
+                mistral_write_function_call_entry(mut w, call)?
+            }
+        },
+        ProviderRole.Tool => mistral_write_function_result_entry(mut w, message),
+    }
+}
+
+priv fn mistral_encode_request(
+    configured_model_id: str,
+    request: view ProviderRequest,
+) -> str fails { std.json.Bad } {
+    let trimmed_model: str = configured_model_id.trim()
+    let model_id: str = if trimmed_model.is_empty() { mistral_DEFAULT_MODEL_ID.clone() } else { trimmed_model }
+    let instructions: str = request.system_prompt.clone()
+    for message in request.messages {
+        match message.role {
+            ProviderRole.System => {
+                if !message.content.trim().is_empty() {
+                    if !instructions.trim().is_empty() {
+                        instructions.push("\n\n")
+                    }
+                    instructions.push(message.content)
+                }
+            },
+            _ => (),
+        }
+    }
+    let max_tokens: Option<u64> = match request.max_output_tokens {
+        Option.Some(value) => if value > 0u64 { Option.Some(value) } else { Option.None },
+        Option.None => Option.None,
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model_id)
+    w.field_bool("stream", true)
+    if !instructions.trim().is_empty() {
+        w.field_str("instructions", instructions)
+    }
+    w.key("inputs")
+    w.begin_array()
+    for message in request.messages {
+        mistral_write_input_entry(mut w, message)?
+    }
+    w.end_array()
+    if request.tools.len() > 0u64 {
+        w.key("tools")
+        w.begin_array()
+        for tool in request.tools {
+            mistral_write_tool(mut w, tool)?
+        }
+        w.end_array()
+    }
+    let has_completion_args: bool = max_tokens.is_some() || request.temperature.is_some() || request.tools.len() > 0u64
+    if has_completion_args {
+        w.key("completion_args")
+        w.begin_object()
+        match max_tokens {
+            Option.Some(value) => w.field_u64("max_tokens", value),
+            Option.None => (),
+        }
+        match request.temperature {
+            Option.Some(value) => w.field_f64("temperature", value),
+            Option.None => (),
+        }
+        if request.tools.len() > 0u64 {
+            w.field_str("tool_choice", "auto")
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn mistral_build_request(
+    endpoint: str,
+    api_key: str,
+    payload: str,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let effective_timeout: u64 = mistral_effective_timeout_ms(timeout_ms)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: effective_timeout,
+        headers_ms: effective_timeout,
+        total_ms: 0u64,
+        idle_ms: effective_timeout,
+    }
+    let request: http.ClientRequest = http.ClientRequest.post(endpoint)
+    let request: http.ClientRequest = request.with_timeout(timeout)
+    let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
+    let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
+    let request: http.ClientRequest = request.with_json_body(payload)
+    if !api_key.is_empty() {
+        return request.with_bearer(api_key)?
+    }
+    request
+}
+
+priv fn mistral_stream_config() -> http.StreamConfig {
+    http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        read_chunk_bytes: STREAM_READ_CHUNK_BYTES,
+        max_head_bytes: MAX_RESPONSE_HEAD_BYTES,
+        max_body_bytes: Option.Some(MAX_RESPONSE_BYTES),
+    }
+}
+
+priv fn mistral_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() {
+        return true
+    }
+    match cancel {
+        Option.Some(token) => token.is_cancelled(),
+        Option.None => false,
+    }
+}
+
+priv fn mistral_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if mistral_cancel_requested(cancel) {
+        return false
+    }
+    let remaining: u64 = delay_ms
+    while remaining > 0u64 {
+        let slice: u64 = std.num.min<u64>(remaining, mistral_RETRY_SLICE_MS)
+        let waited: Result<(), std.tasks.Cancelled> = try {
+            std.tasks.sleep(std.time.millis(slice.to_i64()))?
+            Result.Ok { value: () }
+        } catch {
+            error => Result.Err { error },
+        }
+        match waited {
+            Result.Ok { value } => {
+                let _ = value
+            },
+            Result.Err { error } => {
+                let _ = error
+                return false
+            },
+        }
+        if mistral_cancel_requested(cancel) {
+            return false
+        }
+        remaining -= slice
+    }
+    true
+}
+
+priv fn mistral_retry_delay_ms(completed_attempt: u64) -> u64 {
+    let delay: u64 = RETRY_BASE_DELAY_MS
+    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
+    let step: u64 = 0u64
+    while step < doublings && delay < RETRY_MAX_DELAY_MS {
+        if delay > RETRY_MAX_DELAY_MS / 2u64 {
+            delay = RETRY_MAX_DELAY_MS
+        } else {
+            delay *= 2u64
+        }
+        step += 1u64
+    }
+    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
+}
+
+priv fn mistral_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
+    let prefix: str = if status_code == 0u16 {
+        "Retrying Mistral request"
+    } else {
+        "Retrying Mistral request after HTTP $status_code"
+    }
+    "$prefix in ${delay_ms}ms: $error_message"
+}
+
+priv fn mistral_client_error_is_cancelled(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => true,
+            _ => false,
+        },
+        http.ClientError.Response { .. } => false,
+    }
+}
+
+priv fn mistral_client_error_status(error: http.ClientError) -> u16 {
+    match error.status() {
+        Option.Some(value) => value,
+        Option.None => 0u16,
+    }
+}
+
+priv fn mistral_client_error_message(error: http.ClientError) -> str {
+    "Request failed: ${error.describe()}"
+}
+
+priv fn mistral_client_error_retryable(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. } => true,
+            http.RequestError.Dns { .. } => true,
+            http.RequestError.Timeout { .. } => true,
+            http.RequestError.Transport { .. } => true,
+            http.RequestError.BodyRead { .. } => true,
+            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
+                http.TlsErrorKind.Handshake => true,
+                http.TlsErrorKind.Closed => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => http.is_retryable_status(status),
+            _ => false,
+        },
+    }
+}
+
+priv fn mistral_error_body_message(body: str) -> Option<str> fails { std.json.Bad } {
+    let bytes: [u8] = body
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => {
+            match cursor.opt_field("error")? {
+                Option.Some(error_cursor) => match error_cursor.kind()? {
+                    std.json.Kind.Str => {
+                        let message: str = error_cursor.as_str()?
+                        return Option.Some(message)
+                    },
+                    std.json.Kind.Object => match mistral_opt_field_str(error_cursor, "message")? {
+                        Option.Some(message) => return Option.Some(message),
+                        Option.None => (),
+                    },
+                    _ => (),
+                },
+                Option.None => (),
+            }
+            match mistral_opt_field_str(cursor, "message")? {
+                Option.Some(message) => return Option.Some(message),
+                Option.None => (),
+            }
+            mistral_opt_field_str(cursor, "detail")?
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn mistral_parse_error_message(body: str) -> Option<str> {
+    let result: Result<Option<str>, std.json.Bad> = try {
+        Result.Ok { value: mistral_error_body_message(body)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            Option.None
+        },
+    }
+}
+
+priv fn mistral_truncate(text: str, max_bytes: u64) -> str {
+    let bytes: [u8] = text
+    if bytes.len() <= max_bytes {
+        return text.clone()
+    }
+    let boundary: u64 = std.text.floor_char_boundary(text, max_bytes)
+    std.text.from_utf8_lossy(bytes[0..boundary])
+}
+
+priv fn mistral_format_http_error(status: u16, body: str) -> str {
+    let parsed: Option<str> = mistral_parse_error_message(body)
+    let detail: str = match parsed {
+        Option.Some(message) => {
+            let trimmed_message: str = message.trim()
+            if trimmed_message.is_empty() {
+                mistral_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+            } else {
+                mistral_truncate(trimmed_message, MAX_ERROR_MESSAGE_BYTES)
+            }
+        },
+        Option.None => mistral_truncate(body, MAX_ERROR_MESSAGE_BYTES),
+    }
+    let trimmed_detail: str = detail.trim()
+    if trimmed_detail.is_empty() {
+        "HTTP $status error".clone()
+    } else {
+        "HTTP $status: $trimmed_detail"
+    }
+}
+
+priv fn mistral_format_sse_error(body: str) -> str {
+    let parsed: Option<str> = mistral_parse_error_message(body)
+    let detail: str = match parsed {
+        Option.Some(message) => {
+            let trimmed_message: str = message.trim()
+            if trimmed_message.is_empty() {
+                mistral_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+            } else {
+                mistral_truncate(trimmed_message, MAX_ERROR_MESSAGE_BYTES)
+            }
+        },
+        Option.None => mistral_truncate(body, MAX_ERROR_MESSAGE_BYTES),
+    }
+    let trimmed_detail: str = detail.trim()
+    if trimmed_detail.is_empty() {
+        "Provider returned an SSE error event"
+    } else {
+        "Provider error: $trimmed_detail"
+    }
+}
+
+priv fn mistral_map_finish_reason(reason: str) -> StopReason {
+    let normalized: str = std.text.lower(reason.trim())
+    if normalized == "stop" || normalized == "end_turn" || normalized == "stop_sequence" {
+        StopReason.Stop
+    } else if normalized == "length" || normalized == "max_tokens" || normalized == "model_length" {
+        StopReason.Length
+    } else if normalized == "tool_calls" || normalized == "function_call" || normalized == "function.call" {
+        StopReason.ToolCalls
+    } else if normalized == "content_filter" {
+        StopReason.ContentFilter
+    } else {
+        StopReason.Stop
+    }
+}
+
+priv fn mistral_apply_finish_reason(mut state: MistralStreamState, reason: str) {
+    if !reason.is_empty() {
+        state.stop_reason = mistral_map_finish_reason(reason)
+        state.has_finish_reason = true
+    }
+}
+
+priv fn mistral_cost_usd(
+    input_tokens: u64,
+    output_tokens: u64,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> f64 {
+    let input_cost: f64 = input_tokens.to_f64() * input_cost_per_million
+    let output_cost: f64 = output_tokens.to_f64() * output_cost_per_million
+    (input_cost + output_cost) / 1_000_000.0
+}
+
+priv fn mistral_parse_usage(
+    usage_cursor: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> TokenUsage fails { std.json.Bad } {
+    let input_tokens: u64 = match usage_cursor.opt_u64("prompt_tokens")? {
+        Option.Some(value) => value,
+        Option.None => match usage_cursor.opt_u64("input_tokens")? {
+            Option.Some(value) => value,
+            Option.None => 0u64,
+        },
+    }
+    let completion_tokens: u64 = match usage_cursor.opt_u64("completion_tokens")? {
+        Option.Some(value) => value,
+        Option.None => match usage_cursor.opt_u64("output_tokens")? {
+            Option.Some(value) => value,
+            Option.None => 0u64,
+        },
+    }
+    let total_tokens: u64 = match usage_cursor.opt_u64("total_tokens")? {
+        Option.Some(value) => value,
+        Option.None => 0u64,
+    }
+    let output_tokens: u64 = if input_tokens == 0u64 && completion_tokens == 0u64 && total_tokens > 0u64 {
+        total_tokens
+    } else {
+        completion_tokens
+    }
+    let nested_cached: u64 = match usage_cursor.opt_field("prompt_tokens_details")? {
+        Option.Some(details) => match details.kind()? {
+            std.json.Kind.Object => match details.opt_u64("cached_tokens")? {
+                Option.Some(value) => value,
+                Option.None => 0u64,
+            },
+            _ => 0u64,
+        },
+        Option.None => 0u64,
+    }
+    let camel_cached: u64 = match usage_cursor.opt_field("promptTokensDetails")? {
+        Option.Some(details) => match details.kind()? {
+            std.json.Kind.Object => match details.opt_u64("cachedTokens")? {
+                Option.Some(value) => value,
+                Option.None => 0u64,
+            },
+            _ => 0u64,
+        },
+        Option.None => 0u64,
+    }
+    let top_cached: u64 = match usage_cursor.opt_u64("num_cached_tokens")? {
+        Option.Some(value) => value,
+        Option.None => match usage_cursor.opt_u64("cached_tokens")? {
+            Option.Some(value) => value,
+            Option.None => match usage_cursor.opt_u64("numCachedTokens")? {
+                Option.Some(value) => value,
+                Option.None => 0u64,
+            },
+        },
+    }
+    let raw_cached: u64 = if nested_cached > 0u64 {
+        nested_cached
+    } else if camel_cached > 0u64 {
+        camel_cached
+    } else {
+        top_cached
+    }
+    let cache_read_tokens: u64 = std.num.min<u64>(input_tokens, raw_cached)
+    TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens: 0u64,
+        cost_usd: mistral_cost_usd(input_tokens, output_tokens, input_cost_per_million, output_cost_per_million),
+    }
+}
+
+priv fn mistral_apply_usage(
+    mut state: MistralStreamState,
+    usage_cursor: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> MistralDispatch fails { std.json.Bad } {
+    match usage_cursor.kind()? {
+        std.json.Kind.Object => {
+            let updated: TokenUsage = mistral_parse_usage(
+                usage_cursor,
+                input_cost_per_million,
+                output_cost_per_million,
+            )?
+            state.usage = updated
+            MistralDispatch.Continue
+        },
+        std.json.Kind.Null => MistralDispatch.Continue,
+        _ => MistralDispatch.Error { message: "Stream usage is not a JSON object", retryable: false },
+    }
+}
+
+priv fn mistral_emit_text(
+    mut state: MistralStreamState,
+    text: str,
+    on_event: ProviderEvent -> bool,
+) -> MistralDispatch {
+    if text.is_empty() {
+        return MistralDispatch.Continue
+    }
+    state.text.push(text)
+    state.emitted = true
+    if on_event(ProviderEvent.TextDelta { text: text.clone() }) {
+        MistralDispatch.Continue
+    } else {
+        MistralDispatch.CallbackStopped
+    }
+}
+
+priv fn mistral_emit_thinking(
+    mut state: MistralStreamState,
+    text: str,
+    on_event: ProviderEvent -> bool,
+) -> MistralDispatch {
+    if text.is_empty() {
+        return MistralDispatch.Continue
+    }
+    state.thinking.push(text)
+    state.emitted = true
+    if on_event(ProviderEvent.ThinkingDelta { text: text.clone() }) {
+        MistralDispatch.Continue
+    } else {
+        MistralDispatch.CallbackStopped
+    }
+}
+
+priv fn mistral_emit_tool_delta(
+    mut state: MistralStreamState,
+    index: u64,
+    id: str,
+    name: str,
+    arguments_delta: str,
+    on_event: ProviderEvent -> bool,
+) -> MistralDispatch {
+    state.emitted = true
+    if on_event(ProviderEvent.ToolCallDelta {
+        index,
+        id: id.clone(),
+        name: name.clone(),
+        arguments_delta: arguments_delta.clone(),
+    }) {
+        MistralDispatch.Continue
+    } else {
+        MistralDispatch.CallbackStopped
+    }
+}
+
+priv fn mistral_opt_field_str(cursor: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } {
+    match cursor.opt_field(name)? {
+        Option.Some(value) => match value.kind()? {
+            std.json.Kind.Str => Option.Some(value.as_str()?),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn mistral_extract_thinking_text(cursor: std.json.Cursor) -> str fails { std.json.Bad } {
+    match cursor.kind()? {
+        std.json.Kind.Str => return cursor.as_str()?,
+        std.json.Kind.Array => {
+            let combined: str = ""
+            let items: std.json.Cursor = cursor
+            let count: u64 = 0u64
+            loop {
+                if count >= mistral_MAX_CONTENT_CHUNKS {
+                    break
+                }
+                let next_item: Option<std.json.Cursor> = items.next_elem()?
+                let item: std.json.Cursor = match next_item {
+                    Option.Some(value) => value,
+                    Option.None => break,
+                }
+                count += 1u64
+                match item.kind()? {
+                    std.json.Kind.Object => match mistral_opt_field_str(item, "text")? {
+                        Option.Some(value) => combined.push(value),
+                        Option.None => (),
+                    },
+                    std.json.Kind.Str => combined.push(item.as_str()?),
+                    _ => (),
+                }
+            }
+            combined
+        },
+        _ => "",
+    }
+}
+
+priv fn mistral_apply_content_value(
+    mut state: MistralStreamState,
+    content_cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> MistralDispatch fails { std.json.Bad } {
+    match content_cursor.kind()? {
+        std.json.Kind.Str => {
+            let text_value: str = content_cursor.as_str()?
+            return mistral_emit_text(mut state, text_value, on_event)
+        },
+        std.json.Kind.Array => {
+            let items: std.json.Cursor = content_cursor
+            let count: u64 = 0u64
+            loop {
+                if count >= mistral_MAX_CONTENT_CHUNKS {
+                    return MistralDispatch.Error {
+                        message: "Mistral stream content chunk limit exceeded",
+                        retryable: false,
+                    }
+                }
+                let next_item: Option<std.json.Cursor> = items.next_elem()?
+                let item: std.json.Cursor = match next_item {
+                    Option.Some(value) => value,
+                    Option.None => break,
+                }
+                count += 1u64
+                let item_kind: std.json.Kind = item.kind()?
+                if item_kind == std.json.Kind.Str {
+                    let text_value: str = item.as_str()?
+                    let dispatch: MistralDispatch = mistral_emit_text(mut state, text_value, on_event)
+                    match dispatch {
+                        MistralDispatch.Continue => (),
+                        other => return other,
+                    }
+                    continue
+                }
+                if item_kind != std.json.Kind.Object {
+                    continue
+                }
+                let chunk_type: str = match mistral_opt_field_str(item, "type")? {
+                    Option.Some(value) => value,
+                    Option.None => "",
+                }
+                if chunk_type == "thinking" {
+                    let thinking_value: str = match item.opt_field("thinking")? {
+                        Option.Some(inner) => mistral_extract_thinking_text(inner)?,
+                        Option.None => match mistral_opt_field_str(item, "text")? {
+                            Option.Some(value) => value,
+                            Option.None => "",
+                        },
+                    }
+                    let dispatch: MistralDispatch = mistral_emit_thinking(mut state, thinking_value, on_event)
+                    match dispatch {
+                        MistralDispatch.Continue => (),
+                        other => return other,
+                    }
+                } else if chunk_type == "text" || chunk_type.is_empty() {
+                    let text_value: str = match mistral_opt_field_str(item, "text")? {
+                        Option.Some(value) => value,
+                        Option.None => "",
+                    }
+                    let dispatch: MistralDispatch = mistral_emit_text(mut state, text_value, on_event)
+                    match dispatch {
+                        MistralDispatch.Continue => (),
+                        other => return other,
+                    }
+                }
+            }
+            MistralDispatch.Continue
+        },
+        _ => MistralDispatch.Continue,
+    }
+}
+
+priv fn mistral_apply_chat_tool_deltas(
+    mut state: MistralStreamState,
+    mut tool_calls_cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> MistralDispatch fails { std.json.Bad } {
+    let count: u64 = 0u64
+    loop {
+        let next_call: Option<std.json.Cursor> = tool_calls_cursor.next_elem()?
+        let call: std.json.Cursor = match next_call {
+            Option.Some(value) => value,
+            Option.None => break,
+        }
+        count += 1u64
+        if count > MAX_TOOL_CALLS {
+            return MistralDispatch.Error {
+                message: "Mistral stream tool call limit exceeded",
+                retryable: false,
+            }
+        }
+        match call.kind()? {
+            std.json.Kind.Object => (),
+            _ => return MistralDispatch.Error { message: "Tool call delta is not a JSON object", retryable: false },
+        }
+        let index: u64 = match call.opt_u64("index")? {
+            Option.Some(value) => value,
+            Option.None => 0u64,
+        }
+        if index >= MAX_TOOL_CALLS {
+            return MistralDispatch.Error {
+                message: "Tool call index $index exceeds the supported limit",
+                retryable: false,
+            }
+        }
+        let id_value: str = match mistral_opt_field_str(call, "id")? {
+            Option.Some(value) => value,
+            Option.None => match mistral_opt_field_str(call, "tool_call_id")? {
+                Option.Some(value) => value,
+                Option.None => "",
+            },
+        }
+        let name_value: str = ""
+        let arguments_value: str = ""
+        let function_parsed: bool = false
+        match call.opt_field("function")? {
+            Option.Some(function_cursor) => match function_cursor.kind()? {
+                std.json.Kind.Object => {
+                    function_parsed = true
+                    match mistral_opt_field_str(function_cursor, "name")? {
+                        Option.Some(value) => name_value = value,
+                        Option.None => (),
+                    }
+                    match mistral_opt_field_str(function_cursor, "arguments")? {
+                        Option.Some(value) => arguments_value = value,
+                        Option.None => (),
+                    }
+                },
+                _ => (),
+            },
+            Option.None => (),
+        }
+        if !function_parsed {
+            match mistral_opt_field_str(call, "name")? {
+                Option.Some(value) => name_value = value,
+                Option.None => (),
+            }
+            match mistral_opt_field_str(call, "arguments")? {
+                Option.Some(value) => arguments_value = value,
+                Option.None => (),
+            }
+        }
+        while state.tool_calls.len() <= index {
+            state.tool_calls.push(ProviderToolCall { arguments_json: "" })
+            state.tool_slots_used.push(false)
+        }
+        state.tool_slots_used[index] = true
+        if !id_value.is_empty() {
+            if state.tool_calls[index].id.is_empty() {
+                state.tool_calls[index].id = id_value.clone()
+            } else if state.tool_calls[index].id != id_value {
+                state.tool_calls[index].id.push(id_value)
+            }
+        }
+        if !name_value.is_empty() {
+            if state.tool_calls[index].name.is_empty() {
+                state.tool_calls[index].name = name_value.clone()
+            } else if state.tool_calls[index].name != name_value {
+                state.tool_calls[index].name.push(name_value)
+            }
+        }
+        if !arguments_value.is_empty() {
+            state.tool_calls[index].arguments_json.push(arguments_value)
+        }
+        if !id_value.is_empty() || !name_value.is_empty() || !arguments_value.is_empty() {
+            let dispatch: MistralDispatch = mistral_emit_tool_delta(
+                mut state,
+                index,
+                id_value,
+                name_value,
+                arguments_value,
+                on_event,
+            )
+            match dispatch {
+                MistralDispatch.Continue => (),
+                other => return other,
+            }
+        }
+    }
+    MistralDispatch.Continue
+}
+
+priv fn mistral_apply_chat_delta(
+    mut state: MistralStreamState,
+    delta: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> MistralDispatch fails { std.json.Bad } {
+    let delta_kind: std.json.Kind = delta.kind()?
+    if delta_kind == std.json.Kind.Null {
+        return MistralDispatch.Continue
+    }
+    if delta_kind != std.json.Kind.Object {
+        return MistralDispatch.Error { message: "Stream delta is not a JSON object", retryable: false }
+    }
+    let reasoning: Option<str> = match mistral_opt_field_str(delta, "reasoning_content")? {
+        Option.Some(value) => Option.Some(value),
+        Option.None => mistral_opt_field_str(delta, "reasoning")?,
+    }
+    match reasoning {
+        Option.Some(value) => {
+            let dispatch: MistralDispatch = mistral_emit_thinking(mut state, value, on_event)
+            match dispatch {
+                MistralDispatch.Continue => (),
+                other => return other,
+            }
+        },
+        Option.None => (),
+    }
+    match delta.opt_field("content")? {
+        Option.Some(content_cursor) => {
+            let dispatch: MistralDispatch = mistral_apply_content_value(mut state, content_cursor, on_event)?
+            match dispatch {
+                MistralDispatch.Continue => (),
+                other => return other,
+            }
+        },
+        Option.None => (),
+    }
+    match delta.opt_field("tool_calls")? {
+        Option.Some(tool_calls_cursor) => match tool_calls_cursor.kind()? {
+            std.json.Kind.Array => {
+                let calls_cursor: std.json.Cursor = tool_calls_cursor
+                let dispatch: MistralDispatch = mistral_apply_chat_tool_deltas(
+                    mut state,
+                    mut calls_cursor,
+                    on_event,
+                )?
+                match dispatch {
+                    MistralDispatch.Continue => (),
+                    other => return other,
+                }
+            },
+            std.json.Kind.Null => (),
+            _ => return MistralDispatch.Error { message: "Stream tool_calls is not an array", retryable: false },
+        },
+        Option.None => (),
+    }
+    MistralDispatch.Continue
+}
+
+priv fn mistral_apply_function_call_delta(
+    mut state: MistralStreamState,
+    event_cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> MistralDispatch fails { std.json.Bad } {
+    let index: u64 = match event_cursor.opt_u64("output_index")? {
+        Option.Some(value) => value,
+        Option.None => match event_cursor.opt_u64("index")? {
+            Option.Some(value) => value,
+            Option.None => 0u64,
+        },
+    }
+    if index >= MAX_TOOL_CALLS {
+        return MistralDispatch.Error {
+            message: "Tool call index $index exceeds the supported limit",
+            retryable: false,
+        }
+    }
+    let tool_call_id: str = match mistral_opt_field_str(event_cursor, "tool_call_id")? {
+        Option.Some(value) => value,
+        Option.None => match mistral_opt_field_str(event_cursor, "id")? {
+            Option.Some(value) => value,
+            Option.None => "",
+        },
+    }
+    let name_value: str = match mistral_opt_field_str(event_cursor, "name")? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+    let arguments_value: str = match mistral_opt_field_str(event_cursor, "arguments")? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+    while state.tool_calls.len() <= index {
+        state.tool_calls.push(ProviderToolCall { arguments_json: "" })
+        state.tool_slots_used.push(false)
+    }
+    state.tool_slots_used[index] = true
+    if !tool_call_id.is_empty() && state.tool_calls[index].id.is_empty() {
+        state.tool_calls[index].id = tool_call_id.clone()
+    }
+    if !name_value.is_empty() && state.tool_calls[index].name.is_empty() {
+        state.tool_calls[index].name = name_value.clone()
+    }
+    if !arguments_value.is_empty() {
+        state.tool_calls[index].arguments_json.push(arguments_value)
+    }
+    if !tool_call_id.is_empty() || !name_value.is_empty() || !arguments_value.is_empty() {
+        return mistral_emit_tool_delta(mut state, index, tool_call_id, name_value, arguments_value, on_event)
+    }
+    MistralDispatch.Continue
+}
+
+priv fn mistral_sse_error_dispatch(cursor: std.json.Cursor, data: str) -> MistralDispatch fails { std.json.Bad } {
+    let raw_message: str = match mistral_opt_field_str(cursor, "message")? {
+        Option.Some(value) => value,
+        Option.None => match mistral_opt_field_str(cursor, "error")? {
+            Option.Some(value) => value,
+            Option.None => "",
+        },
+    }
+    let code: u64 = match cursor.opt_u64("code")? {
+        Option.Some(value) => value,
+        Option.None => 0u64,
+    }
+    let status_code: u16 = if code > 0u64 && code <= 65535u64 { code.to_u16() } else { 0u16 }
+    let trimmed_message: str = raw_message.trim()
+    let detail: str = if !trimmed_message.is_empty() {
+        mistral_truncate(trimmed_message, MAX_ERROR_MESSAGE_BYTES)
+    } else {
+        match mistral_parse_error_message(data) {
+            Option.Some(value) => mistral_truncate(value.trim(), MAX_ERROR_MESSAGE_BYTES),
+            Option.None => mistral_truncate(data, MAX_ERROR_MESSAGE_BYTES),
+        }
+    }
+    let trimmed_detail: str = detail.trim()
+    let message: str = if trimmed_detail.is_empty() {
+        "Mistral API error"
+    } else {
+        "Mistral API error: $trimmed_detail"
+    }
+    let retryable: bool = status_code != 0u16 && http.is_retryable_status(status_code)
+    MistralDispatch.Error { message, retryable }
+}
+
+priv fn mistral_handle_generic_chunk(
+    mut state: MistralStreamState,
+    cursor: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> MistralDispatch fails { std.json.Bad } {
+    match cursor.opt_field("error")? {
+        Option.Some(error_cursor) => {
+            let error_detail: Option<str> = match error_cursor.kind()? {
+                std.json.Kind.Str => Option.Some(error_cursor.as_str()?),
+                std.json.Kind.Object => mistral_opt_field_str(error_cursor, "message")?,
+                _ => Option.None,
+            }
+            let message: str = match error_detail {
+                Option.Some(value) => "Provider error: $value",
+                Option.None => "Provider error: request failed",
+            }
+            return MistralDispatch.Error { message, retryable: false }
+        },
+        Option.None => (),
+    }
+    match cursor.opt_field("choices")? {
+        Option.Some(choices) => match choices.kind()? {
+            std.json.Kind.Array => {
+                let choice_iter: std.json.Cursor = choices
+                loop {
+                    let next_choice: Option<std.json.Cursor> = choice_iter.next_elem()?
+                    let choice: std.json.Cursor = match next_choice {
+                        Option.Some(value) => value,
+                        Option.None => break,
+                    }
+                    match choice.kind()? {
+                        std.json.Kind.Object => (),
+                        _ => return MistralDispatch.Error { message: "Stream choice is not a JSON object", retryable: false },
+                    }
+                    match choice.opt_field("delta")? {
+                        Option.Some(delta) => {
+                            let dispatch: MistralDispatch = mistral_apply_chat_delta(mut state, delta, on_event)?
+                            match dispatch {
+                                MistralDispatch.Continue => (),
+                                other => return other,
+                            }
+                        },
+                        Option.None => (),
+                    }
+                    match mistral_opt_field_str(choice, "finish_reason")? {
+                        Option.Some(reason) => mistral_apply_finish_reason(mut state, reason),
+                        Option.None => (),
+                    }
+                }
+            },
+            std.json.Kind.Null => (),
+            _ => return MistralDispatch.Error { message: "Stream choices is not an array", retryable: false },
+        },
+        Option.None => (),
+    }
+    match cursor.opt_field("delta")? {
+        Option.Some(delta) => {
+            let dispatch: MistralDispatch = mistral_apply_chat_delta(mut state, delta, on_event)?
+            match dispatch {
+                MistralDispatch.Continue => (),
+                other => return other,
+            }
+        },
+        Option.None => (),
+    }
+    match cursor.opt_field("content")? {
+        Option.Some(content_cursor) => {
+            let dispatch: MistralDispatch = mistral_apply_content_value(mut state, content_cursor, on_event)?
+            match dispatch {
+                MistralDispatch.Continue => (),
+                other => return other,
+            }
+        },
+        Option.None => (),
+    }
+    match cursor.opt_field("usage")? {
+        Option.Some(usage_cursor) => {
+            let dispatch: MistralDispatch = mistral_apply_usage(
+                mut state,
+                usage_cursor,
+                input_cost_per_million,
+                output_cost_per_million,
+            )?
+            match dispatch {
+                MistralDispatch.Continue => (),
+                other => return other,
+            }
+        },
+        Option.None => (),
+    }
+    match mistral_opt_field_str(cursor, "finish_reason")? {
+        Option.Some(reason) => mistral_apply_finish_reason(mut state, reason),
+        Option.None => (),
+    }
+    MistralDispatch.Continue
+}
+
+priv fn mistral_handle_sse_data_inner(
+    mut state: MistralStreamState,
+    event_name: str,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> MistralDispatch fails { std.json.Bad } {
+    let bytes: [u8] = data
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return MistralDispatch.Error { message: "Stream chunk is not a JSON object", retryable: false },
+    }
+    let event_type: str = match mistral_opt_field_str(cursor, "type")? {
+        Option.Some(value) => value,
+        Option.None => event_name.clone(),
+    }
+    if event_type == "conversation.response.error" || event_type == "error" {
+        return mistral_sse_error_dispatch(cursor, data)?
+    }
+    if event_type == "conversation.response.started" {
+        return MistralDispatch.Continue
+    }
+    if event_type == "tool.execution.started"
+        || event_type == "tool.execution.delta"
+        || event_type == "tool.execution.done"
+        || event_type == "agent.handoff.started"
+        || event_type == "agent.handoff.done" {
+        return MistralDispatch.Continue
+    }
+    if event_type == "conversation.response.done" {
+        state.saw_done = true
+        match cursor.opt_field("usage")? {
+            Option.Some(usage_cursor) => {
+                let dispatch: MistralDispatch = mistral_apply_usage(
+                    mut state,
+                    usage_cursor,
+                    input_cost_per_million,
+                    output_cost_per_million,
+                )?
+                match dispatch {
+                    MistralDispatch.Continue => (),
+                    other => return other,
+                }
+            },
+            Option.None => (),
+        }
+        match mistral_opt_field_str(cursor, "finish_reason")? {
+            Option.Some(reason) => mistral_apply_finish_reason(mut state, reason),
+            Option.None => (),
+        }
+        return MistralDispatch.Continue
+    }
+    if event_type == "message.output.delta" {
+        match cursor.opt_field("content")? {
+            Option.Some(content_cursor) => {
+                let dispatch: MistralDispatch = mistral_apply_content_value(mut state, content_cursor, on_event)?
+                match dispatch {
+                    MistralDispatch.Continue => (),
+                    other => return other,
+                }
+            },
+            Option.None => match cursor.opt_field("delta")? {
+                Option.Some(delta) => {
+                    let dispatch: MistralDispatch = mistral_apply_chat_delta(mut state, delta, on_event)?
+                    match dispatch {
+                        MistralDispatch.Continue => (),
+                        other => return other,
+                    }
+                },
+                Option.None => (),
+            },
+        }
+        return MistralDispatch.Continue
+    }
+    if event_type == "function.call.delta" {
+        let dispatch: MistralDispatch = mistral_apply_function_call_delta(mut state, cursor, on_event)?
+        return dispatch
+    }
+    if event_type.is_empty() || event_type == "message" {
+        let dispatch: MistralDispatch = mistral_handle_generic_chunk(
+            mut state,
+            cursor,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )?
+        return dispatch
+    }
+    MistralDispatch.Continue
+}
+
+priv fn mistral_handle_sse_data(
+    mut state: MistralStreamState,
+    event_name: str,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> MistralDispatch {
+    let result: Result<MistralDispatch, std.json.Bad> = try {
+        Result.Ok {
+            value: mistral_handle_sse_data_inner(
+                mut state,
+                event_name,
+                data,
+                input_cost_per_million,
+                output_cost_per_million,
+                on_event,
+            )?,
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            MistralDispatch.Error { message: "Malformed JSON in SSE stream chunk", retryable: false }
+        },
+    }
+}
+
+priv fn mistral_error_attempt(message: str, retryable: bool, status_code: u16) -> MistralAttempt {
+    MistralAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Failed,
+            stop_reason: StopReason.Error,
+            error_message: message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn mistral_aborted_attempt(status_code: u16) -> MistralAttempt {
+    MistralAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Aborted,
+            stop_reason: StopReason.Aborted,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn mistral_finalize_tool_calls(
+    tool_calls: view Vec<ProviderToolCall>,
+    slots_used: view Vec<bool>,
+) -> Vec<ProviderToolCall> {
+    let final_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    let index: u64 = 0u64
+    while index < tool_calls.len() && index < slots_used.len() {
+        if slots_used[index] {
+            let call: ProviderToolCall = tool_calls[index].clone()
+            if call.arguments_json.trim().is_empty() {
+                call.arguments_json = "{}"
+            }
+            if call.id.is_empty() {
+                call.id = "mistral_tool_call_$index"
+            }
+            final_calls.push(call)
+        }
+        index += 1u64
+    }
+    final_calls
+}
+
+priv fn mistral_finish_state_attempt(
+    move state: MistralStreamState,
+    status: ProviderStatus,
+    stop_reason: StopReason,
+    error_message: str,
+    retryable: bool,
+    status_code: u16,
+) -> MistralAttempt {
+    let emitted: bool = state.emitted
+    let MistralStreamState { text, thinking, tool_calls, tool_slots_used, usage, .. } = move state
+    let final_tool_calls: Vec<ProviderToolCall> = mistral_finalize_tool_calls(tool_calls, tool_slots_used)
+    MistralAttempt {
+        emitted,
+        result: ProviderStreamResult {
+            status,
+            stop_reason,
+            usage,
+            text,
+            thinking,
+            tool_calls: final_tool_calls,
+            error_message: error_message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn mistral_read_body_bounded(
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+) -> MistralBodyRead needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let collected: Vec<u8> = Vec.new<u8>()
+    let reads: u64 = 0u64
+    while collected.len() < MAX_ERROR_BODY_BYTES && reads < MAX_ERROR_BODY_READS {
+        if mistral_cancel_requested(cancel) {
+            return MistralBodyRead.Aborted
+        }
+        let next_result: Result<Option<Vec<u8>>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_chunk_with_cancel(token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_chunk()? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        reads += 1u64
+        match next_result {
+            Result.Ok { value } => match value {
+                Option.Some(chunk) => {
+                    if chunk.len() == 0u64 {
+                        break
+                    }
+                    let left: u64 = MAX_ERROR_BODY_BYTES - collected.len()
+                    let take: u64 = std.num.min<u64>(chunk.len(), left)
+                    if take > 0u64 {
+                        let chunk_view: [u8] = chunk.view_of()
+                        collected.push_bytes(chunk_view[0..take])
+                    }
+                    if collected.len() >= MAX_ERROR_BODY_BYTES {
+                        break
+                    }
+                },
+                Option.None => break,
+            },
+            Result.Err { error } => {
+                if mistral_client_error_is_cancelled(error) || mistral_cancel_requested(cancel) {
+                    return MistralBodyRead.Aborted
+                }
+                break
+            },
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(collected.view_of())
+    MistralBodyRead.Text { text: mistral_truncate(text, MAX_ERROR_MESSAGE_BYTES) }
+}
+
+priv fn mistral_open_stream(
+    request: http.ClientRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    stream_config: http.StreamConfig,
+) -> http.HttpStream needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { http.ClientError } {
+    match cancel {
+        Option.Some(token) => http.HttpStream.open_with_cancel(request, stream_config, token)?,
+        Option.None => http.HttpStream.open(request, stream_config)?,
+    }
+}
+
+priv fn mistral_read_sse(
+    status_code: u16,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> MistralAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let state: MistralStreamState = MistralStreamState {}
+    let parser: http.SseParser = http.SseParser.new()
+    let events_seen: u64 = 0u64
+    loop {
+        if mistral_cancel_requested(cancel) {
+            return mistral_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+        }
+        let next_result: Result<Option<http.SseEvent>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_sse_with_cancel(mut parser, token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_sse(mut parser)? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        let next_opt: Option<http.SseEvent> = match next_result {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                if mistral_client_error_is_cancelled(error) || mistral_cancel_requested(cancel) {
+                    return mistral_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+                }
+                let message: str = mistral_client_error_message(error)
+                let retryable: bool = !state.emitted && mistral_client_error_retryable(error)
+                let error_status: u16 = mistral_client_error_status(error)
+                return mistral_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
+            },
+        }
+        let event: http.SseEvent = match next_opt {
+            Option.Some(value) => value,
+            Option.None => break,
+        }
+        events_seen += 1u64
+        if events_seen > MAX_SSE_EVENTS {
+            return mistral_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "SSE event limit exceeded", false, status_code)
+        }
+        let http.SseEvent { event: event_name, data, .. } = event
+        let data_len: u64 = data.len()
+        if data_len <= 16u64 && data.trim() == "[DONE]" {
+            state.saw_done = true
+            break
+        }
+        if std.text.eq_ignore_ascii_case(event_name, "error") {
+            let message: str = mistral_format_sse_error(data)
+            return mistral_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+        }
+        if data_len == 0u64 {
+            continue
+        }
+        let dispatch: MistralDispatch = mistral_handle_sse_data(
+            mut state,
+            event_name,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )
+        match dispatch {
+            MistralDispatch.Continue => (),
+            MistralDispatch.CallbackStopped => {
+                return mistral_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+            },
+            MistralDispatch.Error { message, retryable } => {
+                let can_retry: bool = !state.emitted && retryable
+                return mistral_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, can_retry, status_code)
+            },
+        }
+    }
+    if events_seen == 0u64 && !state.saw_done {
+        return mistral_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Provider returned an empty response stream", true, status_code)
+    }
+    let has_tool_calls: bool = false
+    let slot_index: u64 = 0u64
+    while slot_index < state.tool_slots_used.len() {
+        if state.tool_slots_used[slot_index] {
+            has_tool_calls = true
+        }
+        slot_index += 1u64
+    }
+    let stop_reason: StopReason = if state.has_finish_reason {
+        state.stop_reason
+    } else if has_tool_calls {
+        StopReason.ToolCalls
+    } else {
+        StopReason.Stop
+    }
+    if !on_event(ProviderEvent.Usage { usage: state.usage }) {
+        return mistral_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    if !on_event(ProviderEvent.Done { stop_reason }) {
+        return mistral_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
+    }
+    mistral_finish_state_attempt(move state, ProviderStatus.Ok, stop_reason, "", false, status_code)
+}
+
+priv fn mistral_run_attempt(
+    base_request: http.ClientRequest,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> MistralAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let stream_config: http.StreamConfig = mistral_stream_config()
+    let request_copy: http.ClientRequest = base_request.clone()
+    let opened: Result<http.HttpStream, http.ClientError> = try {
+        Result.Ok { value: mistral_open_stream(request_copy, cancel, stream_config)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let stream: http.HttpStream = match opened {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            if mistral_client_error_is_cancelled(error) || mistral_cancel_requested(cancel) {
+                return mistral_aborted_attempt(0u16)
+            }
+            let message: str = mistral_client_error_message(error)
+            let retryable: bool = mistral_client_error_retryable(error)
+            let status_code: u16 = mistral_client_error_status(error)
+            return mistral_error_attempt(message, retryable, status_code)
+        },
+    }
+    defer http.HttpStream.close(move stream)
+    let status_code: u16 = stream.status()
+    if status_code < 200u16 || status_code >= 300u16 {
+        let body_outcome: MistralBodyRead = mistral_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            MistralBodyRead.Aborted => return mistral_aborted_attempt(status_code),
+            MistralBodyRead.Text { text } => {
+                let message: str = mistral_format_http_error(status_code, text)
+                let retryable: bool = http.is_retryable_status(status_code)
+                return mistral_error_attempt(message, retryable, status_code)
+            },
+        }
+    }
+    let content_type: str = match stream.header("content-type") {
+        Option.Some(value) => std.text.lower(value),
+        Option.None => "",
+    }
+    if std.text.contains(content_type, "application/json") {
+        let body_outcome: MistralBodyRead = mistral_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            MistralBodyRead.Aborted => return mistral_aborted_attempt(status_code),
+            MistralBodyRead.Text { text } => {
+                let message: str = mistral_format_sse_error(text)
+                return mistral_error_attempt(message, false, status_code)
+            },
+        }
+    }
+    mistral_read_sse(status_code, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+}

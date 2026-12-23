@@ -1,0 +1,2467 @@
+namespace pi_provider
+
+priv const GOOGLE_DEFAULT_MODEL_ID: str = "gemini-2.5-flash"
+priv const GOOGLE_DEFAULT_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
+priv const GOOGLE_MAX_TIMEOUT_MS: u64 = 3_600_000u64
+priv const GOOGLE_RETRY_SLICE_MS: u64 = 25u64
+priv const GOOGLE_MAX_SAFETY_RATINGS: u64 = 64u64
+priv const GOOGLE_MAX_OPEN_STEPS: u64 = 256u64
+priv const GOOGLE_STEP_THOUGHT: u64 = 0u64
+priv const GOOGLE_STEP_MODEL_OUTPUT: u64 = 1u64
+priv const GOOGLE_STEP_FUNCTION_CALL: u64 = 2u64
+priv const GOOGLE_U64_MAX: u64 = 18_446_744_073_709_551_615u64
+priv const GOOGLE_SKIP_THOUGHT_SIGNATURE: str = "skip_thought_signature_validator"
+priv const GOOGLE_INTERACTIONS_PATH: str = "/interactions:createPerUserQuota"
+
+@derive(Eq, Copy)
+priv enum GoogleProtocol {
+    Generative,
+    Interactions,
+}
+
+priv enum GoogleAuth {
+    None,
+    ApiKey { key: str },
+    Bearer { token: str },
+}
+
+priv enum GoogleDispatch {
+    Continue,
+    CallbackStopped,
+    Error { message: str },
+}
+
+priv enum GoogleBodyRead {
+    Text { text: str },
+    Aborted,
+}
+
+priv struct GoogleAttempt {
+    result: ProviderStreamResult,
+    emitted: bool,
+}
+
+priv struct GoogleContent {
+    role: str = "",
+    function_turn: bool = false,
+    parts_json: Vec<str> = Vec.new<str>(),
+}
+
+priv struct GoogleVertexTarget {
+    base_url: str = "",
+    project: str = "",
+    location: str = "",
+    model_id: str = "",
+}
+
+priv struct GoogleStreamState {
+    text: str = ""
+    thinking: str = ""
+    tool_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    tool_counter: u64 = 0u64
+    usage: TokenUsage = TokenUsage {}
+    stop_reason: StopReason = StopReason.Stop
+    raw_finish_reason: str = ""
+    has_finish_reason: bool = false
+    prompt_block_error: str = ""
+    emitted: bool = false
+}
+
+priv struct GoogleInteractionState {
+    text: str = ""
+    thinking: str = ""
+    tool_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    tool_counter: u64 = 0u64
+    step_kinds: Map<u64, u64> = Map.new<u64, u64>()
+    step_tool_slots: Map<u64, u64> = Map.new<u64, u64>()
+    usage: TokenUsage = TokenUsage {}
+    status: str = ""
+    has_completed: bool = false
+    emitted: bool = false
+}
+
+/// Stream one Google Generative AI Gemini response over the `streamGenerateContent` SSE endpoint.
+pub fn google_generative_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let model_id: str = google_effective_model_id(config.model.id)
+    let endpoint: str = google_generative_endpoint(config.base_url, model_id)
+    let api_key: str = config.effective_api_key()
+    let auth: GoogleAuth = if api_key.is_empty() {
+        GoogleAuth.None
+    } else {
+        GoogleAuth.ApiKey { key: api_key }
+    }
+    let payload_result: Result<str, std.json.Bad> = try {
+        Result.Ok { value: google_encode_generative_request(request)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let payload: str = match payload_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            return google_failure_result("Failed to encode Google Gemini request JSON", on_event)
+        },
+    }
+    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok { value: google_build_request(endpoint, auth, payload, request.timeout_ms)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let base_request: http.ClientRequest = match built_request {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            return google_failure_result("Invalid Google Gemini request headers", on_event)
+        },
+    }
+    let max_attempts: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT) + 1u64
+    google_stream_with_request(
+        base_request,
+        GoogleProtocol.Generative,
+        config.model.input_cost_per_million,
+        config.model.output_cost_per_million,
+        max_attempts,
+        cancel,
+        on_event,
+    )
+}
+
+/// Stream one Google Vertex AI Gemini response over the Vertex `streamGenerateContent` SSE endpoint.
+pub fn google_vertex_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let project: str = google_vertex_project()
+    if project.is_empty() {
+        return google_failure_result(
+            "Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT.",
+            on_event,
+        )
+    }
+    let location: str = google_vertex_location()
+    if location.is_empty() {
+        return google_failure_result(
+            "Vertex AI requires a location. Set GOOGLE_CLOUD_LOCATION.",
+            on_event,
+        )
+    }
+    let token: str = google_vertex_token(config)
+    if token.is_empty() {
+        return google_failure_result(
+            "Vertex AI requires an access token. Set GOOGLE_ACCESS_TOKEN or GOOGLE_OAUTH_ACCESS_TOKEN, or configure api_key.",
+            on_event,
+        )
+    }
+    let model_id: str = google_effective_model_id(config.model.id)
+    let target: GoogleVertexTarget = GoogleVertexTarget {
+        base_url: config.base_url.clone(),
+        project: project.clone(),
+        location: location.clone(),
+        model_id: model_id.clone(),
+    }
+    let endpoint: str = google_vertex_endpoint(target)
+    let auth: GoogleAuth = GoogleAuth.Bearer { token: token }
+    let payload_result: Result<str, std.json.Bad> = try {
+        Result.Ok { value: google_encode_generative_request(request)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let payload: str = match payload_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            return google_failure_result("Failed to encode Google Vertex request JSON", on_event)
+        },
+    }
+    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok { value: google_build_request(endpoint, auth, payload, request.timeout_ms)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let base_request: http.ClientRequest = match built_request {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            return google_failure_result("Invalid Google Vertex request headers", on_event)
+        },
+    }
+    let max_attempts: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT) + 1u64
+    google_stream_with_request(
+        base_request,
+        GoogleProtocol.Generative,
+        config.model.input_cost_per_million,
+        config.model.output_cost_per_million,
+        max_attempts,
+        cancel,
+        on_event,
+    )
+}
+
+/// Stream one Google Interactions response over the stateless `interactions:createPerUserQuota` SSE endpoint.
+pub fn google_interactions_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let model_id: str = google_effective_model_id(config.model.id)
+    let endpoint: str = google_interactions_endpoint(config.base_url)
+    let auth: GoogleAuth = google_interactions_auth(config)
+    match auth {
+        GoogleAuth.None => {
+            return google_failure_result(
+                "Google Interactions requires credentials. Configure api_key/api_key_env or set GOOGLE_OAUTH_ACCESS_TOKEN, GOOGLE_ACCESS_TOKEN, GEMINI_API_KEY, or GOOGLE_API_KEY.",
+                on_event,
+            )
+        },
+        _ => (),
+    }
+    let payload_result: Result<str, std.json.Bad> = try {
+        Result.Ok { value: google_encode_interactions_request(model_id, request)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let payload: str = match payload_result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            return google_failure_result("Failed to encode Google Interactions request JSON", on_event)
+        },
+    }
+    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
+        Result.Ok { value: google_build_request(endpoint, auth, payload, request.timeout_ms)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let base_request: http.ClientRequest = match built_request {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            return google_failure_result("Invalid Google Interactions request headers", on_event)
+        },
+    }
+    let max_attempts: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT) + 1u64
+    google_stream_with_request(
+        base_request,
+        GoogleProtocol.Interactions,
+        config.model.input_cost_per_million,
+        config.model.output_cost_per_million,
+        max_attempts,
+        cancel,
+        on_event,
+    )
+}
+
+priv fn google_failure_result(message: str, on_event: ProviderEvent -> bool) -> ProviderStreamResult {
+    let _ = on_event(ProviderEvent.Error {
+        message: message.clone(),
+        retryable: false,
+        status_code: 0u16,
+    })
+    ProviderStreamResult {
+        status: ProviderStatus.Failed,
+        stop_reason: StopReason.Error,
+        error_message: message.clone(),
+        retryable: false,
+        status_code: 0u16,
+        attempts: 0u64,
+    }
+}
+
+priv fn google_effective_model_id(configured_model_id: str) -> str {
+    let trimmed: str = configured_model_id.trim()
+    if trimmed.is_empty() {
+        GOOGLE_DEFAULT_MODEL_ID.clone()
+    } else {
+        trimmed
+    }
+}
+
+priv fn google_read_env(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+}
+
+priv fn google_vertex_project() -> str needs { std.sys.Env } {
+    let project: str = google_read_env("GOOGLE_CLOUD_PROJECT").trim()
+    if !project.is_empty() {
+        return project
+    }
+    google_read_env("GCLOUD_PROJECT").trim()
+}
+
+priv fn google_vertex_location() -> str needs { std.sys.Env } {
+    google_read_env("GOOGLE_CLOUD_LOCATION").trim()
+}
+
+priv fn google_vertex_token(config: view ProviderConfig) -> str needs { std.sys.Env } {
+    let configured: str = config.effective_api_key()
+    if !configured.is_empty() {
+        return configured
+    }
+    let access: str = google_read_env("GOOGLE_ACCESS_TOKEN").trim()
+    if !access.is_empty() {
+        return access
+    }
+    google_read_env("GOOGLE_OAUTH_ACCESS_TOKEN").trim()
+}
+
+priv fn google_interactions_auth(config: view ProviderConfig) -> GoogleAuth needs { std.sys.Env } {
+    let configured: str = config.effective_api_key()
+    if !configured.is_empty() {
+        return GoogleAuth.Bearer { token: configured }
+    }
+    let oauth: str = google_read_env("GOOGLE_OAUTH_ACCESS_TOKEN").trim()
+    if !oauth.is_empty() {
+        return GoogleAuth.Bearer { token: oauth }
+    }
+    let access: str = google_read_env("GOOGLE_ACCESS_TOKEN").trim()
+    if !access.is_empty() {
+        return GoogleAuth.Bearer { token: access }
+    }
+    let gemini_key: str = google_read_env("GEMINI_API_KEY").trim()
+    if !gemini_key.is_empty() {
+        return GoogleAuth.ApiKey { key: gemini_key }
+    }
+    let google_key: str = google_read_env("GOOGLE_API_KEY").trim()
+    if !google_key.is_empty() {
+        return GoogleAuth.ApiKey { key: google_key }
+    }
+    GoogleAuth.None
+}
+
+priv fn google_strip_trailing_slashes(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    let bytes: [u8] = trimmed
+    let end: u64 = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn google_generative_endpoint(base_url: str, model_id: str) -> str {
+    let root: str = google_strip_trailing_slashes(base_url)
+    let effective_root: str = if root.is_empty() {
+        GOOGLE_DEFAULT_BASE_URL.clone()
+    } else {
+        root
+    }
+    "${effective_root}/models/${model_id}:streamGenerateContent?alt=sse"
+}
+
+priv fn google_base_has_version(root: str) -> bool {
+    let segments: Vec<str> = root.split("/")
+    if segments.len() == 0u64 {
+        return false
+    }
+    let last: str = std.text.lower(segments[segments.len() - 1u64].clone())
+    let bytes: [u8] = last
+    if bytes.len() < 2u64 {
+        return false
+    }
+    bytes[0] == 118u8 && bytes[1] >= 48u8 && bytes[1] <= 57u8
+}
+
+priv fn google_vertex_endpoint(target: view GoogleVertexTarget) -> str {
+    let raw: str = google_strip_trailing_slashes(target.base_url)
+    let root: str = if raw.is_empty() {
+        "https://${target.location}-aiplatform.googleapis.com/v1"
+    } else if google_base_has_version(raw) {
+        raw
+    } else {
+        "${raw}/v1"
+    }
+    "${root}/projects/${target.project}/locations/${target.location}/publishers/google/models/${target.model_id}:streamGenerateContent?alt=sse"
+}
+
+priv fn google_interactions_endpoint(base_url: str) -> str {
+    let root: str = google_strip_trailing_slashes(base_url)
+    let effective_root: str = if root.is_empty() {
+        GOOGLE_DEFAULT_BASE_URL.clone()
+    } else {
+        root
+    }
+    if std.text.ends_with(effective_root, GOOGLE_INTERACTIONS_PATH) {
+        return effective_root
+    }
+    "${effective_root}${GOOGLE_INTERACTIONS_PATH}"
+}
+
+priv fn google_effective_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        return DEFAULT_TIMEOUT_MS
+    }
+    std.num.min<u64>(timeout_ms, GOOGLE_MAX_TIMEOUT_MS)
+}
+
+priv fn google_effective_max_tokens(request: view ProviderRequest) -> Option<u64> {
+    match request.max_output_tokens {
+        Option.Some(value) => if value == 0u64 { Option.None } else { Option.Some(value) },
+        Option.None => Option.None,
+    }
+}
+
+priv fn google_valid_json_object(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let bytes: [u8] = trimmed
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let result: Result<bool, std.json.Bad> = try {
+        match cursor.kind()? {
+            std.json.Kind.Object => Result.Ok { value: true },
+            _ => Result.Ok { value: false },
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => if value { trimmed } else { "{}" },
+        Result.Err { error } => {
+            let _ = error
+            "{}"
+        },
+    }
+}
+
+priv fn google_system_instruction(request: view ProviderRequest) -> str {
+    let text: str = request.system_prompt.clone()
+    for message in request.messages {
+        match message.role {
+            ProviderRole.System => {
+                let part: str = message.content.trim()
+                if !part.is_empty() {
+                    if !text.trim().is_empty() {
+                        text.push("\n\n")
+                    }
+                    text.push(part)
+                }
+            },
+            _ => (),
+        }
+    }
+    text
+}
+
+priv fn google_part_text(text: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("text", text)
+    w.end_object()
+    w.finish()
+}
+
+priv fn google_part_thought(text: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("thought", true)
+    w.field_str("text", text)
+    w.end_object()
+    w.finish()
+}
+
+priv fn google_part_function_call(call: view ProviderToolCall) -> str fails { std.json.Bad } {
+    let w: std.json.Writer = std.json.Writer.new()
+    let args: str = google_valid_json_object(call.arguments_json)
+    w.begin_object()
+    w.key("functionCall")
+    w.begin_object()
+    w.field_str("name", call.name)
+    w.key("args")
+    w.raw(args)?
+    if !call.id.is_empty() {
+        w.field_str("id", call.id)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn google_part_function_response(message: view ProviderMessage) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("functionResponse")
+    w.begin_object()
+    w.field_str("name", message.tool_name)
+    w.key("response")
+    w.begin_object()
+    if message.is_error {
+        w.field_str("error", message.content)
+    } else {
+        w.field_str("output", message.content)
+    }
+    w.end_object()
+    if !message.tool_call_id.is_empty() {
+        w.field_str("id", message.tool_call_id)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn google_collect_contents(request: view ProviderRequest) -> Vec<GoogleContent> fails { std.json.Bad } {
+    let contents: Vec<GoogleContent> = Vec.new<GoogleContent>()
+    for message in request.messages {
+        match message.role {
+            ProviderRole.System => (),
+            ProviderRole.User => {
+                let parts: Vec<str> = Vec.new<str>()
+                parts.push(google_part_text(message.content))
+                contents.push(GoogleContent {
+                    role: "user",
+                    function_turn: false,
+                    parts_json: parts,
+                })
+            },
+            ProviderRole.Assistant => {
+                let parts: Vec<str> = Vec.new<str>()
+                if !message.thinking.is_empty() {
+                    parts.push(google_part_thought(message.thinking))
+                }
+                if !message.content.is_empty() {
+                    parts.push(google_part_text(message.content))
+                }
+                for call in message.tool_calls {
+                    parts.push(google_part_function_call(call)?)
+                }
+                if parts.len() > 0u64 {
+                    contents.push(GoogleContent {
+                        role: "model",
+                        function_turn: false,
+                        parts_json: parts,
+                    })
+                }
+            },
+            ProviderRole.Tool => {
+                let part: str = google_part_function_response(message)
+                let merge: bool = if contents.len() > 0u64 {
+                    let last: u64 = contents.len() - 1u64
+                    contents[last].function_turn && contents[last].role == "user"
+                } else {
+                    false
+                }
+                if merge {
+                    let last: u64 = contents.len() - 1u64
+                    contents[last].parts_json.push(part)
+                } else {
+                    let parts: Vec<str> = Vec.new<str>()
+                    parts.push(part)
+                    contents.push(GoogleContent {
+                        role: "user",
+                        function_turn: true,
+                        parts_json: parts,
+                    })
+                }
+            },
+        }
+    }
+    contents
+}
+
+priv fn google_encode_generative_request(request: view ProviderRequest) -> str fails { std.json.Bad } {
+    let system: str = google_system_instruction(request)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if !system.trim().is_empty() {
+        w.key("systemInstruction")
+        w.begin_object()
+        w.key("parts")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("text", system)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+    }
+    let contents: Vec<GoogleContent> = google_collect_contents(request)?
+    w.key("contents")
+    w.begin_array()
+    for content in contents {
+        w.begin_object()
+        w.field_str("role", content.role)
+        w.key("parts")
+        w.begin_array()
+        for part in content.parts_json {
+            w.raw(part)?
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    match google_effective_max_tokens(request) {
+        Option.Some(max_tokens) => {
+            w.key("generationConfig")
+            w.begin_object()
+            w.field_u64("maxOutputTokens", max_tokens)
+            match request.temperature {
+                Option.Some(temperature) => w.field_f64("temperature", temperature),
+                Option.None => (),
+            }
+            w.end_object()
+        },
+        Option.None => match request.temperature {
+            Option.Some(temperature) => {
+                w.key("generationConfig")
+                w.begin_object()
+                w.field_f64("temperature", temperature)
+                w.end_object()
+            },
+            Option.None => (),
+        },
+    }
+    if request.tools.len() > 0u64 {
+        w.key("tools")
+        w.begin_array()
+        w.begin_object()
+        w.key("functionDeclarations")
+        w.begin_array()
+        for tool in request.tools {
+            let parameters: str = google_valid_json_object(tool.parameters_json)
+            w.begin_object()
+            w.field_str("name", tool.name)
+            w.field_str("description", tool.description)
+            w.field_raw("parametersJsonSchema", parameters)?
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn google_write_interaction_steps(mut w: std.json.Writer, request: view ProviderRequest) fails { std.json.Bad } {
+    for message in request.messages {
+        match message.role {
+            ProviderRole.System => (),
+            ProviderRole.User => {
+                w.begin_object()
+                w.field_str("type", "user_input")
+                w.key("content")
+                w.begin_array()
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", message.content)
+                w.end_object()
+                w.end_array()
+                w.end_object()
+            },
+            ProviderRole.Assistant => {
+                if !message.thinking.trim().is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "thought")
+                    w.key("summary")
+                    w.begin_array()
+                    w.begin_object()
+                    w.field_str("type", "text")
+                    w.field_str("text", message.thinking)
+                    w.end_object()
+                    w.end_array()
+                    w.end_object()
+                }
+                if !message.content.is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "model_output")
+                    w.key("content")
+                    w.begin_array()
+                    w.begin_object()
+                    w.field_str("type", "text")
+                    w.field_str("text", message.content)
+                    w.end_object()
+                    w.end_array()
+                    w.end_object()
+                }
+                if message.tool_calls.len() > 0u64 {
+                    w.begin_object()
+                    w.field_str("type", "thought")
+                    w.field_str("signature", GOOGLE_SKIP_THOUGHT_SIGNATURE)
+                    w.end_object()
+                    for call in message.tool_calls {
+                        let args: str = google_valid_json_object(call.arguments_json)
+                        w.begin_object()
+                        w.field_str("type", "function_call")
+                        w.field_str("id", call.id)
+                        w.field_str("name", call.name)
+                        w.key("arguments")
+                        w.raw(args)?
+                        w.end_object()
+                    }
+                }
+            },
+            ProviderRole.Tool => {
+                w.begin_object()
+                w.field_str("type", "function_result")
+                w.field_str("call_id", message.tool_call_id)
+                w.field_str("name", message.tool_name)
+                w.field_str("result", message.content)
+                if message.is_error {
+                    w.field_bool("is_error", true)
+                }
+                w.end_object()
+            },
+        }
+    }
+}
+
+priv fn google_encode_interactions_request(model_id: str, request: view ProviderRequest) -> str fails { std.json.Bad } {
+    let system: str = google_system_instruction(request)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model_id)
+    w.field_bool("store", false)
+    w.field_bool("stream", true)
+    if !system.trim().is_empty() {
+        w.field_str("system_instruction", system)
+    }
+    w.key("input")
+    w.begin_array()
+    google_write_interaction_steps(mut w, request)?
+    w.end_array()
+    if request.tools.len() > 0u64 {
+        w.key("tools")
+        w.begin_array()
+        for tool in request.tools {
+            let parameters: str = google_valid_json_object(tool.parameters_json)
+            w.begin_object()
+            w.field_str("type", "function")
+            w.field_str("name", tool.name)
+            w.field_str("description", tool.description)
+            w.key("parameters")
+            w.raw(parameters)?
+            w.end_object()
+        }
+        w.end_array()
+    }
+    match google_effective_max_tokens(request) {
+        Option.Some(max_tokens) => {
+            w.key("generation_config")
+            w.begin_object()
+            w.field_u64("max_output_tokens", max_tokens)
+            w.end_object()
+        },
+        Option.None => (),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn google_build_request(
+    endpoint: str,
+    auth: GoogleAuth,
+    payload: str,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let effective_timeout: u64 = google_effective_timeout_ms(timeout_ms)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: effective_timeout,
+        headers_ms: effective_timeout,
+        total_ms: effective_timeout,
+        idle_ms: effective_timeout,
+    }
+    let request: http.ClientRequest = http.ClientRequest.post(endpoint)
+    let request: http.ClientRequest = request.with_timeout(timeout)
+    let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
+    let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
+    let request: http.ClientRequest = request.with_json_body(payload)
+    match auth {
+        GoogleAuth.None => request,
+        GoogleAuth.ApiKey { key } => request.with_header("x-goog-api-key", key)?,
+        GoogleAuth.Bearer { token } => request.with_bearer(token)?,
+    }
+}
+
+priv fn google_stream_config() -> http.StreamConfig {
+    http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        read_chunk_bytes: STREAM_READ_CHUNK_BYTES,
+        max_head_bytes: MAX_RESPONSE_HEAD_BYTES,
+        max_body_bytes: Option.Some(MAX_RESPONSE_BYTES),
+    }
+}
+
+priv fn google_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() {
+        return true
+    }
+    match cancel {
+        Option.Some(token) => token.is_cancelled(),
+        Option.None => false,
+    }
+}
+
+priv fn google_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if google_cancel_requested(cancel) {
+        return false
+    }
+    let remaining: u64 = delay_ms
+    while remaining > 0u64 {
+        let slice: u64 = std.num.min<u64>(remaining, GOOGLE_RETRY_SLICE_MS)
+        let waited: Result<(), std.tasks.Cancelled> = try {
+            std.tasks.sleep(std.time.millis(slice.to_i64()))?
+            Result.Ok { value: () }
+        } catch {
+            error => Result.Err { error },
+        }
+        match waited {
+            Result.Ok { value } => {
+                let _ = value
+            },
+            Result.Err { error } => {
+                let _ = error
+                return false
+            },
+        }
+        if google_cancel_requested(cancel) {
+            return false
+        }
+        remaining -= slice
+    }
+    true
+}
+
+priv fn google_retry_delay_ms(completed_attempt: u64) -> u64 {
+    let delay: u64 = RETRY_BASE_DELAY_MS
+    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
+    let step: u64 = 0u64
+    while step < doublings && delay < RETRY_MAX_DELAY_MS {
+        if delay > RETRY_MAX_DELAY_MS / 2u64 {
+            delay = RETRY_MAX_DELAY_MS
+        } else {
+            delay *= 2u64
+        }
+        step += 1u64
+    }
+    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
+}
+
+priv fn google_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
+    let prefix: str = if status_code == 0u16 {
+        "Retrying request"
+    } else {
+        "Retrying request after HTTP $status_code"
+    }
+    "$prefix in ${delay_ms}ms: $error_message"
+}
+
+priv fn google_client_error_is_cancelled(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => true,
+            _ => false,
+        },
+        http.ClientError.Response { .. } => false,
+    }
+}
+
+priv fn google_client_error_status(error: http.ClientError) -> u16 {
+    match error.status() {
+        Option.Some(value) => value,
+        Option.None => 0u16,
+    }
+}
+
+priv fn google_client_error_message(error: http.ClientError) -> str {
+    "Request failed: ${error.describe()}"
+}
+
+priv fn google_client_error_retryable(error: http.ClientError) -> bool {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. } => true,
+            http.RequestError.Dns { .. } => true,
+            http.RequestError.Timeout { .. } => true,
+            http.RequestError.Transport { .. } => true,
+            http.RequestError.BodyRead { .. } => true,
+            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
+                http.TlsErrorKind.Handshake => true,
+                http.TlsErrorKind.Closed => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => http.is_retryable_status(status),
+            _ => false,
+        },
+    }
+}
+
+priv fn google_error_body_message(body: str) -> Option<str> fails { std.json.Bad } {
+    let bytes: [u8] = body
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => {
+            match cursor.opt_field("error")? {
+                Option.Some(error_cursor) => match error_cursor.kind()? {
+                    std.json.Kind.Str => return Option.Some(error_cursor.as_str()?),
+                    std.json.Kind.Object => match error_cursor.opt_str("message")? {
+                        Option.Some(message) => return Option.Some(message),
+                        Option.None => (),
+                    },
+                    _ => (),
+                },
+                Option.None => (),
+            }
+            cursor.opt_str("message")?
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn google_parse_error_message(body: str) -> Option<str> {
+    let result: Result<Option<str>, std.json.Bad> = try {
+        Result.Ok { value: google_error_body_message(body)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            Option.None
+        },
+    }
+}
+
+priv fn google_truncate(text: str, max_bytes: u64) -> str {
+    let bytes: [u8] = text
+    if bytes.len() <= max_bytes {
+        return text.clone()
+    }
+    let boundary: u64 = std.text.floor_char_boundary(text, max_bytes)
+    std.text.from_utf8_lossy(bytes[0..boundary])
+}
+
+priv fn google_format_http_error(status: u16, body: str) -> str {
+    let parsed: Option<str> = google_parse_error_message(body)
+    let detail: str = match parsed {
+        Option.Some(message) => {
+            let trimmed_message: str = message.trim()
+            if trimmed_message.is_empty() {
+                google_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+            } else {
+                google_truncate(trimmed_message, MAX_ERROR_MESSAGE_BYTES)
+            }
+        },
+        Option.None => google_truncate(body, MAX_ERROR_MESSAGE_BYTES),
+    }
+    let trimmed_detail: str = detail.trim()
+    if trimmed_detail.is_empty() {
+        "HTTP $status error"
+    } else {
+        "HTTP $status: $trimmed_detail"
+    }
+}
+
+priv fn google_format_sse_error(body: str) -> str {
+    let parsed: Option<str> = google_parse_error_message(body)
+    let detail: str = match parsed {
+        Option.Some(message) => {
+            let trimmed_message: str = message.trim()
+            if trimmed_message.is_empty() {
+                google_truncate(body, MAX_ERROR_MESSAGE_BYTES)
+            } else {
+                google_truncate(trimmed_message, MAX_ERROR_MESSAGE_BYTES)
+            }
+        },
+        Option.None => google_truncate(body, MAX_ERROR_MESSAGE_BYTES),
+    }
+    let trimmed_detail: str = detail.trim()
+    if trimmed_detail.is_empty() {
+        "Provider returned an SSE error event"
+    } else {
+        "Provider error: $trimmed_detail"
+    }
+}
+
+priv fn google_format_prompt_block(feedback: std.json.Cursor) -> str fails { std.json.Bad } {
+    let reason: str = match feedback.opt_str("blockReason")? {
+        Option.Some(value) => if value.trim().is_empty() { "unknown reason" } else { value.trim() },
+        Option.None => "unknown reason",
+    }
+    let message: str = "Google prompt blocked: ${reason}"
+    match feedback.opt_str("blockReasonMessage")? {
+        Option.Some(value) => {
+            let trimmed: str = value.trim()
+            if !trimmed.is_empty() {
+                message.push(". ")
+                message.push(trimmed)
+            }
+        },
+        Option.None => (),
+    }
+    match feedback.opt_field("safetyRatings")? {
+        Option.Some(ratings_cursor) => match ratings_cursor.kind()? {
+            std.json.Kind.Array => {
+                let ratings: Vec<str> = Vec.new<str>()
+                let iter: std.json.Cursor = ratings_cursor
+                let count: u64 = 0u64
+                loop {
+                    if count >= GOOGLE_MAX_SAFETY_RATINGS {
+                        break
+                    }
+                    let next_rating: Option<std.json.Cursor> = iter.next_elem()?
+                    let rating: std.json.Cursor = match next_rating {
+                        Option.Some(value) => value,
+                        Option.None => break,
+                    }
+                    count += 1u64
+                    match rating.kind()? {
+                        std.json.Kind.Object => {
+                            let category: str = match rating.opt_str("category")? {
+                                Option.Some(value) => value,
+                                Option.None => "",
+                            }
+                            if !category.is_empty() {
+                                let probability: str = match rating.opt_str("probability")? {
+                                    Option.Some(value) => value,
+                                    Option.None => "",
+                                }
+                                if probability.is_empty() {
+                                    ratings.push(category)
+                                } else {
+                                    ratings.push("${category} (${probability})")
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+                if ratings.len() > 0u64 {
+                    message.push(". Safety rating")
+                    if ratings.len() != 1u64 {
+                        message.push("s")
+                    }
+                    message.push(": ")
+                    message.push(std.text.join(ratings, ", "))
+                }
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    message
+}
+
+priv fn google_map_finish_reason(reason: str) -> StopReason {
+    let normalized: str = std.text.lower(reason.trim())
+    if normalized == "stop" {
+        StopReason.Stop
+    } else if normalized == "max_tokens" || normalized == "continuation" {
+        StopReason.Length
+    } else if normalized == "safety"
+        || normalized == "recitation"
+        || normalized == "blocklist"
+        || normalized == "prohibited_content"
+        || normalized == "spii"
+        || normalized == "image_safety"
+        || normalized == "image_prohibited_content"
+        || normalized == "image_recitation"
+        || normalized == "image_other" {
+        StopReason.ContentFilter
+    } else {
+        StopReason.Error
+    }
+}
+
+priv fn google_map_interaction_status(status: str) -> StopReason {
+    let normalized: str = std.text.lower(status.trim())
+    if normalized == "completed" {
+        StopReason.Stop
+    } else if normalized == "requires_action" {
+        StopReason.ToolCalls
+    } else if normalized == "incomplete" {
+        StopReason.Length
+    } else {
+        StopReason.Error
+    }
+}
+
+priv fn google_cost_usd(
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> f64 {
+    let input_cost: f64 = input_tokens.to_f64() * input_cost_per_million
+        + cache_read_tokens.to_f64() * input_cost_per_million
+    let output_cost: f64 = output_tokens.to_f64() * output_cost_per_million
+    (input_cost + output_cost) / 1_000_000.0
+}
+
+priv fn google_sat_add(first: u64, second: u64) -> u64 {
+    if first > GOOGLE_U64_MAX - second {
+        GOOGLE_U64_MAX
+    } else {
+        first + second
+    }
+}
+
+priv fn google_cursor_str(cursor: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match cursor.opt_str(key)? {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+}
+
+priv fn google_cursor_u64(cursor: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    match cursor.opt_u64(key)? {
+        Option.Some(value) => value,
+        Option.None => 0u64,
+    }
+}
+
+priv fn google_parse_generative_usage(
+    usage_cursor: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> TokenUsage fails { std.json.Bad } {
+    let prompt_tokens: u64 = google_cursor_u64(usage_cursor, "promptTokenCount")?
+    let candidates_tokens: u64 = google_cursor_u64(usage_cursor, "candidatesTokenCount")?
+    let cached_tokens: u64 = google_cursor_u64(usage_cursor, "cachedContentTokenCount")?
+    let thoughts_tokens: u64 = google_cursor_u64(usage_cursor, "thoughtsTokenCount")?
+    let input_tokens: u64 = if prompt_tokens >= cached_tokens {
+        prompt_tokens - cached_tokens
+    } else {
+        0u64
+    }
+    let output_tokens: u64 = google_sat_add(candidates_tokens, thoughts_tokens)
+    TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens: cached_tokens,
+        cache_write_tokens: 0u64,
+        cost_usd: google_cost_usd(
+            input_tokens,
+            cached_tokens,
+            output_tokens,
+            input_cost_per_million,
+            output_cost_per_million,
+        ),
+    }
+}
+
+priv fn google_parse_interaction_usage(
+    usage_cursor: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> TokenUsage fails { std.json.Bad } {
+    let total_input: u64 = google_cursor_u64(usage_cursor, "total_input_tokens")?
+    let total_output: u64 = google_cursor_u64(usage_cursor, "total_output_tokens")?
+    let cached_tokens: u64 = google_cursor_u64(usage_cursor, "total_cached_tokens")?
+    let thought_tokens: u64 = google_cursor_u64(usage_cursor, "total_thought_tokens")?
+    let input_tokens: u64 = if total_input >= cached_tokens {
+        total_input - cached_tokens
+    } else {
+        0u64
+    }
+    let output_tokens: u64 = google_sat_add(total_output, thought_tokens)
+    TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens: cached_tokens,
+        cache_write_tokens: 0u64,
+        cost_usd: google_cost_usd(
+            input_tokens,
+            cached_tokens,
+            output_tokens,
+            input_cost_per_million,
+            output_cost_per_million,
+        ),
+    }
+}
+
+priv fn google_tool_id_in_use(tool_calls: view Vec<ProviderToolCall>, candidate: str) -> bool {
+    let index: u64 = 0u64
+    while index < tool_calls.len() {
+        if tool_calls[index].id == candidate {
+            return true
+        }
+        index += 1u64
+    }
+    false
+}
+
+priv fn google_resolve_tool_call_id(
+    tool_calls: view Vec<ProviderToolCall>,
+    counter: u64,
+    provided_id: str,
+    name: str,
+) -> (str, u64) {
+    if !provided_id.is_empty() && !google_tool_id_in_use(tool_calls, provided_id) {
+        return (provided_id.clone(), counter)
+    }
+    let base: str = if name.trim().is_empty() {
+        "function_call"
+    } else {
+        name.trim()
+    }
+    let next: u64 = counter
+    let candidate: str = ""
+    let attempts: u64 = 0u64
+    loop {
+        next += 1u64
+        let value: str = "${base}_${next}"
+        if !google_tool_id_in_use(tool_calls, value) {
+            candidate = value
+            break
+        }
+        attempts += 1u64
+        if attempts >= MAX_TOOL_CALLS {
+            candidate = value
+            break
+        }
+    }
+    (candidate, next)
+}
+
+priv fn google_function_call_args_json(call_cursor: std.json.Cursor) -> str fails { std.json.Bad } {
+    match call_cursor.opt_field("args")? {
+        Option.Some(args_cursor) => match args_cursor.kind()? {
+            std.json.Kind.Object => {
+                let raw: [u8] = args_cursor.raw()?
+                std.text.from_utf8_lossy(raw)
+            },
+            _ => "{}",
+        },
+        Option.None => "{}",
+    }
+}
+
+priv fn google_apply_generative_part(
+    mut state: GoogleStreamState,
+    part: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> GoogleDispatch fails { std.json.Bad } {
+    match part.kind()? {
+        std.json.Kind.Object => (),
+        _ => return GoogleDispatch.Error { message: "Stream part is not a JSON object" },
+    }
+    let thought: bool = match part.opt_bool("thought")? {
+        Option.Some(value) => value,
+        Option.None => false,
+    }
+    match part.opt_str("text")? {
+        Option.Some(text) => {
+            if !text.is_empty() {
+                if thought {
+                    state.thinking.push(text)
+                    state.emitted = true
+                    if !on_event(ProviderEvent.ThinkingDelta { text: text }) {
+                        return GoogleDispatch.CallbackStopped
+                    }
+                } else {
+                    state.text.push(text)
+                    state.emitted = true
+                    if !on_event(ProviderEvent.TextDelta { text: text }) {
+                        return GoogleDispatch.CallbackStopped
+                    }
+                }
+            }
+        },
+        Option.None => (),
+    }
+    match part.opt_field("functionCall")? {
+        Option.Some(call_cursor) => match call_cursor.kind()? {
+            std.json.Kind.Object => {
+                let name: str = google_cursor_str(call_cursor, "name")?
+                let provided_id: str = google_cursor_str(call_cursor, "id")?
+                let args_json: str = google_function_call_args_json(call_cursor)?
+                if state.tool_calls.len() >= MAX_TOOL_CALLS {
+                    return GoogleDispatch.Error { message: "Tool call count exceeds the supported limit" }
+                }
+                let resolved: (str, u64) = google_resolve_tool_call_id(
+                    state.tool_calls,
+                    state.tool_counter,
+                    provided_id,
+                    name,
+                )
+                let call_id: str = resolved.0
+                state.tool_counter = resolved.1
+                let index: u64 = state.tool_calls.len()
+                state.tool_calls.push(ProviderToolCall {
+                    id: call_id.clone(),
+                    name: name.clone(),
+                    arguments_json: args_json.clone(),
+                })
+                state.emitted = true
+                if !on_event(ProviderEvent.ToolCallDelta {
+                    index,
+                    id: call_id,
+                    name: name,
+                    arguments_delta: args_json,
+                }) {
+                    return GoogleDispatch.CallbackStopped
+                }
+            },
+            std.json.Kind.Null => (),
+            _ => return GoogleDispatch.Error { message: "Stream functionCall is not a JSON object" },
+        },
+        Option.None => (),
+    }
+    GoogleDispatch.Continue
+}
+
+priv fn google_handle_generative_chunk_inner(
+    mut state: GoogleStreamState,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> GoogleDispatch fails { std.json.Bad } {
+    let bytes: [u8] = data
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return GoogleDispatch.Error { message: "Stream chunk is not a JSON object" },
+    }
+    match cursor.opt_field("error")? {
+        Option.Some(error_cursor) => {
+            let detail: Option<str> = match error_cursor.kind()? {
+                std.json.Kind.Str => Option.Some(error_cursor.as_str()?),
+                std.json.Kind.Object => error_cursor.opt_str("message")?,
+                _ => Option.None,
+            }
+            let message: str = match detail {
+                Option.Some(value) => "Provider error: $value",
+                Option.None => "Provider error: request failed",
+            }
+            return GoogleDispatch.Error { message }
+        },
+        Option.None => (),
+    }
+    match cursor.opt_field("promptFeedback")? {
+        Option.Some(feedback) => match feedback.kind()? {
+            std.json.Kind.Object => match feedback.opt_str("blockReason")? {
+                Option.Some(reason) => {
+                    let trimmed: str = reason.trim()
+                    if !trimmed.is_empty() {
+                        state.prompt_block_error = google_format_prompt_block(feedback)?
+                    }
+                },
+                Option.None => (),
+            },
+            _ => (),
+        },
+        Option.None => (),
+    }
+    match cursor.opt_field("candidates")? {
+        Option.Some(candidates) => match candidates.kind()? {
+            std.json.Kind.Array => {
+                let candidate_iter: std.json.Cursor = candidates
+                let next_candidate: Option<std.json.Cursor> = candidate_iter.next_elem()?
+                match next_candidate {
+                    Option.Some(candidate) => {
+                        match candidate.kind()? {
+                            std.json.Kind.Object => (),
+                            _ => return GoogleDispatch.Error {
+                                message: "Stream candidate is not a JSON object",
+                            },
+                        }
+                        match candidate.opt_field("content")? {
+                            Option.Some(content) => match content.kind()? {
+                                std.json.Kind.Object => match content.opt_field("parts")? {
+                                    Option.Some(parts) => match parts.kind()? {
+                                        std.json.Kind.Array => {
+                                            let parts_iter: std.json.Cursor = parts
+                                            loop {
+                                                let next_part: Option<std.json.Cursor> = parts_iter.next_elem()?
+                                                let part: std.json.Cursor = match next_part {
+                                                    Option.Some(value) => value,
+                                                    Option.None => break,
+                                                }
+                                                let dispatch: GoogleDispatch = google_apply_generative_part(
+                                                    mut state,
+                                                    part,
+                                                    on_event,
+                                                )?
+                                                match dispatch {
+                                                    GoogleDispatch.Continue => (),
+                                                    other => return other,
+                                                }
+                                            }
+                                        },
+                                        _ => (),
+                                    },
+                                    Option.None => (),
+                                },
+                                _ => (),
+                            },
+                            Option.None => (),
+                        }
+                        match candidate.opt_str("finishReason")? {
+                            Option.Some(reason) => {
+                                let trimmed_reason: str = reason.trim()
+                                if !trimmed_reason.is_empty() {
+                                    state.raw_finish_reason = trimmed_reason.clone()
+                                    state.stop_reason = google_map_finish_reason(trimmed_reason)
+                                    state.has_finish_reason = true
+                                }
+                            },
+                            Option.None => (),
+                        }
+                    },
+                    Option.None => (),
+                }
+            },
+            std.json.Kind.Null => (),
+            _ => return GoogleDispatch.Error { message: "Stream candidates is not an array" },
+        },
+        Option.None => (),
+    }
+    match cursor.opt_field("usageMetadata")? {
+        Option.Some(usage_cursor) => match usage_cursor.kind()? {
+            std.json.Kind.Object => {
+                state.usage = google_parse_generative_usage(
+                    usage_cursor,
+                    input_cost_per_million,
+                    output_cost_per_million,
+                )?
+            },
+            std.json.Kind.Null => (),
+            _ => return GoogleDispatch.Error { message: "Stream usageMetadata is not a JSON object" },
+        },
+        Option.None => (),
+    }
+    GoogleDispatch.Continue
+}
+
+priv fn google_handle_generative_chunk(
+    mut state: GoogleStreamState,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> GoogleDispatch {
+    let result: Result<GoogleDispatch, std.json.Bad> = try {
+        Result.Ok { value: google_handle_generative_chunk_inner(
+            mut state,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            GoogleDispatch.Error { message: "Malformed JSON in SSE stream chunk" }
+        },
+    }
+}
+
+priv fn google_register_interaction_step(
+    mut state: GoogleInteractionState,
+    index: u64,
+    kind: u64,
+    tool_slot: u64,
+) -> bool {
+    if state.step_kinds.len() >= GOOGLE_MAX_OPEN_STEPS {
+        return false
+    }
+    state.step_kinds.insert(index, kind)
+    if kind == GOOGLE_STEP_FUNCTION_CALL {
+        state.step_tool_slots.insert(index, tool_slot)
+    }
+    true
+}
+
+priv fn google_handle_interaction_step_start(
+    mut state: GoogleInteractionState,
+    cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> GoogleDispatch fails { std.json.Bad } {
+    let index: u64 = google_cursor_u64(cursor, "index")?
+    let step_cursor: std.json.Cursor = match cursor.opt_field("step")? {
+        Option.Some(value) => value,
+        Option.None => return GoogleDispatch.Error { message: "Interaction step.start is missing step" },
+    }
+    match step_cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return GoogleDispatch.Error { message: "Interaction step.start step is not a JSON object" },
+    }
+    let step_type: str = google_cursor_str(step_cursor, "type")?
+    if step_type == "thought" {
+        if !google_register_interaction_step(mut state, index, GOOGLE_STEP_THOUGHT, 0u64) {
+            return GoogleDispatch.Error { message: "Too many concurrent Google interaction steps" }
+        }
+        return GoogleDispatch.Continue
+    }
+    if step_type == "model_output" {
+        if !google_register_interaction_step(mut state, index, GOOGLE_STEP_MODEL_OUTPUT, 0u64) {
+            return GoogleDispatch.Error { message: "Too many concurrent Google interaction steps" }
+        }
+        return GoogleDispatch.Continue
+    }
+    if step_type == "function_call" {
+        if state.tool_calls.len() >= MAX_TOOL_CALLS {
+            return GoogleDispatch.Error { message: "Tool call count exceeds the supported limit" }
+        }
+        let name: str = google_cursor_str(step_cursor, "name")?
+        let provided_id: str = google_cursor_str(step_cursor, "id")?
+        let resolved: (str, u64) = google_resolve_tool_call_id(
+            state.tool_calls,
+            state.tool_counter,
+            provided_id,
+            name,
+        )
+        let call_id: str = resolved.0
+        state.tool_counter = resolved.1
+        let slot: u64 = state.tool_calls.len()
+        state.tool_calls.push(ProviderToolCall {
+            id: call_id.clone(),
+            name: name.clone(),
+            arguments_json: "",
+        })
+        if !google_register_interaction_step(mut state, index, GOOGLE_STEP_FUNCTION_CALL, slot) {
+            return GoogleDispatch.Error { message: "Too many concurrent Google interaction steps" }
+        }
+        state.emitted = true
+        if !on_event(ProviderEvent.ToolCallDelta {
+            index: slot,
+            id: call_id,
+            name: name,
+            arguments_delta: "",
+        }) {
+            return GoogleDispatch.CallbackStopped
+        }
+    }
+    GoogleDispatch.Continue
+}
+
+priv fn google_handle_interaction_step_delta(
+    mut state: GoogleInteractionState,
+    cursor: std.json.Cursor,
+    on_event: ProviderEvent -> bool,
+) -> GoogleDispatch fails { std.json.Bad } {
+    let index: u64 = google_cursor_u64(cursor, "index")?
+    let delta: std.json.Cursor = match cursor.opt_field("delta")? {
+        Option.Some(value) => value,
+        Option.None => return GoogleDispatch.Continue,
+    }
+    match delta.kind()? {
+        std.json.Kind.Object => (),
+        _ => return GoogleDispatch.Error { message: "Interaction step.delta delta is not a JSON object" },
+    }
+    let kind: u64 = match state.step_kinds.lookup(index) {
+        Option.Some(value) => value,
+        Option.None => return GoogleDispatch.Continue,
+    }
+    let delta_type: str = google_cursor_str(delta, "type")?
+    if delta_type == "text" && kind == GOOGLE_STEP_MODEL_OUTPUT {
+        let text: str = google_cursor_str(delta, "text")?
+        if !text.is_empty() {
+            state.text.push(text)
+            state.emitted = true
+            if !on_event(ProviderEvent.TextDelta { text: text }) {
+                return GoogleDispatch.CallbackStopped
+            }
+        }
+        return GoogleDispatch.Continue
+    }
+    if delta_type == "thought_summary" && kind == GOOGLE_STEP_THOUGHT {
+        match delta.opt_field("content")? {
+            Option.Some(content_cursor) => match content_cursor.kind()? {
+                std.json.Kind.Object => {
+                    let content_type: str = google_cursor_str(content_cursor, "type")?
+                    if content_type == "text" {
+                        let text: str = google_cursor_str(content_cursor, "text")?
+                        if !text.is_empty() {
+                            state.thinking.push(text)
+                            state.emitted = true
+                            if !on_event(ProviderEvent.ThinkingDelta { text: text }) {
+                                return GoogleDispatch.CallbackStopped
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            },
+            Option.None => (),
+        }
+        return GoogleDispatch.Continue
+    }
+    if delta_type == "arguments_delta" && kind == GOOGLE_STEP_FUNCTION_CALL {
+        let arguments: str = google_cursor_str(delta, "arguments")?
+        if !arguments.is_empty() {
+            match state.step_tool_slots.lookup(index) {
+                Option.Some(slot) => {
+                    if slot < state.tool_calls.len() {
+                        state.tool_calls[slot].arguments_json.push(arguments)
+                        state.emitted = true
+                        if !on_event(ProviderEvent.ToolCallDelta {
+                            index: slot,
+                            id: "",
+                            name: "",
+                            arguments_delta: arguments,
+                        }) {
+                            return GoogleDispatch.CallbackStopped
+                        }
+                    }
+                },
+                Option.None => (),
+            }
+        }
+    }
+    GoogleDispatch.Continue
+}
+
+priv fn google_handle_interaction_step_stop(
+    mut state: GoogleInteractionState,
+    cursor: std.json.Cursor,
+) -> GoogleDispatch fails { std.json.Bad } {
+    let index: u64 = google_cursor_u64(cursor, "index")?
+    match state.step_kinds.shift_remove(index) {
+        Option.Some(kind) => {
+            if kind == GOOGLE_STEP_FUNCTION_CALL {
+                match state.step_tool_slots.shift_remove(index) {
+                    Option.Some(slot) => {
+                        if slot < state.tool_calls.len() {
+                            let raw: str = state.tool_calls[slot].arguments_json.clone()
+                            state.tool_calls[slot].arguments_json = google_valid_json_object(raw)
+                        }
+                    },
+                    Option.None => (),
+                }
+            } else {
+                let _ = state.step_tool_slots.shift_remove(index)
+            }
+        },
+        Option.None => (),
+    }
+    GoogleDispatch.Continue
+}
+
+priv fn google_handle_interaction_completed(
+    mut state: GoogleInteractionState,
+    cursor: std.json.Cursor,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> GoogleDispatch fails { std.json.Bad } {
+    let interaction_cursor: std.json.Cursor = match cursor.opt_field("interaction")? {
+        Option.Some(value) => value,
+        Option.None => return GoogleDispatch.Error { message: "Interaction completed event is missing interaction" },
+    }
+    match interaction_cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return GoogleDispatch.Error { message: "Interaction is not a JSON object" },
+    }
+    state.status = google_cursor_str(interaction_cursor, "status")?
+    match interaction_cursor.opt_field("usage")? {
+        Option.Some(usage_cursor) => match usage_cursor.kind()? {
+            std.json.Kind.Object => {
+                state.usage = google_parse_interaction_usage(
+                    usage_cursor,
+                    input_cost_per_million,
+                    output_cost_per_million,
+                )?
+            },
+            std.json.Kind.Null => (),
+            _ => return GoogleDispatch.Error { message: "Interaction usage is not a JSON object" },
+        },
+        Option.None => (),
+    }
+    state.has_completed = true
+    GoogleDispatch.Continue
+}
+
+priv fn google_handle_interaction_event_inner(
+    mut state: GoogleInteractionState,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> GoogleDispatch fails { std.json.Bad } {
+    let bytes: [u8] = data
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    match cursor.kind()? {
+        std.json.Kind.Object => (),
+        _ => return GoogleDispatch.Error { message: "Interaction event is not a JSON object" },
+    }
+    let event_type: str = google_cursor_str(cursor, "event_type")?
+    if event_type == "step.start" {
+        return google_handle_interaction_step_start(mut state, cursor, on_event)?
+    }
+    if event_type == "step.delta" {
+        return google_handle_interaction_step_delta(mut state, cursor, on_event)?
+    }
+    if event_type == "step.stop" {
+        return google_handle_interaction_step_stop(mut state, cursor)?
+    }
+    if event_type == "interaction.completed" {
+        return google_handle_interaction_completed(
+            mut state,
+            cursor,
+            input_cost_per_million,
+            output_cost_per_million,
+        )?
+    }
+    if event_type == "error" {
+        let detail: str = match cursor.opt_field("error")? {
+            Option.Some(error_cursor) => match error_cursor.kind()? {
+                std.json.Kind.Object => google_cursor_str(error_cursor, "message")?,
+                std.json.Kind.Str => error_cursor.as_str()?,
+                _ => "",
+            },
+            Option.None => "",
+        }
+        let trimmed_detail: str = detail.trim()
+        let message: str = if trimmed_detail.is_empty() {
+            "Google stream error"
+        } else {
+            "Provider error: $trimmed_detail"
+        }
+        return GoogleDispatch.Error { message }
+    }
+    GoogleDispatch.Continue
+}
+
+priv fn google_handle_interaction_event(
+    mut state: GoogleInteractionState,
+    data: str,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    on_event: ProviderEvent -> bool,
+) -> GoogleDispatch {
+    let result: Result<GoogleDispatch, std.json.Bad> = try {
+        Result.Ok { value: google_handle_interaction_event_inner(
+            mut state,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )? }
+    } catch {
+        error => Result.Err { error },
+    }
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            let _ = error
+            GoogleDispatch.Error { message: "Malformed JSON in SSE stream chunk" }
+        },
+    }
+}
+
+priv fn google_finalize_tool_calls(tool_calls: view Vec<ProviderToolCall>) -> Vec<ProviderToolCall> {
+    let final_calls: Vec<ProviderToolCall> = Vec.new<ProviderToolCall>()
+    let index: u64 = 0u64
+    while index < tool_calls.len() {
+        let call: view ProviderToolCall = tool_calls[index]
+        final_calls.push(ProviderToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments_json: google_valid_json_object(call.arguments_json),
+        })
+        index += 1u64
+    }
+    final_calls
+}
+
+priv fn google_error_attempt(message: str, retryable: bool, status_code: u16) -> GoogleAttempt {
+    GoogleAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Failed,
+            stop_reason: StopReason.Error,
+            error_message: message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn google_aborted_attempt(status_code: u16) -> GoogleAttempt {
+    GoogleAttempt {
+        emitted: false,
+        result: ProviderStreamResult {
+            status: ProviderStatus.Aborted,
+            stop_reason: StopReason.Aborted,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn google_finish_generative_attempt(
+    move state: GoogleStreamState,
+    status: ProviderStatus,
+    stop_reason: StopReason,
+    error_message: str,
+    retryable: bool,
+    status_code: u16,
+) -> GoogleAttempt {
+    let emitted: bool = state.emitted
+    let GoogleStreamState { text, thinking, tool_calls, usage, .. } = move state
+    let final_tool_calls: Vec<ProviderToolCall> = google_finalize_tool_calls(tool_calls)
+    GoogleAttempt {
+        emitted,
+        result: ProviderStreamResult {
+            status,
+            stop_reason,
+            usage,
+            text,
+            thinking,
+            tool_calls: final_tool_calls,
+            error_message: error_message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn google_finish_interaction_attempt(
+    move state: GoogleInteractionState,
+    status: ProviderStatus,
+    stop_reason: StopReason,
+    error_message: str,
+    retryable: bool,
+    status_code: u16,
+) -> GoogleAttempt {
+    let emitted: bool = state.emitted
+    let GoogleInteractionState { text, thinking, tool_calls, usage, .. } = move state
+    let final_tool_calls: Vec<ProviderToolCall> = google_finalize_tool_calls(tool_calls)
+    GoogleAttempt {
+        emitted,
+        result: ProviderStreamResult {
+            status,
+            stop_reason,
+            usage,
+            text,
+            thinking,
+            tool_calls: final_tool_calls,
+            error_message: error_message.clone(),
+            retryable,
+            status_code,
+            attempts: 1u64,
+        },
+    }
+}
+
+priv fn google_read_body_bounded(
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+) -> GoogleBodyRead needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let collected: Vec<u8> = Vec.new<u8>()
+    let reads: u64 = 0u64
+    while collected.len() < MAX_ERROR_BODY_BYTES && reads < MAX_ERROR_BODY_READS {
+        if google_cancel_requested(cancel) {
+            return GoogleBodyRead.Aborted
+        }
+        let next_result: Result<Option<Vec<u8>>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_chunk_with_cancel(token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_chunk()? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        reads += 1u64
+        match next_result {
+            Result.Ok { value } => match value {
+                Option.Some(chunk) => {
+                    if chunk.len() == 0u64 {
+                        break
+                    }
+                    let left: u64 = MAX_ERROR_BODY_BYTES - collected.len()
+                    let take: u64 = std.num.min<u64>(chunk.len(), left)
+                    if take > 0u64 {
+                        let chunk_view: [u8] = chunk.view_of()
+                        collected.push_bytes(chunk_view[0..take])
+                    }
+                    if collected.len() >= MAX_ERROR_BODY_BYTES {
+                        break
+                    }
+                },
+                Option.None => break,
+            },
+            Result.Err { error } => {
+                if google_client_error_is_cancelled(error) || google_cancel_requested(cancel) {
+                    return GoogleBodyRead.Aborted
+                }
+                break
+            },
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(collected.view_of())
+    GoogleBodyRead.Text { text: google_truncate(text, MAX_ERROR_MESSAGE_BYTES) }
+}
+
+priv fn google_open_stream(
+    request: http.ClientRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    stream_config: http.StreamConfig,
+) -> http.HttpStream needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { http.ClientError } {
+    match cancel {
+        Option.Some(token) => http.HttpStream.open_with_cancel(request, stream_config, token)?,
+        Option.None => http.HttpStream.open(request, stream_config)?,
+    }
+}
+
+priv fn google_read_generative_sse(
+    status_code: u16,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> GoogleAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let state: GoogleStreamState = GoogleStreamState {}
+    let parser: http.SseParser = http.SseParser.new()
+    let events_seen: u64 = 0u64
+    loop {
+        if google_cancel_requested(cancel) {
+            return google_finish_generative_attempt(
+                move state,
+                ProviderStatus.Aborted,
+                StopReason.Aborted,
+                "",
+                false,
+                status_code,
+            )
+        }
+        let next_result: Result<Option<http.SseEvent>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_sse_with_cancel(mut parser, token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_sse(mut parser)? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        let next_opt: Option<http.SseEvent> = match next_result {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                if google_client_error_is_cancelled(error) || google_cancel_requested(cancel) {
+                    return google_finish_generative_attempt(
+                        move state,
+                        ProviderStatus.Aborted,
+                        StopReason.Aborted,
+                        "",
+                        false,
+                        status_code,
+                    )
+                }
+                let message: str = google_client_error_message(error)
+                let retryable: bool = !state.emitted && google_client_error_retryable(error)
+                let error_status: u16 = google_client_error_status(error)
+                return google_finish_generative_attempt(
+                    move state,
+                    ProviderStatus.Failed,
+                    StopReason.Error,
+                    message,
+                    retryable,
+                    error_status,
+                )
+            },
+        }
+        let event: http.SseEvent = match next_opt {
+            Option.Some(value) => value,
+            Option.None => break,
+        }
+        events_seen += 1u64
+        if events_seen > MAX_SSE_EVENTS {
+            return google_finish_generative_attempt(
+                move state,
+                ProviderStatus.Failed,
+                StopReason.Error,
+                "SSE event limit exceeded",
+                false,
+                status_code,
+            )
+        }
+        let http.SseEvent { event: event_name, data, .. } = event
+        if data.len() <= 16u64 && data.trim() == "[DONE]" {
+            break
+        }
+        if std.text.eq_ignore_ascii_case(event_name, "error") {
+            let message: str = google_format_sse_error(data)
+            return google_finish_generative_attempt(
+                move state,
+                ProviderStatus.Failed,
+                StopReason.Error,
+                message,
+                false,
+                status_code,
+            )
+        }
+        if data.len() == 0u64 {
+            continue
+        }
+        let dispatch: GoogleDispatch = google_handle_generative_chunk(
+            mut state,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )
+        match dispatch {
+            GoogleDispatch.Continue => (),
+            GoogleDispatch.CallbackStopped => {
+                return google_finish_generative_attempt(
+                    move state,
+                    ProviderStatus.Aborted,
+                    StopReason.Aborted,
+                    "",
+                    false,
+                    status_code,
+                )
+            },
+            GoogleDispatch.Error { message } => {
+                return google_finish_generative_attempt(
+                    move state,
+                    ProviderStatus.Failed,
+                    StopReason.Error,
+                    message,
+                    false,
+                    status_code,
+                )
+            },
+        }
+    }
+    if google_cancel_requested(cancel) {
+        return google_finish_generative_attempt(
+            move state,
+            ProviderStatus.Aborted,
+            StopReason.Aborted,
+            "",
+            false,
+            status_code,
+        )
+    }
+    if events_seen == 0u64 {
+        let retryable: bool = !state.emitted
+        return google_finish_generative_attempt(
+            move state,
+            ProviderStatus.Failed,
+            StopReason.Error,
+            "Provider returned an empty response stream",
+            retryable,
+            status_code,
+        )
+    }
+    if state.has_finish_reason && state.stop_reason == StopReason.Error {
+        let detail: str = if state.raw_finish_reason.is_empty() {
+            "Provider stopped with an unknown finish reason"
+        } else {
+            "Provider stopped with: ${state.raw_finish_reason}"
+        }
+        return google_finish_generative_attempt(
+            move state,
+            ProviderStatus.Failed,
+            StopReason.Error,
+            detail,
+            false,
+            status_code,
+        )
+    }
+    if !state.has_finish_reason {
+        let detail: str = if !state.prompt_block_error.is_empty() {
+            state.prompt_block_error.clone()
+        } else {
+            "Google stream ended without a finish reason"
+        }
+        let retryable: bool = !state.emitted
+        return google_finish_generative_attempt(
+            move state,
+            ProviderStatus.Failed,
+            StopReason.Error,
+            detail,
+            retryable,
+            status_code,
+        )
+    }
+    let stop_reason: StopReason = if state.stop_reason == StopReason.Stop && state.tool_calls.len() > 0u64 {
+        StopReason.ToolCalls
+    } else {
+        state.stop_reason
+    }
+    if !on_event(ProviderEvent.Usage { usage: state.usage }) {
+        return google_finish_generative_attempt(
+            move state,
+            ProviderStatus.Aborted,
+            StopReason.Aborted,
+            "",
+            false,
+            status_code,
+        )
+    }
+    if !on_event(ProviderEvent.Done { stop_reason }) {
+        return google_finish_generative_attempt(
+            move state,
+            ProviderStatus.Aborted,
+            StopReason.Aborted,
+            "",
+            false,
+            status_code,
+        )
+    }
+    google_finish_generative_attempt(move state, ProviderStatus.Ok, stop_reason, "", false, status_code)
+}
+
+priv fn google_read_interactions_sse(
+    status_code: u16,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    mut stream: http.HttpStream,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> GoogleAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let state: GoogleInteractionState = GoogleInteractionState {}
+    let parser: http.SseParser = http.SseParser.new()
+    let events_seen: u64 = 0u64
+    loop {
+        if google_cancel_requested(cancel) {
+            return google_finish_interaction_attempt(
+                move state,
+                ProviderStatus.Aborted,
+                StopReason.Aborted,
+                "",
+                false,
+                status_code,
+            )
+        }
+        let next_result: Result<Option<http.SseEvent>, http.ClientError> = match cancel {
+            Option.Some(token) => try {
+                Result.Ok { value: stream.next_sse_with_cancel(mut parser, token)? }
+            } catch {
+                error => Result.Err { error },
+            },
+            Option.None => try {
+                Result.Ok { value: stream.next_sse(mut parser)? }
+            } catch {
+                error => Result.Err { error },
+            },
+        }
+        let next_opt: Option<http.SseEvent> = match next_result {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                if google_client_error_is_cancelled(error) || google_cancel_requested(cancel) {
+                    return google_finish_interaction_attempt(
+                        move state,
+                        ProviderStatus.Aborted,
+                        StopReason.Aborted,
+                        "",
+                        false,
+                        status_code,
+                    )
+                }
+                let message: str = google_client_error_message(error)
+                let retryable: bool = !state.emitted && google_client_error_retryable(error)
+                let error_status: u16 = google_client_error_status(error)
+                return google_finish_interaction_attempt(
+                    move state,
+                    ProviderStatus.Failed,
+                    StopReason.Error,
+                    message,
+                    retryable,
+                    error_status,
+                )
+            },
+        }
+        let event: http.SseEvent = match next_opt {
+            Option.Some(value) => value,
+            Option.None => break,
+        }
+        events_seen += 1u64
+        if events_seen > MAX_SSE_EVENTS {
+            return google_finish_interaction_attempt(
+                move state,
+                ProviderStatus.Failed,
+                StopReason.Error,
+                "SSE event limit exceeded",
+                false,
+                status_code,
+            )
+        }
+        let http.SseEvent { event: event_name, data, .. } = event
+        if data.len() <= 16u64 && data.trim() == "[DONE]" {
+            break
+        }
+        if std.text.eq_ignore_ascii_case(event_name, "error") {
+            let message: str = google_format_sse_error(data)
+            return google_finish_interaction_attempt(
+                move state,
+                ProviderStatus.Failed,
+                StopReason.Error,
+                message,
+                false,
+                status_code,
+            )
+        }
+        if data.len() == 0u64 {
+            continue
+        }
+        let dispatch: GoogleDispatch = google_handle_interaction_event(
+            mut state,
+            data,
+            input_cost_per_million,
+            output_cost_per_million,
+            on_event,
+        )
+        match dispatch {
+            GoogleDispatch.Continue => (),
+            GoogleDispatch.CallbackStopped => {
+                return google_finish_interaction_attempt(
+                    move state,
+                    ProviderStatus.Aborted,
+                    StopReason.Aborted,
+                    "",
+                    false,
+                    status_code,
+                )
+            },
+            GoogleDispatch.Error { message } => {
+                return google_finish_interaction_attempt(
+                    move state,
+                    ProviderStatus.Failed,
+                    StopReason.Error,
+                    message,
+                    false,
+                    status_code,
+                )
+            },
+        }
+        if state.has_completed {
+            break
+        }
+    }
+    if google_cancel_requested(cancel) {
+        return google_finish_interaction_attempt(
+            move state,
+            ProviderStatus.Aborted,
+            StopReason.Aborted,
+            "",
+            false,
+            status_code,
+        )
+    }
+    if !state.has_completed {
+        let detail: str = if events_seen == 0u64 {
+            "Provider returned an empty response stream"
+        } else {
+            "Google stream ended before interaction.completed"
+        }
+        let retryable: bool = !state.emitted
+        return google_finish_interaction_attempt(
+            move state,
+            ProviderStatus.Failed,
+            StopReason.Error,
+            detail,
+            retryable,
+            status_code,
+        )
+    }
+    let stop_reason: StopReason = google_map_interaction_status(state.status)
+    if stop_reason == StopReason.Error {
+        let detail: str = if state.status.trim().is_empty() {
+            "Interaction ended with an unknown status"
+        } else {
+            "Interaction ended with status ${state.status}"
+        }
+        return google_finish_interaction_attempt(
+            move state,
+            ProviderStatus.Failed,
+            StopReason.Error,
+            detail,
+            false,
+            status_code,
+        )
+    }
+    if !on_event(ProviderEvent.Usage { usage: state.usage }) {
+        return google_finish_interaction_attempt(
+            move state,
+            ProviderStatus.Aborted,
+            StopReason.Aborted,
+            "",
+            false,
+            status_code,
+        )
+    }
+    if !on_event(ProviderEvent.Done { stop_reason }) {
+        return google_finish_interaction_attempt(
+            move state,
+            ProviderStatus.Aborted,
+            StopReason.Aborted,
+            "",
+            false,
+            status_code,
+        )
+    }
+    google_finish_interaction_attempt(move state, ProviderStatus.Ok, stop_reason, "", false, status_code)
+}
+
+priv fn google_run_attempt(
+    base_request: http.ClientRequest,
+    protocol: GoogleProtocol,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> GoogleAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let stream_config: http.StreamConfig = google_stream_config()
+    let request_copy: http.ClientRequest = base_request.clone()
+    let opened: Result<http.HttpStream, http.ClientError> = try {
+        Result.Ok { value: google_open_stream(request_copy, cancel, stream_config)? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let stream: http.HttpStream = match opened {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            if google_client_error_is_cancelled(error) || google_cancel_requested(cancel) {
+                return google_aborted_attempt(0u16)
+            }
+            let message: str = google_client_error_message(error)
+            let retryable: bool = google_client_error_retryable(error)
+            let status_code: u16 = google_client_error_status(error)
+            return google_error_attempt(message, retryable, status_code)
+        },
+    }
+    defer http.HttpStream.close(move stream)
+    let status_code: u16 = stream.status()
+    if status_code < 200u16 || status_code >= 300u16 {
+        let body_outcome: GoogleBodyRead = google_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            GoogleBodyRead.Aborted => return google_aborted_attempt(status_code),
+            GoogleBodyRead.Text { text } => {
+                let message: str = google_format_http_error(status_code, text)
+                let retryable: bool = http.is_retryable_status(status_code)
+                return google_error_attempt(message, retryable, status_code)
+            },
+        }
+    }
+    let content_type: str = match stream.header("content-type") {
+        Option.Some(value) => std.text.lower(value),
+        Option.None => "",
+    }
+    if std.text.contains(content_type, "application/json") {
+        let body_outcome: GoogleBodyRead = google_read_body_bounded(mut stream, cancel)
+        match body_outcome {
+            GoogleBodyRead.Aborted => return google_aborted_attempt(status_code),
+            GoogleBodyRead.Text { text } => {
+                let message: str = google_format_sse_error(text)
+                return google_error_attempt(message, false, status_code)
+            },
+        }
+    }
+    match protocol {
+        GoogleProtocol.Generative => google_read_generative_sse(
+            status_code,
+            input_cost_per_million,
+            output_cost_per_million,
+            mut stream,
+            cancel,
+            on_event,
+        ),
+        GoogleProtocol.Interactions => google_read_interactions_sse(
+            status_code,
+            input_cost_per_million,
+            output_cost_per_million,
+            mut stream,
+            cancel,
+            on_event,
+        ),
+    }
+}
+
+priv fn google_stream_with_request(
+    base_request: http.ClientRequest,
+    protocol: GoogleProtocol,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    max_attempts: u64,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let attempt: u64 = 0u64
+    loop {
+        if google_cancel_requested(cancel) {
+            return ProviderStreamResult {
+                status: ProviderStatus.Aborted,
+                stop_reason: StopReason.Aborted,
+                attempts: attempt,
+            }
+        }
+        attempt += 1u64
+        let outcome: GoogleAttempt = google_run_attempt(
+            base_request,
+            protocol,
+            input_cost_per_million,
+            output_cost_per_million,
+            cancel,
+            on_event,
+        )
+        let emitted: bool = outcome.emitted
+        let result: ProviderStreamResult = outcome.result
+        result.attempts = attempt
+        let failed: bool = match result.status {
+            ProviderStatus.Failed => true,
+            _ => false,
+        }
+        if !failed {
+            return result
+        }
+        let retryable: bool = result.retryable
+        let status_code: u16 = result.status_code
+        let error_message: str = result.error_message.clone()
+        if !retryable || emitted || attempt >= max_attempts {
+            let _ = on_event(ProviderEvent.Error {
+                message: error_message.clone(),
+                retryable,
+                status_code,
+            })
+            return result
+        }
+        let next_attempt: u64 = attempt + 1u64
+        let delay_ms: u64 = google_retry_delay_ms(attempt)
+        let retry_message: str = google_retry_message(status_code, error_message, delay_ms)
+        if !on_event(ProviderEvent.Retry {
+            attempt: next_attempt,
+            message: retry_message,
+        }) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+        if !google_wait_retry(delay_ms, cancel) {
+            result.status = ProviderStatus.Aborted
+            result.stop_reason = StopReason.Aborted
+            result.retryable = false
+            result.error_message = ""
+            return result
+        }
+    }
+}

@@ -1,0 +1,805 @@
+namespace agent_blood
+
+extern service HostWire {
+    fn call(input: [u8], mut out: [u8]) -> u32 = "host_call"
+}
+
+pub service Host {
+    fn call(req: str) -> str;
+}
+
+const OUT_CAP: u64 = 65536
+
+layer HostFfi: Host needs { HostWire } {
+    fn call(req: str) -> str {
+        let out = std.bytes.Bytes.zeroed(OUT_CAP)
+        let n = HostWire.call(std.bytes.of_str(req), mut out.slice_mut(0, OUT_CAP))
+        std.text.from_utf8_slice(out.view_range(0, n.to_u64())) ?? ""
+    }
+}
+
+struct Batch {
+    messages: Vec<u64>
+    terminate: bool
+}
+
+fn host_call(req: str) -> str needs { Host } {
+    Host.call(req)
+}
+
+fn parse_num(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+fn parse_handles(resp: str) -> Vec<u64> {
+    let parts = std.text.split(resp, " ")
+    let out = Vec.new<u64>()
+    if parts.len() > 0 {
+        let count = parse_num(parts[0])
+        let i: u64 = 0
+        while i < count {
+            let index = i + 1
+            if index < parts.len() {
+                out.push(parse_num(parts[index]))
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+fn join_handles(xs: Vec<u64>) -> str {
+    let out = ""
+    for x in xs {
+        out = "${out} ${x}"
+    }
+    out
+}
+
+fn call_num(req: str) -> u64 needs { Host } {
+    parse_num(host_call(req))
+}
+
+fn call_handles(req: str) -> Vec<u64> needs { Host } {
+    parse_handles(host_call(req))
+}
+
+fn parse_text_list(resp: str) -> Vec<str> {
+    let parts = std.text.split(resp, " ")
+    let out = Vec.new<str>()
+    if parts.len() > 0 {
+        let count = parse_num(parts[0])
+        let i: u64 = 0
+        while i < count {
+            let index = i + 1
+            if index < parts.len() {
+                out.push(parts[index].clone())
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+fn encode_handle_list(xs: Vec<u64>) -> str {
+    "${xs.len()}${join_handles(xs)}"
+}
+
+fn bool_flag(value: bool) -> u64 {
+    if value { 1 } else { 0 }
+}
+
+fn is_aborted() -> bool needs { Host } {
+    call_num("is_aborted") != 0
+}
+
+struct ToolEntry {
+    name: str
+    declaration: u64
+}
+
+struct ToolSet {
+    entries: Vec<ToolEntry>
+}
+
+fn tool_set_new() -> ToolSet {
+    ToolSet { entries: Vec.new<ToolEntry>() }
+}
+
+fn tool_set_find_index(set: ToolSet, name: str) -> u64 {
+    let i: u64 = 0
+    while i < set.entries.len() {
+        if set.entries[i].name == name {
+            return i + 1
+        }
+        i += 1
+    }
+    0
+}
+
+fn tool_set_put(mut set: ToolSet, name: str, declaration: u64) {
+    let found = tool_set_find_index(set, name)
+    if found != 0 {
+        set.entries.set(found - 1, ToolEntry { name: name.clone(), declaration }) ?? ()
+    } else {
+        set.entries.push(ToolEntry { name: name.clone(), declaration })
+    }
+}
+
+fn tool_set_remove(mut set: ToolSet, name: str) {
+    let found = tool_set_find_index(set, name)
+    if found != 0 {
+        let _ = set.entries.try_remove(found - 1)
+    }
+}
+
+fn replay_message_tools(mut tools: ToolSet, message: u64, is_system: bool) needs { Host } {
+    if !is_system {
+        return
+    }
+    let removed = parse_text_list(host_call("system_tools_removed ${message}"))
+    for name in removed {
+        tool_set_remove(mut tools, name)
+    }
+    let added = call_handles("system_tools_added ${message}")
+    for tool in added {
+        let name = host_call("decl_name ${tool}")
+        tool_set_put(mut tools, name, tool)
+    }
+}
+
+pub fn declare_tool_changes(context: u64, pending: Vec<u64>) -> Vec<u64> needs { Host } {
+    let pending_system = Vec.new<bool>()
+    let system_index: u64 = 0
+    let pidx: u64 = 0
+    while pidx < pending.len() {
+        let is_sys = call_num("msg_is_system ${pending[pidx]}") != 0
+        pending_system.push(is_sys)
+        if is_sys {
+            system_index = pidx + 1
+        }
+        pidx += 1
+    }
+    let previous = tool_set_new()
+    let ctx_messages = call_handles("ctx_messages ${context}")
+    for message in ctx_messages {
+        let is_sys = call_num("msg_is_system ${message}") != 0
+        replay_message_tools(mut previous, message, is_sys)
+    }
+    let b: u64 = 0
+    while b < pending.len() {
+        let skip = system_index != 0 && b == system_index - 1
+        if !skip {
+            replay_message_tools(mut previous, pending[b], pending_system[b])
+        }
+        b += 1
+    }
+    let current = tool_set_new()
+    let declarations = call_handles("ctx_tool_declarations ${context}")
+    for tool in declarations {
+        let name = host_call("decl_name ${tool}")
+        tool_set_put(mut current, name, tool)
+    }
+    let added = Vec.new<u64>()
+    let removed = Vec.new<u64>()
+    let ci: u64 = 0
+    while ci < current.entries.len() {
+        let prev_idx = tool_set_find_index(previous, current.entries[ci].name)
+        let changed: bool = true
+        if prev_idx != 0 {
+            let same = call_num("decl_same ${previous.entries[prev_idx - 1].declaration} ${current.entries[ci].declaration}")
+            if same != 0 {
+                changed = false
+            }
+        }
+        if changed {
+            added.push(current.entries[ci].declaration)
+        }
+        ci += 1
+    }
+    let pi: u64 = 0
+    while pi < previous.entries.len() {
+        let cur_idx = tool_set_find_index(current, previous.entries[pi].name)
+        let changed: bool = true
+        if cur_idx != 0 {
+            let same = call_num("decl_same ${previous.entries[pi].declaration} ${current.entries[cur_idx - 1].declaration}")
+            if same != 0 {
+                changed = false
+            }
+        }
+        if changed {
+            removed.push(previous.entries[pi].declaration)
+        }
+        pi += 1
+    }
+    if system_index != 0 {
+        let pending_msg = pending[system_index - 1]
+        let existing_added = call_handles("system_tools_added ${pending_msg}")
+        let existing_removed = parse_text_list(host_call("system_tools_removed ${pending_msg}"))
+        if added.len() == 0 && removed.len() == 0 && existing_added.len() == 0 && existing_removed.len() == 0 {
+            let untouched = Vec.new<u64>()
+            for message in pending {
+                untouched.push(message)
+            }
+            return untouched
+        }
+        let new_message = call_num("system_with_tool_changes ${pending_msg} ${encode_handle_list(added)} ${encode_handle_list(removed)}")
+        let out = Vec.new<u64>()
+        let index: u64 = 0
+        while index < pending.len() {
+            if index == system_index - 1 {
+                out.push(new_message)
+            } else {
+                out.push(pending[index])
+            }
+            index += 1
+        }
+        return out
+    }
+    if added.len() == 0 && removed.len() == 0 {
+        let untouched = Vec.new<u64>()
+        for message in pending {
+            untouched.push(message)
+        }
+        return untouched
+    }
+    let insert_index: u64 = pending.len()
+    let scan: u64 = 0
+    let found_non_system: bool = false
+    while scan < pending.len() {
+        if !found_non_system && !pending_system[scan] {
+            insert_index = scan
+            found_non_system = true
+        }
+        scan += 1
+    }
+    let new_message = call_num("new_system_tool_changes ${encode_handle_list(added)} ${encode_handle_list(removed)}")
+    let out = Vec.new<u64>()
+    let out_i: u64 = 0
+    while out_i < pending.len() {
+        if out_i == insert_index {
+            out.push(new_message)
+        }
+        out.push(pending[out_i])
+        out_i += 1
+    }
+    if insert_index == pending.len() {
+        out.push(new_message)
+    }
+    out
+}
+
+fn emit_message_pair(message: u64, snapshot: u64) needs { Host } {
+    let _ = host_call("emit message_start ${message} ${snapshot}")
+    let _ = host_call("emit message_end ${message}")
+}
+
+pub fn truncated_batch(tool_calls: Vec<u64>) -> Batch needs { Host } {
+    let messages = Vec.new<u64>()
+    for tc in tool_calls {
+        let _ = host_call("emit tool_start ${tc}")
+        let finalized = call_num("truncated_error_finalized ${tc}")
+        let _ = host_call("emit tool_end ${finalized}")
+        let message = call_num("tool_result_message ${finalized}")
+        emit_message_pair(message, 0)
+        messages.push(message)
+    }
+    Batch { messages, terminate: false }
+}
+
+fn batch_terminate(finalized_calls: Vec<u64>) -> bool needs { Host } {
+    if finalized_calls.len() == 0 {
+        return false
+    }
+    let all: bool = true
+    for finalized in finalized_calls {
+        let flag = call_num("finalized_terminate ${finalized}")
+        if flag == 0 {
+            all = false
+        }
+    }
+    all
+}
+
+@derive(Copy)
+pub enum PreparedOutcome {
+    Immediate(u64)
+    Prepared(u64)
+}
+
+@derive(Copy)
+struct RawOutcome {
+    ok: bool
+    handle: u64
+    is_error: bool
+    duration_ms: u64
+}
+
+fn parse_raw(parts: Vec<str>, base: u64) -> RawOutcome {
+    if parts[base] == "ok" {
+        RawOutcome {
+            ok: true
+            handle: parse_num(parts[base + 1])
+            is_error: parse_num(parts[base + 2]) != 0
+            duration_ms: parse_num(parts[base + 3])
+        }
+    } else {
+        RawOutcome {
+            ok: false
+            handle: parse_num(parts[base + 1])
+            is_error: true
+            duration_ms: parse_num(parts[base + 2])
+        }
+    }
+}
+
+fn error_finalized(tool_call: u64, text: u64) -> u64 needs { Host } {
+    let result = call_num("error_result_from_text ${text}")
+    call_num("finalized_create ${tool_call} ${result} 1 0 0")
+}
+
+fn aborted_finalized(tool_call: u64) -> u64 needs { Host } {
+    error_finalized(tool_call, call_num("constant_text 0"))
+}
+
+fn prepare_tool_call(context: u64, assistant: u64, tool_call: u64, hooks: u64, lookup_options: bool, lookup_handle: u64) -> PreparedOutcome needs { Host } {
+    if is_aborted() {
+        return .Immediate(aborted_finalized(tool_call))
+    }
+    let tool: u64 = if lookup_options {
+        call_num("tool_lookup_for_options ${lookup_handle} ${tool_call}")
+    } else {
+        call_num("tool_lookup_for_context ${lookup_handle} ${tool_call}")
+    }
+    if tool == 0 {
+        let missing_text = call_num("missing_tool_text ${tool_call} ${hooks}")
+        return .Immediate(error_finalized(tool_call, missing_text))
+    }
+    let prepared_call = tool_call
+    let prepare_response = host_call("call_prepare_arguments ${tool} ${tool_call}")
+    let prepare_parts = std.text.split(prepare_response, " ")
+    if prepare_parts[0] == "error" {
+        return .Immediate(error_finalized(tool_call, parse_num(prepare_parts[1])))
+    }
+    if prepare_parts[0] == "args" {
+        prepared_call = call_num("tool_call_copy_arguments ${tool_call} ${parse_num(prepare_parts[1])}")
+    }
+    let validate_response = host_call("validate_tool_arguments ${tool} ${prepared_call}")
+    let validate_parts = std.text.split(validate_response, " ")
+    if validate_parts[0] == "error" {
+        return .Immediate(error_finalized(tool_call, parse_num(validate_parts[1])))
+    }
+    let validated_args = parse_num(validate_parts[1])
+    let before_response = host_call("invoke_before_tool_call ${tool_call} ${assistant} ${context} ${hooks} ${validated_args}")
+    let before_parts = std.text.split(before_response, " ")
+    if before_parts[0] == "error" {
+        return .Immediate(error_finalized(tool_call, parse_num(before_parts[1])))
+    }
+    if before_parts[0] == "ok" {
+        let block = parse_num(before_parts[1])
+        let reason_handle = parse_num(before_parts[2])
+        let terminate = parse_num(before_parts[3])
+        if is_aborted() {
+            return .Immediate(aborted_finalized(tool_call))
+        }
+        if block != 0 {
+            let reason_text = if reason_handle != 0 && call_num("text_len ${reason_handle}") > 0 {
+                reason_handle
+            } else {
+                call_num("constant_text 1")
+            }
+            let result = call_num("error_result_from_text ${reason_text}")
+            if terminate != 0 {
+                let _ = host_call("result_set_terminate ${result}")
+            }
+            return .Immediate(call_num("finalized_create ${tool_call} ${result} 1 0 0"))
+        }
+    }
+    .Prepared(call_num("prepared_new ${tool_call} ${tool} ${validated_args}"))
+}
+
+fn executed_to_finalized(context: u64, assistant: u64, prepared: u64, raw: RawOutcome, hooks: u64) -> u64 needs { Host } {
+    let result = raw.handle
+    let is_error = raw.is_error
+    if !raw.ok {
+        result = call_num("error_result_from_text ${raw.handle}")
+        is_error = true
+    }
+    let response = host_call("invoke_after_tool_call ${context} ${assistant} ${prepared} ${hooks} ${result} ${bool_flag(is_error)}")
+    let parts = std.text.split(response, " ")
+    if parts[0] == "error" {
+        let error_text = parse_num(parts[1])
+        result = call_num("error_result_from_text ${error_text}")
+        is_error = true
+    } else if parts[0] == "ok" {
+        let has_content = parse_num(parts[1]) != 0
+        let after_content = parse_num(parts[2])
+        let has_details = parse_num(parts[3]) != 0
+        let after_details = parse_num(parts[4])
+        let has_structured = parse_num(parts[5]) != 0
+        let after_structured = parse_num(parts[6])
+        let has_usage = parse_num(parts[7]) != 0
+        let after_usage = parse_num(parts[8])
+        let has_terminate = parse_num(parts[9]) != 0
+        let after_terminate = parse_num(parts[10])
+        let has_is_error = parse_num(parts[11]) != 0
+        let after_is_error = parse_num(parts[12]) != 0
+        let info_response = host_call("result_info ${result}")
+        let info = std.text.split(info_response, " ")
+        let result_content = parse_num(info[0])
+        let result_details = parse_num(info[1])
+        let result_usage = parse_num(info[2])
+        let result_terminate_state = parse_num(info[3])
+        let result_structured_state = parse_num(info[4])
+        let result_structured = parse_num(info[5])
+        let content = if has_content { after_content } else { result_content }
+        let details = if has_details { after_details } else { result_details }
+        let usage = if has_usage { after_usage } else { result_usage }
+        let terminate_state = if has_terminate {
+            if after_terminate != 0 { 2 } else { 1 }
+        } else {
+            result_terminate_state
+        }
+        let structured_state = result_structured_state
+        let structured = result_structured
+        if has_structured {
+            structured_state = 1
+            structured = after_structured
+        } else if has_content {
+            structured_state = 0
+            structured = 0
+        }
+        if has_is_error {
+            is_error = after_is_error
+        }
+        result = call_num("result_merge ${result} ${content} ${details} ${usage} ${terminate_state} ${structured_state} ${structured}")
+    }
+    let tool_call = call_num("prepared_tool_call ${prepared}")
+    call_num("finalized_create ${tool_call} ${result} ${bool_flag(is_error)} 1 ${raw.duration_ms}")
+}
+
+pub fn execute_sequential(context: u64, assistant: u64, tool_calls: Vec<u64>, config: u64) -> Batch needs { Host } {
+    let messages = Vec.new<u64>()
+    let finalized_calls = Vec.new<u64>()
+    for tc in tool_calls {
+        let _ = host_call("emit tool_start ${tc}")
+        let outcome = prepare_tool_call(context, assistant, tc, config, false, context)
+        let finalized = match outcome {
+            .Immediate(handle) => handle
+            .Prepared(prepared) => {
+                let raw = parse_raw(std.text.split(host_call("execute_tool_raw_for_loop ${prepared}"), " "), 0)
+                executed_to_finalized(context, assistant, prepared, raw, config)
+            }
+        }
+        let _ = host_call("emit tool_end ${finalized}")
+        let message = call_num("tool_result_message ${finalized}")
+        emit_message_pair(message, 0)
+        finalized_calls.push(finalized)
+        messages.push(message)
+    }
+    Batch { messages, terminate: batch_terminate(finalized_calls) }
+}
+
+pub fn execute_parallel(context: u64, assistant: u64, tool_calls: Vec<u64>, config: u64) -> Batch needs { Host } {
+    let count = tool_calls.len()
+    let ordered = Vec.new<u64>()
+    let i: u64 = 0
+    while i < count {
+        ordered.push(0)
+        i += 1
+    }
+    let pending_source = Vec.new<u64>()
+    let pending_prep = Vec.new<u64>()
+    let pending_tc = Vec.new<u64>()
+    let prep_by_source = Vec.new<u64>()
+    let pad: u64 = 0
+    while pad < count {
+        prep_by_source.push(0)
+        pad += 1
+    }
+    let j: u64 = 0
+    while j < count {
+        let tc = tool_calls[j]
+        let _ = host_call("emit tool_start ${tc}")
+        let outcome = prepare_tool_call(context, assistant, tc, config, false, context)
+        match outcome {
+            .Immediate(finalized) => {
+                let _ = host_call("emit tool_end ${finalized}")
+                ordered[j] = finalized
+            }
+            .Prepared(prepared) => {
+                pending_source.push(j)
+                pending_prep.push(prepared)
+                pending_tc.push(tc)
+                prep_by_source[j] = prepared
+            }
+        }
+        j += 1
+    }
+    let started = Vec.new<u64>()
+    let k: u64 = 0
+    while k < pending_source.len() {
+        let source = pending_source[k]
+        let prepared = pending_prep[k]
+        if is_aborted() {
+            let finalized = aborted_finalized(pending_tc[k])
+            let _ = host_call("emit tool_end ${finalized}")
+            ordered[source] = finalized
+        } else {
+            let _ = host_call("parallel_start ${prepared} ${source}")
+            started.push(source)
+        }
+        k += 1
+    }
+    let completed: u64 = 0
+    while completed < started.len() {
+        let wait_resp = host_call("parallel_wait")
+        let parts = std.text.split(wait_resp, " ")
+        let source = parse_num(parts[0])
+        let raw = parse_raw(parts, 1)
+        let prepared = prep_by_source[source]
+        let finalized = executed_to_finalized(context, assistant, prepared, raw, config)
+        let _ = host_call("emit tool_end ${finalized}")
+        ordered[source] = finalized
+        completed += 1
+    }
+    let messages = Vec.new<u64>()
+    let m: u64 = 0
+    while m < count {
+        let finalized = ordered[m]
+        let message = call_num("tool_result_message ${finalized}")
+        emit_message_pair(message, 0)
+        messages.push(message)
+        m += 1
+    }
+    Batch { messages, terminate: batch_terminate(ordered) }
+}
+
+pub fn execute_tool_calls(context: u64, assistant: u64, tool_calls: Vec<u64>, config: u64, stop: str) -> Batch needs { Host } {
+    if stop == "length" {
+        return truncated_batch(tool_calls)
+    }
+    let force_sequential: bool = host_call("config_tool_execution ${config}") == "sequential"
+    if !force_sequential {
+        let i: u64 = 0
+        while i < tool_calls.len() && !force_sequential {
+            let tc = tool_calls[i]
+            let tool = call_num("tool_lookup_for_context ${context} ${tc}")
+            if tool != 0 && host_call("tool_execution_mode ${tool}") == "sequential" {
+                force_sequential = true
+            }
+            i += 1
+        }
+    }
+    if force_sequential {
+        execute_sequential(context, assistant, tool_calls, config)
+    } else {
+        execute_parallel(context, assistant, tool_calls, config)
+    }
+}
+
+pub fn stream_assistant_response(context: u64, config: u64) -> u64 needs { Host } {
+    let messages = call_num("ctx_message_list ${context}")
+    if host_call("has_transform_context ${config}") == "1" {
+        messages = call_num("invoke_transform_context ${config} ${messages}")
+    }
+    let llm_messages = call_num("invoke_convert_to_llm ${config} ${messages}")
+    let llm_context = call_num("make_transcript_context ${llm_messages}")
+    let api_key = call_num("invoke_get_api_key ${config}")
+    if api_key == 0 || call_num("text_len ${api_key}") == 0 {
+        api_key = call_num("config_api_key ${config}")
+    }
+    let stream = call_num("open_stream ${config} ${llm_context} ${api_key}")
+    let added_partial: bool = false
+    let done: bool = false
+    while !done {
+        let resp = host_call("stream_next ${stream}")
+        if resp == "end" {
+            done = true
+        } else {
+            let parts = std.text.split(resp, " ")
+            if parts[0] == "start" {
+                let partial = parse_num(parts[1])
+                let _ = host_call("ctx_push ${context} ${partial}")
+                added_partial = true
+                let _ = host_call("emit message_start ${partial} 1")
+            } else if added_partial {
+                let event = parse_num(parts[1])
+                let partial = parse_num(parts[2])
+                let _ = host_call("ctx_set_last ${context} ${partial}")
+                let _ = host_call("emit message_update ${event} ${partial}")
+            }
+        }
+    }
+    let final_message = call_num("stream_result ${stream}")
+    if added_partial {
+        let _ = host_call("ctx_set_last ${context} ${final_message}")
+    } else {
+        let _ = host_call("ctx_push ${context} ${final_message}")
+        let _ = host_call("emit message_start ${final_message} 1")
+    }
+    let _ = host_call("emit message_end ${final_message}")
+    final_message
+}
+
+pub fn run_loop(initial_context: u64, new_messages: u64, initial_config: u64) -> u64 needs { Host } {
+    let context = initial_context
+    let config = initial_config
+    let last_turn: u64 = 0
+    let explicit_continuation: bool = false
+    let pending = call_handles("get_steering ${config}")
+    let outer_done: bool = false
+    while !outer_done {
+        let has_more: bool = true
+        while has_more || pending.len() > 0 {
+            let prepared = Vec.new<u64>()
+            if last_turn != 0 {
+                let snapshot = call_num("invoke_prepare_next_turn ${last_turn} ${config}")
+                if snapshot != 0 {
+                    let updated_context = call_num("update_context ${snapshot}")
+                    if updated_context != 0 {
+                        context = updated_context
+                    }
+                    let updated_messages = call_handles("update_messages ${snapshot}")
+                    for message in updated_messages {
+                        prepared.push(message)
+                    }
+                    let updated_model = call_num("update_model ${snapshot}")
+                    let current_reasoning = host_call("config_reasoning ${config}")
+                    let updated_level = host_call("update_thinking_level ${snapshot}")
+                    let next_reasoning = current_reasoning
+                    if updated_level != "absent" {
+                        if updated_level == "off" {
+                            next_reasoning = "none"
+                        } else {
+                            next_reasoning = updated_level
+                        }
+                    }
+                    config = call_num("config_updated ${config} ${updated_model} ${next_reasoning}")
+                }
+                if pending.len() == 0 {
+                    pending = call_handles("get_steering ${config}")
+                }
+                let _ = host_call("emit turn_start")
+            }
+            let combined = Vec.new<u64>()
+            for message in prepared {
+                combined.push(message)
+            }
+            for message in pending {
+                combined.push(message)
+            }
+            let declared = declare_tool_changes(context, combined)
+            for message in declared {
+                emit_message_pair(message, 0)
+                let _ = host_call("ctx_push ${context} ${message}")
+                let _ = host_call("arr_push ${new_messages} ${message}")
+            }
+            pending = Vec.new<u64>()
+            let reasoning = host_call("config_reasoning ${config}")
+            let level = if reasoning == "none" { "off" } else { reasoning }
+            let request_update = call_num("invoke_prepare_request ${context} ${config} ${level}")
+            if request_update != 0 {
+                let updated_context = call_num("update_context ${request_update}")
+                if updated_context != 0 {
+                    context = updated_context
+                }
+                let updated_model = call_num("update_model ${request_update}")
+                let updated_level = host_call("update_thinking_level ${request_update}")
+                let next_reasoning = reasoning
+                if updated_level != "absent" {
+                    if updated_level == "off" {
+                        next_reasoning = "none"
+                    } else {
+                        next_reasoning = updated_level
+                    }
+                }
+                config = call_num("config_updated ${config} ${updated_model} ${next_reasoning}")
+            }
+            let message = stream_assistant_response(context, config)
+            let _ = host_call("arr_push ${new_messages} ${message}")
+            let stop = host_call("stop_reason ${message}")
+            if stop == "error" || stop == "aborted" {
+                let empty_results = call_num("arr_of 0")
+                let turn = call_num("turn_context ${message} ${empty_results} ${context} ${new_messages}")
+                let _ = host_call("finish_turn ${turn} ${config}")
+                let empty_event_results = call_num("arr_of 0")
+                let _ = host_call("emit turn_end ${message} ${empty_event_results}")
+                let _ = host_call("emit agent_end ${new_messages}")
+                return new_messages
+            }
+            let tool_calls = call_handles("tool_calls ${message}")
+            let tool_results = call_num("arr_of 0")
+            has_more = false
+            if tool_calls.len() > 0 {
+                let batch = execute_tool_calls(context, message, tool_calls, config, stop)
+                has_more = !batch.terminate
+                for result in batch.messages {
+                    let _ = host_call("arr_push ${tool_results} ${result}")
+                    let _ = host_call("ctx_push ${context} ${result}")
+                    let _ = host_call("arr_push ${new_messages} ${result}")
+                }
+            }
+            let turn = call_num("turn_context ${message} ${tool_results} ${context} ${new_messages}")
+            last_turn = turn
+            let decision = host_call("finish_turn ${turn} ${config}")
+            let _ = host_call("emit turn_end ${message} ${tool_results}")
+            if decision == "end" {
+                let _ = host_call("emit agent_end ${new_messages}")
+                return new_messages
+            }
+            explicit_continuation = decision == "continue"
+            pending = call_handles("get_steering ${config}")
+            if has_more || pending.len() > 0 {
+                explicit_continuation = false
+            }
+        }
+        let follow_up = call_handles("get_followup ${config}")
+        if follow_up.len() > 0 {
+            explicit_continuation = false
+            pending = follow_up
+        } else if explicit_continuation {
+            explicit_continuation = false
+        } else {
+            outer_done = true
+        }
+    }
+    let _ = host_call("emit agent_end ${new_messages}")
+    new_messages
+}
+
+pub fn run_agent_loop_with(prompts: u64, context: u64, config: u64) -> u64 needs { Host } {
+    let prompt_handles = call_handles("arr_items ${prompts}")
+    let initial = declare_tool_changes(context, prompt_handles)
+    let new_messages = call_num("arr_of ${initial.len()}${join_handles(initial)}")
+    let current_context = call_num("ctx_with_messages ${context} ${initial.len()}${join_handles(initial)}")
+    let _ = host_call("emit agent_start")
+    let _ = host_call("emit turn_start")
+    for message in initial {
+        emit_message_pair(message, 0)
+    }
+    run_loop(current_context, new_messages, config)
+}
+
+pub fn run_agent_loop_continue_with(context: u64, config: u64) -> u64 needs { Host } {
+    let new_messages = call_num("arr_of 0")
+    let current_context = call_num("ctx_copy ${context}")
+    let _ = host_call("emit agent_start")
+    let _ = host_call("emit turn_start")
+    run_loop(current_context, new_messages, config)
+}
+
+pub fn run_tool_call_with(options: u64, tool_call: u64) -> u64 needs { Host } {
+    let fields = std.text.split(host_call("rc_options_fields ${options}"), " ")
+    let context = parse_num(fields[0])
+    let assistant = parse_num(fields[1])
+    let outcome = prepare_tool_call(context, assistant, tool_call, options, true, options)
+    match outcome {
+        .Immediate(finalized) => finalized
+        .Prepared(prepared) => {
+            let raw = parse_raw(std.text.split(host_call("execute_tool_raw_for_run_tool_call ${prepared} ${options}"), " "), 0)
+            executed_to_finalized(context, assistant, prepared, raw, options)
+        }
+    }
+}
+
+@export("blood_run_agent_loop")
+pub fn run_agent_loop(prompts: u64, context: u64, config: u64) -> u64 needs { HostWire } {
+    provide { HostFfi } {
+        run_agent_loop_with(prompts, context, config)
+    }
+}
+
+@export("blood_run_agent_loop_continue")
+pub fn run_agent_loop_continue(context: u64, config: u64) -> u64 needs { HostWire } {
+    provide { HostFfi } {
+        run_agent_loop_continue_with(context, config)
+    }
+}
+
+@export("blood_run_tool_call")
+pub fn run_tool_call(options: u64, tool_call: u64) -> u64 needs { HostWire } {
+    provide { HostFfi } {
+        run_tool_call_with(options, tool_call)
+    }
+}

@@ -1,0 +1,622 @@
+namespace pi_tui
+
+@derive(Copy)
+pub struct AltScreenSearchSegment {
+    pub row: u64 = 0,
+    pub start_col: u64 = 0,
+    pub end_col: u64 = 0,
+}
+
+pub struct AltScreenSearchMatch {
+    pub segments: Vec<AltScreenSearchSegment> = Vec.new<AltScreenSearchSegment>(),
+}
+
+pub struct AltScreenSearchResult {
+    pub matches: Vec<AltScreenSearchMatch> = Vec.new<AltScreenSearchMatch>(),
+    pub changed: bool = false,
+}
+
+@derive(Copy)
+struct SearchSourceSpan {
+    text_start: u64 = 0,
+    text_end: u64 = 0,
+    row: u64 = 0,
+    start_col: u64 = 0,
+    end_col: u64 = 0,
+    linear_columns: bool = false,
+}
+
+struct SearchCorpus {
+    text: str = "",
+    spans: Vec<SearchSourceSpan> = Vec.new<SearchSourceSpan>(),
+}
+
+pub struct AltScreenSearchIndex {
+    source_lines: Vec<str> = Vec.new<str>(),
+    has_source: bool = false,
+    corpus: SearchCorpus = SearchCorpus {},
+    has_corpus: bool = false,
+    normalized_query: str = "",
+    has_query: bool = false,
+    matches: Vec<AltScreenSearchMatch> = Vec.new<AltScreenSearchMatch>(),
+}
+
+fn next_search_cluster(text: str, at: u64) -> (u64, u64) {
+    let cluster = std.text.cluster_at(text, at)
+    let segment = text[at..cluster.end]
+    (cluster.end, std.text.grapheme_width(segment))
+}
+
+fn is_printable_ascii(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() {
+        let byte = line.byte(i)
+        if byte < 0x20 || byte > 0x7e {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn is_whitespace_segment(segment: str) -> bool {
+    if segment.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < segment.len() {
+        let decoded = std.text.decode_char(segment, i)
+        if !std.text.is_whitespace(decoded.c) {
+            return false
+        }
+        i += decoded.len
+    }
+    true
+}
+
+fn append_separator(mut chunks: Vec<str>, text_length: u64, pending_separator: bool) -> (u64, bool) {
+    if pending_separator {
+        chunks.push(" ")
+        (text_length + 1, false)
+    } else {
+        (text_length, pending_separator)
+    }
+}
+
+fn build_search_corpus(lines: Vec<str>) -> SearchCorpus {
+    let chunks = Vec.new<str>()
+    let spans = Vec.new<SearchSourceSpan>()
+    let text_length: u64 = 0
+    let pending_separator = false
+    let row: u64 = 0
+    while row < lines.len() {
+        let line = tui_utils.strip_terminal_sequences(lines[row])
+        let column: u64 = 0
+        if is_printable_ascii(line) {
+            let index: u64 = 0
+            while index < line.len() {
+                if line.byte(index) == 0x20 {
+                    if text_length > 0 {
+                        pending_separator = true
+                    }
+                    column += 1
+                    index += 1
+                    continue
+                }
+                let end = index + 1
+                while end < line.len() && line.byte(end) != 0x20 {
+                    end += 1
+                }
+                let updated = append_separator(mut chunks, text_length, pending_separator)
+                text_length = updated.0
+                pending_separator = updated.1
+                let text = line[index..end]
+                chunks.push(text.clone())
+                spans.push(SearchSourceSpan {
+                    text_start: text_length,
+                    text_end: text_length + text.len(),
+                    row,
+                    start_col: column,
+                    end_col: column + text.len(),
+                    linear_columns: true,
+                })
+                text_length += text.len()
+                column += text.len()
+                index = end
+            }
+        } else {
+            let index: u64 = 0
+            while index < line.len() {
+                let step = next_search_cluster(line, index)
+                let segment = line[index..step.0]
+                let width = step.1
+                if is_whitespace_segment(segment) {
+                    if text_length > 0 {
+                        pending_separator = true
+                    }
+                    column += width
+                    index = step.0
+                    continue
+                }
+                let updated = append_separator(mut chunks, text_length, pending_separator)
+                text_length = updated.0
+                pending_separator = updated.1
+                chunks.push(segment.clone())
+                spans.push(SearchSourceSpan {
+                    text_start: text_length,
+                    text_end: text_length + segment.len(),
+                    row,
+                    start_col: column,
+                    end_col: column + width,
+                    linear_columns: false,
+                })
+                text_length += segment.len()
+                column += width
+                index = step.0
+            }
+        }
+        if text_length > 0 {
+            pending_separator = true
+        }
+        row += 1
+    }
+    let text = std.text.join(chunks, "")
+    SearchCorpus { text, spans }
+}
+
+fn normalize_search_query(query: str) -> str {
+    let result = ""
+    let pending_space = false
+    let i: u64 = 0
+    while i < query.len() {
+        let decoded = std.text.decode_char(query, i)
+        let segment = query[i..i + decoded.len]
+        if std.text.is_whitespace(decoded.c) {
+            if result.len() > 0 {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                result.push(" ")
+                pending_space = false
+            }
+            result.push(segment)
+        }
+        i += decoded.len
+    }
+    result
+}
+
+fn search_span_col_start(span: SearchSourceSpan, match_start: u64) -> u64 {
+    if span.linear_columns {
+        let offset = if match_start > span.text_start { match_start - span.text_start } else { 0 }
+        span.start_col + offset
+    } else {
+        span.start_col
+    }
+}
+
+fn search_span_col_end(span: SearchSourceSpan, match_end: u64) -> u64 {
+    if span.linear_columns {
+        let clipped_end = if match_end < span.text_end { match_end } else { span.text_end }
+        let offset = if clipped_end > span.text_start { clipped_end - span.text_start } else { 0 }
+        let result = span.start_col + offset
+        if result < span.start_col {
+            span.start_col
+        } else {
+            result
+        }
+    } else {
+        span.end_col
+    }
+}
+
+fn find_corpus_matches(corpus: SearchCorpus, normalized_query: str) -> Vec<AltScreenSearchMatch> {
+    let matches = Vec.new<AltScreenSearchMatch>()
+    if normalized_query.len() == 0 {
+        return matches
+    }
+    let lowered_text = std.text.ascii_lower_str(corpus.text)
+    let lowered_query = std.text.ascii_lower_str(normalized_query)
+    let search_from: u64 = 0
+    let span_index: u64 = 0
+    while search_from <= lowered_text.len() {
+        let match_start = match std.text.find_sub_in(lowered_text, search_from, lowered_text.len(), lowered_query) {
+            Option.Some(found) => found,
+            Option.None => break,
+        }
+        let match_end = match_start + lowered_query.len()
+        while span_index < corpus.spans.len() && corpus.spans[span_index].text_end <= match_start {
+            span_index += 1
+        }
+        let segments = Vec.new<AltScreenSearchSegment>()
+        let index = span_index
+        while index < corpus.spans.len() {
+            let span = corpus.spans[index]
+            if span.text_start >= match_end {
+                break
+            }
+            if span.text_end <= match_start {
+                index += 1
+                continue
+            }
+            let start_col = search_span_col_start(span, match_start)
+            let end_col = search_span_col_end(span, match_end)
+            let merged = merge_search_segment(mut segments, span.row, start_col, end_col)
+            if !merged {
+                segments.push(AltScreenSearchSegment { row: span.row, start_col, end_col })
+            }
+            index += 1
+        }
+        while span_index < corpus.spans.len() && corpus.spans[span_index].text_end <= match_end {
+            span_index += 1
+        }
+        if segments.len() > 0 {
+            matches.push(AltScreenSearchMatch { segments })
+        }
+        let next_from = match_end
+        if next_from <= search_from {
+            search_from += 1
+        } else {
+            search_from = next_from
+        }
+    }
+    matches
+}
+
+fn merge_search_segment(mut segments: Vec<AltScreenSearchSegment>, row: u64, start_col: u64, end_col: u64) -> bool {
+    if segments.len() == 0 {
+        return false
+    }
+    let last_index = segments.len() - 1
+    let previous = segments[last_index]
+    if previous.row == row && start_col <= previous.end_col {
+        let merged_end = if previous.end_col > end_col { previous.end_col } else { end_col }
+        segments[last_index] = AltScreenSearchSegment {
+            row: previous.row,
+            start_col: previous.start_col,
+            end_col: merged_end,
+        }
+        return true
+    }
+    false
+}
+
+pub fn find_alt_screen_search_matches(lines: Vec<str>, query: str) -> Vec<AltScreenSearchMatch> {
+    let normalized_query = normalize_search_query(query)
+    if normalized_query.len() == 0 {
+        return Vec.new<AltScreenSearchMatch>()
+    }
+    find_corpus_matches(build_search_corpus(lines), normalized_query)
+}
+
+pub fn get_alt_screen_search_match_key(match_entry: AltScreenSearchMatch) -> str {
+    if match_entry.segments.len() == 0 {
+        return ""
+    }
+    let first = match_entry.segments[0]
+    let last = match_entry.segments[match_entry.segments.len() - 1]
+    "${first.row}:${first.start_col}:${last.row}:${last.end_col}"
+}
+
+fn search_source_changed(previous: Vec<str>, current: Vec<str>) -> bool {
+    if previous.len() != current.len() {
+        return true
+    }
+    let index: u64 = 0
+    while index < current.len() {
+        if previous[index] != current[index] {
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+pub fn AltScreenSearchIndex.search(
+    mut index: AltScreenSearchIndex,
+    lines: Vec<str>,
+    query: str,
+) -> AltScreenSearchResult {
+    let source_changed = !index.has_source || search_source_changed(index.source_lines, lines)
+    if source_changed || !index.has_corpus {
+        index.source_lines = lines.clone()
+        index.has_source = true
+        index.corpus = build_search_corpus(lines)
+        index.has_corpus = true
+    }
+    let normalized_query = normalize_search_query(query)
+    let query_changed = !index.has_query || normalized_query != index.normalized_query
+    let changed = source_changed || query_changed
+    if changed {
+        index.normalized_query = normalized_query.clone()
+        index.has_query = true
+        index.matches = find_corpus_matches(index.corpus, normalized_query)
+    }
+    AltScreenSearchResult { matches: index.matches.clone(), changed }
+}
+
+pub struct AltScreenSearchComp {
+    pub input: InputComp = InputComp {},
+    pub result_count: u64 = 0,
+    pub result_index: i64 = -1,
+    pub previous_button_start: i64 = -1,
+    pub previous_button_end: i64 = -1,
+    pub next_button_start: i64 = -1,
+    pub next_button_end: i64 = -1,
+    pub hovered_navigation_direction: i64 = 0,
+    pub focused: bool = false,
+    pub query_changed: bool = false,
+    pub previous_key_label: str = "",
+    pub next_key_label: str = "",
+    pub is_macos: bool = false,
+    pub navigation_button_style: Option<tui_colors.TextStyle> = .None,
+    pub style_mode: tui_colors.ColorMode = tui_colors.ColorMode.Ansi256,
+}
+
+pub fn AltScreenSearchComp.new(
+    is_macos: bool,
+    previous_key_label: str,
+    next_key_label: str,
+) -> AltScreenSearchComp {
+    let input = InputComp.with_style(
+        " ",
+        "Find in transcript",
+        Option.Some(tui_colors.TextStyle { dim: true }),
+        tui_colors.ColorMode.Ansi256,
+    )
+    AltScreenSearchComp {
+        input,
+        is_macos,
+        previous_key_label: previous_key_label.clone(),
+        next_key_label: next_key_label.clone(),
+    }
+}
+
+pub fn AltScreenSearchComp.set_focused(mut c: AltScreenSearchComp, focused: bool) {
+    c.focused = focused
+    InputComp.set_focused(mut c.input, focused)
+}
+
+pub fn AltScreenSearchComp.query(c: view AltScreenSearchComp) -> str {
+    c.input.value.clone()
+}
+
+pub fn AltScreenSearchComp.set_result(mut c: AltScreenSearchComp, index: i64, count: u64) {
+    c.result_index = index
+    c.result_count = count
+}
+
+pub fn AltScreenSearchComp.navigation_direction_at(c: view AltScreenSearchComp, row: i64, column: i64) -> i64 {
+    if row != 2 {
+        return 0
+    }
+    if column >= c.previous_button_start && column < c.previous_button_end {
+        return -1
+    }
+    if column >= c.next_button_start && column < c.next_button_end {
+        return 1
+    }
+    0
+}
+
+pub fn AltScreenSearchComp.set_hovered_navigation_direction(mut c: AltScreenSearchComp, direction: i64) -> bool {
+    let normalized = if direction < 0 { -1 } else if direction > 0 { 1 } else { 0 }
+    if c.hovered_navigation_direction == normalized {
+        return false
+    }
+    c.hovered_navigation_direction = normalized
+    true
+}
+
+pub fn AltScreenSearchComp.take_query_changed(mut c: AltScreenSearchComp) -> bool {
+    let changed = c.query_changed
+    c.query_changed = false
+    changed
+}
+
+pub fn AltScreenSearchComp.handle_input(mut c: AltScreenSearchComp, data: str) -> KeyOutcome {
+    let previous = c.input.value.clone()
+    let outcome = input_handle_input(mut c.input, data)
+    if c.input.value != previous {
+        c.query_changed = true
+    }
+    outcome
+}
+
+pub fn AltScreenSearchComp.invalidate(mut c: AltScreenSearchComp) {
+    InputComp.invalidate(mut c.input)
+}
+
+fn search_is_alt_label(part: str) -> bool {
+    if part.len() != 3 {
+        return false
+    }
+    let b0 = part.byte(0)
+    let b1 = part.byte(1)
+    let b2 = part.byte(2)
+    let l0 = if b0 >= 65 && b0 <= 90 { b0 + 32 } else { b0 }
+    let l1 = if b1 >= 65 && b1 <= 90 { b1 + 32 } else { b1 }
+    let l2 = if b2 >= 65 && b2 <= 90 { b2 + 32 } else { b2 }
+    l0 == 97 && l1 == 108 && l2 == 116
+}
+
+fn search_format_key_label(key_label: str, is_macos: bool) -> str {
+    if key_label.len() == 0 {
+        return "Unbound"
+    }
+    let result = ""
+    let parts = std.text.split(key_label, "+")
+    let index: u64 = 0
+    while index < parts.len() {
+        if index > 0 {
+            result.push("+")
+        }
+        let part = parts[index]
+        if is_macos && search_is_alt_label(part) {
+            result.push("Option")
+        } else if part.len() > 0 {
+            let first = part.byte(0)
+            if first >= 97 && first <= 122 {
+                result.push(std.text.from_scalar((first - 32).to_u32()))
+            } else {
+                result.push(part[0..1].clone())
+            }
+            if part.len() > 1 {
+                result.push(part[1..part.len()].clone())
+            }
+        }
+        index += 1
+    }
+    result
+}
+
+fn search_style_button(text: str, hovered: bool, style: Option<tui_colors.TextStyle>, mode: tui_colors.ColorMode) -> str {
+    if hovered {
+        match style {
+            Option.Some(value) => return tui_colors.style_text(text, value, mode),
+            Option.None => (),
+        }
+    }
+    text.clone()
+}
+
+fn search_truncate(line: str, width: u64) -> str {
+    tui_utils.truncate_to_width_with(line, width, "", false)
+}
+
+pub fn render_alt_screen_search(mut c: AltScreenSearchComp, width: u64) -> Vec<str> {
+    let safe_width = if width < 1 { 1 } else { width }
+    let inner_width = if safe_width > 2 { safe_width - 2 } else { 0 }
+    let previous_key = search_format_key_label(c.previous_key_label, c.is_macos)
+    let next_key = search_format_key_label(c.next_key_label, c.is_macos)
+    let query = c.input.value.clone()
+    let result = if query.len() == 0 {
+        ""
+    } else if c.result_count == 0 {
+        "No matches"
+    } else {
+        "${c.result_index + 1}/${c.result_count}"
+    }
+    let result_space = if inner_width > 3 { inner_width - 3 } else { 0 }
+    let visible_result = search_truncate(result, result_space)
+    let result_text = if visible_result.len() > 0 {
+        "\u{1b}[2m ${visible_result} \u{1b}[22m"
+    } else {
+        ""
+    }
+    let result_width = tui_utils.visible_width(result_text)
+    let input_width = if inner_width > result_width { inner_width - result_width } else { 0 }
+    let input_width_for_render = if input_width < 1 { 1 } else { input_width }
+    let input_lines = render_input(c.input, input_width_for_render)
+    let first_input_line = if input_lines.len() > 0 { input_lines[0].clone() } else { "" }
+    let input_line = search_truncate(first_input_line, input_width)
+    let input_line_width = tui_utils.visible_width(input_line)
+    let input_padding = if input_width > input_line_width { input_width - input_line_width } else { 0 }
+    let content = input_line.clone()
+    append_search_spaces(mut content, input_padding)
+    content.push(result_text)
+    let previous_button = "↑ ${previous_key}"
+    let next_button = "↓ ${next_key}"
+    let separator = " · "
+    let outer_gap_width = 1
+    let available_controls_width = if inner_width > outer_gap_width * 2 + 1 {
+        inner_width - outer_gap_width * 2 - 1
+    } else {
+        0
+    }
+    let previous_width = tui_utils.visible_width(previous_button)
+    let next_width = tui_utils.visible_width(next_button)
+    let separator_width = tui_utils.visible_width(separator)
+    let controls_width = previous_width + separator_width + next_width
+    let previous_display = previous_button.clone()
+    let next_display = next_button.clone()
+    let separator_display = separator.clone()
+    if controls_width > available_controls_width {
+        previous_display = "↑"
+        next_display = "↓"
+        separator_display = " "
+        previous_width = tui_utils.visible_width(previous_display)
+        next_width = tui_utils.visible_width(next_display)
+        separator_width = tui_utils.visible_width(separator_display)
+        controls_width = previous_width + separator_width + next_width
+    }
+    let show_buttons = controls_width <= available_controls_width
+    let rendered_buttons = ""
+    if show_buttons {
+        let prev_styled = search_style_button(
+            previous_display,
+            c.hovered_navigation_direction == -1,
+            c.navigation_button_style,
+            c.style_mode,
+        )
+        let next_styled = search_style_button(
+            next_display,
+            c.hovered_navigation_direction == 1,
+            c.navigation_button_style,
+            c.style_mode,
+        )
+        rendered_buttons.push(prev_styled)
+        rendered_buttons.push(separator_display)
+        rendered_buttons.push(next_styled)
+    }
+    let outer_gaps_width = if show_buttons { outer_gap_width * 2 } else { 0 }
+    let right_rule_width = if rendered_buttons.len() > 0 && inner_width > controls_width + outer_gaps_width {
+        1
+    } else {
+        0
+    }
+    let buttons_width = if show_buttons { controls_width } else { 0 }
+    let occupied = buttons_width + outer_gaps_width + right_rule_width
+    let left_rule_width = if inner_width > occupied { inner_width - occupied } else { 0 }
+    let previous_start = 1 + left_rule_width + outer_gap_width
+    c.previous_button_start = if show_buttons { previous_start.to_i64() } else { -1 }
+    c.previous_button_end = if show_buttons {
+        (previous_start + previous_width).to_i64()
+    } else {
+        -1
+    }
+    c.next_button_start = if show_buttons {
+        c.previous_button_end + separator_width.to_i64()
+    } else {
+        -1
+    }
+    c.next_button_end = if show_buttons {
+        c.next_button_start + next_width.to_i64()
+    } else {
+        -1
+    }
+    if safe_width == 1 {
+        let lines = Vec.new<str>()
+        lines.push("┌")
+        lines.push("│")
+        lines.push("└")
+        return lines
+    }
+    let top = "┌${search_repeat_dashes(inner_width)}┐"
+    let middle = "│${content}│"
+    let bottom = "└${search_repeat_dashes(left_rule_width)}${if rendered_buttons.len() > 0 { " " } else { "" }}${rendered_buttons}${if rendered_buttons.len() > 0 { " " } else { "" }}${search_repeat_dashes(right_rule_width)}┘"
+    let lines = Vec.new<str>()
+    lines.push(top)
+    lines.push(middle)
+    lines.push(bottom)
+    lines
+}
+
+fn append_search_spaces(mut text: str, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        text.push(" ")
+        i += 1
+    }
+}
+
+fn search_repeat_dashes(count: u64) -> str {
+    let text = ""
+    let i: u64 = 0
+    while i < count {
+        text.push("─")
+        i += 1
+    }
+    text
+}

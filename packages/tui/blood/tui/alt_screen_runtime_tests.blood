@@ -1,0 +1,354 @@
+namespace pi_tui_alt_screen_runtime_tests
+
+pub layer ClipboardProcess: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let _ = cmd
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "clipboard text", stderr: "" }
+    }
+    ..
+}
+
+pub layer FailingProcess: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let _ = cmd
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    ..
+}
+
+fn memory_runtime() -> pi_tui.AltScreenProcessRuntime {
+    let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+    pi_tui.AltScreenProcessRuntime.new(screen)
+}
+
+test "alt runtime defaults idle poll timeout and error flags" {
+    let runtime = memory_runtime()
+    assert !runtime.exit_requested
+    assert runtime.exit_code == 0
+    assert !runtime.copy_write_failed
+    assert !runtime.url_open_failed
+    assert !runtime.clipboard_read_failed
+    assert runtime.pending_right_click_paste.is_none()
+    assert runtime.last_right_click_paste_count == 0
+    assert runtime.next_poll_timeout_ms(0) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+    assert runtime.next_poll_timeout_ms(1000) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+    assert runtime.next_poll_timeout_ms(900000) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+}
+
+test "alt runtime poll timeout respects stdin pending deadline" {
+    let runtime = memory_runtime()
+    let _ = runtime.stdin_buffer.feed("\u{1b}", 1000)
+    assert runtime.stdin_buffer.pending_deadline_ms() == Option.Some(1010)
+    assert runtime.next_poll_timeout_ms(1000) == 10
+    assert runtime.next_poll_timeout_ms(1005) == 5
+    assert runtime.next_poll_timeout_ms(1010) == 0
+    assert runtime.next_poll_timeout_ms(1020) == 0
+    let capped = memory_runtime()
+    let _ = capped.stdin_buffer.feed("\u{1b}[", 1000)
+    assert capped.stdin_buffer.pending_deadline_ms() == Option.Some(1050)
+    assert capped.next_poll_timeout_ms(1000) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+    assert capped.next_poll_timeout_ms(1020) == 30
+}
+
+test "alt runtime poll timeout uses earliest flash deadline" {
+    let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+    screen.flash_for("late", 30, 1000)
+    screen.flash_for("early", 10, 1000)
+    let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+    assert runtime.next_poll_timeout_ms(1000) == 10
+    assert runtime.next_poll_timeout_ms(1006) == 4
+    assert runtime.next_poll_timeout_ms(1010) == 0
+    assert runtime.next_poll_timeout_ms(1050) == 0
+}
+
+test "alt runtime poll timeout respects scrollbar hide deadline" {
+    let runtime = memory_runtime()
+    runtime.screen.implicit_scroll_view.scrollbar_hide_deadline_ms = Option.Some(1015)
+    assert runtime.next_poll_timeout_ms(1000) == 15
+    assert runtime.next_poll_timeout_ms(1015) == 0
+    assert runtime.next_poll_timeout_ms(1030) == 0
+    runtime.screen.implicit_scroll_view.scrollbar_hide_deadline_ms = Option.Some(2000)
+    assert runtime.next_poll_timeout_ms(1000) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+    assert runtime.next_poll_timeout_ms(1985) == 15
+}
+
+test "alt runtime poll timeout respects selection auto-scroll deadline" {
+    let runtime = memory_runtime()
+    runtime.screen.selection_auto_scroll_due_ms = Option.Some(1025)
+    assert runtime.next_poll_timeout_ms(1000) == 25
+    assert runtime.next_poll_timeout_ms(1025) == 0
+    runtime.screen.selection_auto_scroll_due_ms = Option.Some(2000)
+    assert runtime.next_poll_timeout_ms(1000) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+    assert runtime.next_poll_timeout_ms(1980) == 20
+}
+
+test "alt runtime poll timeout chooses earliest of stdin and timer deadlines" {
+    let runtime = memory_runtime()
+    let _ = runtime.stdin_buffer.feed("\u{1b}[", 1000)
+    runtime.screen.flash_for("later", 40, 1000)
+    assert runtime.next_poll_timeout_ms(1000) == 40
+    runtime.screen.selection_auto_scroll_due_ms = Option.Some(1020)
+    assert runtime.next_poll_timeout_ms(1000) == 20
+    let stdin_first = memory_runtime()
+    let _ = stdin_first.stdin_buffer.feed("\u{1b}", 1000)
+    stdin_first.screen.flash_for("later", 40, 1000)
+    stdin_first.screen.selection_auto_scroll_due_ms = Option.Some(1030)
+    assert stdin_first.next_poll_timeout_ms(1000) == 10
+}
+
+test "alt runtime apply advance expires flash timer and returns to idle poll" {
+    let runtime = memory_runtime()
+    runtime.screen.start(0)
+    let _ = runtime.screen.terminal.take_output()
+    runtime.screen.flash_for("saved", 100, 0)
+    assert runtime.next_poll_timeout_ms(0) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+    assert runtime.next_poll_timeout_ms(90) == 10
+    assert runtime.apply_advance(100)
+    assert runtime.screen.flashes.entries.len() == 0
+    assert runtime.screen.next_timer_deadline_ms().is_none()
+    assert runtime.next_poll_timeout_ms(100) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+    assert !runtime.apply_advance(101)
+}
+
+test "alt runtime cancellation stops started screen and exits zero" {
+    provide { std.sys.Clock.Fixed } {
+        let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+        screen.start(0)
+        let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+        assert !runtime.screen.stopped
+        runtime.handle_input("\u{03}")
+        assert runtime.exit_requested
+        assert runtime.exit_code == 0
+        assert runtime.screen.stopped
+    }
+}
+
+test "alt runtime ignores input after exit and empty input" {
+    provide { std.sys.Clock.Fixed } {
+        let runtime = memory_runtime()
+        runtime.handle_input("")
+        assert !runtime.exit_requested
+        runtime.handle_input("x")
+        assert !runtime.exit_requested
+        runtime.finish_exit(7)
+        runtime.handle_input("\u{03}")
+        assert runtime.exit_requested
+        assert runtime.exit_code == 7
+    }
+}
+
+test "alt runtime flush output writes queued bytes and reports broken pipe" {
+    provide { std.sys.Stdio.Capture } {
+        let runtime = memory_runtime()
+        runtime.screen.terminal.write("hello")
+        assert runtime.flush_output()
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "hello"
+        assert runtime.flush_output()
+    }
+    provide { std.sys.Stdio.BrokenPipe } {
+        let runtime = memory_runtime()
+        runtime.screen.terminal.write("lost")
+        assert !runtime.flush_output()
+        assert runtime.flush_output()
+    }
+}
+
+test "alt runtime reads queued stdin events and honors cancel input" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+        screen.start(0)
+        let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+        std.sys.Stdio.Capture.feed_text("a")
+        assert runtime.read_and_queue_input(0)
+        runtime.drain_stdin_events(0)
+        assert !runtime.exit_requested
+        std.sys.Stdio.Capture.feed_text("\u{03}")
+        assert runtime.read_and_queue_input(1)
+        runtime.drain_stdin_events(1)
+        assert runtime.exit_requested
+        assert runtime.exit_code == 0
+        assert runtime.screen.stopped
+    }
+}
+
+test "alt runtime reads eof as clean exit and stops screen" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+        screen.start(0)
+        let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+        assert !runtime.exit_requested
+        assert !runtime.read_and_queue_input(0)
+        assert runtime.exit_requested
+        assert runtime.exit_code == 0
+        assert runtime.screen.stopped
+    }
+}
+
+test "alt runtime host copy failure clears request and records error flash" {
+    provide { std.sys.Process.Test, tui_native.NativePlatform.Unavailable } {
+        let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+        screen.copy_mode = pi_tui.AltScreenCopyMode.External
+        let request = screen.copy_text_to_clipboard("copy me", 100)
+        assert request == pi_tui.AltScreenCopyRequest.Pending
+        assert screen.pending_copy == Option.Some("copy me")
+        let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+        runtime.process_host_requests(100)
+        assert runtime.copy_write_failed
+        assert runtime.screen.pending_copy.is_none()
+        assert runtime.screen.flashes.entries.len() == 1
+        assert runtime.screen.flashes.entries[0].message == "Copy failed"
+        assert runtime.screen.flashes.entries[0].expires_at_ms == 100 + pi_tui.ALT_SCREEN_COPY_ERROR_FLASH_DURATION_MS
+    }
+}
+
+test "alt runtime copy outcome updates error flag and flash duration" {
+    let success = memory_runtime()
+    success.apply_copy_outcome(true, 200)
+    assert !success.copy_write_failed
+    assert success.screen.flashes.entries.len() == 1
+    assert success.screen.flashes.entries[0].message == "Copied!"
+    assert success.screen.flashes.entries[0].expires_at_ms == 200 + pi_tui.ALT_SCREEN_FLASH_DEFAULT_DURATION_MS
+    let failure = memory_runtime()
+    failure.apply_copy_outcome(false, 300)
+    assert failure.copy_write_failed
+    assert failure.screen.flashes.entries.len() == 1
+    assert failure.screen.flashes.entries[0].message == "Copy failed"
+    assert failure.screen.flashes.entries[0].expires_at_ms == 300 + pi_tui.ALT_SCREEN_COPY_ERROR_FLASH_DURATION_MS
+}
+
+test "alt runtime pending open url processes safe and unsafe targets" {
+    provide { std.sys.Process.Test, tui_native.NativePlatform.Unavailable } {
+        let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+        screen.pending_open_url = Option.Some("https://example.com")
+        let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+        runtime.process_host_requests(100)
+        assert !runtime.url_open_failed
+        assert runtime.screen.pending_open_url.is_none()
+        runtime.screen.pending_open_url = Option.Some("javascript:alert(1)")
+        runtime.process_host_requests(110)
+        assert runtime.url_open_failed
+        assert runtime.screen.pending_open_url.is_none()
+    }
+}
+
+test "alt runtime safe url open failure records flag" {
+    provide { std.sys.Process.Test, FailingProcess, tui_native.NativePlatform.Unavailable } {
+        let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(80, 24), false, "")
+        screen.pending_open_url = Option.Some("https://example.com")
+        let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+        runtime.process_host_requests(100)
+        assert runtime.url_open_failed
+        assert runtime.screen.pending_open_url.is_none()
+    }
+}
+
+test "alt runtime open url outcome records only failures" {
+    let runtime = memory_runtime()
+    runtime.apply_open_url_outcome(true)
+    assert !runtime.url_open_failed
+    runtime.apply_open_url_outcome(false)
+    assert runtime.url_open_failed
+}
+
+test "alt runtime right click paste reads clipboard once per count" {
+    provide { std.sys.Process.Test, ClipboardProcess, tui_native.NativePlatform.Unavailable } {
+        let runtime = memory_runtime()
+        assert runtime.screen.right_click_paste_count == 0
+        runtime.process_host_requests(100)
+        assert runtime.last_right_click_paste_count == 0
+        assert runtime.take_pending_right_click_paste().is_none()
+        runtime.screen.right_click_paste_count = 1
+        runtime.process_host_requests(110)
+        assert runtime.last_right_click_paste_count == 1
+        assert runtime.take_pending_right_click_paste() == Option.Some("clipboard text")
+        assert runtime.take_pending_right_click_paste().is_none()
+        runtime.process_host_requests(120)
+        assert runtime.take_pending_right_click_paste().is_none()
+        runtime.screen.right_click_paste_count = 2
+        runtime.process_host_requests(130)
+        assert runtime.last_right_click_paste_count == 2
+        assert runtime.take_pending_right_click_paste() == Option.Some("clipboard text")
+        assert !runtime.clipboard_read_failed
+    }
+}
+
+test "alt runtime right click request clears stale paste and records read failure" {
+    let runtime = memory_runtime()
+    runtime.pending_right_click_paste = Option.Some("stale")
+    assert !runtime.take_right_click_paste_request(0)
+    assert runtime.pending_right_click_paste == Option.Some("stale")
+    assert runtime.take_right_click_paste_request(1)
+    assert runtime.last_right_click_paste_count == 1
+    assert runtime.pending_right_click_paste.is_none()
+    assert !runtime.take_right_click_paste_request(1)
+    runtime.apply_right_click_clipboard(Option.Some("fresh"))
+    assert runtime.pending_right_click_paste == Option.Some("fresh")
+    runtime.apply_right_click_clipboard(Option.Some(""))
+    assert runtime.pending_right_click_paste.is_none()
+    runtime.apply_right_click_clipboard(Option.None)
+    assert runtime.clipboard_read_failed
+    assert runtime.pending_right_click_paste.is_none()
+}
+
+test "alt runtime right click clipboard read failure is recorded" {
+    provide { std.sys.Process.Test, FailingProcess, tui_native.NativePlatform.Unavailable } {
+        let runtime = memory_runtime()
+        runtime.screen.right_click_paste_count = 3
+        runtime.pending_right_click_paste = Option.Some("stale")
+        runtime.process_host_requests(100)
+        assert runtime.clipboard_read_failed
+        assert runtime.last_right_click_paste_count == 3
+        assert runtime.pending_right_click_paste.is_none()
+    }
+}
+
+test "alt runtime poll timeout respects progress keepalive deadline" {
+    let runtime = memory_runtime()
+    runtime.screen.terminal.set_progress(true, 1000)
+    assert runtime.next_poll_timeout_ms(1000) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+    assert runtime.next_poll_timeout_ms(1960) == 40
+    assert runtime.next_poll_timeout_ms(2000) == 0
+    let _ = runtime.screen.terminal.take_output()
+    assert runtime.screen.terminal.tick(2000)
+    assert runtime.screen.terminal.next_progress_keepalive_deadline_ms() == Option.Some(3000)
+    assert runtime.next_poll_timeout_ms(2960) == 40
+    runtime.screen.terminal.set_progress(false, 2000)
+    assert runtime.next_poll_timeout_ms(2000) == pi_tui.PROCESS_RUNTIME_POLL_INTERVAL_MS
+}
+
+test "alt runtime flush write log appends and records failure" {
+    provide { std.sys.MemFs } {
+        let runtime = memory_runtime()
+        runtime.screen.terminal.configure_write_log("/logs/alt.log")
+        runtime.screen.terminal.write("one ")
+        runtime.screen.terminal.write("two")
+        assert runtime.flush_write_log()
+        assert pi_tui.host_read_text_file("/logs/alt.log") == Option.Some("one two")
+        assert pi_tui.host_write_text_file("/logs/blocker", "file")
+        runtime.screen.terminal.configure_write_log("/logs/blocker/alt.log")
+        runtime.screen.terminal.write("lost")
+        assert !runtime.flush_write_log()
+        assert runtime.write_log_write_failed
+    }
+}
+
+test "alt runtime synthesizes right click paste into focused input" {
+    provide { std.sys.Process.Test, ClipboardProcess, tui_native.NativePlatform.Unavailable } {
+        let screen = pi_tui.TuiAltScreen.with_defaults(pi_tui.Terminal.memory(40, 6), false, "")
+        screen.add_child(pi_tui.Component.input("> ", ""))
+        screen.start(0)
+        let _ = screen.advance(1)
+        assert screen.set_focus_child(0)
+        let runtime = pi_tui.AltScreenProcessRuntime.new(screen)
+        runtime.screen.right_click_paste_count = 1
+        runtime.process_host_requests(10)
+        assert runtime.pending_right_click_paste == Option.Some("clipboard text")
+        match runtime.screen.get_child(0) {
+            Option.Some(pi_tui.Component.Input(input)) => {
+                assert input.value == "clipboard text"
+                assert input.focused
+            },
+            _ => assert false,
+        }
+    }
+}

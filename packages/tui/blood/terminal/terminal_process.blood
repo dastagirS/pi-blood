@@ -1,0 +1,942 @@
+namespace tui_terminal
+
+priv const TP_DEFAULT_ESCAPE_TIMEOUT_MS: u64 = 10
+priv const TP_DEFAULT_SSH_ESCAPE_TIMEOUT_MS: u64 = 100
+priv const TP_NEGOTIATION_FLUSH_TIMEOUT_MS: u64 = 150
+priv const TP_KITTY_PROTOCOL_QUERY: str = "\u{1b}[>7u\u{1b}[?u"
+priv const TP_DEVICE_ATTRIBUTES_QUERY: str = "\u{1b}[c"
+priv const TP_NATIVE_SHIFT_ENTER_SEQUENCE: str = "\u{1b}[13;2u"
+priv const TP_PROGRESS_ACTIVE_SEQUENCE: str = "\u{1b}]9;4;3\u{7}"
+priv const TP_PROGRESS_CLEAR_SEQUENCE: str = "\u{1b}]9;4;0\u{7}"
+priv const TP_PROGRESS_KEEPALIVE_MS: u64 = 1000
+priv const TP_BRACKETED_PASTE_ENABLE: str = "\u{1b}[?2004h"
+priv const TP_BRACKETED_PASTE_DISABLE: str = "\u{1b}[?2004l"
+priv const TP_BRACKETED_PASTE_START: str = "\u{1b}[200~"
+priv const TP_BRACKETED_PASTE_END: str = "\u{1b}[201~"
+priv const TP_KITTY_PROTOCOL_DISABLE: str = "\u{1b}[<u"
+priv const TP_MODIFY_OTHER_KEYS_ENABLE: str = "\u{1b}[>4;2m"
+priv const TP_MODIFY_OTHER_KEYS_DISABLE: str = "\u{1b}[>4;0m"
+priv const TP_DEFAULT_COLUMNS: u64 = 80
+priv const TP_DEFAULT_ROWS: u64 = 24
+priv const TP_ESC_BYTE: u8 = 27
+priv const TP_MAX_SAFE_F64_INTEGER: f64 = 9007199254740991.0
+
+/// Terminal dimensions in character cells.
+@derive(Copy, Eq)
+pub struct TerminalDimensions {
+    pub columns: u64
+    pub rows: u64
+}
+
+/// Keyboard protocol negotiation reply parsed from terminal input.
+@derive(Copy, Eq)
+pub enum KeyboardProtocolNegotiationSequence {
+    KittyFlags(u64)
+    DeviceAttributes
+}
+
+/// Explicit environment inputs that select ProcessTerminal protocol behavior.
+pub struct TerminalProcessEnvironment {
+    pub platform: str = ""
+    pub term_program: str = ""
+    pub pi_tui_esc_timeout: str = ""
+    pub ssh_connection: str = ""
+    pub ssh_tty: str = ""
+    pub pi_program_status: Option<str> = .None
+    pub pi_tui_write_log: str = ""
+    pub columns: str = ""
+    pub lines: str = ""
+}
+
+/// Explicit process state supplied when starting a terminal session.
+@derive(Copy, Eq)
+pub struct TerminalStartOptions {
+    pub stdin_is_raw: bool = false
+    pub pid: i64 = 0
+    pub windows_vt_input_available: bool = false
+}
+
+/// Pure ProcessTerminal state: protocol negotiation, output sequences, and lifecycle.
+pub struct ProcessTerminal {
+    pub environment: TerminalProcessEnvironment = TerminalProcessEnvironment {}
+    pub shift_pressed: bool = false
+    pub started: bool = false
+    pub stdin_is_raw: bool = false
+    pub was_raw: bool = false
+    pub raw_mode_capable: bool = true
+    pub stdin_encoding_utf8: bool = false
+    pub stdin_paused: bool = true
+    pub resize_listener_active: bool = false
+    pub dimensions_refresh_requested: bool = false
+    pub windows_vt_input_enabled: bool = false
+    pub kitty_protocol_active: bool = false
+    pub modify_other_keys_active: bool = false
+    pub keyboard_protocol_pushed: bool = false
+    pub pending_keyboard_protocol_device_attributes: u64 = 0
+    pub keyboard_protocol_negotiation_buffer: str = ""
+    pub negotiation_flush_due_ms: Option<u64> = .None
+    pub stdin_buffer: Option<StdinBuffer> = .None
+    pub progress_active: bool = false
+    pub progress_keepalive_due_ms: Option<u64> = Option.None
+    pub program_status: Option<ProgramStatus> = .None
+    pub program_status_supported: bool = false
+    pub program_status_query_pending: bool = false
+    pub write_log_path: str = ""
+    pub write_log_entries: Vec<str> = Vec.new<str>()
+    pub output: Vec<str> = Vec.new<str>()
+}
+
+/// Creates a terminal bound to explicit environment inputs.
+pub fn ProcessTerminal.new(
+    environment: TerminalProcessEnvironment = TerminalProcessEnvironment {},
+) -> ProcessTerminal {
+    ProcessTerminal { environment: environment.clone() }
+}
+
+/// Parses a Kitty flag reply or device attributes reply.
+pub fn parse_keyboard_protocol_negotiation_sequence(
+    sequence: str,
+) -> Option<KeyboardProtocolNegotiationSequence> {
+    let len = sequence.len()
+    if len < 3 || sequence.byte(0) != TP_ESC_BYTE || sequence.byte(1) != '[' || sequence.byte(2) != '?' {
+        return .None
+    }
+    let last = sequence.byte(len - 1)
+    if last == 'u' {
+        let digits_start: u64 = 3
+        let digits_end = len - 1
+        if digits_end <= digits_start {
+            return .None
+        }
+        let value = match tp_parse_decimal_saturating(sequence, digits_start, digits_end) {
+            .Some(parsed) => parsed,
+            .None => return .None,
+        }
+        return .Some(KeyboardProtocolNegotiationSequence.KittyFlags(value))
+    }
+    if last == 'c' {
+        let body_start: u64 = 3
+        let body_end = len - 1
+        let index = body_start
+        while index < body_end {
+            let byte = sequence.byte(index)
+            if !((byte >= '0' && byte <= '9') || byte == ';') {
+                return .None
+            }
+            index += 1
+        }
+        return .Some(KeyboardProtocolNegotiationSequence.DeviceAttributes)
+    }
+    .None
+}
+
+/// Reports whether a partial input fragment can still become a negotiation reply.
+pub fn is_keyboard_protocol_negotiation_sequence_prefix(sequence: str) -> bool {
+    let len = sequence.len()
+    if len == 2 {
+        return sequence.byte(0) == TP_ESC_BYTE && sequence.byte(1) == '['
+    }
+    if len < 3 || sequence.byte(0) != TP_ESC_BYTE || sequence.byte(1) != '[' || sequence.byte(2) != '?' {
+        return false
+    }
+    let index: u64 = 3
+    while index < len {
+        let byte = sequence.byte(index)
+        if !((byte >= '0' && byte <= '9') || byte == ';') {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+/// Resolves the escape reassembly timeout from explicit environment values.
+pub fn resolve_escape_timeout_ms(configured: str, ssh_connection: str, ssh_tty: str) -> u64 {
+    match tp_parse_positive_number(configured) {
+        .Some(value) => value,
+        .None => if ssh_connection.len() > 0 || ssh_tty.len() > 0 {
+            TP_DEFAULT_SSH_ESCAPE_TIMEOUT_MS
+        } else {
+            TP_DEFAULT_ESCAPE_TIMEOUT_MS
+        },
+    }
+}
+
+/// Reports whether the explicit platform and TERM_PROGRAM select Apple Terminal.
+pub fn is_apple_terminal_session(platform: str, term_program: str) -> bool {
+    platform == "darwin" && term_program == "Apple_Terminal"
+}
+
+/// Native Shift+Enter detection and shift-modifier flags.
+@derive(Copy, Eq)
+pub struct NativeShiftEnterState {
+    pub should_detect_native_shift_enter: bool = false,
+    pub is_shift_pressed: bool = false,
+}
+
+/// Apple Terminal detection and shift-modifier flags.
+@derive(Copy, Eq)
+pub struct AppleTerminalInputState {
+    pub is_apple_terminal: bool = false,
+    pub is_shift_pressed: bool = false,
+}
+
+/// Rewrites native Shift+Enter candidates when detection applies and Shift is pressed.
+pub fn normalize_native_shift_enter_input(data: str, state: NativeShiftEnterState) -> str {
+    if state.should_detect_native_shift_enter && tp_is_native_shift_enter_candidate(data) &&
+        state.is_shift_pressed {
+        return TP_NATIVE_SHIFT_ENTER_SEQUENCE.clone()
+    }
+    data.clone()
+}
+
+/// Rewrites Apple Terminal Shift+Enter input when Shift is pressed.
+pub fn normalize_apple_terminal_input(data: str, state: AppleTerminalInputState) -> str {
+    normalize_native_shift_enter_input(
+        data,
+        NativeShiftEnterState {
+            should_detect_native_shift_enter: state.is_apple_terminal,
+            is_shift_pressed: state.is_shift_pressed,
+        },
+    )
+}
+
+/// Reports whether start should request a SIGWINCH-based dimension refresh.
+pub fn should_refresh_terminal_dimensions(platform: str, pid: i64) -> bool {
+    platform != "win32" && pid > 0
+}
+
+/// Resolves terminal dimensions from live stdout values and COLUMNS/LINES strings.
+pub fn resolve_dimensions(
+    stdout_columns: Option<u64>,
+    stdout_rows: Option<u64>,
+    env_columns: str,
+    env_rows: str,
+) -> TerminalDimensions {
+    let columns = match stdout_columns {
+        .Some(value) => if value > 0 {
+            value
+        } else {
+            tp_parse_positive_number(env_columns) ?? TP_DEFAULT_COLUMNS
+        },
+        .None => tp_parse_positive_number(env_columns) ?? TP_DEFAULT_COLUMNS,
+    }
+    let rows = match stdout_rows {
+        .Some(value) => if value > 0 {
+            value
+        } else {
+            tp_parse_positive_number(env_rows) ?? TP_DEFAULT_ROWS
+        },
+        .None => tp_parse_positive_number(env_rows) ?? TP_DEFAULT_ROWS,
+    }
+    TerminalDimensions { columns, rows }
+}
+
+/// Builds the terminal write-log path from a configured base path and explicit wall-clock values.
+pub fn format_write_log_path(
+    base: str,
+    is_directory: bool,
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    pid: u64,
+) -> str {
+    if base.len() == 0 {
+        return ""
+    }
+    if !is_directory {
+        return base.clone()
+    }
+    let name = "tui-"
+    std.text.push_u64(mut name, year)
+    name.push("-")
+    tp_push_two_digits(mut name, month)
+    name.push("-")
+    tp_push_two_digits(mut name, day)
+    name.push("_")
+    tp_push_two_digits(mut name, hour)
+    name.push("-")
+    tp_push_two_digits(mut name, minute)
+    name.push("-")
+    tp_push_two_digits(mut name, second)
+    name.push("-")
+    std.text.push_u64(mut name, pid)
+    name.push(".log")
+    std.path.join(base, name)
+}
+
+/// Resolves the PI_TUI_WRITE_LOG base into a concrete path using explicit directory and time inputs.
+pub fn TerminalProcessEnvironment.resolve_write_log_path(
+    environment: view TerminalProcessEnvironment,
+    is_directory: bool,
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    pid: u64,
+) -> str {
+    format_write_log_path(
+        environment.pi_tui_write_log,
+        is_directory,
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        pid,
+    )
+}
+
+/// Refreshes Shift state from the native platform helper for Apple Terminal and Windows.
+pub fn ProcessTerminal.refresh_native_shift_pressed(mut t: ProcessTerminal) needs { tui_native.NativePlatform } {
+    let is_apple = is_apple_terminal_session(t.environment.platform, t.environment.term_program)
+    let is_windows = t.environment.platform == "win32"
+    if is_apple || is_windows {
+        t.shift_pressed = tui_native.is_modifier_pressed("shift")
+    }
+}
+
+/// Computes the next sleep slice for drainInput, or None when draining should end.
+pub fn drain_input_wait_ms(
+    now_ms: u64,
+    end_ms: u64,
+    last_data_ms: u64,
+    idle_ms: u64,
+) -> Option<u64> {
+    if now_ms >= end_ms {
+        return .None
+    }
+    let idle_elapsed = if now_ms >= last_data_ms { now_ms - last_data_ms } else { 0 }
+    if idle_elapsed >= idle_ms {
+        return .None
+    }
+    let time_left = end_ms - now_ms
+    let idle_left = idle_ms - idle_elapsed
+    if time_left < idle_left {
+        .Some(time_left)
+    } else {
+        .Some(idle_left)
+    }
+}
+
+/// Writes one output chunk and mirrors it into the write log when configured.
+pub fn ProcessTerminal.write(mut t: ProcessTerminal, data: str) {
+    t.output.push(data.clone())
+    if t.write_log_path.len() > 0 {
+        t.write_log_entries.push(data.clone())
+    }
+}
+
+/// Joins all captured output chunks without clearing them.
+pub fn ProcessTerminal.output_text(t: ProcessTerminal) -> str {
+    std.text.join(t.output, "")
+}
+
+/// Returns and clears captured output chunks.
+pub fn ProcessTerminal.take_output(mut t: ProcessTerminal) -> str {
+    let parts = std.mem.take(mut t.output)
+    std.text.join(parts, "")
+}
+
+/// Joins all write-log chunks without clearing them.
+pub fn ProcessTerminal.write_log_text(t: ProcessTerminal) -> str {
+    std.text.join(t.write_log_entries, "")
+}
+
+/// Returns and clears pending write-log chunks.
+pub fn ProcessTerminal.take_write_log(mut t: ProcessTerminal) -> str {
+    let parts = std.mem.take(mut t.write_log_entries)
+    std.text.join(parts, "")
+}
+
+/// Resolves the terminal environment PI_TUI_WRITE_LOG value into a concrete path.
+pub fn ProcessTerminal.resolve_write_log_path(
+    t: view ProcessTerminal,
+    is_directory: bool,
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    pid: u64,
+) -> str {
+    t.environment.resolve_write_log_path(
+        is_directory,
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        pid,
+    )
+}
+
+/// Resolves and stores the terminal write-log path from the environment value.
+pub fn ProcessTerminal.configure_write_log(
+    mut t: ProcessTerminal,
+    is_directory: bool,
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    pid: u64,
+) {
+    let path = t.resolve_write_log_path(
+        is_directory,
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        pid,
+    )
+    t.write_log_path = path
+}
+
+/// Resolves terminal dimensions using the terminal's COLUMNS/LINES environment strings.
+pub fn ProcessTerminal.dimensions(
+    t: ProcessTerminal,
+    stdout_columns: Option<u64>,
+    stdout_rows: Option<u64>,
+) -> TerminalDimensions {
+    resolve_dimensions(stdout_columns, stdout_rows, t.environment.columns, t.environment.lines)
+}
+
+/// Resolves the terminal column count.
+pub fn ProcessTerminal.columns(t: ProcessTerminal, stdout_columns: Option<u64>) -> u64 {
+    resolve_dimensions(stdout_columns, .None, t.environment.columns, t.environment.lines).columns
+}
+
+/// Resolves the terminal row count.
+pub fn ProcessTerminal.rows(t: ProcessTerminal, stdout_rows: Option<u64>) -> u64 {
+    resolve_dimensions(.None, stdout_rows, t.environment.columns, t.environment.lines).rows
+}
+
+/// Queries Kitty keyboard protocol and starts the terminal stdin buffer.
+pub fn ProcessTerminal.query_and_enable_kitty_protocol(mut t: ProcessTerminal) {
+    tp_setup_stdin_buffer(mut t)
+    t.keyboard_protocol_pushed = true
+    t.pending_keyboard_protocol_device_attributes += 1
+    tp_clear_negotiation_buffer(mut t)
+    let override_present = t.environment.pi_program_status.is_some()
+    let override_value = match t.environment.pi_program_status {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    let override_one = override_present && override_value == "1"
+    let override_zero = override_present && override_value == "0"
+    t.program_status_supported = override_one
+    t.program_status_query_pending = !override_one && !override_zero
+    let query = TP_KITTY_PROTOCOL_QUERY.clone()
+    if t.program_status_query_pending {
+        query.push(tui_terminal.PROGRAM_STATUS_QUERY)
+    }
+    query.push(TP_DEVICE_ATTRIBUTES_QUERY)
+    t.write(query)
+    tp_write_program_status(mut t)
+}
+
+/// Starts the terminal: raw mode, paste mode, dimension refresh, and protocol query.
+pub fn ProcessTerminal.start(
+    mut t: ProcessTerminal,
+    options: TerminalStartOptions = TerminalStartOptions {},
+) {
+    t.was_raw = options.stdin_is_raw
+    if t.raw_mode_capable {
+        t.stdin_is_raw = true
+    }
+    t.stdin_encoding_utf8 = true
+    t.stdin_paused = false
+    t.started = true
+    t.write(TP_BRACKETED_PASTE_ENABLE)
+    t.resize_listener_active = true
+    t.dimensions_refresh_requested =
+        should_refresh_terminal_dimensions(t.environment.platform, options.pid)
+    t.windows_vt_input_enabled =
+        t.environment.platform == "win32" && options.windows_vt_input_available
+    t.query_and_enable_kitty_protocol()
+}
+
+/// Stops the terminal: clears progress and status, disables protocols, and restores raw mode.
+pub fn ProcessTerminal.stop(mut t: ProcessTerminal) {
+    if tp_clear_progress_interval(mut t) {
+        t.write(TP_PROGRESS_CLEAR_SEQUENCE)
+    }
+    if t.program_status_supported && t.program_status.is_some() {
+        let clear_status = ProgramStatus { state: ProgramStatusState.Clear }
+        let sequence = format_program_status(clear_status)
+        t.write(sequence)
+    }
+    t.program_status_supported = false
+    t.program_status_query_pending = false
+    t.write(TP_BRACKETED_PASTE_DISABLE)
+    tp_disable_keyboard_protocols(mut t)
+    tp_disable_modify_other_keys(mut t)
+    let taken = std.mem.take(mut t.stdin_buffer)
+    match taken {
+        .Some(buffer) => {
+            let buffer_to_destroy = buffer
+            buffer_to_destroy.destroy()
+        }
+        .None => (),
+    }
+    t.resize_listener_active = false
+    t.stdin_paused = true
+    if t.raw_mode_capable {
+        t.stdin_is_raw = t.was_raw
+    }
+    t.started = false
+}
+
+/// Builds the synchronous exit restore sequence without mutating terminal state.
+pub fn ProcessTerminal.restore_on_exit(t: ProcessTerminal, before: str, after: str) -> str {
+    let sequence = before.clone()
+    if t.progress_active {
+        sequence.push(TP_PROGRESS_CLEAR_SEQUENCE)
+    }
+    sequence.push(TP_BRACKETED_PASTE_DISABLE)
+    if t.keyboard_protocol_pushed || t.kitty_protocol_active {
+        sequence.push(TP_KITTY_PROTOCOL_DISABLE)
+    }
+    if t.modify_other_keys_active {
+        sequence.push(TP_MODIFY_OTHER_KEYS_DISABLE)
+    }
+    sequence.push(after)
+    sequence
+}
+
+/// Begins drainInput protocol shutdown before waiting for stdin to go idle.
+pub fn ProcessTerminal.begin_drain_input(mut t: ProcessTerminal) {
+    tp_disable_keyboard_protocols(mut t)
+    tp_disable_modify_other_keys(mut t)
+}
+
+/// Feeds stdin data through the buffer and returns forwarded input sequences.
+pub fn ProcessTerminal.feed_input(
+    mut t: ProcessTerminal,
+    data: str,
+    now_ms: u64 = 0,
+) -> Vec<str> {
+    let forwarded = Vec.new<str>()
+    let taken = std.mem.take(mut t.stdin_buffer)
+    match taken {
+        .Some(buffer) => {
+            let updated = buffer
+            let _ = updated.feed(data, now_ms)
+            let events = updated.take_events()
+            t.stdin_buffer = .Some(updated)
+            tp_ingest_stdin_events(mut t, events, now_ms, mut forwarded)
+        }
+        .None => (),
+    }
+    forwarded
+}
+
+/// Fires due input-buffer and negotiation-buffer timers, returning forwarded input.
+pub fn ProcessTerminal.tick_input(mut t: ProcessTerminal, now_ms: u64) -> Vec<str> {
+    let forwarded = Vec.new<str>()
+    let taken = std.mem.take(mut t.stdin_buffer)
+    match taken {
+        .Some(buffer) => {
+            let updated = buffer
+            let _ = updated.tick(now_ms)
+            let events = updated.take_events()
+            t.stdin_buffer = .Some(updated)
+            tp_ingest_stdin_events(mut t, events, now_ms, mut forwarded)
+        }
+        .None => (),
+    }
+    match t.negotiation_flush_due_ms {
+        .Some(due) => {
+            if now_ms >= due {
+                t.negotiation_flush_due_ms = .None
+                if t.keyboard_protocol_negotiation_buffer.len() > 0 {
+                    let buffered = t.keyboard_protocol_negotiation_buffer.clone()
+                    tp_clear_negotiation_buffer(mut t)
+                    let input = tp_forward_input_sequence(mut t, buffered)
+                    forwarded.push(input)
+                }
+            }
+        }
+        .None => (),
+    }
+    forwarded
+}
+
+/// Processes one already-split input sequence, updating negotiation and protocol state.
+pub fn ProcessTerminal.ingest_input_sequence(
+    mut t: ProcessTerminal,
+    sequence: str,
+    now_ms: u64 = 0,
+) -> Vec<str> {
+    let forwarded = Vec.new<str>()
+    if tui_terminal.is_program_status_reply(sequence) {
+        if t.program_status_query_pending {
+            t.program_status_query_pending = false
+            t.program_status_supported = true
+            tp_write_program_status(mut t)
+        }
+        return forwarded
+    }
+    if t.keyboard_protocol_negotiation_buffer.len() > 0 {
+        let combined = t.keyboard_protocol_negotiation_buffer.clone()
+        combined.push(sequence)
+        match parse_keyboard_protocol_negotiation_sequence(combined) {
+            .Some(parsed) => {
+                tp_clear_negotiation_buffer(mut t)
+                if tp_handle_negotiation_sequence(mut t, parsed) {
+                    return forwarded
+                }
+                let input = tp_forward_input_sequence(mut t, combined)
+                forwarded.push(input)
+                return forwarded
+            }
+            .None => (),
+        }
+        if is_keyboard_protocol_negotiation_sequence_prefix(combined) {
+            tp_set_negotiation_buffer(mut t, combined)
+            tp_schedule_negotiation_flush(mut t, now_ms)
+            return forwarded
+        }
+        let buffered = t.keyboard_protocol_negotiation_buffer.clone()
+        tp_clear_negotiation_buffer(mut t)
+        let flushed_input = tp_forward_input_sequence(mut t, buffered)
+        forwarded.push(flushed_input)
+    }
+    match parse_keyboard_protocol_negotiation_sequence(sequence) {
+        .Some(parsed) => {
+            if tp_handle_negotiation_sequence(mut t, parsed) {
+                return forwarded
+            }
+            let input = tp_forward_input_sequence(mut t, sequence)
+            forwarded.push(input)
+            return forwarded
+        }
+        .None => (),
+    }
+    if is_keyboard_protocol_negotiation_sequence_prefix(sequence) {
+        tp_set_negotiation_buffer(mut t, sequence.clone())
+        tp_schedule_negotiation_flush(mut t, now_ms)
+        return forwarded
+    }
+    let input = tp_forward_input_sequence(mut t, sequence)
+    forwarded.push(input)
+    forwarded
+}
+
+/// Stores the latest program status and reports it immediately when support is confirmed.
+pub fn ProcessTerminal.set_program_status(mut t: ProcessTerminal, status: ProgramStatus) {
+    if status.state == ProgramStatusState.Clear {
+        t.program_status = .None
+    } else {
+        t.program_status = .Some(status.clone())
+    }
+    if t.program_status_supported {
+        let sequence = format_program_status(status)
+        t.write(sequence)
+    }
+}
+
+/// Enables or clears OSC 9;4 indeterminate progress.
+pub fn ProcessTerminal.set_progress(mut t: ProcessTerminal, active: bool, now_ms: u64 = 0) {
+    if active {
+        t.write(TP_PROGRESS_ACTIVE_SEQUENCE)
+        if !t.progress_active {
+            t.progress_active = true
+            t.progress_keepalive_due_ms = Option.Some(now_ms + TP_PROGRESS_KEEPALIVE_MS)
+        } else if t.progress_keepalive_due_ms.is_none() {
+            t.progress_keepalive_due_ms = Option.Some(now_ms + TP_PROGRESS_KEEPALIVE_MS)
+        }
+    } else {
+        let _ = tp_clear_progress_interval(mut t)
+        t.write(TP_PROGRESS_CLEAR_SEQUENCE)
+    }
+}
+
+/// Re-emits active progress when the keepalive deadline is due.
+pub fn ProcessTerminal.tick(mut t: ProcessTerminal, now_ms: u64) -> bool {
+    if !t.progress_active {
+        return false
+    }
+    let due = match t.progress_keepalive_due_ms {
+        Option.Some(value) => value,
+        Option.None => {
+            t.progress_keepalive_due_ms = Option.Some(now_ms + TP_PROGRESS_KEEPALIVE_MS)
+            return false
+        },
+    }
+    if now_ms < due {
+        return false
+    }
+    t.progress_keepalive_due_ms = Option.Some(now_ms + TP_PROGRESS_KEEPALIVE_MS)
+    t.write(TP_PROGRESS_ACTIVE_SEQUENCE)
+    true
+}
+
+/// Returns the pending progress keepalive deadline while progress is active.
+pub fn ProcessTerminal.next_progress_keepalive_deadline_ms(
+    t: view ProcessTerminal,
+) -> Option<u64> {
+    if !t.progress_active {
+        return Option.None
+    }
+    t.progress_keepalive_due_ms
+}
+
+/// Writes a sanitized OSC 0 window title.
+pub fn ProcessTerminal.set_title(mut t: ProcessTerminal, title: str) {
+    let cleaned = tui_utils.replace_control_characters(title)
+    let sequence = "\u{1b}]0;"
+    sequence.push(cleaned)
+    sequence.push("\u{7}")
+    t.write(sequence)
+}
+
+/// Moves the cursor by signed rows: positive down, negative up.
+pub fn ProcessTerminal.move_by(mut t: ProcessTerminal, lines: i64) {
+    if lines > 0 {
+        t.write("\u{1b}[${lines}B")
+    } else if lines < 0 {
+        let up = 0 - lines
+        t.write("\u{1b}[${up}A")
+    }
+}
+
+/// Hides the cursor.
+pub fn ProcessTerminal.hide_cursor(mut t: ProcessTerminal) {
+    t.write("\u{1b}[?25l")
+}
+
+/// Shows the cursor.
+pub fn ProcessTerminal.show_cursor(mut t: ProcessTerminal) {
+    t.write("\u{1b}[?25h")
+}
+
+/// Clears the current line.
+pub fn ProcessTerminal.clear_line(mut t: ProcessTerminal) {
+    t.write("\u{1b}[K")
+}
+
+/// Clears from the cursor to the end of the screen.
+pub fn ProcessTerminal.clear_from_cursor(mut t: ProcessTerminal) {
+    t.write("\u{1b}[J")
+}
+
+/// Clears the screen and moves the cursor home.
+pub fn ProcessTerminal.clear_screen(mut t: ProcessTerminal) {
+    t.write("\u{1b}[2J\u{1b}[H")
+}
+
+priv fn tp_parse_positive_number(value: str) -> Option<u64> {
+    let trimmed = value.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let parsed: f64 = std.num.parse_f64(trimmed) ?? -1.0
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return .None
+    }
+    if parsed > TP_MAX_SAFE_F64_INTEGER {
+        return .Some(std.u64.MAX)
+    }
+    let truncated = parsed.floor()
+    if truncated <= 0.0 {
+        return .None
+    }
+    .Some(truncated.to_u64())
+}
+
+priv fn tp_parse_decimal_saturating(text: str, start: u64, end: u64) -> Option<u64> {
+    if end <= start {
+        return .None
+    }
+    let value: u64 = 0
+    let overflow = false
+    let index = start
+    while index < end {
+        let byte = text.byte(index)
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+        let digit = (byte - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            overflow = true
+        } else {
+            value = value * 10 + digit
+        }
+        index += 1
+    }
+    if overflow {
+        return .Some(std.u64.MAX)
+    }
+    .Some(value)
+}
+
+priv fn tp_push_two_digits(mut text: str, value: u64) {
+    if value < 10 {
+        text.push("0")
+    }
+    std.text.push_u64(mut text, value)
+}
+
+priv fn tp_is_native_shift_enter_candidate(data: str) -> bool {
+    data == "\u{0d}" || data == "\u{1b}\u{0d}"
+}
+
+priv fn tp_setup_stdin_buffer(mut t: ProcessTerminal) {
+    let escape_timeout_ms = resolve_escape_timeout_ms(
+        t.environment.pi_tui_esc_timeout,
+        t.environment.ssh_connection,
+        t.environment.ssh_tty,
+    )
+    let buffer = StdinBuffer.new(StdinBufferOptions { escape_timeout_ms })
+    t.stdin_buffer = .Some(buffer)
+}
+
+priv fn tp_clear_negotiation_buffer(mut t: ProcessTerminal) {
+    t.negotiation_flush_due_ms = .None
+    t.keyboard_protocol_negotiation_buffer = ""
+}
+
+priv fn tp_set_negotiation_buffer(mut t: ProcessTerminal, move sequence: str) {
+    tp_clear_negotiation_buffer(mut t)
+    t.keyboard_protocol_negotiation_buffer = sequence
+}
+
+priv fn tp_schedule_negotiation_flush(mut t: ProcessTerminal, now_ms: u64) {
+    if t.keyboard_protocol_negotiation_buffer.len() == 0 || t.negotiation_flush_due_ms.is_some() {
+        return
+    }
+    t.negotiation_flush_due_ms = .Some(now_ms + TP_NEGOTIATION_FLUSH_TIMEOUT_MS)
+}
+
+priv fn tp_handle_negotiation_sequence(
+    mut t: ProcessTerminal,
+    negotiation: KeyboardProtocolNegotiationSequence,
+) -> bool {
+    tp_clear_negotiation_buffer(mut t)
+    match negotiation {
+        KeyboardProtocolNegotiationSequence.DeviceAttributes => {
+            if t.pending_keyboard_protocol_device_attributes == 0 {
+                return false
+            }
+            t.pending_keyboard_protocol_device_attributes -= 1
+            if t.pending_keyboard_protocol_device_attributes == 0 {
+                t.program_status_query_pending = false
+            }
+        }
+        KeyboardProtocolNegotiationSequence.KittyFlags(flags) => {
+            if flags != 0 {
+                tp_disable_modify_other_keys(mut t)
+                if !t.kitty_protocol_active {
+                    t.kitty_protocol_active = true
+                }
+            } else {
+                tp_enable_modify_other_keys(mut t)
+            }
+            return true
+        }
+    }
+    if !t.kitty_protocol_active {
+        tp_enable_modify_other_keys(mut t)
+    }
+    true
+}
+
+priv fn tp_forward_input_sequence(mut t: ProcessTerminal, sequence: str) -> str {
+    let is_windows = t.environment.platform == "win32"
+    let is_apple = is_apple_terminal_session(t.environment.platform, t.environment.term_program)
+    let should_detect = tp_is_native_shift_enter_candidate(sequence) && (is_apple || is_windows)
+    normalize_native_shift_enter_input(
+        sequence,
+        NativeShiftEnterState {
+            should_detect_native_shift_enter: should_detect,
+            is_shift_pressed: should_detect && t.shift_pressed,
+        },
+    )
+}
+
+priv fn tp_enable_modify_other_keys(mut t: ProcessTerminal) {
+    if t.kitty_protocol_active || t.modify_other_keys_active {
+        return
+    }
+    t.write(TP_MODIFY_OTHER_KEYS_ENABLE)
+    t.modify_other_keys_active = true
+}
+
+priv fn tp_disable_modify_other_keys(mut t: ProcessTerminal) {
+    if !t.modify_other_keys_active {
+        return
+    }
+    t.write(TP_MODIFY_OTHER_KEYS_DISABLE)
+    t.modify_other_keys_active = false
+}
+
+priv fn tp_disable_keyboard_protocols(mut t: ProcessTerminal) {
+    let should_disable = t.keyboard_protocol_pushed || t.kitty_protocol_active
+    tp_clear_negotiation_buffer(mut t)
+    if should_disable {
+        t.write(TP_KITTY_PROTOCOL_DISABLE)
+        t.keyboard_protocol_pushed = false
+        t.kitty_protocol_active = false
+    }
+}
+
+priv fn tp_write_program_status(mut t: ProcessTerminal) {
+    if !t.program_status_supported {
+        return
+    }
+    match t.program_status {
+        .Some(status) => {
+            let sequence = format_program_status(status)
+            t.write(sequence)
+        }
+        .None => (),
+    }
+}
+
+priv fn tp_clear_progress_interval(mut t: ProcessTerminal) -> bool {
+    t.progress_keepalive_due_ms = Option.None
+    if !t.progress_active {
+        return false
+    }
+    t.progress_active = false
+    true
+}
+
+priv fn tp_ingest_stdin_events(
+    mut t: ProcessTerminal,
+    events: Vec<StdinBufferEvent>,
+    now_ms: u64,
+    mut forwarded: Vec<str>,
+) {
+    for event in events {
+        match event {
+            StdinBufferEvent.Data(sequence) => {
+                let items = t.ingest_input_sequence(sequence, now_ms)
+                let index: u64 = 0
+                while index < items.len() {
+                    forwarded.push(items[index].clone())
+                    index += 1
+                }
+            }
+            StdinBufferEvent.Paste(content) => {
+                let wrapped = TP_BRACKETED_PASTE_START.clone()
+                wrapped.push(content)
+                wrapped.push(TP_BRACKETED_PASTE_END)
+                forwarded.push(wrapped)
+            }
+        }
+    }
+}

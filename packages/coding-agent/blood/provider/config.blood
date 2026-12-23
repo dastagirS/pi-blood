@@ -1,0 +1,407 @@
+namespace pi_provider
+
+priv fn config_read_env(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+priv fn config_read_trimmed(name: str) -> str needs { std.sys.Env } {
+    let raw: str = config_read_env(name)
+    raw.trim()
+}
+
+priv fn config_read_first_env(primary: str, secondary: str) -> str needs { std.sys.Env } {
+    let first: str = config_read_trimmed(primary)
+    if !first.is_empty() {
+        return first
+    }
+    config_read_trimmed(secondary)
+}
+
+priv fn config_parse_u64(raw: str) -> Option<u64> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    try {
+        Option.Some { value: std.num.parse_u64(trimmed)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn config_env_u64(primary: str, secondary: str) -> Option<u64> needs { std.sys.Env } {
+    let first: str = config_read_trimmed(primary)
+    if !first.is_empty() {
+        match config_parse_u64(first) {
+            .Some(value) => return Option.Some { value },
+            .None => (),
+        }
+    }
+    let second: str = config_read_trimmed(secondary)
+    if second.is_empty() {
+        return Option.None
+    }
+    config_parse_u64(second)
+}
+
+priv fn config_is_compatible_provider(raw: str) -> bool {
+    raw == "openai-compatible"
+        || raw == "openai_compatible"
+        || raw == "openai-completions"
+        || raw == "openai_completions"
+        || raw == "compatible"
+}
+
+priv fn config_provider_id_from_env() -> str needs { std.sys.Env } {
+    let raw: str = std.text.lower(config_read_trimmed("PI_CODING_PROVIDER"))
+    if raw.is_empty() || raw == "faux" {
+        return "faux"
+    }
+    if config_is_compatible_provider(raw) {
+        return OPENAI_COMPATIBLE_PROVIDER_ID.clone()
+    }
+    raw
+}
+
+priv fn config_scenario_from_env() -> FauxScenario needs { std.sys.Env } {
+    let raw: str = config_read_trimmed("PI_FAUX_SCENARIO")
+    if raw.is_empty() || std.text.eq_ignore_ascii_case(raw, "auto") {
+        return FauxScenario.Auto
+    }
+    if std.text.eq_ignore_ascii_case(raw, "welcome") {
+        return FauxScenario.Welcome
+    }
+    if std.text.eq_ignore_ascii_case(raw, "codeedit")
+        || std.text.eq_ignore_ascii_case(raw, "code_edit")
+        || std.text.eq_ignore_ascii_case(raw, "code-edit")
+        || std.text.eq_ignore_ascii_case(raw, "code edit")
+        || std.text.eq_ignore_ascii_case(raw, "code") {
+        return FauxScenario.CodeEdit
+    }
+    if std.text.eq_ignore_ascii_case(raw, "toolapproval")
+        || std.text.eq_ignore_ascii_case(raw, "tool_approval")
+        || std.text.eq_ignore_ascii_case(raw, "tool-approval")
+        || std.text.eq_ignore_ascii_case(raw, "tool approval")
+        || std.text.eq_ignore_ascii_case(raw, "approval") {
+        return FauxScenario.ToolApproval
+    }
+    if std.text.eq_ignore_ascii_case(raw, "error") {
+        return FauxScenario.Error
+    }
+    if std.text.eq_ignore_ascii_case(raw, "longstreaming")
+        || std.text.eq_ignore_ascii_case(raw, "long_streaming")
+        || std.text.eq_ignore_ascii_case(raw, "long-streaming")
+        || std.text.eq_ignore_ascii_case(raw, "long streaming")
+        || std.text.eq_ignore_ascii_case(raw, "long") {
+        return FauxScenario.LongStreaming
+    }
+    FauxScenario.Auto
+}
+
+priv fn config_default_api_key_env(provider_id: str) -> str {
+    if provider_id == OPENAI_COMPATIBLE_PROVIDER_ID {
+        return "OPENAI_API_KEY"
+    }
+    match provider_profile(provider_id) {
+        Option.Some(profile) => profile.env_api_key.clone(),
+        Option.None => "",
+    }
+}
+
+priv fn config_base_override(provider_id: str) -> str needs { std.sys.Env } {
+    let universal: str = config_read_trimmed("PI_CODING_BASE_URL")
+    if !universal.is_empty() {
+        return universal
+    }
+    if provider_id == OPENAI_COMPATIBLE_PROVIDER_ID || provider_id == "openai" {
+        return config_read_trimmed("OPENAI_BASE_URL")
+    }
+    if provider_id == "anthropic" {
+        return config_read_trimmed("ANTHROPIC_BASE_URL")
+    }
+    if provider_id == "google" || provider_id == "google-ai-ultra" {
+        return config_read_trimmed("GEMINI_BASE_URL")
+    }
+    if provider_id == "mistral" {
+        return config_read_trimmed("MISTRAL_BASE_URL")
+    }
+    ""
+}
+
+priv fn config_apply_cloudflare(
+    provider_id: str,
+    base_url: str,
+) -> (str, str, str) needs { std.sys.Env } {
+    let kind: CloudflareAuthKind = if provider_id == "cloudflare-workers-ai" {
+        CloudflareAuthKind.WorkersAi
+    } else {
+        CloudflareAuthKind.AiGateway
+    }
+    match cloudflare_auth_from_env(kind) {
+        Option.Some(auth) => {
+            let resolved: str = cloudflare_model_base_url(base_url, auth, kind)
+            (resolved, auth.api_key.clone(), "")
+        },
+        Option.None => {
+            let message = if provider_id == "cloudflare-workers-ai" {
+                "Cloudflare Workers AI requires CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID"
+            } else {
+                "Cloudflare AI Gateway requires CLOUDFLARE_API_KEY, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_GATEWAY_ID"
+            }
+            (base_url.clone(), "", message)
+        },
+    }
+}
+
+priv fn config_apply_auth(mut c: ProviderConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let provider: str = c.provider_id.trim().clone()
+    if provider.is_empty() || provider == "faux" {
+        return
+    }
+    match resolve_provider_auth(provider, provider_api_name(c.api)) {
+        Option.Some(auth) => {
+            let api_key: str = auth.api_key.trim().clone()
+            if !api_key.is_empty() {
+                c.api_key = api_key
+            } else {
+                let access: str = auth.access_token.trim().clone()
+                if !access.is_empty() {
+                    c.api_key = access
+                }
+            }
+            let auth_base: str = auth.base_url.trim().clone()
+            if !auth_base.is_empty() {
+                c.base_url = auth_base
+            }
+        },
+        Option.None => (),
+    }
+}
+
+/// Update provider-specific fields for a resolved model specification.
+pub fn ProviderConfig.apply_model(mut c: ProviderConfig, move model: ModelSpec) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let model_provider: str = model.provider.trim().clone()
+    let provider: str = if model_provider.is_empty() || model_provider == "faux" {
+        if c.provider_id.trim().is_empty() || c.provider_id == "faux" {
+            "faux"
+        } else {
+            c.provider_id.trim().clone()
+        }
+    } else {
+        model_provider
+    }
+    let is_faux: bool = provider == "faux"
+    let provider_profile_api: str = if is_faux || provider == OPENAI_COMPATIBLE_PROVIDER_ID {
+        ""
+    } else {
+        match provider_profile(provider) {
+            Option.Some(profile) => profile.api_default.clone(),
+            Option.None => "",
+        }
+    }
+    let model_api: ProviderApi = if is_faux {
+        ProviderApi.Faux
+    } else if model.api != ProviderApi.Faux && model.api != ProviderApi.Unsupported {
+        model.api
+    } else if provider == OPENAI_COMPATIBLE_PROVIDER_ID {
+        ProviderApi.OpenAiCompletions
+    } else {
+        provider_api_from_name(provider_profile_api)
+    }
+    let profile_base: str = if is_faux || provider == OPENAI_COMPATIBLE_PROVIDER_ID {
+        ""
+    } else {
+        match provider_profile(provider) {
+            Option.Some(profile) => profile.base_url.clone(),
+            Option.None => "",
+        }
+    }
+    let raw_base: str = if model.base_url.trim().is_empty() {
+        profile_base
+    } else {
+        model.base_url.clone()
+    }
+    let override_base: str = config_base_override(provider)
+    let initial_base: str = if !override_base.is_empty() {
+        override_base
+    } else if provider == OPENAI_COMPATIBLE_PROVIDER_ID && raw_base.trim().is_empty() {
+        DEFAULT_OPENAI_BASE_URL.clone()
+    } else {
+        raw_base
+    }
+    let config_error: str = ""
+    let resolved_base: str = initial_base.clone()
+    if is_faux {
+        resolved_base = ""
+    } else if provider == "azure" {
+        match azure_resolve_config_from_env(model.id, initial_base) {
+            Result.Ok { value } => {
+                resolved_base = value.base_url
+            },
+            Result.Err { error } => {
+                config_error = error
+            },
+        }
+    }
+    let stored_key: str = ""
+    if provider == "cloudflare-workers-ai" || provider == "cloudflare-ai-gateway" {
+        let cloudflare = config_apply_cloudflare(provider, resolved_base)
+        resolved_base = cloudflare.0
+        stored_key = cloudflare.1
+        config_error = cloudflare.2
+    }
+    let final_base: str = if std.text.contains(resolved_base, "{location}") || std.text.contains(resolved_base, "{CLOUDFLARE_") {
+        ""
+    } else {
+        resolved_base
+    }
+    let final_model: ModelSpec = ModelSpec {
+        id: model.id.clone(),
+        name: model.name.clone(),
+        provider: provider.clone(),
+        api: model_api,
+        base_url: model.base_url.clone(),
+        context_window: model.context_window,
+        max_output_tokens: model.max_output_tokens,
+        input_cost_per_million: model.input_cost_per_million,
+        output_cost_per_million: model.output_cost_per_million,
+        supports_tools: model.supports_tools,
+        supports_reasoning: model.supports_reasoning,
+    }
+    c.kind = if is_faux { ProviderKind.Faux } else { ProviderKind.OpenAiCompatible }
+    c.provider_id = if is_faux { "faux" } else { provider.clone() }
+    c.api = model_api
+    c.model = final_model
+    c.base_url = final_base
+    c.api_key = stored_key
+    c.api_key_env = config_default_api_key_env(provider)
+    c.config_error = config_error
+    config_apply_auth(mut c)
+}
+
+/// Build provider configuration from environment variables and the catalog registry.
+pub fn ProviderConfig.from_env() -> ProviderConfig needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let provider_id: str = config_provider_id_from_env()
+    let requested_model: str = config_read_trimmed("PI_CODING_MODEL")
+    let resolved_model_opt: Option<ModelSpec> = if provider_id == "faux" {
+        match model_spec_for_provider("faux", requested_model) {
+            Option.Some { value } => Option.Some { value },
+            Option.None => Option.Some { value: faux_model() },
+        }
+    } else if requested_model.is_empty() {
+        default_model_for_provider(provider_id)
+    } else {
+        resolve_model_reference(requested_model, provider_id)
+    }
+    let resolved_model: ModelSpec = match resolved_model_opt {
+        Option.Some { value } => value,
+        Option.None => neutral_model_spec(provider_id, requested_model, ProviderApi.Unsupported, ""),
+    }
+    let api_override_name: str = config_read_trimmed("PI_CODING_API")
+    let api_override: ProviderApi = if api_override_name.is_empty() {
+        ProviderApi.Unsupported
+    } else {
+        provider_api_from_name(api_override_name)
+    }
+    let model: ModelSpec = if !api_override_name.is_empty() && api_override != ProviderApi.Unsupported {
+        ModelSpec {
+            id: resolved_model.id.clone(),
+            name: resolved_model.name.clone(),
+            provider: resolved_model.provider.clone(),
+            api: api_override,
+            base_url: resolved_model.base_url.clone(),
+            context_window: resolved_model.context_window,
+            max_output_tokens: resolved_model.max_output_tokens,
+            input_cost_per_million: resolved_model.input_cost_per_million,
+            output_cost_per_million: resolved_model.output_cost_per_million,
+            supports_tools: resolved_model.supports_tools,
+            supports_reasoning: resolved_model.supports_reasoning,
+        }
+    } else {
+        resolved_model
+    }
+    let scenario: FauxScenario = config_scenario_from_env()
+    let timeout_override: Option<u64> = config_env_u64("PI_PROVIDER_TIMEOUT_MS", "PI_CODING_TIMEOUT_MS")
+    let retries_override: Option<u64> = config_env_u64("PI_PROVIDER_MAX_RETRIES", "PI_CODING_MAX_RETRIES")
+    let timeout_ms: u64 = match timeout_override {
+        Option.Some(value) => std.num.min<u64>(value, 3_600_000u64),
+        Option.None => DEFAULT_TIMEOUT_MS,
+    }
+    let max_retries: u64 = match retries_override {
+        Option.Some(value) => std.num.min<u64>(value, MAX_RETRIES_LIMIT),
+        Option.None => DEFAULT_MAX_RETRIES,
+    }
+    let config = ProviderConfig {
+        timeout_ms,
+        max_retries,
+        faux_scenario: scenario,
+        faux_chunk_delay_ms: DEFAULT_FAUX_CHUNK_DELAY_MS,
+    }
+    config.apply_model(model)
+    config
+}
+
+/// Return the configured API key, falling back to the environment variable named by `api_key_env`.
+pub fn ProviderConfig.effective_api_key(c: view ProviderConfig) -> str needs { std.sys.Env } {
+    let direct: str = c.api_key.trim()
+    if !direct.is_empty() {
+        return direct
+    }
+    let env_name: str = c.api_key_env.trim()
+    if !env_name.is_empty() {
+        let from_named: str = config_read_env(env_name).trim()
+        if !from_named.is_empty() {
+            return from_named
+        }
+    }
+    let provider: str = c.provider_id.trim()
+    if provider == "google" || provider == "google-ai-ultra" {
+        return config_read_first_env("GEMINI_API_KEY", "GOOGLE_API_KEY")
+    }
+    if provider == "google-vertex" {
+        return config_read_first_env("GOOGLE_CLOUD_API_KEY", "GOOGLE_ACCESS_TOKEN")
+    }
+    if provider == "github-copilot" {
+        return config_read_first_env("COPILOT_GITHUB_TOKEN", "GITHUB_TOKEN")
+    }
+    if provider == "huggingface" {
+        return config_read_first_env("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN")
+    }
+    if provider == "openai-codex" {
+        return config_read_first_env("OPENAI_CODEX_ACCESS_TOKEN", "")
+    }
+    if provider == OPENAI_COMPATIBLE_PROVIDER_ID {
+        return config_read_first_env("OPENAI_API_KEY", "")
+    }
+    if provider == "openai" {
+        return config_read_first_env("OPENAI_API_KEY", "")
+    }
+    if provider == "anthropic" {
+        return config_read_first_env("ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN")
+    }
+    ""
+}
+
+/// Build a provider request from conversation messages, tool specs, and a system prompt.
+pub fn build_request(
+    config: view ProviderConfig,
+    messages: Vec<ProviderMessage>,
+    tools: Vec<ProviderToolSpec>,
+    system_prompt: str,
+) -> ProviderRequest {
+    ProviderRequest {
+        messages: messages.clone(),
+        tools: tools.clone(),
+        system_prompt: system_prompt.clone(),
+        max_output_tokens: config.max_output_tokens,
+        temperature: config.temperature,
+        timeout_ms: config.timeout_ms,
+        max_retries: config.max_retries,
+        faux_scenario: config.faux_scenario,
+        faux_chunk_delay_ms: config.faux_chunk_delay_ms,
+    }
+}

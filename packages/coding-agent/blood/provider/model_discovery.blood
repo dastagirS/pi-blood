@@ -1,0 +1,476 @@
+namespace pi_provider
+
+priv const DISCOVERY_MAX_RESPONSE_BYTES: u64 = 2_097_152u64
+priv const DISCOVERY_READ_CHUNK_BYTES: u64 = 16_384u64
+priv const DISCOVERY_MAX_HEAD_BYTES: u64 = 65_536u64
+priv const DISCOVERY_MAX_READS: u64 = 256u64
+priv const DISCOVERY_MAX_MODELS: u64 = 1_024u64
+priv const DISCOVERY_TIMEOUT_MS: u64 = 15_000u64
+priv const DISCOVERY_CACHE_DIR_NAME: str = "models-cache"
+priv const DISCOVERY_CACHE_MAX_BYTES: u64 = 1_048_576u64
+
+@derive(Copy)
+priv enum DiscoveryNext {
+    End,
+    Item { cursor: std.json.Cursor },
+}
+
+priv fn discovery_next_elem(mut cursor: std.json.Cursor) -> DiscoveryNext fails { std.json.Bad } {
+    match cursor.next_elem()? {
+        Option.Some { value: item } => DiscoveryNext.Item { cursor: item },
+        Option.None => DiscoveryNext.End,
+    }
+}
+
+priv fn discovery_append_unique(mut out: Vec<str>, value: str) {
+    let trimmed: str = value.trim().clone()
+    if trimmed.is_empty() {
+        return
+    }
+    let index: u64 = 0
+    while index < out.len() {
+        if out[index] == trimmed {
+            return
+        }
+        index += 1
+    }
+    out.push(trimmed)
+}
+
+priv fn discovery_object_id(item: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match item.kind()? {
+        std.json.Kind.Str => {
+            let raw: str = item.as_str()?.trim().clone()
+            if raw.is_empty() {
+                Option.None
+            } else {
+                Option.Some { value: raw }
+            }
+        },
+        std.json.Kind.Object => {
+            match item.opt_str("id")? {
+                Option.Some { value } => {
+                    let raw: str = value.trim().clone()
+                    if !raw.is_empty() {
+                        return Option.Some { value: raw }
+                    }
+                },
+                Option.None => (),
+            }
+            match item.opt_str("name")? {
+                Option.Some { value } => {
+                    let raw: str = value.trim().clone()
+                    let stripped: str = if std.text.starts_with(raw, "models/") {
+                        raw[7..raw.len()].clone()
+                    } else {
+                        raw
+                    }
+                    if stripped.is_empty() {
+                        Option.None
+                    } else {
+                        Option.Some { value: stripped }
+                    }
+                },
+                Option.None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn discovery_collect_array(
+    mut cursor: std.json.Cursor,
+    mut out: Vec<str>,
+) fails { std.json.Bad } {
+    let count: u64 = 0
+    while count < DISCOVERY_MAX_MODELS {
+        match discovery_next_elem(mut cursor)? {
+            DiscoveryNext.End => return,
+            DiscoveryNext.Item { cursor: item } => {
+                match discovery_object_id(item)? {
+                    Option.Some { value } => discovery_append_unique(mut out, value),
+                    Option.None => (),
+                }
+            },
+        }
+        count += 1
+    }
+}
+
+priv fn discovery_collect_response(mut root: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    match root.kind()? {
+        std.json.Kind.Array => discovery_collect_array(mut root, mut out)?,
+        std.json.Kind.Object => {
+            match root.opt_field("data")? {
+                Option.Some { value: data_cursor } => {
+                    let next_cursor: std.json.Cursor = data_cursor
+                    match next_cursor.kind()? {
+                        std.json.Kind.Array => discovery_collect_array(mut next_cursor, mut out)?,
+                        _ => (),
+                    }
+                    return
+                },
+                Option.None => (),
+            }
+            match root.opt_field("models")? {
+                Option.Some { value: models_cursor } => {
+                    let next_cursor: std.json.Cursor = models_cursor
+                    match next_cursor.kind()? {
+                        std.json.Kind.Array => discovery_collect_array(mut next_cursor, mut out)?,
+                        _ => (),
+                    }
+                },
+                Option.None => (),
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Parse model identifiers from an OpenAI, Anthropic, Google, Mistral, or OpenRouter list response.
+pub fn parse_model_ids(json_text: str) -> Result<Vec<str>, str> {
+    let trimmed: str = json_text.trim().clone()
+    if trimmed.is_empty() {
+        return Result.Err { error: "Model discovery response is empty" }
+    }
+    let ids = Vec.new<str>()
+    let parsed: bool = try {
+        let bytes: [u8] = trimmed
+        let mut_root: std.json.Cursor = std.json.Cursor.new(bytes)
+        discovery_collect_response(mut mut_root, mut ids)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !parsed {
+        return Result.Err { error: "Model discovery response is not valid JSON" }
+    }
+    Result.Ok { value: ids }
+}
+
+priv fn discovery_default_base(api: ProviderApi) -> str {
+    match api {
+        ProviderApi.OpenAiResponses => DEFAULT_OPENAI_BASE_URL.clone(),
+        ProviderApi.OpenAiCompletions => DEFAULT_OPENAI_BASE_URL.clone(),
+        ProviderApi.AnthropicMessages => "https://api.anthropic.com",
+        ProviderApi.GoogleGenerativeAi => "https://generativelanguage.googleapis.com/v1beta",
+        ProviderApi.GoogleInteractions => "https://generativelanguage.googleapis.com/v1beta",
+        ProviderApi.MistralConversations => "https://api.mistral.ai",
+        _ => "",
+    }
+}
+
+priv fn discovery_join_path(root: str, path: str) -> str {
+    if std.text.ends_with(root, path) {
+        return root.clone()
+    }
+    let out: str = root.clone()
+    out.push(path)
+    out
+}
+
+priv fn discovery_endpoint(provider_id: str, api: ProviderApi, base_url: str) -> Option<str> {
+    if provider_id == "azure" || provider_id == "openai-codex" || provider_id == "google-vertex" {
+        return Option.None
+    }
+    let fallback: str = discovery_default_base(api)
+    match api {
+        ProviderApi.OpenAiCompletions | ProviderApi.OpenAiResponses => {
+            let effective_fallback: str = if provider_id == "openrouter" {
+                OPENROUTER_BASE_URL
+            } else {
+                fallback
+            }
+            let root: str = compat_base_url(base_url, effective_fallback)
+            if root.is_empty() {
+                return Option.None
+            }
+            if provider_id == "openrouter" {
+                return Option.Some { value: discovery_join_path(root, "/models/user") }
+            }
+            Option.Some { value: discovery_join_path(root, "/models") }
+        },
+        ProviderApi.AnthropicMessages => {
+            let root: str = compat_base_url(base_url, fallback)
+            if root.is_empty() {
+                return Option.None
+            }
+            let versioned: str = if std.text.ends_with(root, "/v1") {
+                root
+            } else {
+                "${root}/v1"
+            }
+            Option.Some { value: "${versioned}/models?limit=1000" }
+        },
+        ProviderApi.GoogleGenerativeAi | ProviderApi.GoogleInteractions => {
+            let root: str = compat_base_url(base_url, fallback)
+            if root.is_empty() {
+                return Option.None
+            }
+            let models_root: str = if std.text.ends_with(root, "/models") {
+                root
+            } else {
+                "${root}/models"
+            }
+            Option.Some { value: "${models_root}?pageSize=1000" }
+        },
+        ProviderApi.MistralConversations => {
+            let root: str = compat_base_url(base_url, fallback)
+            if root.is_empty() {
+                return Option.None
+            }
+            let versioned: str = if std.text.ends_with(root, "/v1") {
+                root
+            } else {
+                "${root}/v1"
+            }
+            Option.Some { value: "${versioned}/models" }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Return whether a provider/api pair supports listing models from its HTTP API.
+pub fn provider_supports_model_discovery(provider_id: str, api: ProviderApi, base_url: str) -> bool {
+    match discovery_endpoint(provider_id, api, base_url) {
+        Option.Some { value: _ } => true,
+        Option.None => false,
+    }
+}
+
+priv fn discovery_stream_config() -> http.StreamConfig {
+    http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        read_chunk_bytes: DISCOVERY_READ_CHUNK_BYTES,
+        max_head_bytes: DISCOVERY_MAX_HEAD_BYTES,
+        max_body_bytes: Option.Some(DISCOVERY_MAX_RESPONSE_BYTES),
+    }
+}
+
+priv fn discovery_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: DISCOVERY_TIMEOUT_MS,
+        headers_ms: DISCOVERY_TIMEOUT_MS,
+        total_ms: DISCOVERY_TIMEOUT_MS,
+        idle_ms: DISCOVERY_TIMEOUT_MS,
+    }
+}
+
+priv fn discovery_build_request(
+    provider_id: str,
+    api: ProviderApi,
+    endpoint: str,
+    api_key: str,
+) -> Result<http.ClientRequest, str> {
+    let base_request: http.ClientRequest = http.ClientRequest.get(endpoint)
+        .with_timeout(discovery_timeout())
+        .with_max_response_bytes(DISCOVERY_MAX_RESPONSE_BYTES)
+    let request_result: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let request: http.ClientRequest = base_request.with_header("Accept", "application/json")?
+        if api == ProviderApi.AnthropicMessages {
+            if !api_key.is_empty() {
+                request = request.with_header("x-api-key", api_key)?
+            }
+            request = request.with_header("anthropic-version", "2023-06-01")?
+            Result.Ok { value: request }
+        } else if api == ProviderApi.GoogleGenerativeAi || api == ProviderApi.GoogleInteractions {
+            if !api_key.is_empty() {
+                request = request.with_header("x-goog-api-key", api_key)?
+            }
+            Result.Ok { value: request }
+        } else if !api_key.is_empty() {
+            Result.Ok { value: request.with_bearer(api_key)? }
+        } else {
+            let _ = provider_id
+            Result.Ok { value: request }
+        }
+    } catch {
+        error => Result.Err { error },
+    }
+    match request_result {
+        Result.Ok { value: request } => Result.Ok { value: request },
+        Result.Err { error } => {
+            let _ = error
+            Result.Err { error: "Invalid model discovery request headers" }
+        },
+    }
+}
+
+priv fn discovery_read_body(mut stream: http.HttpStream) -> Result<str, str> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let chunks = Vec.new<u8>()
+    let reads: u64 = 0
+    while reads < DISCOVERY_MAX_READS && chunks.len() < DISCOVERY_MAX_RESPONSE_BYTES {
+        let next_result: Result<Option<Vec<u8>>, http.ClientError> = try {
+            Result.Ok { value: stream.next_chunk()? }
+        } catch {
+            error => Result.Err { error },
+        }
+        reads += 1
+        match next_result {
+            Result.Ok { value: next_opt } => match next_opt {
+                Option.Some { value: chunk } => {
+                    if chunk.len() == 0u64 {
+                        break
+                    }
+                    let remaining: u64 = DISCOVERY_MAX_RESPONSE_BYTES - chunks.len()
+                    let take: u64 = std.num.min<u64>(chunk.len(), remaining)
+                    if take > 0u64 {
+                        let chunk_view: [u8] = chunk.view_of()
+                        chunks.push_bytes(chunk_view[0..take])
+                    }
+                },
+                Option.None => break,
+            },
+            Result.Err { error: _ } => {
+                return Result.Err { error: "Failed to read model discovery response" }
+            },
+        }
+    }
+    Result.Ok { value: std.text.from_utf8_lossy(chunks.view_of()) }
+}
+
+/// Fetch models from the provider's list endpoint and convert them to neutral model specs.
+pub fn fetch_provider_models(
+    provider_id: str,
+    api: ProviderApi,
+    base_url: str,
+    api_key: str,
+) -> Result<Vec<ModelSpec>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let endpoint: str = match discovery_endpoint(provider_id, api, base_url) {
+        Option.Some { value } => value,
+        Option.None => {
+            return Result.Err {
+                error: "Model discovery is not supported for provider `${provider_id}` with API `${provider_api_name(api)}`",
+            }
+        },
+    }
+    let request: http.ClientRequest = match discovery_build_request(provider_id, api, endpoint, api_key.trim()) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let opened_result: Result<http.HttpStream, http.ClientError> = try {
+        Result.Ok { value: http.HttpStream.open(request, discovery_stream_config())? }
+    } catch {
+        error => Result.Err { error },
+    }
+    let stream: http.HttpStream = match opened_result {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            return Result.Err { error: "Model discovery request failed for `${provider_id}`" }
+        },
+    }
+    defer http.HttpStream.close(move stream)
+    let status_code: u16 = stream.status()
+    let body: str = match discovery_read_body(mut stream) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    if status_code < 200u16 || status_code >= 300u16 {
+        return Result.Err { error: "Model discovery failed with HTTP ${status_code}" }
+    }
+    let ids: Vec<str> = match parse_model_ids(body) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let effective_base: str = compat_base_url(base_url, discovery_default_base(api))
+    let models = Vec.new<ModelSpec>()
+    let index: u64 = 0
+    while index < ids.len() {
+        models.push(neutral_model_spec(provider_id, ids[index].clone(), api, effective_base))
+        index += 1
+    }
+    Result.Ok { value: models }
+}
+
+priv fn discovery_cache_dir() -> str needs { std.sys.Env } {
+    std.path.join(auth_dir(), DISCOVERY_CACHE_DIR_NAME)
+}
+
+priv fn discovery_cache_path(provider_id: str) -> str needs { std.sys.Env } {
+    let slashes: str = std.text.replace(provider_id, "/", "_")
+    let backslashes: str = std.text.replace(slashes, "\\", "_")
+    let safe: str = std.text.replace(backslashes, "..", "_")
+    std.path.join(discovery_cache_dir(), "${safe}.json")
+}
+
+/// Persist discovered model identifiers for a provider in the Blood config cache.
+pub fn save_cached_provider_models(provider_id: str, models: view Vec<ModelSpec>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir: str = discovery_cache_dir()
+    let dir_ok: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok {
+        return false
+    }
+    let writer: std.json.Writer = std.json.Writer.new()
+    writer.begin_array()
+    let index: u64 = 0
+    while index < models.len() && index < DISCOVERY_MAX_MODELS {
+        writer.begin_object()
+        writer.field_str("id", models[index].id)
+        writer.end_object()
+        index += 1
+    }
+    writer.end_array()
+    let encoded: str = writer.finish()
+    let path: str = discovery_cache_path(provider_id)
+    let saved: bool = try {
+        std.sys.write_text(path, encoded)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    saved
+}
+
+/// Load cached discovered model identifiers and reconstruct neutral model specs.
+pub fn load_cached_provider_models(
+    provider_id: str,
+    api: ProviderApi,
+    base_url: str,
+) -> Vec<ModelSpec> needs { std.sys.Env, std.sys.Fs } {
+    let path: str = discovery_cache_path(provider_id)
+    let exists: bool = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return Vec.new<ModelSpec>(),
+    }
+    if !exists {
+        return Vec.new<ModelSpec>()
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, DISCOVERY_CACHE_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return Vec.new<ModelSpec>(),
+    }
+    let text: str = bytes.to_str() catch {
+        std.Malformed { .. } => return Vec.new<ModelSpec>(),
+    }
+    let ids: Vec<str> = match parse_model_ids(text) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return Vec.new<ModelSpec>(),
+    }
+    let effective_base: str = compat_base_url(base_url, discovery_default_base(api))
+    let models = Vec.new<ModelSpec>()
+    let index: u64 = 0
+    while index < ids.len() {
+        models.push(neutral_model_spec(provider_id, ids[index].clone(), api, effective_base))
+        index += 1
+    }
+    models
+}
+
+/// Fetch provider models, caching the identifiers on success.
+pub fn discover_and_cache_provider_models(
+    provider_id: str,
+    api: ProviderApi,
+    base_url: str,
+    api_key: str,
+) -> Result<Vec<ModelSpec>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let models: Vec<ModelSpec> = match fetch_provider_models(provider_id, api, base_url, api_key) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let _ = save_cached_provider_models(provider_id, models);
+    Result.Ok { value: models }
+}

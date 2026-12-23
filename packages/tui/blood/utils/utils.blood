@@ -1,0 +1,1894 @@
+namespace tui_utils
+
+priv const ESC_BYTE: u8 = 27
+priv const BEL_BYTE: u8 = 7
+priv const TAB_BYTE: u8 = 9
+priv const LF_BYTE: u8 = 10
+priv const CR_BYTE: u8 = 13
+priv const SPACE_BYTE: u8 = 32
+priv const BACKSLASH_BYTE: u8 = 92
+priv const TAB_WIDTH: u64 = 3
+priv const INVALID_SGR: u64 = std.u64.MAX
+priv const KIND_NONE: u8 = 0
+priv const KIND_SPACE: u8 = 1
+priv const KIND_WORD: u8 = 2
+
+priv struct Osc8Info {
+    params: str
+    url: str
+    terminator: str
+}
+
+/// Text and visible width returned by slicing and truncation helpers.
+pub struct WidthSlice {
+    /// Sliced or truncated terminal text with styling preserved.
+    pub text: str
+    /// Visible terminal columns in `text`.
+    pub width: u64
+}
+
+/// Half-open terminal cell range occupied by one grapheme cluster.
+@derive(Copy, Eq)
+pub struct GraphemeCellRange {
+    /// First visible cell of the grapheme.
+    pub start: u64
+    /// One past the last visible cell of the grapheme.
+    pub end: u64
+}
+
+pub struct ExtractedSegments {
+    pub before: str
+    pub before_width: u64
+    pub after: str
+    pub after_width: u64
+}
+
+priv struct AnsiTracker {
+    bold: bool
+    dim: bool
+    italic: bool
+    underline: bool
+    blink: bool
+    inverse: bool
+    hidden: bool
+    strikethrough: bool
+    fg_color: str
+    bg_color: str
+    hyper_url: str
+    hyper_params: str
+    hyper_terminator: str
+}
+
+priv fn AnsiTracker.new() -> AnsiTracker {
+    AnsiTracker {
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        blink: false,
+        inverse: false,
+        hidden: false,
+        strikethrough: false,
+        fg_color: "",
+        bg_color: "",
+        hyper_url: "",
+        hyper_params: "",
+        hyper_terminator: "",
+    }
+}
+
+priv fn AnsiTracker.reset(mut t: AnsiTracker) {
+    t.bold = false
+    t.dim = false
+    t.italic = false
+    t.underline = false
+    t.blink = false
+    t.inverse = false
+    t.hidden = false
+    t.strikethrough = false
+    t.fg_color = ""
+    t.bg_color = ""
+}
+
+priv fn push_sgr_part(mut body: str, part: str) {
+    if body.len() > 0 {
+        body.push(";")
+    }
+    body.push(part)
+}
+
+priv fn AnsiTracker.get_active_codes(t: AnsiTracker) -> str {
+    let body = ""
+    if t.bold {
+        push_sgr_part(mut body, "1")
+    }
+    if t.dim {
+        push_sgr_part(mut body, "2")
+    }
+    if t.italic {
+        push_sgr_part(mut body, "3")
+    }
+    if t.underline {
+        push_sgr_part(mut body, "4")
+    }
+    if t.blink {
+        push_sgr_part(mut body, "5")
+    }
+    if t.inverse {
+        push_sgr_part(mut body, "7")
+    }
+    if t.hidden {
+        push_sgr_part(mut body, "8")
+    }
+    if t.strikethrough {
+        push_sgr_part(mut body, "9")
+    }
+    if t.fg_color.len() > 0 {
+        push_sgr_part(mut body, t.fg_color)
+    }
+    if t.bg_color.len() > 0 {
+        push_sgr_part(mut body, t.bg_color)
+    }
+    let result = ""
+    if body.len() > 0 {
+        result.push("\u{1b}[")
+        result.push(body)
+        result.push("m")
+    }
+    if t.hyper_url.len() > 0 {
+        result.push("\u{1b}]8;")
+        result.push(t.hyper_params)
+        result.push(";")
+        result.push(t.hyper_url)
+        result.push(t.hyper_terminator)
+    }
+    result
+}
+
+priv fn AnsiTracker.get_line_end_reset(t: AnsiTracker) -> str {
+    let result = ""
+    if t.underline {
+        result.push("\u{1b}[24m")
+    }
+    if t.strikethrough {
+        result.push("\u{1b}[29m")
+    }
+    if t.hyper_url.len() > 0 {
+        result.push("\u{1b}]8;;")
+        result.push(t.hyper_terminator)
+    }
+    result
+}
+
+priv fn AnsiTracker.get_active_background_code(t: AnsiTracker) -> str {
+    if t.bg_color.len() == 0 {
+        return ""
+    }
+    let result = "\u{1b}["
+    result.push(t.bg_color)
+    result.push("m")
+    result
+}
+
+priv fn AnsiTracker.osc8_close(t: AnsiTracker) -> str {
+    if t.hyper_url.len() == 0 {
+        return ""
+    }
+    let result = "\u{1b}]8;;"
+    result.push(t.hyper_terminator)
+    result
+}
+
+priv fn parse_sgr_number(part: str) -> u64 {
+    if part.len() == 0 {
+        return INVALID_SGR
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < part.len() {
+        let b = part.byte(i)
+        if b < '0' || b > '9' {
+            return INVALID_SGR
+        }
+        let digit = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return INVALID_SGR
+        }
+        value = value * 10 + digit
+        i += 1
+    }
+    value
+}
+
+priv fn apply_sgr(mut t: AnsiTracker, code: u64) {
+    if code == 0 {
+        t.reset()
+    } else if code == 1 {
+        t.bold = true
+    } else if code == 2 {
+        t.dim = true
+    } else if code == 3 {
+        t.italic = true
+    } else if code == 4 {
+        t.underline = true
+    } else if code == 5 {
+        t.blink = true
+    } else if code == 7 {
+        t.inverse = true
+    } else if code == 8 {
+        t.hidden = true
+    } else if code == 9 {
+        t.strikethrough = true
+    } else if code == 21 {
+        t.bold = false
+    } else if code == 22 {
+        t.bold = false
+        t.dim = false
+    } else if code == 23 {
+        t.italic = false
+    } else if code == 24 {
+        t.underline = false
+    } else if code == 25 {
+        t.blink = false
+    } else if code == 27 {
+        t.inverse = false
+    } else if code == 28 {
+        t.hidden = false
+    } else if code == 29 {
+        t.strikethrough = false
+    } else if code == 39 {
+        t.fg_color = ""
+    } else if code == 49 {
+        t.bg_color = ""
+    } else if (code >= 30 && code <= 37) || (code >= 90 && code <= 97) {
+        let color = ""
+        color.push_u64(code)
+        t.fg_color = color
+    } else if (code >= 40 && code <= 47) || (code >= 100 && code <= 107) {
+        let color = ""
+        color.push_u64(code)
+        t.bg_color = color
+    }
+}
+
+priv fn parse_osc8(code: str) -> Option<Osc8Info> {
+    if code.len() < 5 {
+        return .None
+    }
+    if !code.starts_with("\u{1b}]8;") {
+        return .None
+    }
+    let len = code.len()
+    let last = code.byte(len - 1)
+    let body_end: u64 = if last == BEL_BYTE {
+        len - 1
+    } else if len >= 2 && last == BACKSLASH_BYTE && code.byte(len - 2) == ESC_BYTE {
+        len - 2
+    } else {
+        return .None
+    }
+    if body_end < 4 {
+        return .None
+    }
+    let terminator = if last == BEL_BYTE { "\u{7}" } else { "\u{1b}\u{5c}" }
+    let sep = std.text.find_byte_in(code, 4, body_end, ';')
+    if sep >= body_end {
+        return .None
+    }
+    let url_start = sep + 1
+    let check = url_start
+    while check < body_end {
+        let b = code.byte(check)
+        if b == BEL_BYTE || b == ESC_BYTE {
+            return .None
+        }
+        check += 1
+    }
+    let params = code[4..sep].clone()
+    let url = code[url_start..body_end].clone()
+    .Some(Osc8Info { params, url, terminator })
+}
+
+priv fn AnsiTracker.process(mut t: AnsiTracker, ansi_code: str) {
+    if ansi_code.starts_with("\u{1b}]8;") {
+        let parsed = parse_osc8(ansi_code)
+        if parsed is .Some(info) {
+            if info.url.len() == 0 {
+                t.hyper_url = ""
+                t.hyper_params = ""
+                t.hyper_terminator = ""
+            } else {
+                t.hyper_url = info.url
+                t.hyper_params = info.params
+                t.hyper_terminator = info.terminator
+            }
+        }
+        return
+    }
+    if !ansi_code.ends_with("m") {
+        return
+    }
+    let match_start: i64 = -1
+    let match_end: u64 = 0
+    let scan: u64 = 0
+    while scan + 2 < ansi_code.len() {
+        if ansi_code.byte(scan) == ESC_BYTE && ansi_code.byte(scan + 1) == '[' {
+            let j = scan + 2
+            while j < ansi_code.len() {
+                let b = ansi_code.byte(j)
+                if !((b >= '0' && b <= '9') || b == ';') {
+                    break
+                }
+                j += 1
+            }
+            if j < ansi_code.len() && ansi_code.byte(j) == 'm' {
+                match_start = scan.to_i64()
+                match_end = j
+                break
+            }
+        }
+        scan += 1
+    }
+    if match_start < 0 {
+        return
+    }
+    let params_start = match_start.to_u64() + 2
+    let params = ansi_code[params_start..match_end].clone()
+    if params.len() == 0 || (params.len() == 1 && params.byte(0) == '0') {
+        t.reset()
+        return
+    }
+    let parts = std.text.split(params, ";")
+    let idx: u64 = 0
+    while idx < parts.len() {
+        let raw = parts.get_cloned(idx) ?? ""
+        let code = parse_sgr_number(raw)
+        if code != INVALID_SGR {
+            if code == 38 || code == 48 {
+                if idx + 1 < parts.len() {
+                    let next_part = parts.get_cloned(idx + 1) ?? ""
+                    if next_part == "5" && idx + 2 < parts.len() {
+                        let third = parts.get_cloned(idx + 2) ?? ""
+                        let color = ""
+                        color.push(raw)
+                        color.push(";")
+                        color.push(next_part)
+                        color.push(";")
+                        color.push(third)
+                        if code == 38 {
+                            t.fg_color = color
+                        } else {
+                            t.bg_color = color
+                        }
+                        idx += 3
+                        continue
+                    }
+                    if next_part == "2" && idx + 4 < parts.len() {
+                        let third = parts.get_cloned(idx + 2) ?? ""
+                        let fourth = parts.get_cloned(idx + 3) ?? ""
+                        let fifth = parts.get_cloned(idx + 4) ?? ""
+                        let color = ""
+                        color.push(raw)
+                        color.push(";")
+                        color.push(next_part)
+                        color.push(";")
+                        color.push(third)
+                        color.push(";")
+                        color.push(fourth)
+                        color.push(";")
+                        color.push(fifth)
+                        if code == 38 {
+                            t.fg_color = color
+                        } else {
+                            t.bg_color = color
+                        }
+                        idx += 5
+                        continue
+                    }
+                }
+            }
+            apply_sgr(mut t, code)
+        }
+        idx += 1
+    }
+}
+
+priv fn update_tracker_from_text(text: str, mut tracker: AnsiTracker) {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ESC_BYTE {
+            let len = ansi_code_length(text, i)
+            if len > 0 {
+                tracker.process(text[i..i + len])
+                i += len
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Length in bytes of an ANSI/OSC/APC escape sequence starting at `at`, or 0 when none is complete there.
+pub fn ansi_code_length(text: str, at: u64) -> u64 {
+    if at >= text.len() {
+        return 0
+    }
+    if text.byte(at) != ESC_BYTE {
+        return 0
+    }
+    if at + 1 >= text.len() {
+        return 0
+    }
+    let next = text.byte(at + 1)
+    if next == '[' {
+        let j: u64 = at + 2
+        while j < text.len() {
+            let c = text.byte(j)
+            if c == 'm' || c == 'G' || c == 'K' || c == 'H' || c == 'J' {
+                return j + 1 - at
+            }
+            j += 1
+        }
+        return 0
+    }
+    if next == ']' || next == '_' {
+        let j: u64 = at + 2
+        while j < text.len() {
+            let c = text.byte(j)
+            if c == BEL_BYTE {
+                return j + 1 - at
+            }
+            if c == ESC_BYTE && j + 1 < text.len() && text.byte(j + 1) == BACKSLASH_BYTE {
+                return j + 2 - at
+            }
+            j += 1
+        }
+        return 0
+    }
+    0
+}
+
+/// Complete ANSI/OSC/APC escape sequence at `at` as an owned string, or None.
+pub fn extract_ansi_code(text: str, at: u64) -> Option<str> {
+    let len = ansi_code_length(text, at)
+    if len == 0 {
+        return .None
+    }
+    .Some(text[at..at + len].clone())
+}
+
+priv fn simple_visible_width(text: str) -> i64 {
+    let width: i64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ESC_BYTE {
+            let len = ansi_code_length(text, i)
+            if len == 0 {
+                return -1
+            }
+            i += len
+            continue
+        }
+        if b == TAB_BYTE {
+            width += 3
+            i += 1
+            continue
+        }
+        if b >= SPACE_BYTE && b <= '~' {
+            width += 1
+            i += 1
+            continue
+        }
+        if b >= 0x80 {
+            let decoded = std.text.decode_char(text, i)
+            let code = decoded.c.to_u64()
+            if code >= 0x2500 && code <= 0x259f {
+                width += 1
+                i += decoded.len
+                continue
+            }
+        }
+        return -1
+    }
+    width
+}
+
+/// Terminal columns occupied by `text`, ignoring ANSI/OSC/APC sequences and counting tabs as three.
+pub fn visible_width(text: str) -> u64 {
+    if text.len() == 0 {
+        return 0
+    }
+    let simple = simple_visible_width(text)
+    if simple >= 0 {
+        return simple.to_u64()
+    }
+    let normalized = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let decoded = std.text.decode_char(text, i)
+        if decoded.c.to_u64() == TAB_BYTE.to_u64() {
+            normalized.push("   ")
+        } else {
+            std.text.push_char(mut normalized, decoded.c)
+        }
+        i += decoded.len
+    }
+    let clean = strip_terminal_sequences(normalized)
+    let width: u64 = 0
+    let j: u64 = 0
+    while j < clean.len() {
+        let step = next_cluster(clean, j)
+        width += step.1
+        j = step.0
+    }
+    width
+}
+
+/// Remove ANSI/OSC/APC control sequences from `text`, preserving visible text and malformed escapes.
+pub fn strip_terminal_sequences(text: str) -> str {
+    if std.text.find_byte_in(text, 0, text.len(), ESC_BYTE) >= text.len() {
+        return text.clone()
+    }
+    let result = ""
+    let chunk_start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ESC_BYTE {
+            let len = ansi_code_length(text, i)
+            if len > 0 {
+                if i > chunk_start {
+                    result.push(text[chunk_start..i])
+                }
+                i += len
+                chunk_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if chunk_start < text.len() {
+        result.push(text[chunk_start..text.len()])
+    }
+    result
+}
+
+/// Replace each run of C0/C1 control characters with a single space.
+pub fn replace_control_characters(text: str) -> str {
+    let result = ""
+    let in_control = false
+    for c in text.chars() {
+        let code = c.to_u64()
+        let is_control = code <= 0x1f || (code >= 0x7f && code <= 0x9f)
+        if is_control {
+            if !in_control {
+                result.push(" ")
+                in_control = true
+            }
+        } else {
+            in_control = false
+            std.text.push_char(mut result, c)
+        }
+    }
+    result
+}
+
+/// Normalize terminal output: decompose Thai/Lao AM vowels everywhere and expand visible tabs to three spaces outside escape sequences.
+pub fn normalize_terminal_output(text: str) -> str {
+    let normalized = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let decoded = std.text.decode_char(text, i)
+        let code = decoded.c.to_u64()
+        if code == 0x0e33 {
+            normalized.push("\u{0e4d}\u{0e32}")
+        } else if code == 0x0eb3 {
+            normalized.push("\u{0ecd}\u{0eb2}")
+        } else {
+            std.text.push_char(mut normalized, decoded.c)
+        }
+        i += decoded.len
+    }
+    if std.text.find_byte_in(normalized, 0, normalized.len(), TAB_BYTE) >= normalized.len() {
+        return normalized
+    }
+    let result = ""
+    let j: u64 = 0
+    while j < normalized.len() {
+        if normalized.byte(j) == ESC_BYTE {
+            let len = ansi_code_length(normalized, j)
+            if len > 0 {
+                result.push(normalized[j..j + len])
+                j += len
+                continue
+            }
+        }
+        if normalized.byte(j) == TAB_BYTE {
+            result.push("   ")
+            j += 1
+            continue
+        }
+        let decoded = std.text.decode_char(normalized, j)
+        std.text.push_char(mut result, decoded.c)
+        j += decoded.len
+    }
+    result
+}
+
+priv fn push_spaces(mut s: str, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        s.push(" ")
+        i += 1
+    }
+}
+
+/// Append spaces until `text` reaches at least `width` columns; never truncates.
+pub fn pad_to_width(text: str, width: u64) -> str {
+    let current = visible_width(text)
+    if current >= width {
+        return text.clone()
+    }
+    let result = text.clone()
+    push_spaces(mut result, width - current)
+    result
+}
+
+/// Whether `c` is JavaScript-style whitespace.
+pub fn is_whitespace_char(c: u32) -> bool {
+    if c == 0x09 || c == 0x0a || c == 0x0b || c == 0x0c || c == 0x0d || c == 0x20 {
+        return true
+    }
+    if c == 0xa0 || c == 0x1680 || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff {
+        return true
+    }
+    if c >= 0x2000 && c <= 0x200a {
+        return true
+    }
+    false
+}
+
+/// Whether `c` is an ASCII punctuation character matched by the TypeScript `PUNCTUATION_REGEX`.
+pub fn is_punctuation_char(c: u32) -> bool {
+    if c < 0x21 || c > 0x7e || c == 0x5f {
+        return false
+    }
+    !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+}
+
+priv const MC_COUNT: u64 = 193
+priv const MC_STARTS: [u32; 193] = [0x903, 0x93B, 0x93E, 0x949, 0x94E, 0x982, 0x9BE, 0x9C7, 0x9CB, 0x9D7, 0xA03, 0xA3E, 0xA83, 0xABE, 0xAC9, 0xACB, 0xB02, 0xB3E, 0xB40, 0xB47, 0xB4B, 0xB57, 0xBBE, 0xBC1, 0xBC6, 0xBCA, 0xBD7, 0xC01, 0xC41, 0xC82, 0xCBE, 0xCC0, 0xCC7, 0xCCA, 0xCD5, 0xCF3, 0xD02, 0xD3E, 0xD46, 0xD4A, 0xD57, 0xD82, 0xDCF, 0xDD8, 0xDF2, 0xF3E, 0xF7F, 0x102B, 0x1031, 0x1038, 0x103B, 0x1056, 0x1062, 0x1067, 0x1083, 0x1087, 0x108F, 0x109A, 0x1715, 0x1734, 0x17B6, 0x17BE, 0x17C7, 0x1923, 0x1929, 0x1930, 0x1933, 0x1A19, 0x1A55, 0x1A57, 0x1A61, 0x1A63, 0x1A6D, 0x1B04, 0x1B35, 0x1B3B, 0x1B3D, 0x1B43, 0x1B82, 0x1BA1, 0x1BA6, 0x1BAA, 0x1BE7, 0x1BEA, 0x1BEE, 0x1BF2, 0x1C24, 0x1C34, 0x1CE1, 0x1CF7, 0x302E, 0xA823, 0xA827, 0xA880, 0xA8B4, 0xA952, 0xA983, 0xA9B4, 0xA9BA, 0xA9BE, 0xAA2F, 0xAA33, 0xAA4D, 0xAA7B, 0xAA7D, 0xAAEB, 0xAAEE, 0xAAF5, 0xABE3, 0xABE6, 0xABE9, 0xABEC, 0x11000, 0x11002, 0x11082, 0x110B0, 0x110B7, 0x1112C, 0x11145, 0x11182, 0x111B3, 0x111BF, 0x111CE, 0x1122C, 0x11232, 0x11235, 0x112E0, 0x11302, 0x1133E, 0x11341, 0x11347, 0x1134B, 0x11357, 0x11362, 0x113B8, 0x113C2, 0x113C5, 0x113C7, 0x113CC, 0x113CF, 0x11435, 0x11440, 0x11445, 0x114B0, 0x114B9, 0x114BB, 0x114C1, 0x115AF, 0x115B8, 0x115BE, 0x11630, 0x1163B, 0x1163E, 0x116AC, 0x116AE, 0x116B6, 0x1171E, 0x11720, 0x11726, 0x1182C, 0x11838, 0x11930, 0x11937, 0x1193D, 0x11940, 0x11942, 0x119D1, 0x119DC, 0x119E4, 0x11A39, 0x11A57, 0x11A97, 0x11B61, 0x11B65, 0x11B67, 0x11C2F, 0x11C3E, 0x11CA9, 0x11CB1, 0x11CB4, 0x11D8A, 0x11D93, 0x11D96, 0x11EF5, 0x11F03, 0x11F34, 0x11F3E, 0x11F41, 0x1612A, 0x16F51, 0x16FF0, 0x1D165, 0x1D16D]
+priv const MC_ENDS: [u32; 193] = [0x903, 0x93B, 0x940, 0x94C, 0x94F, 0x983, 0x9C0, 0x9C8, 0x9CC, 0x9D7, 0xA03, 0xA40, 0xA83, 0xAC0, 0xAC9, 0xACC, 0xB03, 0xB3E, 0xB40, 0xB48, 0xB4C, 0xB57, 0xBBF, 0xBC2, 0xBC8, 0xBCC, 0xBD7, 0xC03, 0xC44, 0xC83, 0xCBE, 0xCC4, 0xCC8, 0xCCB, 0xCD6, 0xCF3, 0xD03, 0xD40, 0xD48, 0xD4C, 0xD57, 0xD83, 0xDD1, 0xDDF, 0xDF3, 0xF3F, 0xF7F, 0x102C, 0x1031, 0x1038, 0x103C, 0x1057, 0x1064, 0x106D, 0x1084, 0x108C, 0x108F, 0x109C, 0x1715, 0x1734, 0x17B6, 0x17C5, 0x17C8, 0x1926, 0x192B, 0x1931, 0x1938, 0x1A1A, 0x1A55, 0x1A57, 0x1A61, 0x1A64, 0x1A72, 0x1B04, 0x1B35, 0x1B3B, 0x1B41, 0x1B44, 0x1B82, 0x1BA1, 0x1BA7, 0x1BAA, 0x1BE7, 0x1BEC, 0x1BEE, 0x1BF3, 0x1C2B, 0x1C35, 0x1CE1, 0x1CF7, 0x302F, 0xA824, 0xA827, 0xA881, 0xA8C3, 0xA953, 0xA983, 0xA9B5, 0xA9BB, 0xA9C0, 0xAA30, 0xAA34, 0xAA4D, 0xAA7B, 0xAA7D, 0xAAEB, 0xAAEF, 0xAAF5, 0xABE4, 0xABE7, 0xABEA, 0xABEC, 0x11000, 0x11002, 0x11082, 0x110B2, 0x110B8, 0x1112C, 0x11146, 0x11182, 0x111B5, 0x111C0, 0x111CE, 0x1122E, 0x11233, 0x11235, 0x112E2, 0x11303, 0x1133F, 0x11344, 0x11348, 0x1134D, 0x11357, 0x11363, 0x113BA, 0x113C2, 0x113C5, 0x113CA, 0x113CD, 0x113CF, 0x11437, 0x11441, 0x11445, 0x114B2, 0x114B9, 0x114BE, 0x114C1, 0x115B1, 0x115BB, 0x115BE, 0x11632, 0x1163C, 0x1163E, 0x116AC, 0x116AF, 0x116B6, 0x1171E, 0x11721, 0x11726, 0x1182E, 0x11838, 0x11935, 0x11938, 0x1193D, 0x11940, 0x11942, 0x119D3, 0x119DF, 0x119E4, 0x11A39, 0x11A58, 0x11A97, 0x11B61, 0x11B65, 0x11B67, 0x11C2F, 0x11C3E, 0x11CA9, 0x11CB1, 0x11CB4, 0x11D8E, 0x11D94, 0x11D96, 0x11EF6, 0x11F03, 0x11F35, 0x11F3F, 0x11F41, 0x1612C, 0x16F87, 0x16FF1, 0x1D166, 0x1D172]
+priv const MARK_COUNT: u64 = 327
+priv const MARK_STARTS: [u32; 327] = [0x300, 0x483, 0x591, 0x5BF, 0x5C1, 0x5C4, 0x5C7, 0x610, 0x64B, 0x670, 0x6D6, 0x6DF, 0x6E7, 0x6EA, 0x711, 0x730, 0x7A6, 0x7EB, 0x7FD, 0x816, 0x81B, 0x825, 0x829, 0x859, 0x897, 0x8CA, 0x8E3, 0x93A, 0x93E, 0x951, 0x962, 0x981, 0x9BC, 0x9BE, 0x9C7, 0x9CB, 0x9D7, 0x9E2, 0x9FE, 0xA01, 0xA3C, 0xA3E, 0xA47, 0xA4B, 0xA51, 0xA70, 0xA75, 0xA81, 0xABC, 0xABE, 0xAC7, 0xACB, 0xAE2, 0xAFA, 0xB01, 0xB3C, 0xB3E, 0xB47, 0xB4B, 0xB55, 0xB62, 0xB82, 0xBBE, 0xBC6, 0xBCA, 0xBD7, 0xC00, 0xC3C, 0xC3E, 0xC46, 0xC4A, 0xC55, 0xC62, 0xC81, 0xCBC, 0xCBE, 0xCC6, 0xCCA, 0xCD5, 0xCE2, 0xCF3, 0xD00, 0xD3B, 0xD3E, 0xD46, 0xD4A, 0xD57, 0xD62, 0xD81, 0xDCA, 0xDCF, 0xDD6, 0xDD8, 0xDF2, 0xE31, 0xE34, 0xE47, 0xEB1, 0xEB4, 0xEC8, 0xF18, 0xF35, 0xF37, 0xF39, 0xF3E, 0xF71, 0xF86, 0xF8D, 0xF99, 0xFC6, 0x102B, 0x1056, 0x105E, 0x1062, 0x1067, 0x1071, 0x1082, 0x108F, 0x109A, 0x135D, 0x1712, 0x1732, 0x1752, 0x1772, 0x17B4, 0x17DD, 0x180B, 0x180F, 0x1885, 0x18A9, 0x1920, 0x1930, 0x1A17, 0x1A55, 0x1A60, 0x1A7F, 0x1AB0, 0x1AE0, 0x1B00, 0x1B34, 0x1B6B, 0x1B80, 0x1BA1, 0x1BE6, 0x1C24, 0x1CD0, 0x1CD4, 0x1CED, 0x1CF4, 0x1CF7, 0x1DC0, 0x20D0, 0x2CEF, 0x2D7F, 0x2DE0, 0x302A, 0x3099, 0xA66F, 0xA674, 0xA69E, 0xA6F0, 0xA802, 0xA806, 0xA80B, 0xA823, 0xA82C, 0xA880, 0xA8B4, 0xA8E0, 0xA8FF, 0xA926, 0xA947, 0xA980, 0xA9B3, 0xA9E5, 0xAA29, 0xAA43, 0xAA4C, 0xAA7B, 0xAAB0, 0xAAB2, 0xAAB7, 0xAABE, 0xAAC1, 0xAAEB, 0xAAF5, 0xABE3, 0xABEC, 0xFB1E, 0xFE00, 0xFE20, 0x101FD, 0x102E0, 0x10376, 0x10A01, 0x10A05, 0x10A0C, 0x10A38, 0x10A3F, 0x10AE5, 0x10D24, 0x10D69, 0x10EAB, 0x10EFA, 0x10F46, 0x10F82, 0x11000, 0x11038, 0x11070, 0x11073, 0x1107F, 0x110B0, 0x110C2, 0x11100, 0x11127, 0x11145, 0x11173, 0x11180, 0x111B3, 0x111C9, 0x111CE, 0x1122C, 0x1123E, 0x11241, 0x112DF, 0x11300, 0x1133B, 0x1133E, 0x11347, 0x1134B, 0x11357, 0x11362, 0x11366, 0x11370, 0x113B8, 0x113C2, 0x113C5, 0x113C7, 0x113CC, 0x113D2, 0x113E1, 0x11435, 0x1145E, 0x114B0, 0x115AF, 0x115B8, 0x115DC, 0x11630, 0x116AB, 0x1171D, 0x1182C, 0x11930, 0x11937, 0x1193B, 0x11940, 0x11942, 0x119D1, 0x119DA, 0x119E4, 0x11A01, 0x11A33, 0x11A3B, 0x11A47, 0x11A51, 0x11A8A, 0x11B60, 0x11C2F, 0x11C38, 0x11C92, 0x11CA9, 0x11D31, 0x11D3A, 0x11D3C, 0x11D3F, 0x11D47, 0x11D8A, 0x11D90, 0x11D93, 0x11EF3, 0x11F00, 0x11F03, 0x11F34, 0x11F3E, 0x11F5A, 0x13440, 0x13447, 0x1611E, 0x16AF0, 0x16B30, 0x16F4F, 0x16F51, 0x16F8F, 0x16FE4, 0x16FF0, 0x1BC9D, 0x1CF00, 0x1CF30, 0x1D165, 0x1D16D, 0x1D17B, 0x1D185, 0x1D1AA, 0x1D242, 0x1DA00, 0x1DA3B, 0x1DA75, 0x1DA84, 0x1DA9B, 0x1DAA1, 0x1E000, 0x1E008, 0x1E01B, 0x1E023, 0x1E026, 0x1E08F, 0x1E130, 0x1E2AE, 0x1E2EC, 0x1E4EC, 0x1E5EE, 0x1E6E3, 0x1E6E6, 0x1E6EE, 0x1E6F5, 0x1E8D0, 0x1E944, 0xE0100]
+priv const MARK_ENDS: [u32; 327] = [0x36F, 0x489, 0x5BD, 0x5BF, 0x5C2, 0x5C5, 0x5C7, 0x61A, 0x65F, 0x670, 0x6DC, 0x6E4, 0x6E8, 0x6ED, 0x711, 0x74A, 0x7B0, 0x7F3, 0x7FD, 0x819, 0x823, 0x827, 0x82D, 0x85B, 0x89F, 0x8E1, 0x903, 0x93C, 0x94F, 0x957, 0x963, 0x983, 0x9BC, 0x9C4, 0x9C8, 0x9CD, 0x9D7, 0x9E3, 0x9FE, 0xA03, 0xA3C, 0xA42, 0xA48, 0xA4D, 0xA51, 0xA71, 0xA75, 0xA83, 0xABC, 0xAC5, 0xAC9, 0xACD, 0xAE3, 0xAFF, 0xB03, 0xB3C, 0xB44, 0xB48, 0xB4D, 0xB57, 0xB63, 0xB82, 0xBC2, 0xBC8, 0xBCD, 0xBD7, 0xC04, 0xC3C, 0xC44, 0xC48, 0xC4D, 0xC56, 0xC63, 0xC83, 0xCBC, 0xCC4, 0xCC8, 0xCCD, 0xCD6, 0xCE3, 0xCF3, 0xD03, 0xD3C, 0xD44, 0xD48, 0xD4D, 0xD57, 0xD63, 0xD83, 0xDCA, 0xDD4, 0xDD6, 0xDDF, 0xDF3, 0xE31, 0xE3A, 0xE4E, 0xEB1, 0xEBC, 0xECE, 0xF19, 0xF35, 0xF37, 0xF39, 0xF3F, 0xF84, 0xF87, 0xF97, 0xFBC, 0xFC6, 0x103E, 0x1059, 0x1060, 0x1064, 0x106D, 0x1074, 0x108D, 0x108F, 0x109D, 0x135F, 0x1715, 0x1734, 0x1753, 0x1773, 0x17D3, 0x17DD, 0x180D, 0x180F, 0x1886, 0x18A9, 0x192B, 0x193B, 0x1A1B, 0x1A5E, 0x1A7C, 0x1A7F, 0x1ADD, 0x1AEB, 0x1B04, 0x1B44, 0x1B73, 0x1B82, 0x1BAD, 0x1BF3, 0x1C37, 0x1CD2, 0x1CE8, 0x1CED, 0x1CF4, 0x1CF9, 0x1DFF, 0x20F0, 0x2CF1, 0x2D7F, 0x2DFF, 0x302F, 0x309A, 0xA672, 0xA67D, 0xA69F, 0xA6F1, 0xA802, 0xA806, 0xA80B, 0xA827, 0xA82C, 0xA881, 0xA8C5, 0xA8F1, 0xA8FF, 0xA92D, 0xA953, 0xA983, 0xA9C0, 0xA9E5, 0xAA36, 0xAA43, 0xAA4D, 0xAA7D, 0xAAB0, 0xAAB4, 0xAAB8, 0xAABF, 0xAAC1, 0xAAEF, 0xAAF6, 0xABEA, 0xABED, 0xFB1E, 0xFE0F, 0xFE2F, 0x101FD, 0x102E0, 0x1037A, 0x10A03, 0x10A06, 0x10A0F, 0x10A3A, 0x10A3F, 0x10AE6, 0x10D27, 0x10D6D, 0x10EAC, 0x10EFF, 0x10F50, 0x10F85, 0x11002, 0x11046, 0x11070, 0x11074, 0x11082, 0x110BA, 0x110C2, 0x11102, 0x11134, 0x11146, 0x11173, 0x11182, 0x111C0, 0x111CC, 0x111CF, 0x11237, 0x1123E, 0x11241, 0x112EA, 0x11303, 0x1133C, 0x11344, 0x11348, 0x1134D, 0x11357, 0x11363, 0x1136C, 0x11374, 0x113C0, 0x113C2, 0x113C5, 0x113CA, 0x113D0, 0x113D2, 0x113E2, 0x11446, 0x1145E, 0x114C3, 0x115B5, 0x115C0, 0x115DD, 0x11640, 0x116B7, 0x1172B, 0x1183A, 0x11935, 0x11938, 0x1193E, 0x11940, 0x11943, 0x119D7, 0x119E0, 0x119E4, 0x11A0A, 0x11A39, 0x11A3E, 0x11A47, 0x11A5B, 0x11A99, 0x11B67, 0x11C36, 0x11C3F, 0x11CA7, 0x11CB6, 0x11D36, 0x11D3A, 0x11D3D, 0x11D45, 0x11D47, 0x11D8E, 0x11D91, 0x11D97, 0x11EF6, 0x11F01, 0x11F03, 0x11F3A, 0x11F42, 0x11F5A, 0x13440, 0x13455, 0x1612F, 0x16AF4, 0x16B36, 0x16F4F, 0x16F87, 0x16F92, 0x16FE4, 0x16FF1, 0x1BC9E, 0x1CF2D, 0x1CF46, 0x1D169, 0x1D172, 0x1D182, 0x1D18B, 0x1D1AD, 0x1D244, 0x1DA36, 0x1DA6C, 0x1DA75, 0x1DA84, 0x1DA9F, 0x1DAAF, 0x1E006, 0x1E018, 0x1E021, 0x1E024, 0x1E02A, 0x1E08F, 0x1E136, 0x1E2AE, 0x1E2EF, 0x1E4EF, 0x1E5EF, 0x1E6E3, 0x1E6E6, 0x1E6EF, 0x1E6F5, 0x1E8D6, 0x1E94A, 0xE01EF]
+priv fn is_spacing_mark_mc(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = MC_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = MC_STARTS[mid]
+        let end = MC_ENDS[mid]
+        if c < start {
+            hi = mid
+        } else if c > end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_mark_char(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = MARK_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = MARK_STARTS[mid]
+        let end = MARK_ENDS[mid]
+        if c < start {
+            hi = mid
+        } else if c > end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_emoji_base(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = EMOJI_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = EMOJI_STARTS[mid]
+        let end = EMOJI_ENDS[mid]
+        if c < start {
+            hi = mid
+        } else if c > end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_emoji_modifier_base(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = EMOJI_MODIFIER_BASE_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = EMOJI_MODIFIER_BASE_STARTS[mid]
+        let end = EMOJI_MODIFIER_BASE_ENDS[mid]
+        if c < start {
+            hi = mid
+        } else if c > end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_emoji_cluster_candidate(g: str) -> bool {
+    let has_base = false
+    let after_zwj = false
+    let i: u64 = 0
+    let prev_code: u32 = 0
+    let prev_prev_code: u32 = 0
+    while i < g.len() {
+        let decoded = std.text.decode_char(g, i)
+        let code = decoded.c.to_u64().to_u32()
+        let next = i + decoded.len
+        if code == 0x200d {
+            if after_zwj || !has_base {
+                return false
+            }
+            after_zwj = true
+            prev_prev_code = prev_code
+            prev_code = code
+            i = next
+            continue
+        }
+        if after_zwj {
+            if !is_emoji_base(code) {
+                return false
+            }
+            after_zwj = false
+        }
+        if code == 0xfe0f {
+            if prev_code == 0xfe0f {
+                return false
+            }
+            if next < g.len {
+                let following = std.text.decode_char(g, next)
+                let following_code = following.c.to_u64().to_u32()
+                if following_code >= 0x1f3fb && following_code <= 0x1f3ff {
+                    return false
+                }
+            }
+            prev_prev_code = prev_code
+            prev_code = code
+            i = next
+            continue
+        }
+        if code == 0xfe0e {
+            return false
+        }
+        if code == 0x20e3 {
+            let keycap_base = prev_prev_code == 0x23 || prev_prev_code == 0x2a || (prev_prev_code >= 0x30 && prev_prev_code <= 0x39)
+            if prev_code != 0xfe0f || !keycap_base {
+                return false
+            }
+            prev_prev_code = prev_code
+            prev_code = code
+            i = next
+            continue
+        }
+        if code >= 0x1f3fb && code <= 0x1f3ff {
+            if prev_code != 0 && !is_emoji_modifier_base(prev_code) {
+                return false
+            }
+            has_base = true
+            prev_prev_code = prev_code
+            prev_code = code
+            i = next
+            continue
+        }
+        if code >= 0xe0020 && code <= 0xe007f {
+            prev_prev_code = prev_code
+            prev_code = code
+            i = next
+            continue
+        }
+        if is_emoji_base(code) {
+            let is_regional = code >= 0x1f1e6 && code <= 0x1f1ff
+            let is_keycap_base = code == 0x23 || code == 0x2a || (code >= 0x30 && code <= 0x39)
+            if is_keycap_base {
+                if next >= g.len {
+                    return false
+                }
+                let following = std.text.decode_char(g, next)
+                if following.c.to_u64() != 0xfe0f {
+                    return false
+                }
+                let keycap_at = next + following.len
+                if keycap_at >= g.len {
+                    return false
+                }
+                let keycap = std.text.decode_char(g, keycap_at)
+                if keycap.c.to_u64() != 0x20e3 {
+                    return false
+                }
+            } else if !is_regional {
+                let native_presentation = std.text.char_width(std.text.Char(code)) == 2
+                if !native_presentation {
+                    if next >= g.len {
+                        return false
+                    }
+                    let following = std.text.decode_char(g, next)
+                    let following_code = following.c.to_u64().to_u32()
+                    let follows_fe0f = following_code == 0xfe0f
+                    let follows_modifier = following_code >= 0x1f3fb && following_code <= 0x1f3ff
+                    if !follows_fe0f && !(follows_modifier && is_emoji_modifier_base(code)) {
+                        return false
+                    }
+                }
+            }
+            has_base = true
+            prev_prev_code = prev_code
+            prev_code = code
+            i = next
+            continue
+        }
+        return false
+    }
+    has_base && !after_zwj
+}
+
+priv fn is_default_ignorable(c: u32) -> bool {
+    if c == 0xad || c == 0x34f || c == 0x61c {
+        return true
+    }
+    if (c >= 0x115f && c <= 0x1160) || (c >= 0x17b4 && c <= 0x17b5) || (c >= 0x180b && c <= 0x180f) {
+        return true
+    }
+    if (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) {
+        return true
+    }
+    if c == 0x3164 || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || c == 0xffa0 || (c >= 0xfff0 && c <= 0xfff8) {
+        return true
+    }
+    if (c >= 0x1bca0 && c <= 0x1bca3) || (c >= 0x1d173 && c <= 0x1d17a) || (c >= 0xe0000 && c <= 0xe0fff) {
+        return true
+    }
+    false
+}
+
+priv fn is_format_char(c: u32) -> bool {
+    if c == 0xad || c == 0x61c || c == 0x180e || c == 0xfeff || (c >= 0x600 && c <= 0x605) {
+        return true
+    }
+    if c == 0x6dd || c == 0x70f || (c >= 0x890 && c <= 0x891) || c == 0x8e2 {
+        return true
+    }
+    if (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x206f) {
+        return true
+    }
+    if (c >= 0xfff9 && c <= 0xfffb) || c == 0x110bd || c == 0x110cd || (c >= 0x13430 && c <= 0x1343f) {
+        return true
+    }
+    if (c >= 0x1bca0 && c <= 0x1bca3) || (c >= 0x1d173 && c <= 0x1d17a) || c == 0xe0001 || (c >= 0xe0020 && c <= 0xe007f) {
+        return true
+    }
+    false
+}
+
+priv fn is_control_char(c: u32) -> bool {
+    c <= 0x1f || (c >= 0x7f && c <= 0x9f)
+}
+
+priv fn is_nonprinting_char(c: u32) -> bool {
+    is_control_char(c) || is_format_char(c) || is_default_ignorable(c) || is_mark_char(c)
+}
+
+priv fn is_zero_width_char(c: u32) -> bool {
+    is_control_char(c) || is_default_ignorable(c) || is_mark_char(c)
+}
+
+priv fn is_terminal_spacing_mark(c: u32) -> bool {
+    if c == 0x1734 || c == 0x302e || c == 0x302f {
+        return false
+    }
+    if c == 0x065f || c == 0x0f7f || c == 0x102b || c == 0x102c || c == 0x1031 || (c >= 0x1033 && c <= 0x1035) || c == 0x1038 || (c >= 0x103a && c <= 0x103e) {
+        return true
+    }
+    is_spacing_mark_mc(c)
+}
+
+priv fn has_emoji_cue(g: str) -> bool {
+    let i: u64 = 0
+    let first = true
+    let first_code: u64 = 0
+    let has_fe0f = false
+    let utf16_len: u64 = 0
+    while i < g.len() {
+        let decoded = std.text.decode_char(g, i)
+        let code = decoded.c.to_u64()
+        if first {
+            first_code = code
+            first = false
+        }
+        if code == 0xfe0f {
+            has_fe0f = true
+        }
+        if code > 0xffff {
+            utf16_len += 2
+        } else {
+            utf16_len += 1
+        }
+        i += decoded.len
+    }
+    (first_code >= 0x1f000 && first_code <= 0x1fbff)
+        || (first_code >= 0x2300 && first_code <= 0x23ff)
+        || (first_code >= 0x2600 && first_code <= 0x27bf)
+        || (first_code >= 0x2b50 && first_code <= 0x2b55)
+        || has_fe0f
+        || utf16_len > 2
+}
+
+priv fn is_east_asian_narrow_override(c: u32) -> bool {
+    if c >= 0x18cd6 && c <= 0x18cda {
+        return true
+    }
+    if (c >= 0x18d1f && c <= 0x18d20) || (c >= 0x18e00 && c <= 0x19191) || (c >= 0x191a0 && c <= 0x191d2) {
+        return true
+    }
+    if ((c >= 0x1b123 && c <= 0x1b128) || c == 0x1b168 || c == 0x1f1ae || c == 0x1f6d9 || c == 0x1f7da) {
+        return true
+    }
+    if (c >= 0x1fa8b && c <= 0x1fa8d) || c == 0x1facc || c == 0x1fadd || c == 0x1faeb || (c >= 0x1faf9 && c <= 0x1fafa) {
+        return true
+    }
+    false
+}
+
+priv fn east_asian_width(c: u32) -> u64 {
+    if is_east_asian_narrow_override(c) {
+        return 1
+    }
+    if std.text.char_width(std.text.Char(c)) == 2 {
+        2
+    } else {
+        1
+    }
+}
+
+priv fn cluster_display_width(g: str) -> u64 {
+    if g.len() == 0 {
+        return 0
+    }
+    if g.len() == 1 {
+        let b = g.byte(0)
+        if b == TAB_BYTE {
+            return TAB_WIDTH
+        }
+        if b >= SPACE_BYTE && b <= '~' {
+            return 1
+        }
+        if b < 0x80 {
+            return 0
+        }
+    }
+    let scalar_count: u64 = 0
+    let all_terminal = true
+    let all_zero = true
+    let has_narrow_override = false
+    let i: u64 = 0
+    while i < g.len() {
+        let decoded = std.text.decode_char(g, i)
+        let code = decoded.c
+        scalar_count += 1
+        if is_east_asian_narrow_override(code.to_u64().to_u32()) {
+            has_narrow_override = true
+        }
+        if !is_terminal_spacing_mark(code) {
+            all_terminal = false
+        }
+        if !is_zero_width_char(code) {
+            all_zero = false
+        }
+        i += decoded.len
+    }
+    if all_terminal {
+        return scalar_count
+    }
+    if all_zero {
+        return 0
+    }
+    if !has_narrow_override && is_emoji_cluster_candidate(g) && has_emoji_cue(g) {
+        let emoji_width = std.text.grapheme_width(g)
+        if emoji_width == 2 {
+            return 2
+        }
+    }
+    let base_byte: u64 = 0
+    let found_base = false
+    let base_code: u32 = 0
+    while base_byte < g.len() {
+        let decoded = std.text.decode_char(g, base_byte)
+        if !is_nonprinting_char(decoded.c) {
+            base_code = decoded.c.to_u64().to_u32()
+            found_base = true
+            base_byte += decoded.len
+            break
+        }
+        base_byte += decoded.len
+    }
+    if !found_base {
+        return 0
+    }
+    let base = base_code.to_u64()
+    if base >= 0x1f1e6 && base <= 0x1f1ff {
+        return 2
+    }
+    let width = east_asian_width(base_code)
+    let follows_mark = false
+    let j = base_byte
+    while j < g.len() {
+        let decoded = std.text.decode_char(g, j)
+        let code = decoded.c
+        let numeric = code.to_u64()
+        if is_terminal_spacing_mark(code) {
+            width += 1
+            follows_mark = false
+        } else if is_mark_char(code) {
+            follows_mark = true
+        } else if !is_nonprinting_char(code) {
+            if follows_mark || (numeric >= 0xff00 && numeric <= 0xffef) {
+                width += east_asian_width(code)
+            } else if numeric == 0x0e33 || numeric == 0x0eb3 {
+                width += 1
+            }
+            follows_mark = false
+        }
+        j += decoded.len
+    }
+    width
+}
+
+priv fn next_cluster(text: str, at: u64) -> (u64, u64) {
+    if text.byte(at) == TAB_BYTE {
+        return (at + 1, TAB_WIDTH)
+    }
+    let cluster = std.text.cluster_at(text, at)
+    (cluster.end, cluster_display_width(text[at..cluster.end]))
+}
+
+priv fn is_printable_ascii(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < SPACE_BYTE || b > '~' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv const EMOJI_COUNT: u64 = 151
+priv const EMOJI_STARTS: [u32; 151] = [0x23, 0x2A, 0x30, 0xA9, 0xAE, 0x203C, 0x2049, 0x2122, 0x2139, 0x2194, 0x21A9, 0x231A, 0x2328, 0x23CF, 0x23E9, 0x23F8, 0x24C2, 0x25AA, 0x25B6, 0x25C0, 0x25FB, 0x2600, 0x260E, 0x2611, 0x2614, 0x2618, 0x261D, 0x2620, 0x2622, 0x2626, 0x262A, 0x262E, 0x2638, 0x2640, 0x2642, 0x2648, 0x265F, 0x2663, 0x2665, 0x2668, 0x267B, 0x267E, 0x2692, 0x2699, 0x269B, 0x26A0, 0x26A7, 0x26AA, 0x26B0, 0x26BD, 0x26C4, 0x26C8, 0x26CE, 0x26D1, 0x26D3, 0x26E9, 0x26F0, 0x26F7, 0x26FD, 0x2702, 0x2705, 0x2708, 0x270F, 0x2712, 0x2714, 0x2716, 0x271D, 0x2721, 0x2728, 0x2733, 0x2744, 0x2747, 0x274C, 0x274E, 0x2753, 0x2757, 0x2763, 0x2795, 0x27A1, 0x27B0, 0x27BF, 0x2934, 0x2B05, 0x2B1B, 0x2B50, 0x2B55, 0x3030, 0x303D, 0x3297, 0x3299, 0x1F004, 0x1F0CF, 0x1F170, 0x1F17E, 0x1F18E, 0x1F191, 0x1F1E6, 0x1F201, 0x1F21A, 0x1F22F, 0x1F232, 0x1F250, 0x1F300, 0x1F324, 0x1F396, 0x1F399, 0x1F39E, 0x1F3F3, 0x1F3F7, 0x1F4FF, 0x1F549, 0x1F550, 0x1F56F, 0x1F573, 0x1F587, 0x1F58A, 0x1F590, 0x1F595, 0x1F5A4, 0x1F5A8, 0x1F5B1, 0x1F5BC, 0x1F5C2, 0x1F5D1, 0x1F5DC, 0x1F5E1, 0x1F5E3, 0x1F5E8, 0x1F5EF, 0x1F5F3, 0x1F5FA, 0x1F680, 0x1F6CB, 0x1F6D5, 0x1F6DC, 0x1F6E9, 0x1F6EB, 0x1F6F0, 0x1F6F3, 0x1F7E0, 0x1F7F0, 0x1F90C, 0x1F93C, 0x1F947, 0x1FA70, 0x1FA80, 0x1FA8E, 0x1FAC8, 0x1FACD, 0x1FADF, 0x1FAEF]
+priv const EMOJI_ENDS: [u32; 151] = [0x23, 0x2A, 0x39, 0xA9, 0xAE, 0x203C, 0x2049, 0x2122, 0x2139, 0x2199, 0x21AA, 0x231B, 0x2328, 0x23CF, 0x23F3, 0x23FA, 0x24C2, 0x25AB, 0x25B6, 0x25C0, 0x25FE, 0x2604, 0x260E, 0x2611, 0x2615, 0x2618, 0x261D, 0x2620, 0x2623, 0x2626, 0x262A, 0x262F, 0x263A, 0x2640, 0x2642, 0x2653, 0x2660, 0x2663, 0x2666, 0x2668, 0x267B, 0x267F, 0x2697, 0x2699, 0x269C, 0x26A1, 0x26A7, 0x26AB, 0x26B1, 0x26BE, 0x26C5, 0x26C8, 0x26CF, 0x26D1, 0x26D4, 0x26EA, 0x26F5, 0x26FA, 0x26FD, 0x2702, 0x2705, 0x270D, 0x270F, 0x2712, 0x2714, 0x2716, 0x271D, 0x2721, 0x2728, 0x2734, 0x2744, 0x2747, 0x274C, 0x274E, 0x2755, 0x2757, 0x2764, 0x2797, 0x27A1, 0x27B0, 0x27BF, 0x2935, 0x2B07, 0x2B1C, 0x2B50, 0x2B55, 0x3030, 0x303D, 0x3297, 0x3299, 0x1F004, 0x1F0CF, 0x1F171, 0x1F17F, 0x1F18E, 0x1F19A, 0x1F1FF, 0x1F202, 0x1F21A, 0x1F22F, 0x1F23A, 0x1F251, 0x1F321, 0x1F393, 0x1F397, 0x1F39B, 0x1F3F0, 0x1F3F5, 0x1F4FD, 0x1F53D, 0x1F54E, 0x1F567, 0x1F570, 0x1F57A, 0x1F587, 0x1F58D, 0x1F590, 0x1F596, 0x1F5A5, 0x1F5A8, 0x1F5B2, 0x1F5BC, 0x1F5C4, 0x1F5D3, 0x1F5DE, 0x1F5E1, 0x1F5E3, 0x1F5E8, 0x1F5EF, 0x1F5F3, 0x1F64F, 0x1F6C5, 0x1F6D2, 0x1F6D8, 0x1F6E5, 0x1F6E9, 0x1F6EC, 0x1F6F0, 0x1F6FC, 0x1F7EB, 0x1F7F0, 0x1F93A, 0x1F945, 0x1F9FF, 0x1FA7C, 0x1FA8A, 0x1FAC6, 0x1FAC8, 0x1FADC, 0x1FAEA, 0x1FAF8]
+
+priv const EMOJI_MODIFIER_BASE_COUNT: u64 = 40
+priv const EMOJI_MODIFIER_BASE_STARTS: [u32; 40] = [0x261D, 0x26F9, 0x270A, 0x1F385, 0x1F3C2, 0x1F3C7, 0x1F3CA, 0x1F442, 0x1F446, 0x1F466, 0x1F47C, 0x1F481, 0x1F485, 0x1F48F, 0x1F491, 0x1F4AA, 0x1F574, 0x1F57A, 0x1F590, 0x1F595, 0x1F645, 0x1F64B, 0x1F6A3, 0x1F6B4, 0x1F6C0, 0x1F6CC, 0x1F90C, 0x1F90F, 0x1F918, 0x1F926, 0x1F930, 0x1F93C, 0x1F977, 0x1F9B5, 0x1F9B8, 0x1F9BB, 0x1F9CD, 0x1F9D1, 0x1FAC3, 0x1FAF0]
+priv const EMOJI_MODIFIER_BASE_ENDS: [u32; 40] = [0x261D, 0x26F9, 0x270D, 0x1F385, 0x1F3C4, 0x1F3C7, 0x1F3CC, 0x1F443, 0x1F450, 0x1F478, 0x1F47C, 0x1F483, 0x1F487, 0x1F48F, 0x1F491, 0x1F4AA, 0x1F575, 0x1F57A, 0x1F590, 0x1F596, 0x1F647, 0x1F64F, 0x1F6A3, 0x1F6B6, 0x1F6C0, 0x1F6CC, 0x1F90C, 0x1F90F, 0x1F91F, 0x1F926, 0x1F939, 0x1F93E, 0x1F977, 0x1F9B6, 0x1F9B9, 0x1F9BB, 0x1F9CF, 0x1F9DD, 0x1FAC5, 0x1FAF8]
+
+priv const CJK_BREAK_COUNT: u64 = 66
+priv const CJK_BREAK_STARTS: [u32; 66] = [0xB7, 0x2C7, 0x2C9, 0x2D9, 0x2EA, 0x305, 0x323, 0x1100, 0x2E80, 0x2E9B, 0x2F00, 0x2FF0, 0x3001, 0x3005, 0x3013, 0x3021, 0x3037, 0x3041, 0x3099, 0x3105, 0x3131, 0x3190, 0x31EF, 0x3220, 0x3260, 0x3280, 0x32C0, 0x32D0, 0x337B, 0x33E0, 0x3400, 0x4E00, 0xA700, 0xA960, 0xAC00, 0xD7B0, 0xD7CB, 0xF900, 0xFA70, 0xFE45, 0xFF61, 0xFFC2, 0xFFCA, 0xFFD2, 0xFFDA, 0x16FE2, 0x16FF0, 0x1AFF0, 0x1AFF5, 0x1AFFD, 0x1B000, 0x1B132, 0x1B150, 0x1B155, 0x1B164, 0x1D360, 0x1F200, 0x1F250, 0x20000, 0x2A700, 0x2B820, 0x2CEB0, 0x2EBF0, 0x2F800, 0x30000, 0x31350]
+priv const CJK_BREAK_ENDS: [u32; 66] = [0xB7, 0x2C7, 0x2CB, 0x2D9, 0x2EB, 0x305, 0x323, 0x11FF, 0x2E99, 0x2EF3, 0x2FD5, 0x2FFF, 0x3003, 0x3011, 0x301F, 0x3035, 0x303F, 0x3096, 0x30FF, 0x312F, 0x318E, 0x31E5, 0x321E, 0x3247, 0x327E, 0x32B0, 0x32CB, 0x3370, 0x337F, 0x33FE, 0x4DBF, 0x9FFF, 0xA707, 0xA97C, 0xD7A3, 0xD7C6, 0xD7FB, 0xFA6D, 0xFAD9, 0xFE46, 0xFFBE, 0xFFC7, 0xFFCF, 0xFFD7, 0xFFDC, 0x16FE3, 0x16FF6, 0x1AFF3, 0x1AFFB, 0x1AFFE, 0x1B122, 0x1B132, 0x1B152, 0x1B155, 0x1B167, 0x1D371, 0x1F200, 0x1F251, 0x2A6DF, 0x2B81D, 0x2CEAD, 0x2EBE0, 0x2EE5D, 0x2FA1D, 0x3134A, 0x33479]
+priv const CJK_PUNCTUATION_COUNT: u64 = 25
+priv const CJK_PUNCTUATION_STARTS: [u32; 25] = [0xB7, 0x2014, 0x2018, 0x201C, 0x2026, 0x3001, 0x3008, 0x3014, 0x3030, 0x303D, 0x30A0, 0x30FB, 0xFE45, 0xFF01, 0xFF08, 0xFF0C, 0xFF0E, 0xFF1A, 0xFF1F, 0xFF3B, 0xFF3D, 0xFF5B, 0xFF5D, 0xFF61, 0x16FE2]
+priv const CJK_PUNCTUATION_ENDS: [u32; 25] = [0xB7, 0x2014, 0x2019, 0x201D, 0x2026, 0x3003, 0x3011, 0x301F, 0x3030, 0x303D, 0x30A0, 0x30FB, 0xFE46, 0xFF01, 0xFF09, 0xFF0C, 0xFF0E, 0xFF1B, 0xFF1F, 0xFF3B, 0xFF3D, 0xFF5B, 0xFF5D, 0xFF65, 0x16FE2]
+
+/// Whether `c` is in the CJK scripts matched by the TypeScript `cjkBreakRegex`.
+pub fn is_cjk_break_char(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = CJK_BREAK_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = CJK_BREAK_STARTS[mid]
+        let end = CJK_BREAK_ENDS[mid]
+        if c < start {
+            hi = mid
+        } else if c > end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `c` is matched by the TypeScript `cjkPunctuationRegex`.
+pub fn is_cjk_punctuation_char(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = CJK_PUNCTUATION_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = CJK_PUNCTUATION_STARTS[mid]
+        let end = CJK_PUNCTUATION_ENDS[mid]
+        if c < start {
+            hi = mid
+        } else if c > end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `c` separates autocomplete tokens: whitespace or CJK punctuation.
+pub fn is_autocomplete_separator_char(c: u32) -> bool {
+    is_whitespace_char(c) || is_cjk_punctuation_char(c)
+}
+
+priv fn segment_breaks_cjk(seg: str) -> bool {
+    let i: u64 = 0
+    while i < seg.len() {
+        let decoded = std.text.decode_char(seg, i)
+        if is_cjk_break_char(decoded.c) {
+            return true
+        }
+        i += decoded.len
+    }
+    false
+}
+
+priv fn is_whitespace_token(token: str) -> bool {
+    let i: u64 = 0
+    while i < token.len() {
+        let b = token.byte(i)
+        if b == ESC_BYTE {
+            let len = ansi_code_length(token, i)
+            if len == 0 {
+                return false
+            }
+            i += len
+        } else if b == SPACE_BYTE || (b >= TAB_BYTE && b <= CR_BYTE) {
+            i += 1
+        } else if b < 0x80 {
+            return false
+        } else {
+            let decoded = std.text.decode_char(token, i)
+            if !is_whitespace_char(decoded.c) {
+                return false
+            }
+            i += decoded.len
+        }
+    }
+    true
+}
+
+priv fn trim_end_text(text: str) -> str {
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let decoded = std.text.decode_char(text, i)
+        if !is_whitespace_char(decoded.c) {
+            last = i + decoded.len
+        }
+        i += decoded.len
+    }
+    text[0..last].clone()
+}
+
+priv fn extract_ansi_codes(text: str) -> str {
+    let result = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ESC_BYTE {
+            let len = ansi_code_length(text, i)
+            if len > 0 {
+                result.push(text[i..i + len])
+                i += len
+                continue
+            }
+        }
+        i += 1
+    }
+    result
+}
+
+priv fn split_into_tokens_with_ansi(text: str) -> Vec<str> {
+    let tokens = Vec.new<str>()
+    let current = ""
+    let pending_ansi = ""
+    let current_kind: u8 = KIND_NONE
+    let i: u64 = 0
+    while i < text.len() {
+        let ansi_len = ansi_code_length(text, i)
+        if ansi_len > 0 {
+            pending_ansi.push(text[i..i + ansi_len])
+            i += ansi_len
+            continue
+        }
+        let end: u64 = i + 1
+        while end < text.len() {
+            if text.byte(end) == ESC_BYTE && ansi_code_length(text, end) > 0 {
+                break
+            }
+            end += 1
+        }
+        let chunk = text[i..end]
+        let ascii = is_printable_ascii(chunk)
+        let gpos: u64 = 0
+        while gpos < chunk.len() {
+            let step = next_cluster(chunk, gpos)
+            let seg = chunk[gpos..step.0]
+            let is_space = seg.len() == 1 && seg.byte(0) == SPACE_BYTE
+            if !ascii && !is_space && segment_breaks_cjk(seg) {
+                if current.len() > 0 {
+                    tokens.push(current)
+                    current = ""
+                    current_kind = KIND_NONE
+                }
+                let token = pending_ansi
+                pending_ansi = ""
+                token.push(seg)
+                tokens.push(token)
+                gpos = step.0
+                continue
+            }
+            let seg_kind: u8 = if is_space { KIND_SPACE } else { KIND_WORD }
+            if current.len() > 0 && current_kind != seg_kind {
+                tokens.push(current)
+                current = ""
+                current_kind = KIND_NONE
+            }
+            if pending_ansi.len() > 0 {
+                current.push(pending_ansi)
+                pending_ansi = ""
+            }
+            current_kind = seg_kind
+            current.push(seg)
+            gpos = step.0
+        }
+        i = end
+    }
+    if pending_ansi.len() > 0 {
+        if current.len() > 0 {
+            current.push(pending_ansi)
+        } else if tokens.len() > 0 {
+            let last = tokens.pop() ?? ""
+            last.push(pending_ansi)
+            tokens.push(last)
+        } else {
+            current = pending_ansi
+        }
+    }
+    if current.len() > 0 {
+        tokens.push(current)
+    }
+    tokens
+}
+
+priv fn break_long_word(word: str, width: u64, mut tracker: AnsiTracker) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let current_line = tracker.get_active_codes()
+    let current_width: u64 = 0
+    let i: u64 = 0
+    while i < word.len() {
+        let ansi_len = ansi_code_length(word, i)
+        if ansi_len > 0 {
+            let code = word[i..i + ansi_len]
+            current_line.push(code)
+            tracker.process(code)
+            i += ansi_len
+            continue
+        }
+        let step = next_cluster(word, i)
+        let end = step.0
+        let grapheme_width = step.1
+        if current_width + grapheme_width > width {
+            let line_end_reset = tracker.get_line_end_reset()
+            if line_end_reset.len() > 0 {
+                current_line.push(line_end_reset)
+            }
+            lines.push(current_line)
+            current_line = tracker.get_active_codes()
+            current_width = 0
+        }
+        current_line.push(word[i..end])
+        current_width += grapheme_width
+        i = end
+    }
+    if current_line.len() > 0 {
+        lines.push(current_line)
+    }
+    if lines.len() == 0 {
+        lines.push("")
+    }
+    lines
+}
+
+priv fn wrap_single_line(line: str, width: u64) -> Vec<str> {
+    let wrapped = Vec.new<str>()
+    if line.len() == 0 {
+        wrapped.push("")
+        return wrapped
+    }
+    if visible_width(line) <= width {
+        wrapped.push(line.clone())
+        return wrapped
+    }
+    let tracker = AnsiTracker.new()
+    let tokens = split_into_tokens_with_ansi(line)
+    let current_line = ""
+    let current_visible_length: u64 = 0
+    let ti: u64 = 0
+    while ti < tokens.len() {
+        let token = tokens.get_cloned(ti) ?? ""
+        let token_visible_length = visible_width(token)
+        let whitespace = is_whitespace_token(token)
+        if token_visible_length > width && !whitespace {
+            if current_line.len() > 0 {
+                let trimmed = trim_end_text(current_line)
+                current_line = trimmed
+                let line_end_reset = tracker.get_line_end_reset()
+                if line_end_reset.len() > 0 {
+                    current_line.push(line_end_reset)
+                }
+                wrapped.push(current_line)
+                current_line = ""
+                current_visible_length = 0
+            }
+            let broken = break_long_word(token, width, mut tracker)
+            let last_index = broken.len() - 1
+            let bi: u64 = 0
+            while bi < last_index {
+                wrapped.push(broken.get_cloned(bi) ?? "")
+                bi += 1
+            }
+            current_line = broken.get_cloned(last_index) ?? ""
+            current_visible_length = visible_width(current_line)
+        } else {
+            let total_needed = current_visible_length + token_visible_length
+            if total_needed > width && current_visible_length > 0 {
+                let trimmed = trim_end_text(current_line)
+                let line_to_wrap = trimmed
+                if whitespace {
+                    let codes = extract_ansi_codes(token)
+                    line_to_wrap.push(codes)
+                    update_tracker_from_text(token, mut tracker)
+                }
+                let line_end_reset = tracker.get_line_end_reset()
+                if line_end_reset.len() > 0 {
+                    line_to_wrap.push(line_end_reset)
+                }
+                wrapped.push(line_to_wrap)
+                if whitespace {
+                    current_line = tracker.get_active_codes()
+                    current_visible_length = 0
+                    ti += 1
+                    continue
+                }
+                current_line = tracker.get_active_codes()
+                current_line.push(token)
+                current_visible_length = token_visible_length
+            } else if whitespace && total_needed > width && std.text.find_byte_in(token, 0, token.len(), ESC_BYTE) < token.len() {
+                let codes = extract_ansi_codes(token)
+                current_line.push(codes)
+            } else {
+                current_line.push(token)
+                current_visible_length += token_visible_length
+            }
+            update_tracker_from_text(token, mut tracker)
+        }
+        ti += 1
+    }
+    if current_line.len() > 0 {
+        wrapped.push(current_line)
+    }
+    if wrapped.len() == 0 {
+        wrapped.push("")
+        return wrapped
+    }
+    let final = Vec.with_capacity<str>(wrapped.len())
+    let wi: u64 = 0
+    while wi < wrapped.len() {
+        let line_text = wrapped.get_cloned(wi) ?? ""
+        final.push(trim_end_text(line_text))
+        wi += 1
+    }
+    final
+}
+
+priv fn split_input_lines(text: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == CR_BYTE {
+            lines.push(text[start..i].clone())
+            if i + 1 < text.len() && text.byte(i + 1) == LF_BYTE {
+                i += 2
+            } else {
+                i += 1
+            }
+            start = i
+            continue
+        }
+        if b == LF_BYTE {
+            lines.push(text[start..i].clone())
+            i += 1
+            start = i
+            continue
+        }
+        i += 1
+    }
+    lines.push(text[start..text.len()].clone())
+    lines
+}
+
+/// Wrap `text` to `width` columns on word boundaries while preserving ANSI styling and OSC 8 links.
+pub fn wrap_text_with_ansi(text: str, width: u64) -> Vec<str> {
+    let result = Vec.new<str>()
+    if text.len() == 0 {
+        result.push("")
+        return result
+    }
+    let input_lines = split_input_lines(text)
+    let tracker = AnsiTracker.new()
+    let li: u64 = 0
+    while li < input_lines.len() {
+        let input_line = input_lines.get_cloned(li) ?? ""
+        let prefix = if result.len() > 0 { tracker.get_active_codes() } else { "" }
+        let combined = ""
+        combined.push(prefix)
+        combined.push(input_line)
+        let wrapped = wrap_single_line(combined, width)
+        let wi: u64 = 0
+        while wi < wrapped.len() {
+            result.push(wrapped.get_cloned(wi) ?? "")
+            wi += 1
+        }
+        update_tracker_from_text(input_line, mut tracker)
+        li += 1
+    }
+    if result.len() == 0 {
+        result.push("")
+    }
+    result
+}
+
+priv fn truncate_fragment_to_width(text: str, max_width: u64) -> WidthSlice {
+    if max_width == 0 || text.len() == 0 {
+        return WidthSlice { text: "", width: 0 }
+    }
+    if is_printable_ascii(text) {
+        let count = if text.len() > max_width { max_width } else { text.len() }
+        return WidthSlice { text: text[0..count].clone(), width: count }
+    }
+    let result = ""
+    let width: u64 = 0
+    let pending_ansi = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let ansi_len = ansi_code_length(text, i)
+        if ansi_len > 0 {
+            pending_ansi.push(text[i..i + ansi_len])
+            i += ansi_len
+            continue
+        }
+        let step = next_cluster(text, i)
+        if width + step.1 > max_width {
+            return WidthSlice { text: result, width }
+        }
+        if pending_ansi.len() > 0 {
+            result.push(pending_ansi)
+            pending_ansi = ""
+        }
+        result.push(text[i..step.0])
+        width += step.1
+        i = step.0
+    }
+    WidthSlice { text: result, width }
+}
+
+priv fn get_active_osc8_close(prefix: str) -> str {
+    if std.text.find_byte_in(prefix, 0, prefix.len(), ESC_BYTE) >= prefix.len() {
+        return ""
+    }
+    let tracker = AnsiTracker.new()
+    update_tracker_from_text(prefix, mut tracker)
+    tracker.osc8_close()
+}
+
+priv fn finalize_truncated_result(
+    prefix: str,
+    prefix_width: u64,
+    ellipsis: str,
+    ellipsis_width: u64,
+    max_width: u64,
+    pad: bool,
+) -> str {
+    let result = prefix.clone()
+    result.push(get_active_osc8_close(prefix))
+    result.push("\u{1b}[0m")
+    if ellipsis.len() > 0 {
+        result.push(ellipsis)
+        result.push("\u{1b}[0m")
+    }
+    if pad {
+        let visible = prefix_width + ellipsis_width
+        if visible < max_width {
+            push_spaces(mut result, max_width - visible)
+        }
+    }
+    result
+}
+
+/// Truncate `text` to `max_width` columns with the TypeScript default ellipsis `...`, resetting styles and links at the cut.
+pub fn truncate_to_width(text: str, max_width: u64) -> str {
+    truncate_to_width_with(text, max_width, "...", false)
+}
+
+/// Truncate `text` to `max_width` columns with `ellipsis`, optionally padding the result to `max_width`.
+pub fn truncate_to_width_with(text: str, max_width: u64, ellipsis: str, pad: bool) -> str {
+    if max_width == 0 {
+        return ""
+    }
+    if text.len() == 0 {
+        let empty_result = ""
+        if pad {
+            push_spaces(mut empty_result, max_width)
+        }
+        return empty_result
+    }
+    let ellipsis_width = visible_width(ellipsis)
+    if ellipsis_width >= max_width {
+        let text_width = visible_width(text)
+        if text_width <= max_width {
+            if !pad {
+                return text.clone()
+            }
+            let padded = text.clone()
+            if text_width < max_width {
+                push_spaces(mut padded, max_width - text_width)
+            }
+            return padded
+        }
+        let clipped = truncate_fragment_to_width(ellipsis, max_width)
+        if clipped.width == 0 {
+            let empty_result = ""
+            if pad {
+                push_spaces(mut empty_result, max_width)
+            }
+            return empty_result
+        }
+        return finalize_truncated_result("", 0, clipped.text, clipped.width, max_width, pad)
+    }
+    if is_printable_ascii(text) {
+        if text.len() <= max_width {
+            if !pad {
+                return text.clone()
+            }
+            let padded = text.clone()
+            if text.len() < max_width {
+                push_spaces(mut padded, max_width - text.len())
+            }
+            return padded
+        }
+        let target_width = max_width - ellipsis_width
+        let prefix = text[0..target_width].clone()
+        return finalize_truncated_result(prefix, target_width, ellipsis, ellipsis_width, max_width, pad)
+    }
+    let target_width = max_width - ellipsis_width
+    let result = ""
+    let pending_ansi = ""
+    let visible_so_far: u64 = 0
+    let kept_width: u64 = 0
+    let keep_contiguous = true
+    let overflowed = false
+    let i: u64 = 0
+    while i < text.len() {
+        let ansi_len = ansi_code_length(text, i)
+        if ansi_len > 0 {
+            pending_ansi.push(text[i..i + ansi_len])
+            i += ansi_len
+            continue
+        }
+        let step = next_cluster(text, i)
+        if keep_contiguous && kept_width + step.1 <= target_width {
+            if pending_ansi.len() > 0 {
+                result.push(pending_ansi)
+                pending_ansi = ""
+            }
+            result.push(text[i..step.0])
+            kept_width += step.1
+        } else {
+            keep_contiguous = false
+            pending_ansi = ""
+        }
+        visible_so_far += step.1
+        if visible_so_far > max_width {
+            overflowed = true
+            break
+        }
+        i = step.0
+    }
+    if !overflowed {
+        if !pad {
+            return text.clone()
+        }
+        let padded = text.clone()
+        if visible_so_far < max_width {
+            push_spaces(mut padded, max_width - visible_so_far)
+        }
+        return padded
+    }
+    finalize_truncated_result(result, kept_width, ellipsis, ellipsis_width, max_width, pad)
+}
+
+/// Slice a visible column range out of `line`; `start_col` and `length` follow TypeScript range arithmetic.
+pub fn slice_by_column(line: str, start_col: i64, length: i64) -> str {
+    slice_by_column_with_strict(line, start_col, length, true)
+}
+
+/// Like `slice_by_column`, using the supplied strict boundary mode.
+pub fn slice_by_column_with_strict(line: str, start_col: i64, length: i64, strict: bool) -> str {
+    if length <= 0 {
+        return ""
+    }
+    let max_start = std.i64.MAX - length
+    let end_col = if start_col > max_start { std.i64.MAX } else { start_col + length }
+    if end_col <= 0 {
+        return ""
+    }
+    let effective_start = if start_col < 0 { 0i64 } else { start_col }
+    if effective_start >= end_col {
+        return ""
+    }
+    let start_u = effective_start.to_u64()
+    let length_u = (end_col - effective_start).to_u64()
+    slice_with_width_result(line, start_u, length_u, strict).text
+}
+
+/// Slice `length` visible columns starting at `start_col`, preserving ANSI styling and never splitting a grapheme.
+pub fn slice_with_width(line: str, start_col: u64, length: u64) -> str {
+    slice_with_width_result(line, start_col, length, true).text
+}
+
+/// Like `slice_with_width`, returning the slice text, its visible width, and honoring the `strict` boundary mode.
+pub fn slice_with_width_result(line: str, start_col: u64, length: u64, strict: bool) -> WidthSlice {
+    if length == 0 {
+        return WidthSlice { text: "", width: 0 }
+    }
+    let end_col = if start_col > std.u64.MAX - length { std.u64.MAX } else { start_col + length }
+    let result = ""
+    let result_width: u64 = 0
+    let pending_ansi = ""
+    let current_col: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == ESC_BYTE {
+            let ansi_len = ansi_code_length(line, i)
+            if ansi_len > 0 {
+                let code = line[i..i + ansi_len]
+                if current_col >= start_col && current_col < end_col {
+                    result.push(pending_ansi)
+                    pending_ansi = ""
+                    result.push(code)
+                } else if current_col < start_col && !code.starts_with("\u{1b}_") {
+                    pending_ansi.push(code)
+                }
+                i += ansi_len
+                continue
+            }
+        }
+        let step = next_cluster(line, i)
+        let end = step.0
+        let width = step.1
+        let in_range = current_col >= start_col && current_col < end_col
+        let fits = !strict || current_col + width <= end_col
+        if in_range && fits {
+            if pending_ansi.len() > 0 {
+                result.push(pending_ansi)
+                pending_ansi = ""
+            }
+            result.push(line[i..end])
+            result_width += width
+        }
+        current_col += width
+        i = end
+        if current_col >= end_col {
+            break
+        }
+    }
+    WidthSlice { text: result, width: result_width }
+}
+
+/// Return the terminal-cell range occupied by the grapheme covering `column`, or None outside visible cells.
+pub fn get_grapheme_cell_range(line: str, column: i64) -> Option<GraphemeCellRange> {
+    if column < 0 {
+        return .None
+    }
+    let column_u = column.to_u64()
+    let current_col: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == ESC_BYTE {
+            let ansi_len = ansi_code_length(line, i)
+            if ansi_len > 0 {
+                i += ansi_len
+                continue
+            }
+        }
+        let step = next_cluster(line, i)
+        let width = step.1
+        if width > 0 && column_u >= current_col && column_u < current_col + width {
+            return .Some(GraphemeCellRange { start: current_col, end: current_col + width })
+        }
+        current_col += width
+        i = step.0
+    }
+    .None
+}
+
+/// Extract the before and after overlay segments from `line` in one pass, carrying styling across the overlay.
+pub fn extract_segments(
+    line: str,
+    before_end: i64,
+    after_start: i64,
+    after_len: i64,
+    strict_after: bool,
+) -> ExtractedSegments {
+    let before = ""
+    let after = ""
+    let before_width: u64 = 0
+    let after_width: u64 = 0
+    let current_col: i64 = 0
+    let i: u64 = 0
+    let pending_ansi_before = ""
+    let after_started = false
+    let after_end = if after_len > 0 && after_start > std.i64.MAX - after_len {
+        std.i64.MAX
+    } else if after_len < 0 && after_start < std.i64.MIN - after_len {
+        std.i64.MIN
+    } else {
+        after_start + after_len
+    }
+    let tracker = AnsiTracker.new()
+    while i < line.len() {
+        let ansi_len = ansi_code_length(line, i)
+        if ansi_len > 0 {
+            let code = line[i..i + ansi_len]
+            tracker.process(code)
+            if current_col < before_end {
+                pending_ansi_before.push(code)
+            } else if current_col >= after_start && current_col < after_end && (after_started || code.starts_with("\u{1b}_")) {
+                after.push(code)
+            }
+            i += ansi_len
+            continue
+        }
+        let text_end: u64 = i + 1
+        while text_end < line.len() {
+            if line.byte(text_end) == ESC_BYTE && ansi_code_length(line, text_end) > 0 {
+                break
+            }
+            text_end += 1
+        }
+        let chunk = line[i..text_end]
+        let gpos: u64 = 0
+        while gpos < chunk.len() {
+            let step = next_cluster(chunk, gpos)
+            let seg = chunk[gpos..step.0]
+            let width = step.1
+            let width_i = width.to_i64()
+            if current_col < before_end && current_col + width_i <= before_end {
+                if pending_ansi_before.len() > 0 {
+                    before.push(pending_ansi_before)
+                    pending_ansi_before = ""
+                }
+                before.push(seg)
+                before_width += width
+            } else if current_col >= after_start && current_col < after_end {
+                let fits = !strict_after || current_col + width_i <= after_end
+                if fits {
+                    if !after_started {
+                        after.push(tracker.get_active_codes())
+                        after_started = true
+                    }
+                    after.push(seg)
+                    after_width += width
+                }
+            }
+            current_col += width_i
+            if after_len <= 0 {
+                if current_col >= before_end {
+                    break
+                }
+            } else if current_col >= after_end {
+                break
+            }
+            gpos = step.0
+        }
+        i = text_end
+        if after_len <= 0 {
+            if current_col >= before_end {
+                break
+            }
+        } else if current_col >= after_end {
+            break
+        }
+    }
+    ExtractedSegments { before, before_width, after, after_width }
+}
+
+/// Current OSC 8 link URL at visible column `column`, or None when no link covers it.
+pub fn get_osc8_link_at_column(line: str, column: u64) -> Option<str> {
+    let active: Option<str> = .None
+    let current_col: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let ansi_len = ansi_code_length(line, i)
+        if ansi_len > 0 {
+            let code = line[i..i + ansi_len]
+            let parsed = parse_osc8(code)
+            if parsed is .Some(info) {
+                if info.url.len() == 0 {
+                    active = .None
+                } else {
+                    active = .Some(info.url)
+                }
+            }
+            i += ansi_len
+            continue
+        }
+        let step = next_cluster(line, i)
+        let end = step.0
+        let width = step.1
+        if width > 0 && column >= current_col && column < current_col + width {
+            if active is .Some(url) {
+                return .Some(url.clone())
+            }
+            return .None
+        }
+        current_col += width
+        i = end
+    }
+    .None
+}
+
+/// SGR background sequence active at the end of `text`, or an empty string.
+pub fn get_active_background_ansi(text: str) -> str {
+    let tracker = AnsiTracker.new()
+    update_tracker_from_text(text, mut tracker)
+    tracker.get_active_background_code()
+}
+
+/// Pad `line` to `width` columns and pass the padded text to `apply_background`.
+pub fn apply_background_to_line(line: str, width: u64, apply_background: str -> str) -> str {
+    let visible_len = visible_width(line)
+    let padded = line.clone()
+    if visible_len < width {
+        push_spaces(mut padded, width - visible_len)
+    }
+    apply_background(padded)
+}
+
+/// No-op string flattening hook kept for API parity; Blood strings are not ropes.
+pub fn flatten_lines(lines: Vec<str>) {
+    if lines.len() == 0 {
+        return
+    }
+}

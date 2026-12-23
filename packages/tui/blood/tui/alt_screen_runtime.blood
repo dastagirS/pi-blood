@@ -1,0 +1,413 @@
+namespace pi_tui
+
+pub struct AltScreenProcessRuntime {
+    pub screen: TuiAltScreen,
+    pub raw: ProcessRawState = ProcessRawState {},
+    pub stdin_buffer: tui_terminal.StdinBuffer,
+    pub exit_requested: bool = false,
+    pub exit_code: u8 = PROCESS_RUNTIME_DEFAULT_EXIT_CODE,
+    pub copy_write_failed: bool = false,
+    pub url_open_failed: bool = false,
+    pub clipboard_read_failed: bool = false,
+    pub pending_right_click_paste: Option<str> = Option.None,
+    pub last_right_click_paste_count: u64 = 0,
+    pub write_log_write_failed: bool = false,
+    pub exit_restore_sequence_registered: str = "",
+}
+
+pub fn AltScreenProcessRuntime.new(move screen: TuiAltScreen) -> AltScreenProcessRuntime {
+    AltScreenProcessRuntime {
+        screen,
+        stdin_buffer: tui_terminal.StdinBuffer.new(),
+    }
+}
+
+pub fn AltScreenProcessRuntime.flush_output(mut rt: AltScreenProcessRuntime) -> bool needs { std.sys.Stdio } {
+    let output = rt.screen.terminal.take_output()
+    write_process_stdout(output)
+}
+
+pub fn AltScreenProcessRuntime.configure_write_log(mut rt: AltScreenProcessRuntime) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = runtime_resolve_write_log_path()
+    rt.screen.terminal.configure_write_log(path)
+}
+
+pub fn AltScreenProcessRuntime.flush_write_log(mut rt: AltScreenProcessRuntime) -> bool needs { std.sys.Fs } {
+    let path = rt.screen.terminal.write_log_path.clone()
+    let data = rt.screen.terminal.take_write_log()
+    if path.len() == 0 || data.len() == 0 {
+        return true
+    }
+    if host_append_text_file(path, data) {
+        true
+    } else {
+        rt.write_log_write_failed = true
+        false
+    }
+}
+
+pub fn AltScreenProcessRuntime.configure_native_input(mut rt: AltScreenProcessRuntime) needs { std.sys.Env, tui_native.NativePlatform } {
+    let is_macos = std.os.macos()
+    let is_windows = std.os.windows()
+    rt.screen.platform_macos = is_macos
+    rt.screen.platform_windows = is_windows
+    rt.screen.terminal.configure_native_input(is_macos, runtime_term_program())
+    rt.screen.terminal.enable_windows_virtual_terminal_input()
+    if is_windows {
+        rt.screen.terminal.native_shift_enter_detection = true
+    }
+}
+
+/// Registers the alternate-screen exit restore sequence with the native exit hook.
+pub fn AltScreenProcessRuntime.sync_exit_restore_sequence(mut rt: AltScreenProcessRuntime) needs { tui_native.NativePlatform } {
+    let next = match rt.screen.exit_restore_sequence() {
+        Option.Some(sequence) => sequence,
+        Option.None => "",
+    }
+    if next == rt.exit_restore_sequence_registered {
+        return
+    }
+    let _ = tui_native.set_exit_restore_sequence(next)
+    rt.exit_restore_sequence_registered = next
+}
+
+pub fn AltScreenProcessRuntime.refresh_dimensions(mut rt: AltScreenProcessRuntime) -> bool needs { std.sys.Tty } {
+    let dimensions = query_process_terminal_size()
+    let cols = dimensions.0
+    let rows = dimensions.1
+    if cols == rt.screen.terminal.cols && rows == rt.screen.terminal.rows {
+        return false
+    }
+    rt.screen.terminal.resize(cols, rows)
+    rt.screen.request_render(true)
+    true
+}
+
+pub fn is_alt_runtime_cancel_input(data: str) -> bool {
+    if data == "\u{03}" {
+        return true
+    }
+    tui_keys.matches_key(data, "ctrl+c")
+}
+
+pub fn AltScreenProcessRuntime.should_exit_on_input(rt: view AltScreenProcessRuntime, data: str) -> bool {
+    is_alt_runtime_cancel_input(data)
+}
+
+pub fn AltScreenProcessRuntime.finish_exit(mut rt: AltScreenProcessRuntime, code: u8) {
+    rt.exit_requested = true
+    rt.exit_code = code
+}
+
+pub fn AltScreenProcessRuntime.handle_input(mut rt: AltScreenProcessRuntime, data: str) needs { std.sys.Clock } {
+    rt.handle_input_at(data, runtime_now_ms())
+}
+
+priv fn AltScreenProcessRuntime.handle_input_at(mut rt: AltScreenProcessRuntime, data: str, now_ms: u64) {
+    if rt.exit_requested || data.len() == 0 {
+        return
+    }
+    if rt.should_exit_on_input(data) {
+        rt.screen.stop(TuiStopOptions {}, now_ms)
+        rt.finish_exit(PROCESS_RUNTIME_DEFAULT_EXIT_CODE)
+        return
+    }
+    let sequences = rt.screen.terminal.ingest_input_sequence(data)
+    let index: u64 = 0
+    while index < sequences.len() && !rt.exit_requested {
+        let _ = rt.screen.handle_input(sequences[index].clone(), now_ms)
+        index += 1
+    }
+}
+
+pub fn AltScreenProcessRuntime.take_pending_right_click_paste(
+    mut rt: AltScreenProcessRuntime,
+) -> Option<str> {
+    std.mem.take(mut rt.pending_right_click_paste)
+}
+
+pub fn AltScreenProcessRuntime.process_host_requests(
+    mut rt: AltScreenProcessRuntime,
+    now_ms: u64,
+) needs { tui_native.NativePlatform, std.sys.Process } {
+    match rt.screen.take_pending_copy() {
+        Option.Some(text) => {
+            let copied = copy_host_clipboard(text)
+            rt.apply_copy_outcome(copied, now_ms)
+        },
+        Option.None => (),
+    }
+    match rt.screen.take_pending_open_url() {
+        Option.Some(url) => {
+            let opened = open_host_url(url)
+            rt.apply_open_url_outcome(opened)
+        },
+        Option.None => (),
+    }
+    let paste_count = rt.screen.right_click_paste_count
+    if rt.take_right_click_paste_request(paste_count) {
+        let clipboard = read_host_clipboard()
+        rt.apply_right_click_clipboard(move clipboard)
+        match rt.pending_right_click_paste.clone() {
+            Option.Some(text) => {
+                if text.len() > 0 {
+                    rt.handle_input_at(paste_input_sequence(text), now_ms)
+                }
+            },
+            Option.None => (),
+        }
+    }
+}
+
+pub fn AltScreenProcessRuntime.apply_copy_outcome(
+    mut rt: AltScreenProcessRuntime,
+    copied: bool,
+    now_ms: u64,
+) {
+    if copied {
+        rt.screen.complete_copy(AltScreenCopyOutcome.Success, now_ms)
+    } else {
+        rt.copy_write_failed = true
+        rt.screen.complete_copy(AltScreenCopyOutcome.GenericFailure, now_ms)
+    }
+}
+
+pub fn AltScreenProcessRuntime.apply_open_url_outcome(
+    mut rt: AltScreenProcessRuntime,
+    opened: bool,
+) {
+    if !opened {
+        rt.url_open_failed = true
+    }
+}
+
+pub fn AltScreenProcessRuntime.take_right_click_paste_request(
+    mut rt: AltScreenProcessRuntime,
+    paste_count: u64,
+) -> bool {
+    if paste_count <= rt.last_right_click_paste_count {
+        return false
+    }
+    rt.last_right_click_paste_count = paste_count
+    rt.pending_right_click_paste = Option.None
+    true
+}
+
+pub fn AltScreenProcessRuntime.apply_right_click_clipboard(
+    mut rt: AltScreenProcessRuntime,
+    move clipboard: Option<str>,
+) {
+    match clipboard {
+        Option.Some(text) => {
+            if text.len() > 0 {
+                rt.pending_right_click_paste = Option.Some(text)
+            } else {
+                rt.pending_right_click_paste = Option.None
+            }
+        },
+        Option.None => {
+            rt.clipboard_read_failed = true
+            rt.pending_right_click_paste = Option.None
+        },
+    }
+}
+
+pub fn AltScreenProcessRuntime.drain_stdin_events(mut rt: AltScreenProcessRuntime, now_ms: u64) needs { std.sys.Clock } {
+    let _ = rt.stdin_buffer.tick(now_ms)
+    let events = rt.stdin_buffer.take_events()
+    let count = events.len()
+    let limit = if count > PROCESS_RUNTIME_MAX_EVENTS_PER_TURN {
+        PROCESS_RUNTIME_MAX_EVENTS_PER_TURN
+    } else {
+        count
+    }
+    let index: u64 = 0
+    while index < limit && !rt.exit_requested {
+        let event = events[index].clone()
+        match event {
+            tui_terminal.StdinBufferEvent.Data(text) => {
+                rt.handle_input(text)
+            },
+            tui_terminal.StdinBufferEvent.Paste(content) => {
+                rt.handle_input(paste_input_sequence(content))
+            },
+        }
+        index += 1
+    }
+}
+
+pub fn AltScreenProcessRuntime.settle_pending_input(mut rt: AltScreenProcessRuntime) needs { std.sys.Clock } {
+    let deadline = match rt.stdin_buffer.pending_deadline_ms() {
+        Option.Some(value) => value,
+        Option.None => return,
+    }
+    let now_ms = runtime_now_ms()
+    if deadline > now_ms {
+        let wait_ms = deadline - now_ms
+        std.time.sleep(std.time.millis(wait_ms.to_i64()))
+    }
+    rt.drain_stdin_events(runtime_now_ms())
+}
+
+pub fn AltScreenProcessRuntime.apply_advance(mut rt: AltScreenProcessRuntime, now_ms: u64) -> bool {
+    let _ = rt.screen.terminal.tick(now_ms)
+    rt.screen.advance(now_ms)
+}
+
+pub fn AltScreenProcessRuntime.next_poll_timeout_ms(
+    rt: view AltScreenProcessRuntime,
+    now_ms: u64,
+) -> i32 {
+    let timeout: u64 = PROCESS_RUNTIME_POLL_INTERVAL_MS.to_u64()
+    let wait = runtime_timeout_until(rt.stdin_buffer.pending_deadline_ms(), now_ms, timeout)
+    let with_timer = runtime_timeout_until(
+        rt.screen.next_timer_deadline_ms(),
+        now_ms,
+        wait,
+    )
+    let with_progress = runtime_timeout_until(
+        rt.screen.terminal.next_progress_keepalive_deadline_ms(),
+        now_ms,
+        with_timer,
+    )
+    with_progress.to_i32()
+}
+
+pub fn AltScreenProcessRuntime.read_and_queue_input(mut rt: AltScreenProcessRuntime, now_ms: u64) -> bool needs { std.sys.Stdio } {
+    match read_process_input_chunk() {
+        Option.None => {
+            rt.screen.stop(TuiStopOptions {}, now_ms)
+            rt.finish_exit(PROCESS_RUNTIME_DEFAULT_EXIT_CODE)
+            false
+        },
+        Option.Some(chunk) => {
+            let _ = rt.stdin_buffer.feed(chunk, now_ms)
+            true
+        },
+    }
+}
+
+pub fn AltScreenProcessRuntime.run(
+    mut rt: AltScreenProcessRuntime,
+) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, tui_native.NativePlatform } {
+    if !rt.raw.enter() {
+        rt.finish_exit(1)
+        return rt.exit_code
+    }
+    let _ = rt.refresh_dimensions()
+    rt.configure_native_input()
+    rt.configure_write_log()
+    let start_ms = runtime_now_ms()
+    rt.screen.start(start_ms)
+    rt.sync_exit_restore_sequence()
+    let _ = rt.screen.render_now(true, start_ms)
+    let _ = rt.flush_write_log()
+    let _ = rt.flush_output()
+    match process_poll_open() {
+        Option.Some(poller) => {
+            if process_poll_register_stdin(mut poller) {
+                rt.run_poll_loop(mut poller)
+                process_poll_close(mut poller)
+            } else {
+                process_poll_close(mut poller)
+                rt.run_blocking_loop()
+            }
+        },
+        Option.None => {
+            rt.run_blocking_loop()
+        },
+    }
+    if !rt.screen.stopped {
+        rt.screen.terminal.begin_drain_input()
+        let _ = drain_process_input(PROCESS_RUNTIME_DRAIN_MAX_MS, PROCESS_RUNTIME_DRAIN_IDLE_MS)
+        rt.screen.stop(TuiStopOptions {}, runtime_now_ms())
+    }
+    rt.sync_exit_restore_sequence()
+    let _ = rt.flush_write_log()
+    let _ = rt.flush_output()
+    rt.raw.exit()
+    rt.exit_code
+}
+
+priv fn AltScreenProcessRuntime.run_blocking_loop(
+    mut rt: AltScreenProcessRuntime,
+) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Fs, tui_native.NativePlatform } {
+    while !rt.exit_requested {
+        let now_ms = runtime_now_ms()
+        let _ = rt.refresh_dimensions()
+        let _ = rt.apply_advance(now_ms)
+        let _ = rt.flush_output()
+        if rt.exit_requested {
+            break
+        }
+        let loop_now = runtime_now_ms()
+        rt.screen.terminal.refresh_native_shift_pressed()
+        if rt.read_and_queue_input(loop_now) {
+            rt.drain_stdin_events(loop_now)
+            rt.settle_pending_input()
+        }
+        if rt.exit_requested {
+            break
+        }
+        let _ = rt.refresh_dimensions()
+        rt.process_host_requests(runtime_now_ms())
+        let _ = rt.apply_advance(runtime_now_ms())
+        rt.sync_exit_restore_sequence()
+        let _ = rt.flush_write_log()
+        let _ = rt.flush_output()
+    }
+}
+
+priv fn AltScreenProcessRuntime.run_poll_loop(
+    mut rt: AltScreenProcessRuntime,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Fs, tui_native.NativePlatform } {
+    while !rt.exit_requested {
+        let now_ms = runtime_now_ms()
+        let _ = rt.refresh_dimensions()
+        let _ = rt.apply_advance(now_ms)
+        let _ = rt.flush_write_log()
+        let _ = rt.flush_output()
+        if rt.exit_requested {
+            break
+        }
+        let timeout_ms = rt.next_poll_timeout_ms(runtime_now_ms())
+        match process_poll_wait(mut poller, timeout_ms) {
+            Option.None => {
+                rt.finish_exit(1)
+                break
+            },
+            Option.Some(readable) => {
+                if readable {
+                    let loop_now = runtime_now_ms()
+                    rt.screen.terminal.refresh_native_shift_pressed()
+                    if rt.read_and_queue_input(loop_now) {
+                        rt.drain_stdin_events(loop_now)
+                    }
+                }
+            },
+        }
+        if rt.exit_requested {
+            break
+        }
+        let after_ms = runtime_now_ms()
+        let _ = rt.refresh_dimensions()
+        rt.screen.terminal.refresh_native_shift_pressed()
+        rt.drain_stdin_events(after_ms)
+        if rt.exit_requested {
+            break
+        }
+        rt.process_host_requests(after_ms)
+        let _ = rt.apply_advance(after_ms)
+        rt.sync_exit_restore_sequence()
+        let _ = rt.flush_write_log()
+        let _ = rt.flush_output()
+    }
+}
+
+pub fn run_alt_screen_process(
+    move screen: TuiAltScreen,
+) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, tui_native.NativePlatform } {
+    let runtime = AltScreenProcessRuntime.new(move screen)
+    runtime.run()
+}
