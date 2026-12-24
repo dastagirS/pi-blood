@@ -38,6 +38,8 @@ pub const ALT_SCREEN_MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES: u64 = 64 * 1024 *
 pub const ALT_SCREEN_DOUBLE_CLICK_INTERVAL_MS: u64 = 500
 /// Duration of clipboard failure flash messages.
 pub const ALT_SCREEN_COPY_ERROR_FLASH_DURATION_MS: u64 = 5000
+/// Time between frames that show how far a search got.
+pub const ALT_SCREEN_SEARCH_PROGRESS_INTERVAL_MS: u64 = 100
 /// Delay between auto-scroll steps during edge drag selection.
 pub const ALT_SCREEN_AUTO_SCROLL_INTERVAL_MS: u64 = 50
 
@@ -157,6 +159,7 @@ pub struct AltScreenWheelEvent {
 pub struct AltScreenScrollbarDrag {
     pub scroll_path: Vec<u64> = Vec.new<u64>(),
     pub grab_offset: i64 = 0,
+    pub pointer_y: i64 = 0,
 }
 
 /// Scrollbar under the pointer with its current geometry.
@@ -318,6 +321,7 @@ pub struct TuiAltScreen {
     pub scrollbar_hover_path: Option<Vec<u64>> = .None,
     pub scroll_to_end_indicator_rect: Option<AltScreenScrollToEndIndicatorRect> = .None,
     pub active_search: Option<AltScreenActiveSearch> = .None,
+    pub list_search: ListSearch = ListSearch {},
     pub search_focused: bool = false,
     pub search_bounds: Option<OverlayBounds> = .None,
     pub pressed_url: Option<str> = .None,
@@ -459,15 +463,15 @@ pub fn TuiAltScreen.get_full_redraw_count(t: view TuiAltScreen) -> u64 {
 
 /// Returns the active search query, if search is open.
 pub fn TuiAltScreen.search_query(t: view TuiAltScreen) -> Option<str> {
-    match t.active_search.clone() {
-        Option.Some(search) => Option.Some(search.query),
+    match t.active_search {
+        Option.Some(search) => Option.Some(search.query.clone()),
         Option.None => Option.None,
     }
 }
 
 /// Returns the selected search match index when search is open.
 pub fn TuiAltScreen.search_selected_index(t: view TuiAltScreen) -> Option<i64> {
-    match t.active_search.clone() {
+    match t.active_search {
         Option.Some(search) => Option.Some(search.selected_index),
         Option.None => Option.None,
     }
@@ -475,8 +479,8 @@ pub fn TuiAltScreen.search_selected_index(t: view TuiAltScreen) -> Option<i64> {
 
 /// Returns the current transcript match count when search is open.
 pub fn TuiAltScreen.search_match_count(t: view TuiAltScreen) -> Option<u64> {
-    match t.active_search.clone() {
-        Option.Some(search) => Option.Some(search.matches.len()),
+    match t.active_search {
+        Option.Some(search) => Option.Some(search.component.result_count),
         Option.None => Option.None,
     }
 }
@@ -734,21 +738,24 @@ priv fn Component.alt_set_focused(mut c: Component, focused: bool) -> bool {
             true
         },
         Component.Editor(s) => {
-            let next = s
+            let holder = s
+            let next = holder.take()
             next.focused = focused
-            c = Component.Editor(next)
+            c = Component.Editor(std.Box.new(next))
             true
         },
         Component.SelectList(s) => {
-            let next = s
+            let holder = s
+            let next = holder.take()
             next.focused = focused
-            c = Component.SelectList(next)
+            c = Component.SelectList(std.Box.new(next))
             true
         },
         Component.SettingsList(s) => {
-            let next = s
+            let holder = s
+            let next = holder.take()
             next.focused = focused
-            c = Component.SettingsList(next)
+            c = Component.SettingsList(std.Box.new(next))
             true
         },
         other => {
@@ -1336,6 +1343,7 @@ pub fn TuiAltScreen.request_view_render(mut t: TuiAltScreen) {
 pub fn TuiAltScreen.advance(mut t: TuiAltScreen, now_ms: u64) -> bool {
     t.last_now_ms = now_ms
     t.tick_timers(now_ms)
+    alt_continue_search(mut t, now_ms)
     if t.base.render_requested {
         t.render_now(false, now_ms)
         return true
@@ -1383,6 +1391,9 @@ pub fn TuiAltScreen.next_timer_deadline_ms(t: view TuiAltScreen) -> Option<u64> 
     }
     let scroll_view = t.primary_scroll_view()
     deadline = alt_earliest_deadline(deadline, scroll_view.scrollbar_hide_deadline_ms)
+    if t.list_search.is_working() {
+        return Option.Some(0)
+    }
     alt_earliest_deadline(deadline, t.selection_auto_scroll_due_ms)
 }
 
@@ -1486,6 +1497,7 @@ pub fn TuiAltScreen.copy_active_selection_to_clipboard(
     mut t: TuiAltScreen,
     now_ms: u64,
 ) -> AltScreenCopyRequest {
+    alt_measure_selection(mut t)
     match t.get_active_selection_text() {
         Option.None => AltScreenCopyRequest.NoSelection,
         Option.Some(text) => t.copy_text_to_clipboard(text, now_ms),
@@ -1845,9 +1857,9 @@ pub fn TuiAltScreen.component_is_focused(t: view TuiAltScreen) -> bool {
         Option.Some(component) => {
             match component {
                 Component.Input(v) => v.focused,
-                Component.Editor(v) => v.focused,
-                Component.SelectList(v) => v.focused,
-                Component.SettingsList(v) => v.focused,
+                Component.Editor(v) => v.view().focused,
+                Component.SelectList(v) => v.view().focused,
+                Component.SettingsList(v) => v.view().focused,
                 _ => true,
             }
         },
@@ -1970,6 +1982,11 @@ pub fn TuiAltScreen.close_search(mut t: TuiAltScreen) {
     t.active_search = Option.None
     t.search_bounds = Option.None
     t.search_focused = false
+    t.list_search.close()
+    if alt_primary_scroll_path(t) is .Some(path) {
+        let _ = alt_update_list(mut t, path) { mut list => list.forget_touched() }
+        alt_keep_all_rows(mut t, path, false)
+    }
     t.request_render(false)
 }
 
@@ -2003,6 +2020,7 @@ pub fn TuiAltScreen.update_search_query(mut t: TuiAltScreen, query: str) {
         Option.Some(row) => row,
         Option.None => t.primary_scroll_view().scroll_top,
     }
+    t.list_search.anchor_at_selection()
     updated.query = query.clone()
     updated.selection_mode = AltScreenSearchSelectionMode.Query
     updated.component.set_result(-1, 0)
@@ -2101,6 +2119,172 @@ priv fn alt_handle_search_mouse_event(
     true
 }
 
+priv fn alt_keep_all_rows(mut t: TuiAltScreen, scroll_path: view Vec<u64>, enabled: bool) {
+    let child_path = layout_child_path(scroll_path, 0)
+    if t.has_explicit_root {
+        layout_update_container(mut t.explicit_root, child_path) { mut container => container.keep_all_rows(enabled) }
+    } else {
+        layout_update_container(mut t.implicit_root, child_path) { mut container => container.keep_all_rows(enabled) }
+    }
+}
+
+priv fn alt_update_list<R>(mut t: TuiAltScreen, scroll_path: view Vec<u64>, f: |mut ListComp| -> R from { f }) -> Option<R> {
+    alt_update_at_layout_path(mut t, layout_child_path(scroll_path, 0)) { (mut node: Component) -> Option<R> =>
+        component_update_list(mut node, f)
+    } ?? Option.None
+}
+
+priv fn alt_shift_row(row: u64, scroll_path: view Option<Vec<u64>>, path: view Vec<u64>, shifts: Vec<ListShift>) -> u64 {
+    let moved = row
+    if scroll_path is .Some(own) && layout_path_same(own, path) {
+        for shift in shifts {
+            moved = shift.apply(moved)
+        }
+    }
+    moved
+}
+
+priv fn alt_shift_point(point: view AltScreenSelectionPoint, path: view Vec<u64>, shifts: Vec<ListShift>) -> AltScreenSelectionPoint {
+    let moved = point.to_owned()
+    moved.row = alt_shift_row(point.row, point.scroll_path, path, shifts)
+    moved
+}
+
+priv fn alt_shift_rows(mut t: TuiAltScreen, path: view Vec<u64>, shifts: Vec<ListShift>) {
+    if shifts.len() == 0 {
+        return
+    }
+    if t.selection_anchor.clone() is .Some(point) {
+        t.selection_anchor = Option.Some(alt_shift_point(point, path, shifts))
+    }
+    if t.selection_focus.clone() is .Some(point) {
+        t.selection_focus = Option.Some(alt_shift_point(point, path, shifts))
+    }
+    if t.selection_initial_range.clone() is .Some(range) {
+        t.selection_initial_range = Option.Some(AltScreenSelectionRange {
+            start: alt_shift_point(range.start, path, shifts),
+            end: alt_shift_point(range.end, path, shifts),
+        })
+    }
+    if t.last_click.clone() is .Some(click) {
+        let moved = click.clone()
+        moved.row = alt_shift_row(click.row, click.scroll_path, path, shifts)
+        t.last_click = Option.Some(moved)
+    }
+    if std.mem.take(mut t.active_search) is .Some(search) {
+        let moved = search
+        for shift in shifts {
+            moved.anchor_row = shift.apply(moved.anchor_row)
+        }
+        t.active_search = Option.Some(moved)
+    }
+}
+
+priv fn alt_measure_selection(mut t: TuiAltScreen) {
+    let .Some(range) = t.get_selection_bounds() else {
+        return
+    }
+    let .Some(path) = range.start.scroll_path.clone() else {
+        return
+    }
+    let shifts = alt_update_list(mut t, path) { mut list =>
+        list.measure_rows(range.start.row, range.end.row)
+        list.take_shifts()
+    } ?? []
+    if shifts.len() == 0 {
+        return
+    }
+    alt_shift_rows(mut t, path, shifts)
+    if alt_scroll_view_at_layout_path(t, path) is .Some(state) {
+        let moved = state
+        moved.scroll_top = alt_shift_row(moved.scroll_top, Option.Some(path.clone()), path, shifts)
+        let _ = alt_store_scroll_view_at_layout_path(mut t, path, moved)
+    }
+    t.request_render(false)
+}
+
+priv fn alt_refresh_list_search(
+    mut t: TuiAltScreen,
+    path: view Vec<u64>,
+    state: view ScrollViewComp,
+    mut search: AltScreenActiveSearch,
+) -> Option<bool> {
+    let list_search = std.mem.replace(mut t.list_search, ListSearch {})
+    let mode = search.selection_mode
+    let viewport_height = state.viewport_height()
+    let is_empty = search.query.trim().len() == 0
+    let revealed = alt_update_list(mut t, path) { mut list =>
+        if is_empty {
+            list_search.close()
+            list.forget_touched()
+            return Option<ListReveal>.None
+        }
+        list_search.sync(mut list)
+        if mode == AltScreenSearchSelectionMode.Query {
+            list_search.start(list, search.query, search.anchor_row)
+        } else if mode != AltScreenSearchSelectionMode.Retain {
+            list_search.navigate(mode)
+        }
+        list_search.step(list)
+        if list_search.wants_reveal() { list_search.reveal(mut list, viewport_height) } else { Option.None }
+    }
+    t.list_search = list_search
+    let .Some(reveal) = revealed else {
+        return Option.None
+    }
+    search.selection_mode = AltScreenSearchSelectionMode.Retain
+    search.selected_index = -1
+    if t.list_search.is_working() {
+        search.component.set_searching(t.list_search.count())
+    } else {
+        if t.list_search.selected_index() is .Some(index) {
+            search.selected_index = index.to_i64()
+        }
+        search.component.set_result(search.selected_index, t.list_search.count())
+    }
+    let .Some(target) = reveal else {
+        return Option.Some(false)
+    }
+    alt_shift_rows(mut t, path, target.shifts)
+    let revised = state.state()
+    revised.scroll_top = alt_shift_row(revised.scroll_top, Option.Some(path.to_owned()), path, target.shifts)
+    revised.content_height = target.height
+    let before = revised.scroll_top
+    alt_scroll_to_match(mut revised, target.first_row, target.last_row)
+    if revised.scroll_top == before && target.shifts.len() == 0 {
+        return Option.Some(false)
+    }
+    Option.Some(alt_store_scroll_view_at_layout_path(mut t, path, revised))
+}
+
+priv fn alt_scroll_to_match(mut state: ScrollViewComp, first_row: u64, last_row: u64) {
+    let height = state.viewport_height()
+    if height == 0 {
+        return
+    }
+    let target = state.scroll_top.to_i64()
+    if first_row < state.scroll_top || last_row > state.scroll_top + height - 1 {
+        target = first_row.to_i64() - (height / 3).to_i64()
+    }
+    state.scroll_to_with_options(target, true)
+}
+
+priv fn alt_continue_search(mut t: TuiAltScreen, now_ms: u64) {
+    if t.base.render_requested || !t.list_search.is_working() {
+        return
+    }
+    let .Some(path) = alt_primary_scroll_path(t) else {
+        return
+    }
+    let list_search = std.mem.replace(mut t.list_search, ListSearch {})
+    let _ = alt_update_list(mut t, path) { mut list => list_search.step(list) }
+    t.list_search = list_search
+    let is_news = !t.list_search.is_working() || t.list_search.wants_reveal()
+    if is_news || now_ms >= t.base.last_render_at_ms + ALT_SCREEN_SEARCH_PROGRESS_INTERVAL_MS {
+        t.request_view_render()
+    }
+}
+
 priv fn alt_refresh_search_inner(
     mut t: TuiAltScreen,
     layout: view LayoutFrame,
@@ -2130,6 +2314,7 @@ priv fn alt_refresh_search_inner(
         return (updated, false)
     }
     let should_reveal = updated.selection_mode != AltScreenSearchSelectionMode.Retain
+    alt_keep_all_rows(mut t, path, true)
     let lines = scroll_box_rows(alt_root(t), box, 0, scroll_box_content_height(box))
     let result = updated.index.search(lines, updated.query)
     let matches = result.matches
@@ -2254,18 +2439,9 @@ priv fn alt_refresh_search_inner(
             Option.None => return (updated, false),
         },
     }
-    let viewport_height = sv.viewport_height()
-    if viewport_height == 0 {
-        return (updated, false)
-    }
     let before = sv.scroll_top
-    let visible_bottom = before + viewport_height - 1
     let revised = sv
-    let mut_target = before.to_i64()
-    if first_segment.row < before || last_segment.row > visible_bottom {
-        mut_target = first_segment.row.to_i64() - (viewport_height / 3).to_i64()
-    }
-    revised.scroll_to_with_options(mut_target, true)
+    alt_scroll_to_match(mut revised, first_segment.row, last_segment.row)
     if revised.scroll_top != before {
         let _ = alt_store_scroll_view_at_layout_path(mut t, path, revised);
         return (updated, true)
@@ -2282,6 +2458,14 @@ pub fn TuiAltScreen.refresh_search(mut t: TuiAltScreen, layout: view LayoutFrame
             t.active_search = Option.None
             return false
         },
+    }
+    if layout.primary_scroll_path is .Some(path) && layout.primary_scroll_view is .Some(state) {
+        let own = search
+        if alt_refresh_list_search(mut t, path, state, mut own) is .Some(has_moved) {
+            t.active_search = Option.Some(own)
+            return has_moved
+        }
+        search = own
     }
     let outcome = alt_refresh_search_inner(mut t, layout, search)
     t.active_search = Option.Some(outcome.0)
@@ -2327,12 +2511,12 @@ priv fn alt_apply_search_highlights_detached(
     t: view TuiAltScreen,
     screen_input: Vec<str>,
     layout: view LayoutFrame,
-    search: AltScreenActiveSearch,
-) -> (Vec<str>, AltScreenActiveSearch) {
+    matches: view Vec<AltScreenSearchMatch>,
+    current: Option<u64>,
+) -> Vec<str> {
     let screen = screen_input.clone()
-    let updated = search.clone()
-    if updated.selected_index < 0 || updated.matches.len() == 0 {
-        return (screen, updated)
+    if matches.len() == 0 {
+        return screen
     }
     let path = match layout.primary_scroll_path {
         Option.Some(value) => value,
@@ -2346,11 +2530,11 @@ priv fn alt_apply_search_highlights_detached(
     }
     let box = match get_scroll_view_box_by_path(layout, path) {
         Option.Some(value) => value,
-        Option.None => return (screen, updated),
+        Option.None => return screen,
     }
     let sv = match box.scroll_view {
         Option.Some(value) => value,
-        Option.None => return (screen, updated),
+        Option.None => return screen,
     }
     let scroll_top = sv.scroll_top.to_i64()
     let rows = Vec.new<AltScreenHighlightRow>()
@@ -2382,10 +2566,10 @@ priv fn alt_apply_search_highlights_detached(
     let min_content_row = scroll_top + min_row - rect_y
     let max_content_row = scroll_top + max_row - rect_y - 1
     let low: u64 = 0
-    let high: u64 = updated.matches.len()
+    let high: u64 = matches.len()
     while low < high {
         let middle = low + (high - low) / 2
-        let match_entry = updated.matches[middle]
+        let match_entry = matches[middle]
         let last_row: i64 = if match_entry.segments.len() > 0 {
             match_entry.segments[match_entry.segments.len() - 1].row.to_i64()
         } else {
@@ -2399,8 +2583,8 @@ priv fn alt_apply_search_highlights_detached(
     }
     let match_index = low
     let searching = true
-    while searching && match_index < updated.matches.len() {
-        let match_entry = updated.matches[match_index].clone()
+    while searching && match_index < matches.len() {
+        let match_entry = matches[match_index].clone()
         let first_row: i64 = if match_entry.segments.len() > 0 {
             match_entry.segments[0].row.to_i64()
         } else {
@@ -2421,7 +2605,7 @@ priv fn alt_apply_search_highlights_detached(
                     let range = AltScreenSearchHighlightRange {
                         start_col: start_col.to_u64(),
                         end_col: end_col.to_u64(),
-                        current: match_index.to_i64() == updated.selected_index,
+                        current: current == Option.Some(match_index),
                     }
                     rows[row_i.to_u64()].ranges.push(range)
                     rows[row_i.to_u64()].present = true
@@ -2485,7 +2669,7 @@ priv fn alt_apply_search_highlights_detached(
         }
         paint_index += 1
     }
-    (result, updated)
+    result
 }
 
 priv fn alt_apply_search_highlights(
@@ -2493,15 +2677,33 @@ priv fn alt_apply_search_highlights(
     screen: Vec<str>,
     layout: view LayoutFrame,
 ) -> Vec<str> {
-    let active = std.mem.take(mut t.active_search)
-    match active {
-        Option.None => screen,
-        Option.Some(search) => {
-            let outcome = alt_apply_search_highlights_detached(t, screen, layout, search)
-            t.active_search = Option.Some(outcome.1)
-            outcome.0
-        },
+    let .Some(search) = std.mem.take(mut t.active_search) else {
+        return screen.clone()
     }
+    let result = if alt_visible_list_matches(mut t, layout) is .Some(visible) {
+        alt_apply_search_highlights_detached(t, screen, layout, visible.0, visible.1)
+    } else if search.selected_index >= 0 {
+        alt_apply_search_highlights_detached(t, screen, layout, search.matches, Option.Some(search.selected_index.to_u64()))
+    } else {
+        screen.clone()
+    }
+    t.active_search = Option.Some(search)
+    result
+}
+
+priv fn alt_visible_list_matches(mut t: TuiAltScreen, layout: view LayoutFrame) -> Option<(Vec<AltScreenSearchMatch>, Option<u64>)> {
+    let .Some(path) = layout.primary_scroll_path else {
+        return Option.None
+    }
+    let .Some(state) = layout.primary_scroll_view else {
+        return Option.None
+    }
+    let list_search = std.mem.replace(mut t.list_search, ListSearch {})
+    let found = alt_update_list(mut t, path) { mut list =>
+        list_search.visible_matches(list, state.scroll_top, state.scroll_top + state.viewport_height())
+    }
+    t.list_search = list_search
+    found
 }
 
 /// Returns the current selection bounds in content coordinates.
@@ -3455,6 +3657,8 @@ pub fn TuiAltScreen.scroll_to_bottom(mut t: TuiAltScreen) {
     }
 }
 
+priv const PROMPT_SCAN_ROWS: u64 = 256
+
 priv fn alt_scroll_to_prompt(mut t: TuiAltScreen, direction: i64) {
     let frame = match t.current_layout {
         Option.Some(value) => value,
@@ -3465,30 +3669,48 @@ priv fn alt_scroll_to_prompt(mut t: TuiAltScreen, direction: i64) {
         Option.Some(value) => value,
         Option.None => return,
     }
-    let lines = match get_scroll_view_box_by_path(frame, path) {
-        Option.Some(box) => scroll_box_rows(alt_root(t), box, 0, scroll_box_content_height(box)),
-        Option.None => return,
+    let .Some(box) = get_scroll_view_box_by_path(frame, path) else {
+        return
     }
-    if lines.len() == 0 || direction == 0 {
+    let height = scroll_box_content_height(box)
+    if direction == 0 {
+        return
+    }
+    if component_at_path(alt_root(t), layout_child_path(path, 0), 0) is .Some(Component.List(list)) {
+        if list.prompt_row(sv.scroll_top, direction > 0) is .Some(target) {
+            alt_scroll_primary_to(mut t, sv, target.to_i64())
+        }
         return
     }
     let step: i64 = if direction < 0 { -1 } else { 1 }
-    let mut_row = sv.scroll_top.to_i64() + step
-    let max_row = lines.len().to_i64() - 1
-    let mut_steps: u64 = 0
-    let running = true
-    while running && mut_steps < lines.len() && mut_row >= 0 && mut_row <= max_row {
-        if alt_is_osc133_prompt_start(lines[mut_row.to_u64()].clone()) {
-            let updated = sv.clone()
-            updated.scroll_to(mut_row)
-            let _ = t.set_primary_scroll_state(updated)
-            t.request_view_render()
-            mut_steps = lines.len()
-        } else {
-            mut_row += step
-            mut_steps += 1
+    let row = sv.scroll_top.to_i64() + step
+    let window = Vec.new<str>()
+    let window_start: u64 = 0
+    for _ in 0..height {
+        if row < 0 || row >= height.to_i64() {
+            return
         }
+        let at = row.to_u64()
+        if at < window_start || at >= window_start + window.len() {
+            window_start = if step < 0 { at.saturating_sub(PROMPT_SCAN_ROWS - 1) } else { at }
+            window = scroll_box_rows(alt_root(t), box, window_start, window_start + PROMPT_SCAN_ROWS)
+            if at >= window_start + window.len() {
+                return
+            }
+        }
+        if alt_is_osc133_prompt_start(window[at - window_start].clone()) {
+            alt_scroll_primary_to(mut t, sv, row)
+            return
+        }
+        row += step
     }
+}
+
+priv fn alt_scroll_primary_to(mut t: TuiAltScreen, state: view ScrollViewComp, row: i64) {
+    let updated = state.state()
+    updated.scroll_to(row)
+    let _ = t.set_primary_scroll_state(updated)
+    t.request_view_render()
 }
 
 priv fn alt_matches_action(t: view TuiAltScreen, data: str, action: str) -> bool {
@@ -3505,7 +3727,7 @@ priv fn alt_matches_action(t: view TuiAltScreen, data: str, action: str) -> bool
 priv fn alt_component_captures_viewport(c: view Component) -> bool {
     match c {
         Component.Input(_) => true,
-        Component.Editor(editor) => editor.captures_viewport_input(),
+        Component.Editor(editor) => editor.view().captures_viewport_input(),
         Component.SelectList(_) => true,
         Component.SettingsList(_) => true,
         _ => false,
@@ -4102,6 +4324,7 @@ priv fn alt_scroll_scrollbar_to_pointer(
     geometry: ScrollbarGeometry,
     pointer_y: i64,
     grab_offset: i64,
+    moved_from: Option<i64>,
 ) {
     let max_thumb_offset = geometry.track_height - geometry.thumb_height
     let raw_offset = pointer_y - geometry.track_top - grab_offset
@@ -4120,7 +4343,15 @@ priv fn alt_scroll_scrollbar_to_pointer(
     match alt_scroll_view_at_layout_path(t, path) {
         Option.Some(sv) => {
             let updated = sv.clone()
-            updated.scroll_to(scroll_top_i)
+            let shown = updated.scroll_top.to_i64()
+            updated.scroll_to(match moved_from {
+                Option.Some(previous_y) => if pointer_y > previous_y {
+                    std.num.max<i64>(scroll_top_i, shown)
+                } else {
+                    std.num.min<i64>(scroll_top_i, shown)
+                },
+                Option.None => scroll_top_i,
+            })
             let _ = alt_store_scroll_view_at_layout_path(mut t, path, updated)
         },
         Option.None => (),
@@ -4143,8 +4374,11 @@ priv fn alt_handle_scrollbar_mouse(
             let path = active_drag.scroll_path.clone()
             match alt_scrollbar_geometry_at_path(t, path, false) {
                 Option.Some(geometry) => {
-                    alt_scroll_scrollbar_to_pointer(mut t, path, geometry, raw.y, active_drag.grab_offset)
-                    t.request_view_render()
+                    if raw.y != active_drag.pointer_y {
+                        alt_scroll_scrollbar_to_pointer(mut t, path, geometry, raw.y, active_drag.grab_offset, Option.Some(active_drag.pointer_y))
+                        t.scrollbar_drag = Option.Some(AltScreenScrollbarDrag { pointer_y: raw.y, ..active_drag })
+                        t.request_view_render()
+                    }
                 },
                 Option.None => (),
             }
@@ -4178,12 +4412,13 @@ priv fn alt_handle_scrollbar_mouse(
         geometry.thumb_height / 2
     }
     if !on_thumb {
-        alt_scroll_scrollbar_to_pointer(mut t, path.clone(), geometry, raw.y, grab_offset)
+        alt_scroll_scrollbar_to_pointer(mut t, path.clone(), geometry, raw.y, grab_offset, Option.None)
         t.request_view_render()
     }
     t.scrollbar_drag = Option.Some(AltScreenScrollbarDrag {
         scroll_path: path,
         grab_offset,
+        pointer_y: raw.y,
     })
     true
 }
@@ -4642,11 +4877,13 @@ priv fn alt_layout_frame(
     height: u64,
     reusable: view LayoutRenderCache,
 ) -> LayoutFrame {
-    if t.has_explicit_root {
+    let frame = if t.has_explicit_root {
         render_layout_frame_reusing_with_registry(mut t.explicit_root, width, height, reusable, t.image_state.registry)
     } else {
         render_layout_frame_reusing_with_registry(mut t.implicit_root, width, height, reusable, t.image_state.registry)
     }
+    alt_shift_rows(mut t, frame.shifted_path, frame.row_shifts)
+    frame
 }
 
 priv fn alt_composite_search_overlay(
@@ -4982,6 +5219,13 @@ pub fn TuiAltScreen.do_render_frame(mut t: TuiAltScreen, now_ms: u64) {
     }
     let width = if t.terminal.cols > 1 { t.terminal.cols } else { 1 }
     let height = if t.terminal.rows > 1 { t.terminal.rows } else { 1 }
+    let is_searching = match t.active_search {
+        Option.Some(search) => search.query.trim().len() > 0,
+        Option.None => false,
+    }
+    if is_searching && alt_primary_scroll_path(t) is .Some(path) {
+        alt_keep_all_rows(mut t, path, true)
+    }
     let previous_layout = std.mem.replace(mut t.current_layout, Option.None)
     let reusable = match move previous_layout {
         Option.Some(previous) => if t.content_changed { LayoutRenderCache {} } else { previous.render_cache },

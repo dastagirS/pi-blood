@@ -1,0 +1,383 @@
+namespace tui_utils
+
+/// Append-only text that several holders read without copying it.
+///
+/// Texts lie one after another in units of a fixed size and may cross from one unit to the next.
+/// Adding text first compresses the oldest units, never the newest ones or those of the texts
+/// added last, and a few unpacked units are kept for reading. The handle can be copied freely; one owner calls `release`, after which
+/// every reference into the store reads as missing.
+@derive(Copy, Eq)
+pub struct TextStore {
+    priv handle: u64 = 0
+}
+
+/// A place in a `TextStore`. Copying it does not copy the text.
+@derive(Copy, Eq)
+pub struct TextRef {
+    priv store: u64 = 0
+    priv start: u64 = 0
+    priv length: u32 = 0
+    priv entry: u32 = 0
+}
+
+/// Text that is either owned or kept in a `TextStore`.
+pub enum HeldText {
+    Owned(str),
+    Stored(TextRef),
+}
+
+priv struct TextBlocks {
+    units: Vec<TextUnit> = []
+    length: u64 = 0
+    next_to_pack: u64 = 0
+    newest_starts: [u64; 4] = [0, 0, 0, 0]
+    entries: Vec<TextEntry> = []
+    packed_blocks: Vec<Vec<u8>> = []
+    packer: Option<std.Box<TextPacker>> = .None
+    unpacker: Option<std.Box<std.compress.zstd.DecompressScratch>> = .None
+    cache: Vec<CachedUnit> = []
+    reads: u64 = 0
+}
+
+@derive(Copy)
+priv struct TextEntry {
+    rows: TextRows = TextRows {}
+    is_blank: bool = true
+}
+
+priv struct TextUnit {
+    bytes: Vec<u8>
+    packed: Option<PackedUnit> = .None
+}
+
+@derive(Copy)
+priv struct PackedUnit {
+    block: u64
+    start: u64
+    length: u64
+    sum: u64
+}
+
+priv struct CachedUnit {
+    unit: Option<u64> = .None
+    last_read: u64 = 0
+    bytes: Vec<u8> = []
+}
+
+priv struct TextPacker {
+    compress: std.compress.zstd.CompressScratch = std.compress.zstd.CompressScratch.new()
+    decompress: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    packed: Vec<u8> = []
+    unpacked: Vec<u8> = []
+}
+
+priv const TEXT_UNIT_BYTES: u64 = 131_072
+priv const TEXT_RECENT_UNITS: u64 = 8
+priv const TEXT_NEWEST_COUNT: u64 = 4
+priv const TEXT_UNITS_PACKED_PER_ADD: u64 = 2
+priv const TEXT_CACHED_UNITS_MAX: u64 = 8
+priv const TEXT_PACKED_UNIT_BYTES_MAX: u64 = TEXT_UNIT_BYTES / 8 * 7
+priv const TEXT_PACKED_BLOCK_BYTES: u64 = 1_048_576
+priv const TEXT_DAMAGED_NOTE: str = "[This text cannot be shown: its data in memory is damaged]"
+priv const TEXT_INLINE_BYTES_MAX: u64 = 23
+
+/// An empty store. It takes no memory until text is added.
+pub fn TextStore.new() -> TextStore {
+    TextStore {}
+}
+
+/// Adds `text` and returns how to reach it. Text that needs no heap memory, or that the store cannot take, is returned owned.
+pub fn TextStore.add(mut store: TextStore, text: str) -> HeldText {
+    if text.len() <= TEXT_INLINE_BYTES_MAX || text.len() > std.u32.MAX_U64 {
+        return HeldText.Owned(text.clone())
+    }
+    if store.handle == 0 {
+        store.handle = match move std.hot.try_box_new<TextBlocks>(TextBlocks {}) {
+            Result.Ok(handle) => handle,
+            Result.Err(_) => return HeldText.Owned(text.clone()),
+        }
+    }
+    let handle = store.handle
+    let added = std.hot.try_with_box_mut<TextBlocks, TextRef>(handle) { mut held => text_blocks_push(mut held, handle, text) }
+    match added {
+        Option.Some(place) => HeldText.Stored(place),
+        Option.None => HeldText.Owned(text.clone()),
+    }
+}
+
+/// Moves owned text into the store and leaves stored text where it is.
+pub fn TextStore.hold(mut store: TextStore, move held: HeldText) -> HeldText {
+    match move held {
+        HeldText.Owned(text) => store.add(text),
+        HeldText.Stored(place) => HeldText.Stored(place),
+    }
+}
+
+/// Frees the text. References into the store read as missing from then on.
+pub fn TextStore.release(mut store: TextStore) {
+    if store.handle != 0 {
+        let _ = std.hot.try_box_drop<TextBlocks>(store.handle)
+        store.handle = 0
+    }
+}
+
+priv fn text_blocks_push(mut held: TextBlocks, store: u64, text: str) -> TextRef {
+    held.newest_starts[held.entries.len() % TEXT_NEWEST_COUNT] = held.length
+    text_blocks_pack_old(mut held, TEXT_UNITS_PACKED_PER_ADD + text.len() / TEXT_UNIT_BYTES)
+    let place = TextRef { store, start: held.length, length: text.len().to_u32(), entry: held.entries.len().to_u32() }
+    held.entries.push(TextEntry { rows: TextRows.of(text), is_blank: text.trim_view().len() == 0 })
+    let bytes: [u8] = text
+    let done: u64 = 0
+    while done < bytes.len() {
+        let used = held.length % TEXT_UNIT_BYTES
+        if used == 0 {
+            held.units.push(TextUnit { bytes: Vec.with_capacity<u8>(TEXT_UNIT_BYTES) })
+        }
+        let count = std.num.min<u64>(TEXT_UNIT_BYTES - used, bytes.len() - done)
+        let last = held.units.len() - 1
+        held.units[last].bytes.push_bytes(bytes[done..done + count])
+        held.length += count
+        done += count
+    }
+    place
+}
+
+priv fn text_blocks_pack_old(mut held: TextBlocks, units_max: u64) {
+    let end = held.units.len().saturating_sub(TEXT_RECENT_UNITS)
+    for start in held.newest_starts {
+        end = std.num.min<u64>(end, start / TEXT_UNIT_BYTES)
+    }
+    for unit in held.next_to_pack..std.num.min<u64>(end, held.next_to_pack + units_max) {
+        text_blocks_pack(mut held, unit)
+        held.next_to_pack = unit + 1
+    }
+}
+
+priv fn text_blocks_pack(mut held: TextBlocks, unit: u64) {
+    let packer = match move std.mem.take(mut held.packer) {
+        Option.Some(holder) => {
+            let kept = holder
+            kept.take()
+        },
+        Option.None => TextPacker {},
+    }
+    if text_packer_run(mut packer, held.units[unit].bytes) {
+        let length = packer.packed.len()
+        let block = held.packed_blocks.len()
+        if block == 0 || held.packed_blocks[block - 1].len() + length > TEXT_PACKED_BLOCK_BYTES {
+            held.packed_blocks.push(Vec.with_capacity<u8>(TEXT_PACKED_BLOCK_BYTES))
+        } else {
+            block -= 1
+        }
+        let start = held.packed_blocks[block].len()
+        held.packed_blocks[block].push_bytes(packer.packed.view_of())
+        held.units[unit].packed = .Some(PackedUnit { block, start, length, sum: std.hash.xxh64(held.units[unit].bytes, 0) })
+        held.units[unit].bytes = []
+    }
+    held.packer = .Some(std.Box.new(packer))
+}
+
+priv fn text_packer_run(mut packer: TextPacker, bytes: view Vec<u8>) -> bool {
+    packer.packed.clear()
+    let length = std.compress.zstd.compress_with_scratch_into(bytes.view_of(), mut packer.compress, mut packer.packed)
+    if length > TEXT_PACKED_UNIT_BYTES_MAX {
+        return false
+    }
+    packer.unpacked.clear()
+    text_unpack(packer.packed.view_of(), mut packer.decompress, mut packer.unpacked)
+        && std.bytes.eq(packer.unpacked.view_of(), bytes.view_of())
+}
+
+priv fn text_unpack(packed: [u8], mut scratch: std.compress.zstd.DecompressScratch, mut out: Vec<u8>) -> bool {
+    try {
+        std.compress.zstd.decompress_with_scratch_into(packed, TEXT_UNIT_BYTES, mut scratch, mut out)? == TEXT_UNIT_BYTES
+    } catch {
+        std.compress.zstd.Error.BadMagic => false,
+        std.compress.zstd.Error.Corrupt => false,
+        std.compress.zstd.Error.OutputTooLarge => false,
+        std.compress.zstd.Error.UnsupportedDict => false,
+        std.compress.zstd.Error.DictMismatch => false,
+        std.compress.zstd.Error.WindowTooLarge => false,
+        std.compress.zstd.Error.ChecksumMismatch => false,
+        std.compress.zstd.Error.Truncated => false,
+    }
+}
+
+priv fn text_blocks_cached(mut held: TextBlocks, unit: u64, packed: PackedUnit) -> u64 fails { TextReleased } {
+    held.reads += 1
+    let oldest: u64 = 0
+    for slot in 0..held.cache.len() {
+        if held.cache[slot].unit == Option.Some(unit) {
+            held.cache[slot].last_read = held.reads
+            return slot
+        }
+        if held.cache[slot].last_read < held.cache[oldest].last_read {
+            oldest = slot
+        }
+    }
+    if held.cache.len() < TEXT_CACHED_UNITS_MAX {
+        oldest = held.cache.len()
+        held.cache.push(CachedUnit { bytes: Vec.with_capacity<u8>(TEXT_UNIT_BYTES) })
+    }
+    let bytes = std.mem.take(mut held.cache[oldest].bytes)
+    held.cache[oldest].unit = .None
+    held.cache[oldest].last_read = 0
+    bytes.clear()
+    let scratch = match move std.mem.take(mut held.unpacker) {
+        Option.Some(holder) => holder,
+        Option.None => std.Box.new(std.compress.zstd.DecompressScratch.new()),
+    }
+    let tables = scratch.take()
+    let is_whole = text_unpack(held.packed_blocks[packed.block][packed.start..packed.start + packed.length], mut tables, mut bytes)
+        && std.hash.xxh64(bytes, 0) == packed.sum
+    held.unpacker = .Some(std.Box.new(tables))
+    held.cache[oldest].bytes = bytes
+    if !is_whole {
+        fail TextReleased {}
+    }
+    held.cache[oldest].unit = .Some(unit)
+    held.cache[oldest].last_read = held.reads
+    oldest
+}
+
+priv fn text_blocks_visit(mut held: TextBlocks, place: TextRef, visit: |[u8]| -> () from { visit }) fails { TextReleased } {
+    let at = place.start
+    let end = place.start + place.length.to_u64()
+    while at < end {
+        let unit = at / TEXT_UNIT_BYTES
+        let from = at % TEXT_UNIT_BYTES
+        let to = std.num.min<u64>(TEXT_UNIT_BYTES, from + end - at)
+        if held.units[unit].packed is .Some(packed) {
+            let slot = text_blocks_cached(mut held, unit, packed)?
+            visit(held.cache[slot].bytes[from..to])
+        } else {
+            visit(held.units[unit].bytes[from..to])
+        }
+        at += to - from
+    }
+}
+
+/// Copies the text, or fails when the store was released or its data is damaged.
+priv fn TextRef.required_text(place: TextRef) -> str fails { TextReleased } {
+    let read = std.hot.try_with_box_mut<TextBlocks, Option<str>>(place.store) { mut held =>
+        let bytes = std.bytes.Bytes.with_capacity(place.length.to_u64())
+        try {
+            text_blocks_visit(mut held, place) { part => bytes.push_bytes(part) }?
+            Option.Some(std.bytes.Bytes.into_str(move bytes)?)
+        } catch {
+            TextReleased { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+    }
+    match move read {
+        Option.Some(found) => match move found {
+            Option.Some(text) => text,
+            Option.None => fail TextReleased {},
+        },
+        Option.None => fail TextReleased {},
+    }
+}
+
+/// Copies the text for drawing. Damaged text reads as a note that says so, and none means that the store was released.
+pub fn TextRef.text(place: TextRef) -> Option<str> {
+    try {
+        Option.Some(place.required_text()?)
+    } catch {
+        TextReleased { .. } => if place.is_live() { Option.Some(TEXT_DAMAGED_NOTE.clone()) } else { Option.None },
+    }
+}
+
+/// Whether the store of this text was not released.
+priv fn TextRef.is_live(place: TextRef) -> bool {
+    std.hot.try_with_box<TextBlocks, bool>(place.store) { _ => true } ?? false
+}
+
+priv fn TextRef.entry(place: TextRef) -> TextEntry {
+    std.hot.try_with_box<TextBlocks, TextEntry>(place.store) { held => held.entries[place.entry.to_u64()] } ?? TextEntry {}
+}
+
+pub fn HeldText.len(held: view HeldText) -> u64 {
+    match held {
+        HeldText.Owned(text) => text.len(),
+        HeldText.Stored(place) => place.length.to_u64(),
+    }
+}
+
+/// Copies the text for drawing. Text of a released store is empty and damaged text is a note, so saving and sending use `required_text`.
+pub fn HeldText.text(held: view HeldText) -> str {
+    match held {
+        HeldText.Owned(text) => text.clone(),
+        HeldText.Stored(place) => place.text() ?? "",
+    }
+}
+
+/// Gives up the holder for its text, copying only stored text.
+pub fn HeldText.into_text(move held: HeldText) -> str {
+    match move held {
+        HeldText.Owned(text) => text,
+        HeldText.Stored(place) => place.text() ?? "",
+    }
+}
+
+/// Appends to the text. Stored text is copied out first, because other holders may read it.
+pub fn HeldText.push(mut held: HeldText, more: str) {
+    let owned = std.mem.replace(mut held, HeldText.Owned(""))
+    let text = HeldText.into_text(move owned)
+    text.push(more)
+    held = HeldText.Owned(text)
+}
+
+/// The text can no longer be read: its store was released or its data is damaged.
+@derive(Copy, Eq)
+pub struct TextReleased {}
+
+pub fn TextReleased.message(error: TextReleased) -> str {
+    "The text of a message is no longer in memory, or its data is damaged"
+}
+
+/// Copies the text, or fails when it can no longer be read.
+pub fn HeldText.required_text(held: view HeldText) -> str fails { TextReleased } {
+    match held {
+        HeldText.Owned(text) => text.clone(),
+        HeldText.Stored(place) => place.required_text()?,
+    }
+}
+
+/// Fails when the text can no longer be read.
+pub fn HeldText.check(held: view HeldText) fails { TextReleased } {
+    if held is .Stored(place) {
+        let _ = place.required_text()?
+    }
+}
+
+/// A copy that does not depend on any store.
+pub fn HeldText.detached(held: view HeldText) -> HeldText fails { TextReleased } {
+    HeldText.Owned(held.required_text()?)
+}
+
+/// The row counts of the text. Stored text was counted when it was added and is not read again.
+pub fn HeldText.rows(held: view HeldText) -> TextRows {
+    match held {
+        HeldText.Owned(text) => TextRows.of(text),
+        HeldText.Stored(place) => place.entry().rows,
+    }
+}
+
+/// Whether the text is empty or only white space, without reading stored text.
+pub fn HeldText.is_blank(held: view HeldText) -> bool {
+    match held {
+        HeldText.Owned(text) => text.trim_view().len() == 0,
+        HeldText.Stored(place) => place.entry().is_blank,
+    }
+}
+
+/// Whether both hold the same text. One place in a live store is the same text without reading it; otherwise text that can no longer be read equals nothing.
+pub fn HeldText.same(a: view HeldText, b: view HeldText) -> bool {
+    if a is .Stored(place) && b is .Stored(other) && place == other {
+        return place.is_live()
+    }
+    if a.len() != b.len() {
+        return false
+    }
+    try { a.required_text()? == b.required_text()? } catch { TextReleased { .. } => false }
+}

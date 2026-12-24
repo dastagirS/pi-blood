@@ -1,0 +1,592 @@
+namespace pi_tui
+
+/// One piece of a list entry, drawn above its Markdown text.
+pub enum ListPart {
+    Text { text: tui_utils.HeldText, style: u64, padding_x: u64 },
+    Quote(tui_utils.HeldText),
+    Prefixed { prefix: str, text: tui_utils.HeldText },
+    Excerpt { text: tui_utils.HeldText, style: u64, padding_x: u64, lines_max: u32, from_end: bool, hint: str },
+    Row { left: str, left_style: u64, right: str, right_style: u64 },
+    Component(std.Box<Component>),
+}
+
+/// Compact source of one list entry; the list builds its component only near the visible rows.
+/// Entries with a heading are the places that jumps to the previous or next prompt stop at.
+pub struct ListItem {
+    pub text: tui_utils.HeldText = tui_utils.HeldText.Owned(""),
+    pub parts: Vec<ListPart> = [],
+    pub heading: Option<u8> = .None,
+    pub is_card: bool = false,
+}
+
+/// Styles and headings that the entries of a list refer to by index.
+pub struct ListStyle {
+    pub styles: Vec<tui_colors.TextStyle> = [],
+    pub headings: Vec<str> = [],
+    pub heading_style: u64 = 0,
+    pub card_background: tui_colors.TextStyle = tui_colors.TextStyle {},
+    pub color_mode: tui_colors.ColorMode = tui_colors.ColorMode.Ansi256,
+}
+
+/// A height change of one entry, in the rows that were valid just before it.
+@derive(Copy, Eq)
+pub struct ListShift {
+    pub first_row: u64,
+    pub old_height: u64,
+    pub new_height: u64,
+}
+
+/// Where the visible part of a list starts and how high the list is.
+@derive(Copy, Eq)
+pub struct ListView {
+    pub top: u64,
+    pub height: u64,
+}
+
+priv struct ListRows {
+    index: u64,
+    lines: Vec<str>,
+    is_stale: bool = false,
+}
+
+/// Long list that knows the exact height only of entries that were near the visible rows.
+pub struct ListComp {
+    priv items: Vec<ListItem> = [],
+    priv counts: Vec<Option<tui_utils.TextRows>> = [],
+    priv style: ListStyle = ListStyle {},
+    priv width: u64 = 0,
+    priv row_ends: Vec<u64> = [],
+    priv measured: Vec<bool> = [],
+    priv kept: Vec<ListRows> = [],
+    priv stale: Vec<u64> = [],
+    priv shifts: Vec<ListShift> = [],
+    priv changed: bool = false,
+    priv touched: Option<Vec<u64>> = .None,
+}
+
+priv const LIST_ROWS_MARGIN: u64 = 128
+
+/// Creates an empty list whose entries are drawn with `style`.
+pub fn ListComp.new(style: ListStyle) -> ListComp {
+    ListComp { style: style.clone() }
+}
+
+/// Moves a row to where its content went.
+pub fn ListShift.apply(shift: ListShift, row: u64) -> u64 {
+    if row >= shift.first_row + shift.old_height {
+        return row - shift.old_height + shift.new_height
+    }
+    if row <= shift.first_row {
+        return row
+    }
+    std.num.min<u64>(row, shift.first_row + shift.new_height.saturating_sub(1))
+}
+
+/// Runs `f` on the list in `c`, returning none for any other component.
+pub fn component_update_list<R>(mut c: Component, f: |mut ListComp| -> R from { f }) -> Option<R> {
+    let owned = std.mem.replace(mut c, component_placeholder())
+    match move owned {
+        Component.List(value) => {
+            let next = value
+            let result = f(mut next)
+            c = Component.List(next)
+            .Some(result)
+        },
+        other => {
+            c = other
+            .None
+        },
+    }
+}
+
+/// Returns the height with estimates for entries that were never near the visible rows.
+pub fn ListComp.height(c: view ListComp) -> u64 {
+    list_first_row(c, c.row_ends.len())
+}
+
+/// Appends an entry.
+pub fn ListComp.push(mut c: ListComp, move item: ListItem) {
+    c.items.push(item)
+    c.counts.push(.None)
+    c.changed = true
+}
+
+/// Changes the entry at `index` in place, returning none past the end.
+pub fn ListComp.update_item<R>(mut c: ListComp, index: u64, f: |mut ListItem| -> R from { f }) -> Option<R> {
+    if index >= c.items.len() {
+        return .None
+    }
+    let result = f(mut c.items[index])
+    c.counts[index] = .None
+    if std.mem.take(mut c.touched) is .Some(touched) {
+        let noted = touched
+        if noted.len() == 0 || noted[noted.len() - 1] != index {
+            noted.push(index)
+        }
+        c.touched = .Some(noted)
+    }
+    c.changed = true
+    if index < c.row_ends.len() {
+        c.measured[index] = false
+        let place = list_kept_place(c, index)
+        if list_is_kept(c, place, index) {
+            c.kept[place].is_stale = true
+        } else {
+            c.stale.push(index)
+        }
+    }
+    .Some(result)
+}
+
+/// Lets the entry at `index` use `held` wherever it shows exactly that text, so that it keeps no copy.
+/// Rows and heights stay valid. Returns whether anything changed.
+pub fn ListComp.share_text(mut c: ListComp, index: u64, held: view tui_utils.HeldText) -> bool {
+    if index >= c.items.len() {
+        return false
+    }
+    let is_shared = list_share_text(mut c.items[index].text, held)
+    for place in 0..c.items[index].parts.len() {
+        let part = std.mem.replace(mut c.items[index].parts[place], ListPart.Quote(tui_utils.HeldText.Owned("")))
+        c.items[index].parts[place] = match move part {
+            .Text { text, style, padding_x } => {
+                let own = text
+                is_shared = list_share_text(mut own, held) || is_shared
+                ListPart.Text { text: own, style, padding_x }
+            },
+            .Quote(text) => {
+                let own = text
+                is_shared = list_share_text(mut own, held) || is_shared
+                ListPart.Quote(own)
+            },
+            .Prefixed { prefix, text } => {
+                let own = text
+                is_shared = list_share_text(mut own, held) || is_shared
+                ListPart.Prefixed { prefix, text: own }
+            },
+            .Excerpt { text, style, padding_x, lines_max, from_end, hint } => {
+                let own = text
+                is_shared = list_share_text(mut own, held) || is_shared
+                ListPart.Excerpt { text: own, style, padding_x, lines_max, from_end, hint }
+            },
+            other => other,
+        }
+    }
+    is_shared
+}
+
+priv fn list_share_text(mut text: tui_utils.HeldText, held: view tui_utils.HeldText) -> bool {
+    if !(text is .Owned(_)) || !text.same(held) {
+        return false
+    }
+    text = held.to_owned()
+    true
+}
+
+/// First row of the nearest entry with a heading before or after `row`.
+pub fn ListComp.prompt_row(c: view ListComp, row: u64, forward: bool) -> Option<u64> {
+    let index = row_ends_index_at(c.row_ends, row)
+    if forward {
+        for next in index..c.row_ends.len() {
+            if c.items[next].heading.is_some() && list_first_row(c, next) > row {
+                return .Some(list_first_row(c, next))
+            }
+        }
+        return .None
+    }
+    let previous = std.num.min<u64>(index + 1, c.row_ends.len())
+    while previous > 0 {
+        previous -= 1
+        if c.items[previous].heading.is_some() && list_first_row(c, previous) < row {
+            return .Some(list_first_row(c, previous))
+        }
+    }
+    .None
+}
+
+/// Replaces the style and renders entries again when they are shown.
+pub fn ListComp.set_style(mut c: ListComp, style: ListStyle) {
+    c.style = style.clone()
+    c.invalidate()
+}
+
+/// Drops rendered rows so that every entry is rendered again.
+pub fn ListComp.invalidate(mut c: ListComp) {
+    for is_measured in mut c.measured {
+        is_measured = false
+    }
+    c.kept = []
+    c.touched = .None
+    c.changed = true
+}
+
+/// Takes the entries changed since the last call, or none when all of them have to be looked at again.
+pub fn ListComp.take_touched(mut c: ListComp) -> Option<Vec<u64>> {
+    std.mem.replace(mut c.touched, .Some([]))
+}
+
+/// Stops noting changed entries.
+pub fn ListComp.forget_touched(mut c: ListComp) {
+    c.touched = .None
+}
+
+/// Copies the rows of the entry at `index`, rendering them when they are not kept.
+pub fn ListComp.item_rows(c: view ListComp, index: u64) -> Vec<str> {
+    let place = list_kept_place(c, index)
+    if list_is_kept(c, place, index) && !c.kept[place].is_stale { c.kept[place].lines.clone() } else { list_render_item(c, index, c.width) }
+}
+
+/// Shows the rows of the entry at `index` to `f`, rendering them when they are not kept.
+pub fn ListComp.with_item_rows(c: view ListComp, index: u64, f: |view Vec<str>| -> () from { f }) {
+    let place = list_kept_place(c, index)
+    if list_is_kept(c, place, index) && !c.kept[place].is_stale {
+        f(c.kept[place].lines)
+    } else {
+        f(list_render_item(c, index, c.width))
+    }
+}
+
+/// Takes the height changes since the last call, in the order they happened.
+pub fn ListComp.take_shifts(mut c: ListComp) -> Vec<ListShift> {
+    std.mem.replace(mut c.shifts, [])
+}
+
+/// Brings heights up to date at `width` without rendering an entry.
+pub fn ListComp.refresh(mut c: ListComp, width: u64) -> ContainerRefresh {
+    let result = if c.changed { ContainerRefresh.Updated } else { ContainerRefresh.Reused }
+    if c.width != width {
+        c.width = width
+        c.touched = .None
+        c.row_ends = Vec.with_capacity<u64>(c.items.len())
+        c.measured = Vec.with_capacity<bool>(c.items.len())
+        c.kept = []
+        c.stale = []
+        c.shifts = []
+        result = ContainerRefresh.Rebuilt
+    }
+    let stale = std.mem.replace(mut c.stale, [])
+    stale.sort()
+    stale.reverse()
+    let changes = Vec.new<(u64, u64)>()
+    for index in stale {
+        if changes.len() == 0 || changes[changes.len() - 1].0 != index {
+            changes.push((index, list_estimate_item(mut c, index)))
+        }
+    }
+    list_change_heights(mut c, changes)
+    for index in c.row_ends.len()..c.items.len() {
+        let height = list_estimate_item(mut c, index)
+        c.row_ends.push(c.height() + height)
+        c.measured.push(false)
+    }
+    c.changed = false
+    result
+}
+
+/// Renders the entries near the rows from `top`, moving `top` along with corrected heights above it.
+pub fn ListComp.show(mut c: ListComp, top: u64, viewport: u64, follows_end: bool) -> ListView {
+    let wanted = top
+    let margin = std.num.max<u64>(viewport, LIST_ROWS_MARGIN)
+    for _ in 0..c.row_ends.len() {
+        let shown = list_clamped_top(c, wanted, viewport, follows_end)
+        let first = row_ends_index_at(c.row_ends, shown.saturating_sub(margin))
+        let last = row_ends_index_at(c.row_ends, shown + viewport + margin)
+        let end = std.num.min<u64>(last + 1, c.row_ends.len())
+        if list_keeps_range(c, first, end) {
+            break
+        }
+        let known = c.shifts.len()
+        c.measure_items(first, end)
+        wanted = list_shifted(c, known, wanted)
+    }
+    let shown = list_clamped_top(c, wanted, viewport, follows_end)
+    let first = row_ends_index_at(c.row_ends, shown.saturating_sub(margin))
+    let end = shown + viewport + margin
+    let kept = std.mem.replace(mut c.kept, [])
+    for rows in move kept {
+        if !rows.is_stale && rows.index >= first && list_first_row(c, rows.index) < end {
+            c.kept.push(rows)
+        }
+    }
+    ListView { top: shown, height: c.height() }
+}
+
+/// Renders the entries from `first` up to `end` that have no rows yet and corrects their heights.
+pub fn ListComp.measure_items(mut c: ListComp, first: u64, end: u64) {
+    let changes = Vec.new<(u64, u64)>()
+    let merged = Vec.new<ListRows>()
+    let kept = std.mem.replace(mut c.kept, [])
+    kept.reverse()
+    while kept.len() > 0 && kept[kept.len() - 1].index < first && kept.try_pop() is .Some(rows) {
+        merged.push(rows)
+    }
+    for index in first..std.num.min<u64>(end, c.row_ends.len()) {
+        if kept.len() > 0 && kept[kept.len() - 1].index == index && kept.try_pop() is .Some(rows) && !rows.is_stale {
+            merged.push(rows)
+            continue
+        }
+        let lines = list_render_item(c, index, c.width)
+        if lines.len() != list_item_height(c, index) {
+            changes.push((index, lines.len()))
+        }
+        c.measured[index] = true
+        merged.push(ListRows { index, lines })
+    }
+    while kept.try_pop() is .Some(rows) {
+        merged.push(rows)
+    }
+    c.kept = merged
+    changes.reverse()
+    list_change_heights(mut c, changes)
+}
+
+/// Learns the exact height of every entry that touches the rows from `start` up to `end` without keeping its rows.
+pub fn ListComp.measure_rows(mut c: ListComp, start: u64, end: u64) {
+    let changes = Vec.new<(u64, u64)>()
+    let first = row_ends_index_at(c.row_ends, start)
+    let index = std.num.min<u64>(row_ends_index_at(c.row_ends, end) + 1, c.row_ends.len())
+    while index > first {
+        index -= 1
+        if !c.measured[index] {
+            let height = list_render_item(c, index, c.width).len()
+            if height != list_item_height(c, index) {
+                changes.push((index, height))
+            }
+            c.measured[index] = true
+        }
+    }
+    list_change_heights(mut c, changes)
+}
+
+/// Copies the rows from `start` up to `end`, rendering entries whose rows are not kept.
+pub fn ListComp.rows(c: view ListComp, start: u64, end: u64) -> Vec<str> {
+    let last = std.num.min<u64>(end, c.height())
+    let out = Vec.with_capacity<str>(last.saturating_sub(start))
+    if start >= last {
+        return out
+    }
+    for index in row_ends_index_at(c.row_ends, start)..c.row_ends.len() {
+        let first_row = list_first_row(c, index)
+        if first_row >= last {
+            break
+        }
+        let from = std.num.max<u64>(start, first_row) - first_row
+        let until = std.num.min<u64>(last, c.row_ends[index]) - first_row
+        let place = list_kept_place(c, index)
+        if list_is_kept(c, place, index) && !c.kept[place].is_stale {
+            list_copy_rows(c.kept[place].lines, from, until, mut out)
+        } else {
+            list_copy_rows(list_render_item(c, index, c.width), from, until, mut out)
+        }
+    }
+    out
+}
+
+/// Keeps the place at `row` so that it can be found again after rewrapping.
+pub fn ListComp.anchor_at(c: view ListComp, row: u64) -> Option<ChildLinesAnchor> {
+    let index = row_ends_index_at(c.row_ends, row)
+    let place = list_kept_place(c, index)
+    if !list_is_kept(c, place, index) {
+        return .None
+    }
+    let .Some((text_before, at)) = anchor_in_lines(c.kept[place].lines, row - list_first_row(c, index)) else {
+        return .None
+    }
+    .Some(ChildLinesAnchor { path: [index], key: 0, text_before, place: at })
+}
+
+/// Finds the row holding `anchor`, rendering its entry when needed.
+pub fn ListComp.row_of(mut c: ListComp, anchor: view ChildLinesAnchor) -> Option<u64> {
+    if anchor.path.len() != 1 || anchor.path[0] >= c.row_ends.len() {
+        return .None
+    }
+    let index = anchor.path[0]
+    c.measure_items(index, index + 1)
+    let lines: view Vec<str> = c.kept[list_kept_place(c, index)].lines
+    .Some(list_first_row(c, index) + anchor_row_in_lines(lines, anchor))
+}
+
+/// Renders every entry fresh at `width`.
+pub fn render_list(c: view ListComp, width: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for index in 0..c.items.len() {
+        out.append_move(list_render_item(c, index, width))
+    }
+    out
+}
+
+priv fn list_render_item(c: view ListComp, index: u64, width: u64) -> Vec<str> {
+    Component.render(list_item_component(c.items[index], c.style), width)
+}
+
+priv fn list_styled(text: str, style: view ListStyle, index: u64) -> str {
+    tui_colors.style_text(text, style.styles[index], style.color_mode)
+}
+
+priv fn list_markdown(text: view tui_utils.HeldText, transform: MarkdownTransform) -> Component {
+    let markdown = MarkdownComp { padding_x: 0, padding_y: 0, options: MarkdownOptions { transform: transform.clone() } }
+    markdown.set_held_text(text.to_owned())
+    Component.Markdown(std.Box.new(markdown))
+}
+
+priv fn list_excerpt(text: str, lines_max: u64, from_end: bool, hint: str) -> str {
+    let trimmed = text.trim_end()
+    let lines = std.text.split(trimmed, "\n")
+    if lines.len() <= lines_max {
+        return trimmed
+    }
+    let hidden = lines.len() - lines_max
+    if from_end {
+        "... ($hidden earlier lines, $hint)\n${std.text.join(lines.slice(hidden, lines.len()), "\n")}"
+    } else {
+        "${std.text.join(lines.slice(0, lines_max), "\n")}\n... ($hidden more lines, $hint)"
+    }
+}
+
+priv fn list_part_component(part: view ListPart, style: view ListStyle) -> Component {
+    match part {
+        .Text { text, style: index, padding_x } => Component.text_with(list_styled(text.text(), style, index), padding_x, 0),
+        .Quote(text) => list_markdown(text, MarkdownTransform.QuoteLines),
+        .Prefixed { prefix, text } => list_markdown(text, MarkdownTransform.Prefix(prefix.clone())),
+        .Excerpt { text, style: index, padding_x, lines_max, from_end, hint } => {
+            Component.text_with(list_styled(list_excerpt(text.text(), lines_max.to_u64(), from_end, hint), style, index), padding_x, 0)
+        },
+        .Row { left, left_style, right, right_style } => {
+            Component.aligned_row(list_styled(left, style, left_style), list_styled(right, style, right_style))
+        },
+        .Component(component) => component.get(),
+    }
+}
+
+priv fn list_item_component(item: view ListItem, style: view ListStyle) -> Component {
+    let children = Vec.new<Component>()
+    if item.heading is .Some(heading) {
+        children.push(Component.text_with(list_styled(style.headings[heading.to_u64()], style, style.heading_style), 0, 0))
+    }
+    for part in item.parts {
+        children.push(list_part_component(part, style))
+    }
+    if item.text.len() > 0 {
+        children.push(list_markdown(item.text, MarkdownTransform.None))
+    }
+    let body = Component.vstack(children)
+    if item.is_card {
+        let card = BoxComp.with_padding(1, 0)
+        card.set_bg_style(.Some(style.card_background), style.color_mode)
+        card.add_child(body)
+        body = Component.Box(card)
+    }
+    Component.box_with([body], 1, 0)
+}
+
+priv fn list_count_item(item: view ListItem) -> tui_utils.TextRows {
+    let rows = item.text.rows()
+    if item.heading.is_some() {
+        rows.add_lines(1)
+    }
+    for part in item.parts {
+        match part {
+            .Text { text, .. } => rows.add(text.rows()),
+            .Quote(text) => rows.add(text.rows()),
+            .Prefixed { text, .. } => rows.add(text.rows()),
+            .Excerpt { text, lines_max, .. } => rows.add(text.rows().excerpt(lines_max)),
+            .Row { .. } => rows.add_lines(1),
+            .Component(_) => {},
+        }
+    }
+    rows
+}
+
+priv fn list_estimate_item(mut c: ListComp, index: u64) -> u64 {
+    let counted = c.counts[index] ?? list_count_item(c.items[index])
+    c.counts[index] = .Some(counted)
+    let rows = counted.at(c.width)
+    for part in c.items[index].parts {
+        if part is .Component(component) {
+            rows += Component.render(component.view(), c.width).len()
+        }
+    }
+    rows
+}
+
+priv fn list_copy_rows(lines: view Vec<str>, start: u64, end: u64, mut out: Vec<str>) {
+    for row in start..end {
+        out.push(if row < lines.len() { lines[row].clone() } else { "" })
+    }
+}
+
+priv fn list_first_row(c: view ListComp, index: u64) -> u64 {
+    if index > 0 { c.row_ends[index - 1] } else { 0 }
+}
+
+priv fn list_item_height(c: view ListComp, index: u64) -> u64 {
+    c.row_ends[index] - list_first_row(c, index)
+}
+
+priv fn list_kept_place(c: view ListComp, index: u64) -> u64 {
+    let low: u64 = 0
+    let high = c.kept.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if c.kept[middle].index < index {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+priv fn list_is_kept(c: view ListComp, place: u64, index: u64) -> bool {
+    place < c.kept.len() && c.kept[place].index == index
+}
+
+priv fn list_shifted(c: view ListComp, known: u64, row: u64) -> u64 {
+    let moved = row
+    for index in known..c.shifts.len() {
+        moved = c.shifts[index].apply(moved)
+    }
+    moved
+}
+
+priv fn list_clamped_top(c: view ListComp, wanted: u64, viewport: u64, follows_end: bool) -> u64 {
+    let top_max = c.height().saturating_sub(viewport)
+    if follows_end || wanted > top_max { top_max } else { wanted }
+}
+
+priv fn list_keeps_range(c: view ListComp, first: u64, end: u64) -> bool {
+    let place = list_kept_place(c, first)
+    for index in first..end {
+        if !list_is_kept(c, place, index) || c.kept[place].is_stale {
+            return false
+        }
+        place += 1
+    }
+    true
+}
+
+priv fn list_change_heights(mut c: ListComp, changes_last_first: Vec<(u64, u64)>) {
+    if changes_last_first.len() == 0 {
+        return
+    }
+    for change in changes_last_first {
+        c.shifts.push(ListShift {
+            first_row: list_first_row(c, change.0),
+            old_height: list_item_height(c, change.0),
+            new_height: change.1,
+        })
+    }
+    let next = changes_last_first.len()
+    let first = changes_last_first[next - 1].0
+    let total = list_first_row(c, first)
+    let old_end = total
+    for index in first..c.row_ends.len() {
+        let height = c.row_ends[index] - old_end
+        old_end = c.row_ends[index]
+        if next > 0 && changes_last_first[next - 1].0 == index {
+            next -= 1
+            height = changes_last_first[next].1
+        }
+        total += height
+        c.row_ends[index] = total
+    }
+}

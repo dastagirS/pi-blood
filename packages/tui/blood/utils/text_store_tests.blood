@@ -1,0 +1,368 @@
+namespace tui_utils
+
+priv const LONG_TEXT: str = "a text that is longer than an inline string ✓"
+
+test "stored text reads back from every copy of its reference" {
+    let store = TextStore {}
+    defer store.release()
+    let first = store.add(LONG_TEXT)
+    let second = store.add("another text that needs heap memory")
+    let copy = first.clone()
+    assert first is .Stored(_)
+    assert first.text() == LONG_TEXT && copy.text() == LONG_TEXT
+    assert second.text() == "another text that needs heap memory"
+    assert first.len() == LONG_TEXT.len()
+    assert first.same(copy) && !first.same(second)
+    assert first.same(HeldText.Owned(LONG_TEXT.clone()))
+}
+
+test "short text is owned and holding stored text keeps its place" {
+    let store = TextStore {}
+    defer store.release()
+    assert store.add("short") is .Owned(_)
+    assert store == TextStore {}
+    let held = store.hold(HeldText.Owned(LONG_TEXT.clone()))
+    let again = store.hold(held.clone())
+    assert held is .Stored(_) && held.same(again)
+}
+
+test "texts larger than a unit and texts around unit ends stay whole" {
+    let store = TextStore {}
+    defer store.release()
+    let held = Vec.new<HeldText>()
+    let sizes: [u64; 6] = [400_000, 700_000, 3_000_000, 50, TEXT_UNIT_BYTES - 50, 24]
+    for index in 0..sizes.len() {
+        let letter = std.text.repeat(["a", "b", "c", "d", "e", "f"][index], sizes[index])
+        held.push(store.add(letter))
+    }
+    for index in 0..sizes.len() {
+        let letter = ["a", "b", "c", "d", "e", "f"][index]
+        assert held[index].text() == std.text.repeat(letter, sizes[index])
+    }
+}
+
+test "text of a released store is missing and a new store does not revive it" {
+    let store = TextStore {}
+    let held = store.add(LONG_TEXT)
+    assert held.text() == LONG_TEXT
+    store.release()
+    let next = TextStore {}
+    defer next.release()
+    let other = next.add("different text in a later store, also long")
+    assert held is .Stored(place) && place.text().is_none()
+    assert held.text() == ""
+    assert other.text() == "different text in a later store, also long"
+}
+
+test "empty text needs no store and reads back empty" {
+    let store = TextStore {}
+    let held = store.add("")
+    assert held is .Owned(_) && held.len() == 0 && held.text() == ""
+    assert store == TextStore {}
+}
+
+priv fn varied_text(seed: u64, bytes: u64) -> str {
+    let text = std.text.with_capacity(bytes + 40)
+    let state = seed
+    while text.len() < bytes {
+        state = std.hash.wymix(state + 1, 0x9e3779b97f4a7c15)
+        text.push("line ${state % 5_000} of ✓ ${seed}\n")
+    }
+    text
+}
+
+priv fn noise_text(seed: u64, bytes: u64) -> str {
+    let noise = std.bytes.Bytes.with_capacity(bytes + 8)
+    let state = seed
+    while noise.len() < bytes {
+        state = std.hash.wymix(state + 1, 0x9e3779b97f4a7c15)
+        for index in 0..8u64 {
+            noise.push_byte(((state >> (index * 8)) & 0x7F).to_u8())
+        }
+    }
+    noise.to_str() ?? ""
+}
+
+priv fn add_small_texts(mut store: TextStore, count: u64) {
+    for _ in 0..count {
+        let _ = store.add(LONG_TEXT)
+    }
+}
+
+priv fn is_unpacked(held: view HeldText) -> bool {
+    let .Stored(place) = held else {
+        return false
+    }
+    std.hot.with_box<TextBlocks, bool>(place.store) { blocks =>
+        let last = (place.start + place.length.to_u64() - 1) / TEXT_UNIT_BYTES
+        let is_whole = true
+        for unit in place.start / TEXT_UNIT_BYTES..last + 1 {
+            is_whole = is_whole && blocks.units[unit].packed.is_none()
+        }
+        is_whole
+    }
+}
+
+priv fn packed_units(store: TextStore) -> u64 {
+    std.hot.with_box<TextBlocks, u64>(store.handle) { held =>
+        let count: u64 = 0
+        for unit in held.units {
+            count += if unit.packed.is_some() { 1 } else { 0 }
+        }
+        count
+    }
+}
+
+test "packed text reads back unchanged in any order and the newest units stay unpacked" {
+    let store = TextStore {}
+    defer store.release()
+    let texts = [varied_text(index, [40u64, 700, 9_000, 60_000, 400_000][index % 5]) for index in 0..60]
+    let held = [store.add(text) for text in texts]
+    add_small_texts(mut store, 100)
+    std.hot.with_box<TextBlocks, ()>(store.handle) { blocks =>
+        for index in 0..blocks.units.len() {
+            let is_old = index + TEXT_RECENT_UNITS < blocks.units.len()
+            assert blocks.units[index].packed.is_some() == is_old
+            assert (blocks.units[index].bytes.len() == 0) == is_old
+        }
+    }
+    for step in 0..180u64 {
+        let index = step * 37 % 60
+        assert held[index].text() == texts[index]
+    }
+    std.hot.with_box<TextBlocks, ()>(store.handle) { blocks => assert blocks.cache.len() == TEXT_CACHED_UNITS_MAX }
+}
+
+test "text reads back while more text pushes it into packed units" {
+    let store = TextStore {}
+    defer store.release()
+    let texts = [varied_text(index, 90_000) for index in 0..80]
+    let held = Vec.new<HeldText>()
+    for index in 0..texts.len() {
+        held.push(store.add(texts[index]))
+        assert held[index].text() == texts[index]
+        assert held[index / 2].text() == texts[index / 2]
+    }
+    for index in 0..texts.len() {
+        assert held[index].required_text()? == texts[index]
+    }
+}
+
+test "the texts of the newest message stay unpacked whatever their size" {
+    let store = TextStore {}
+    defer store.release()
+    for index in 0..40u64 {
+        let _ = store.add(varied_text(index, 90_000))
+    }
+    assert packed_units(store) > 0
+    for size in [40u64, 200_000, TEXT_UNIT_BYTES * (TEXT_RECENT_UNITS + 6)] {
+        let texts = [varied_text(size + index, size) for index in 0..TEXT_NEWEST_COUNT]
+        let held = [store.add(text) for text in texts]
+        for index in 0..held.len() {
+            assert is_unpacked(held[index])
+            assert held[index].same(HeldText.Owned(texts[index].clone()))
+        }
+    }
+    std.hot.with_box<TextBlocks, ()>(store.handle) { blocks => assert blocks.cache.is_empty() }
+}
+
+test "one add packs a bounded number of units after a large text" {
+    let store = TextStore {}
+    defer store.release()
+    let large = varied_text(1, TEXT_UNIT_BYTES * 60)
+    let held = store.add(large)
+    add_small_texts(mut store, TEXT_NEWEST_COUNT)
+    let before = packed_units(store)
+    add_small_texts(mut store, 1)
+    assert packed_units(store) - before <= TEXT_UNITS_PACKED_PER_ADD
+    add_small_texts(mut store, 60)
+    assert packed_units(store) >= 50
+    assert held.required_text()? == large
+}
+
+test "a store within the newest units never packs" {
+    let store = TextStore {}
+    defer store.release()
+    for index in 0..TEXT_RECENT_UNITS * 4 {
+        let _ = store.add(varied_text(index, TEXT_UNIT_BYTES / 4 - 100))
+    }
+    assert packed_units(store) == 0
+    std.hot.with_box<TextBlocks, ()>(store.handle) { blocks => assert blocks.packer.is_none() }
+}
+
+test "multi-byte characters stay whole where a unit ends, packed or not" {
+    for gap in 0..5u64 {
+        let store = TextStore {}
+        defer store.release()
+        let filler = std.text.repeat("x", TEXT_UNIT_BYTES - 30 - gap)
+        let edge = std.text.repeat("🙂é✓", 9)
+        let first = store.add(filler)
+        let second = store.add(edge)
+        let third = store.add(std.text.repeat("🙂", TEXT_UNIT_BYTES))
+        for round in 0..2u64 {
+            assert (packed_units(store) > 0) == (round > 0)
+            assert first.text() == filler
+            assert second.text() == edge
+            assert third.text() == std.text.repeat("🙂", TEXT_UNIT_BYTES)
+            let _ = store.add(varied_text(gap, TEXT_UNIT_BYTES * (TEXT_RECENT_UNITS + 1)))
+            add_small_texts(mut store, 20)
+        }
+        assert packed_units(store) >= 4
+    }
+}
+
+test "text that does not shrink stays unpacked" {
+    let store = TextStore {}
+    defer store.release()
+    let noise = noise_text(3, TEXT_UNIT_BYTES * 4)
+    let held = store.add(noise)
+    let plain = varied_text(1, TEXT_UNIT_BYTES * (TEXT_RECENT_UNITS + 3))
+    let after = store.add(plain)
+    add_small_texts(mut store, 20)
+    std.hot.with_box<TextBlocks, ()>(store.handle) { blocks =>
+        for index in 0..4 {
+            assert blocks.units[index].packed.is_none() && blocks.units[index].bytes.len() == TEXT_UNIT_BYTES
+        }
+    }
+    assert packed_units(store) > 0
+    assert held.text() == noise && after.text() == plain
+}
+
+test "damaged packed data is an error and a note, never empty or wrong text" {
+    let store = TextStore {}
+    defer store.release()
+    let text = varied_text(7, 5_000)
+    let held = store.add(text)
+    let _ = store.add(varied_text(8, TEXT_UNIT_BYTES * (TEXT_RECENT_UNITS + 2)))
+    add_small_texts(mut store, 20)
+    let length = std.hot.with_box<TextBlocks, u64>(store.handle) { blocks => (blocks.units[0].packed ?? PackedUnit { block: 0, start: 0, length: 0, sum: 0 }).length }
+    for step in 0..length / 997 + 1 {
+        let at = step * 997
+        std.hot.with_box_mut<TextBlocks, ()>(store.handle) { mut blocks =>
+            blocks.packed_blocks[0][at] = blocks.packed_blocks[0][at] ^ 0x10
+            blocks.cache = []
+        }
+        assert held.text() == TEXT_DAMAGED_NOTE
+        assert try { let _ = held.required_text()?; false } catch { TextReleased { .. } => true }
+        assert try { held.check()?; false } catch { TextReleased { .. } => true }
+        assert !held.same(HeldText.Owned(text.clone()))
+        std.hot.with_box_mut<TextBlocks, ()>(store.handle) { mut blocks =>
+            blocks.packed_blocks[0][at] = blocks.packed_blocks[0][at] ^ 0x10
+        }
+        assert held.required_text()? == text
+    }
+}
+
+test "a released store with packed text reads as missing" {
+    let store = TextStore {}
+    let held = store.add(varied_text(1, TEXT_UNIT_BYTES * (TEXT_RECENT_UNITS + 4)))
+    add_small_texts(mut store, 20)
+    assert packed_units(store) > 0
+    store.release()
+    assert held.text() == ""
+    assert try { let _ = held.required_text()?; false } catch { TextReleased { .. } => true }
+    assert try { let _ = held.detached()?; false } catch { TextReleased { .. } => true }
+    assert !held.same(held.clone())
+}
+
+test "a large text does not separate the small texts around it" {
+    let store = TextStore {}
+    defer store.release()
+    let small = store.add(LONG_TEXT)
+    let large = store.add(std.text.repeat("🙂", TEXT_UNIT_BYTES))
+    let next = store.add(LONG_TEXT)
+    assert small.text() == LONG_TEXT && next.text() == LONG_TEXT
+    assert large.len() == TEXT_UNIT_BYTES * 4 && large.text() == std.text.repeat("🙂", TEXT_UNIT_BYTES)
+}
+
+test "adding to stored text does not change other holders" {
+    let store = TextStore {}
+    defer store.release()
+    let held = store.add(LONG_TEXT)
+    let changed = held.clone()
+    changed.push(" more")
+    assert held.text() == LONG_TEXT && changed.text() == "${LONG_TEXT} more"
+    let alone = held.detached()?
+    store.release()
+    assert alone.text() == LONG_TEXT && held.text() == ""
+}
+
+test "saving and sending refuse text of a released store" {
+    let store = TextStore {}
+    let held = store.add(LONG_TEXT)
+    assert held.required_text()? == LONG_TEXT
+    held.check()?
+    store.release()
+    assert try { held.required_text()?; false } catch { TextReleased { .. } => true }
+    assert try { held.check()?; false } catch { TextReleased { .. } => true }
+    assert try { let _ = held.detached()?; false } catch { TextReleased { .. } => true }
+    assert !held.same(held)
+    assert held.rows() == TextRows {}
+    HeldText.Owned("x").check()?
+}
+
+test "rows of stored text are counted like owned text and without a copy" {
+    let store = TextStore {}
+    defer store.release()
+    let long = std.text.repeat("some words to wrap ✓\n\n", 20_000)
+    let held = store.add(long)
+    assert held.rows() == TextRows.of(long) && HeldText.Owned(long.clone()).rows() == TextRows.of(long)
+    let before = std.perf.heap_bytes()
+    let _ = held.rows().at(80).black_box()
+    assert std.perf.heap_bytes() - before < 1_000
+}
+
+priv fn counted_rows(text: str, columns: u64) -> u64 {
+    let rows: u64 = 0
+    for line in std.text.split(text, "\n") {
+        rows += std.num.max<u64>((line.len() + columns - 1) / columns, 1)
+    }
+    rows
+}
+
+test "row guesses are exact at counted widths, close in between and never grow with the width" {
+    let text = ""
+    for index in 0..3_000 {
+        if index > 0 { text.push("\n") }
+        text.push(std.text.repeat("x", index * 37 % 211))
+    }
+    let rows = TextRows.of(text)
+    for columns in [40u64, 80u64, 160u64, 320u64] {
+        assert rows.at(columns + WRAP_LOSS_COLUMNS) == counted_rows(text, columns)
+    }
+    let previous = rows.at(1)
+    for width in 2..600 {
+        let guess = rows.at(width)
+        assert guess <= previous || width == NARROW_COLUMNS + 1
+        previous = guess
+        if width > 30 {
+            let exact = counted_rows(text, width - WRAP_LOSS_COLUMNS)
+            assert std.num.max<u64>(guess, exact) - std.num.min<u64>(guess, exact) <= exact / 5
+        }
+    }
+    assert TextRows.of("").at(80) == 0 && TextRows.of("one").at(80) == 1 && TextRows.of("one\n\ntwo\n").at(80) == 3
+    let both = TextRows.of("one")
+    both.add(TextRows.of("two\nthree"))
+    both.add_lines(2)
+    assert both.at(80) == 5
+}
+
+test "counts of stored text are taken when it is added and never read the blocks" {
+    let store = TextStore {}
+    defer store.release()
+    let texts = ["a line that wraps somewhere\nand another", " \n \n                              ", std.text.repeat("long line\n", 30_000)]
+    let held = [store.add(text) for text in texts]
+    std.hot.with_box_mut<TextBlocks, ()>(store.handle) { mut blocks => blocks.units = [] }
+    for index in 0..3 {
+        assert held[index] is .Stored(_)
+        assert held[index].rows() == TextRows.of(texts[index])
+        assert held[index].is_blank() == (index == 1)
+    }
+    assert HeldText.Owned(" ").is_blank() && !HeldText.Owned("x").is_blank()
+}
+
+test "an excerpt counts its lines and the row for the hidden ones" {
+    let rows = TextRows.of(std.text.repeat("one\n", 50))
+    assert rows.excerpt(5).at(80) == 6
+    assert rows.excerpt(50) == rows
+}

@@ -1,0 +1,613 @@
+namespace pi_tui
+
+priv const SEARCH_STEP_COST: u64 = 131_072
+priv const SEARCH_ENTRY_COST: u64 = 256
+priv const SEARCH_CACHED_BYTES_PER_COST: u64 = 16
+priv const SEARCH_REVEAL_PASSES_MAX: u64 = 8
+priv const SEARCH_SHOWN_ROWS_MARGIN: u64 = 512
+
+@derive(Copy, Eq)
+priv struct SearchSpot {
+    entry: u64 = 0
+    row: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct ListMatchSegment {
+    spot: SearchSpot
+    start_col: u64
+    end_col: u64
+}
+
+@derive(Eq)
+priv struct ListMatch {
+    segments: Vec<ListMatchSegment> = []
+}
+
+/// The end of the text before an entry in which a match that crosses into the entry can start.
+@derive(Copy, Eq)
+priv struct SearchCarry {
+    length: u32 = 0
+    sum: u32 = 0
+}
+
+/// What a search knows about one entry, and the carries it was counted with and leaves behind.
+priv struct SearchedEntry {
+    text: tui_utils.HeldText = tui_utils.HeldText.Owned("")
+    is_read: bool = false
+    is_edited: bool = false
+    is_counted: bool = false
+    matches: u32 = 0
+    carry_in: SearchCarry = SearchCarry {}
+    carry_out: SearchCarry = SearchCarry {}
+}
+
+priv struct SelectedMatch {
+    entry: u64
+    ordinal: u64
+    found: ListMatch
+    is_from_query: bool
+}
+
+priv struct ShownEntry {
+    entry: u64
+    carry_in: SearchCarry
+    first_row: u64
+    end_row: u64
+    matches: Vec<(u64, ListMatch)>
+}
+
+/// Which matches of an entry are wanted: those that touch some of its rows, or one by its number.
+priv enum MatchFilter {
+    Rows(u64, u64),
+    Ordinal(u64),
+    From(SearchSpot),
+    Same(ListMatch),
+}
+
+@derive(Copy, Eq)
+priv enum SearchProbe {
+    Found(u64, u64),
+    Blocked(u64),
+    Nothing,
+}
+
+/// Where the selected match is after the entries around it got their exact heights.
+pub struct ListReveal {
+    pub first_row: u64,
+    pub last_row: u64,
+    pub height: u64,
+    pub shifts: Vec<ListShift>,
+}
+
+/// Search over the entries of a list that works in small steps and keeps no rows.
+///
+/// It keeps the searchable text of each entry packed and only the number of matches in it.
+/// Places of matches are worked out again for the entries that are shown or jumped to.
+pub struct ListSearch {
+    priv query: str = ""
+    priv entries: Vec<SearchedEntry> = []
+    priv texts: tui_utils.TextStore = tui_utils.TextStore.new()
+    priv cursor: u64 = 0
+    priv settled: u64 = 0
+    priv total: u64 = 0
+    priv tail: str = ""
+    priv tail_entry: u64 = 0
+    priv anchor: Option<SearchSpot> = .None
+    priv pending: AltScreenSearchSelectionMode = AltScreenSearchSelectionMode.Retain
+    priv probed: u64 = 0
+    priv selected: Option<SelectedMatch> = .None
+    priv shown: Vec<ShownEntry> = []
+    priv wants_reveal: bool = false
+}
+
+/// Frees the texts and forgets everything.
+pub fn ListSearch.close(mut s: ListSearch) {
+    s.texts.release()
+    s = ListSearch {}
+}
+
+/// Whether entries are still to be searched.
+pub fn ListSearch.is_working(s: view ListSearch) -> bool {
+    s.query.len() > 0 && (s.settled < s.entries.len() || s.pending != AltScreenSearchSelectionMode.Retain)
+}
+
+/// How many matches were found so far.
+pub fn ListSearch.count(s: view ListSearch) -> u64 {
+    s.total
+}
+
+/// Number of the selected match, or none until every entry before it was searched.
+pub fn ListSearch.selected_index(s: view ListSearch) -> Option<u64> {
+    if s.is_working() {
+        return .None
+    }
+    let .Some(selected) = s.selected else {
+        return .None
+    }
+    let index = selected.ordinal
+    for entry in 0..selected.entry {
+        index += s.entries[entry].matches.to_u64()
+    }
+    .Some(index)
+}
+
+/// Starts from the selected match when the query changes next, or from the visible rows without one.
+pub fn ListSearch.anchor_at_selection(mut s: ListSearch) {
+    if s.selected is .Some(selected) {
+        s.anchor = .Some(selected.found.segments[0].spot)
+    } else if s.pending != AltScreenSearchSelectionMode.Query {
+        s.anchor = .None
+    }
+}
+
+/// Takes over the entries of `list` that are new or changed.
+pub fn ListSearch.sync(mut s: ListSearch, mut list: ListComp) {
+    match list.take_touched() {
+        .Some(touched) => {
+            for entry in touched {
+                if entry < s.entries.len() {
+                    s.total -= s.entries[entry].matches.to_u64()
+                    s.entries[entry] = SearchedEntry { is_edited: true }
+                    s.settled = 0
+                    s.shown = []
+                    s.tail_entry = 0
+                    s.tail = ""
+                }
+            }
+        },
+        .None => {
+            s.texts.release()
+            s.entries = []
+            s.shown = []
+            s.total = 0
+            s.settled = 0
+            s.tail_entry = 0
+            s.tail = ""
+            let place = match s.selected {
+                .Some(selected) => selected.entry,
+                .None => 0,
+            }
+            if place >= list.items.len() {
+                s.selected = .None
+                place = 0
+            }
+            s.cursor = place
+        },
+    }
+    if s.entries.len() < list.items.len() {
+        s.settled = 0
+    }
+    for _ in s.entries.len()..list.items.len() {
+        s.entries.push(SearchedEntry {})
+    }
+    if s.cursor >= s.entries.len() {
+        s.cursor = 0
+    }
+}
+
+/// Searches for `query` from the anchor on, or from the entry at `row` without one.
+pub fn ListSearch.start(mut s: ListSearch, list: view ListComp, query: str, row: u64) {
+    let normalized = std.text.ascii_lower_str(normalize_search_query(query))
+    let anchor = s.anchor ?? list_spot_at(list, row)
+    s.anchor = .Some(anchor)
+    s.pending = AltScreenSearchSelectionMode.Query
+    s.probed = 0
+    s.selected = .None
+    if normalized == s.query {
+        return
+    }
+    s.query = normalized
+    for entry in mut s.entries {
+        entry.is_counted = false
+        entry.matches = 0
+        entry.carry_in = SearchCarry {}
+        entry.carry_out = SearchCarry {}
+    }
+    s.total = 0
+    s.settled = 0
+    s.cursor = std.num.min<u64>(anchor.entry, s.entries.len().saturating_sub(1))
+    s.tail_entry = 0
+    s.tail = ""
+    s.shown = []
+}
+
+/// Goes to the next or previous match as soon as it is known.
+pub fn ListSearch.navigate(mut s: ListSearch, direction: AltScreenSearchSelectionMode) {
+    s.pending = direction
+    s.probed = 0
+}
+
+/// Searches entries until a small amount of work is done, those that decide the selection first.
+pub fn ListSearch.step(mut s: ListSearch, list: view ListComp) {
+    if s.query.len() == 0 {
+        return
+    }
+    let spent: u64 = 0
+    while spent < SEARCH_STEP_COST && s.is_working() {
+        if s.pending != AltScreenSearchSelectionMode.Retain {
+            match search_probe(mut s, list) {
+                .Found(entry, ordinal) => search_select(mut s, list, entry, ordinal),
+                .Blocked(entry) => {
+                    spent += search_count_entry(mut s, list, entry)
+                },
+                .Nothing => {
+                    s.pending = AltScreenSearchSelectionMode.Retain
+                },
+            }
+            continue
+        }
+        let entry = s.cursor
+        s.cursor = (entry + 1) % s.entries.len()
+        if search_needs_count(s, entry) {
+            spent += search_count_entry(mut s, list, entry)
+        }
+        s.settled += 1
+    }
+    if !s.is_working() && s.selected.is_none() && s.total > 0 {
+        for entry in 0..s.entries.len() {
+            if s.entries[entry].matches > 0 {
+                search_pick(mut s, list, entry, MatchFilter.Ordinal(0), false)
+                break
+            }
+        }
+    }
+}
+
+/// Whether the selected match changed and has to be scrolled to.
+pub fn ListSearch.wants_reveal(s: view ListSearch) -> bool {
+    s.wants_reveal && s.selected.is_some()
+}
+
+/// Learns the exact heights around the selected match so that scrolling to it lands on it.
+pub fn ListSearch.reveal(mut s: ListSearch, mut list: ListComp, viewport: u64) -> Option<ListReveal> {
+    s.wants_reveal = false
+    let .Some(selected) = s.selected else {
+        return .None
+    }
+    let segments: view Vec<ListMatchSegment> = selected.found.segments
+    let first = segments[0].spot
+    let last = segments[segments.len() - 1].spot
+    for _ in 0..SEARCH_REVEAL_PASSES_MAX {
+        let known = list.shifts.len()
+        let row = list_spot_row(list, first)
+        let start = std.num.min<u64>(list_first_row(list, first.entry), row.saturating_sub(viewport))
+        list.measure_rows(start, list_spot_row(list, last) + viewport)
+        if list.shifts.len() == known {
+            break
+        }
+    }
+    .Some(ListReveal {
+        first_row: list_spot_row(list, first),
+        last_row: list_spot_row(list, last),
+        height: list.height(),
+        shifts: list.take_shifts(),
+    })
+}
+
+/// Matches that touch the rows from `start` up to `end`, and which of them is selected.
+pub fn ListSearch.visible_matches(mut s: ListSearch, list: view ListComp, start: u64, end: u64) -> (Vec<AltScreenSearchMatch>, Option<u64>) {
+    let found = Vec.new<AltScreenSearchMatch>()
+    let current: Option<u64> = .None
+    if s.query.len() == 0 {
+        return (found, current)
+    }
+    let previous = std.mem.take(mut s.shown)
+    let entry = row_ends_index_at(list.row_ends, start)
+    let beyond: u64 = 0
+    while entry < s.entries.len() && entry < list.row_ends.len() {
+        if list_first_row(list, entry) >= end {
+            if beyond + 1 >= s.query.len() {
+                break
+            }
+            beyond += s.entries[entry].text.len() + 1
+        }
+        let top = list_first_row(list, entry)
+        let first_row = start.saturating_sub(top)
+        let end_row = std.num.max<u64>(end, top + 1) - top
+        let known = ShownEntry { entry, carry_in: s.entries[entry].carry_in, first_row: 0, end_row: 0, matches: [] }
+        for place in 0..previous.len() {
+            if previous[place].entry == entry && previous[place].carry_in == known.carry_in && previous[place].first_row <= first_row && previous[place].end_row >= end_row {
+                std.mem.swap(mut known, mut previous[place])
+                break
+            }
+        }
+        if known.end_row == 0 {
+            known.first_row = first_row.saturating_sub(SEARCH_SHOWN_ROWS_MARGIN)
+            known.end_row = end_row + SEARCH_SHOWN_ROWS_MARGIN
+            known.matches = search_matches(s, list, entry, MatchFilter.Rows(known.first_row, known.end_row))
+        }
+        for place in 0..known.matches.len() {
+            if s.selected is .Some(selected) && selected.entry == entry && selected.ordinal == known.matches[place].0 {
+                current = .Some(found.len())
+            }
+            let shown = AltScreenSearchMatch {}
+            for segment in known.matches[place].1.segments {
+                shown.segments.push(AltScreenSearchSegment { row: list_spot_row(list, segment.spot), start_col: segment.start_col, end_col: segment.end_col })
+            }
+            found.push(shown)
+        }
+        s.shown.push(known)
+        entry += 1
+    }
+    (found, current)
+}
+
+priv fn list_spot_at(list: view ListComp, row: u64) -> SearchSpot {
+    let entry = row_ends_index_at(list.row_ends, row)
+    SearchSpot { entry, row: row.saturating_sub(list_first_row(list, entry)) }
+}
+
+priv fn list_spot_row(list: view ListComp, spot: SearchSpot) -> u64 {
+    list_first_row(list, spot.entry) + spot.row
+}
+
+priv fn search_carry_before(s: view ListSearch, entry: u64) -> Option<SearchCarry> {
+    if entry == 0 {
+        return .Some(SearchCarry {})
+    }
+    if s.entries[entry - 1].is_counted { .Some(s.entries[entry - 1].carry_out) } else { .None }
+}
+
+priv fn search_needs_count(s: view ListSearch, entry: u64) -> bool {
+    let known: view SearchedEntry = s.entries[entry]
+    if !known.is_counted {
+        return true
+    }
+    match search_carry_before(s, entry) {
+        .Some(carry) => carry != known.carry_in,
+        .None => false,
+    }
+}
+
+priv fn search_probe(mut s: ListSearch, list: view ListComp) -> SearchProbe {
+    let count = s.entries.len()
+    if count == 0 {
+        return .Nothing
+    }
+    let is_back = s.pending == AltScreenSearchSelectionMode.Previous
+    let anchor: Option<SearchSpot> = if s.pending == AltScreenSearchSelectionMode.Query { s.anchor } else { .None }
+    let first: u64 = if is_back { count.saturating_sub(1) } else { 0 }
+    if anchor is .Some(spot) {
+        first = std.num.min<u64>(spot.entry, count.saturating_sub(1))
+    } else if s.selected is .Some(selected) {
+        let matches = s.entries[selected.entry].matches.to_u64()
+        if !s.entries[selected.entry].is_counted {
+            return .Blocked(selected.entry)
+        }
+        if is_back && selected.ordinal > 0 && selected.ordinal <= matches {
+            return .Found(selected.entry, selected.ordinal - 1)
+        }
+        if !is_back && selected.ordinal + 1 < matches {
+            return .Found(selected.entry, selected.ordinal + 1)
+        }
+        first = if is_back { (selected.entry + count - 1) % count } else { (selected.entry + 1) % count }
+    }
+    while s.probed < count {
+        let entry = if is_back { (first + count - s.probed) % count } else { (first + s.probed) % count }
+        if !s.entries[entry].is_counted {
+            return .Blocked(entry)
+        }
+        let matches = s.entries[entry].matches.to_u64()
+        if matches > 0 {
+            if anchor is .Some(spot) && first + s.probed < count {
+                let found = search_matches(s, list, entry, MatchFilter.From(spot))
+                if found.len() > 0 {
+                    return .Found(entry, found[0].0)
+                }
+            } else {
+                return .Found(entry, if is_back { matches - 1 } else { 0 })
+            }
+        }
+        s.probed += 1
+    }
+    if anchor.is_some() && s.entries[first].matches > 0 { .Found(first, 0) } else { .Nothing }
+}
+
+priv fn search_select(mut s: ListSearch, list: view ListComp, entry: u64, ordinal: u64) {
+    let is_from_query = s.pending == AltScreenSearchSelectionMode.Query
+    s.pending = AltScreenSearchSelectionMode.Retain
+    s.wants_reveal = search_pick(mut s, list, entry, MatchFilter.Ordinal(ordinal), is_from_query)
+}
+
+priv fn search_pick(mut s: ListSearch, list: view ListComp, entry: u64, filter: view MatchFilter, is_from_query: bool) -> bool {
+    let matches = search_matches(s, list, entry, filter)
+    if matches.len() == 0 {
+        return false
+    }
+    s.selected = .Some(SelectedMatch { entry, ordinal: matches[0].0, found: matches[0].1.clone(), is_from_query })
+    true
+}
+
+priv fn search_count_entry(mut s: ListSearch, list: view ListComp, entry: u64) -> u64 {
+    let had_count = s.entries[entry].is_counted
+    let cost = SEARCH_ENTRY_COST
+    let text = ""
+    if s.entries[entry].is_read {
+        text = s.entries[entry].text.required_text() catch {
+            tui_utils.TextReleased { .. } => search_read_entry(mut s, list, entry),
+        }
+        cost += text.len() / SEARCH_CACHED_BYTES_PER_COST
+    } else {
+        text = search_read_entry(mut s, list, entry)
+        cost += text.len()
+    }
+    let carry = search_carry_before(s, entry) ?? SearchCarry {}
+    let joined = search_tail(s, entry, carry.length.to_u64())
+    if joined.len() > 0 && text.len() > 0 {
+        joined.push(" ")
+    }
+    joined.push(text)
+    let matches: u32 = 0
+    let at: u64 = 0
+    while std.text.find_sub_in(joined, at, joined.len(), s.query) is .Some(found) {
+        matches += 1
+        at = found + s.query.len()
+    }
+    let from = std.num.max<u64>(at, joined.len().saturating_sub(s.query.len() - 1))
+    while !joined.is_char_boundary(from) {
+        from += 1
+    }
+    s.total = s.total - s.entries[entry].matches.to_u64() + matches.to_u64()
+    s.entries[entry].matches = matches
+    s.entries[entry].carry_in = carry
+    s.entries[entry].carry_out = SearchCarry { length: (joined.len() - from).to_u32(), sum: std.hash.crc32c(joined[from..]) }
+    s.entries[entry].is_counted = true
+    s.tail = joined[from..].clone()
+    s.tail_entry = entry + 1
+    s.settled = 0
+    if s.selected is .Some(selected) && selected.entry == entry {
+        search_find_selected_again(mut s, list, entry, had_count)
+    }
+    cost
+}
+
+priv fn search_find_selected_again(mut s: ListSearch, list: view ListComp, entry: u64, is_carry_change: bool) {
+    let .Some(selected) = std.mem.take(mut s.selected) else {
+        return
+    }
+    if search_pick(mut s, list, entry, MatchFilter.Same(selected.found.clone()), selected.is_from_query) {
+        return
+    }
+    let matches = s.entries[entry].matches.to_u64()
+    if is_carry_change && selected.is_from_query {
+        s.pending = AltScreenSearchSelectionMode.Query
+        s.probed = 0
+    } else if matches > 0 {
+        let _ = search_pick(mut s, list, entry, MatchFilter.Ordinal(std.num.min<u64>(selected.ordinal, matches - 1)), selected.is_from_query)
+    }
+}
+
+priv fn search_read_entry(mut s: ListSearch, list: view ListComp, entry: u64) -> str {
+    let corpus = SearchCorpus { keeps_spans: false }
+    list.with_item_rows(entry) { rows => search_add_text(mut corpus, rows) }
+    let text = std.text.ascii_lower_str(corpus.text)
+    s.entries[entry].text = if s.entries[entry].is_edited { tui_utils.HeldText.Owned(text.clone()) } else { s.texts.add(text) }
+    s.entries[entry].is_read = true
+    text
+}
+
+priv fn search_tail(s: view ListSearch, entry: u64, length: u64) -> str {
+    if s.tail_entry == entry && s.tail.len() == length {
+        return s.tail.clone()
+    }
+    let tail = ""
+    let before = entry
+    while before > 0 && tail.len() < length {
+        before -= 1
+        let text = s.entries[before].text.text()
+        if text.len() > 0 {
+            tail = if tail.len() > 0 { "${text} ${tail}" } else { text }
+        }
+    }
+    tail[tail.len().saturating_sub(length)..].clone()
+}
+
+priv fn search_matches(s: view ListSearch, list: view ListComp, entry: u64, filter: view MatchFilter) -> Vec<(u64, ListMatch)> {
+    let carry = s.entries[entry].carry_in.length.to_u64()
+    let first = entry
+    let covered: u64 = 0
+    while first > 0 && covered < carry {
+        first -= 1
+        covered += s.entries[first].text.len() + (if covered > 0 { 1 } else { 0 })
+    }
+    let corpus = SearchCorpus { keeps_spans: false }
+    let rows = Vec.new<str>()
+    let row_starts = Vec.new<u64>()
+    let tops = Vec.new<u64>()
+    for at in first..entry + 1 {
+        tops.push(rows.len())
+        rows.append_move(list.item_rows(at))
+    }
+    corpus.text = std.text.with_capacity(search_rows_bytes(rows))
+    row_starts.reserve(rows.len())
+    for index in 0..rows.len() {
+        row_starts.push(corpus.text.len() + (if corpus.pending_separator { 1 } else { 0 }))
+        add_search_row(mut corpus, rows[index])
+    }
+    let own_top = tops[tops.len() - 1]
+    let own_start = if own_top < rows.len() { row_starts[own_top] } else { corpus.text.len() }
+    let lowered = std.text.ascii_lower_str(corpus.text)
+    let at = std.num.min<u64>(if carry > 0 { own_start.saturating_sub(carry + 1) } else { own_start }, lowered.len())
+    let matches = Vec.new<(u64, ListMatch)>()
+    let ordinal: u64 = 0
+    while std.text.find_sub_in(lowered, at, lowered.len(), s.query) is .Some(start) {
+        at = start + s.query.len()
+        let is_wanted = match filter {
+            .Ordinal(wanted) => ordinal == wanted,
+            .Rows(first_row, end_row) => {
+                if search_row_at(row_starts, start) >= own_top + end_row {
+                    break
+                }
+                search_row_at(row_starts, at - 1) >= own_top + first_row
+            },
+            _ => true,
+        }
+        if is_wanted {
+            let found = search_placed(search_match_in_rows(rows, row_starts, start, at), tops, first)
+            let is_match = match filter {
+                .From(spot) => {
+                    let place = found.segments[0].spot
+                    place.entry > spot.entry || (place.entry == spot.entry && place.row >= spot.row)
+                },
+                .Same(other) => found == other,
+                _ => true,
+            }
+            if is_match {
+                matches.push((ordinal, found))
+                if !(filter is .Rows(_, _)) {
+                    break
+                }
+            }
+        }
+        ordinal += 1
+    }
+    matches
+}
+
+priv fn search_rows_bytes(rows: view Vec<str>) -> u64 {
+    let bytes = rows.len()
+    for index in 0..rows.len() {
+        bytes += rows[index].len()
+    }
+    bytes
+}
+
+priv fn search_add_text(mut corpus: SearchCorpus, rows: view Vec<str>) {
+    corpus.text = std.text.with_capacity(search_rows_bytes(rows))
+    add_search_rows(mut corpus, rows)
+}
+
+/// The last row whose text starts at or before `at`; rows without text start where the next one does.
+priv fn search_row_at(row_starts: view Vec<u64>, at: u64) -> u64 {
+    row_ends_index_at(row_starts, at).saturating_sub(1)
+}
+
+/// Works out the columns of one match from the rows it touches.
+priv fn search_match_in_rows(rows: view Vec<str>, row_starts: view Vec<u64>, start: u64, end: u64) -> AltScreenSearchMatch {
+    let first_row = search_row_at(row_starts, start)
+    let corpus = SearchCorpus { rows: first_row }
+    add_search_rows(mut corpus, rows.slice(first_row, search_row_at(row_starts, end - 1) + 1))
+    let offset = row_starts[first_row]
+    let first_span: u64 = 0
+    while corpus.spans[first_span].text_end + offset <= start {
+        first_span += 1
+    }
+    corpus_match(corpus, (start - offset, end - offset), first_span)
+}
+
+priv fn search_placed(found: view AltScreenSearchMatch, tops: view Vec<u64>, first_entry: u64) -> ListMatch {
+    let placed = ListMatch {}
+    for segment in found.segments {
+        let place = tops.len() - 1
+        while place > 0 && tops[place] > segment.row {
+            place -= 1
+        }
+        placed.segments.push(ListMatchSegment {
+            spot: SearchSpot { entry: first_entry + place, row: segment.row - tops[place] },
+            start_col: segment.start_col,
+            end_col: segment.end_col,
+        })
+    }
+    placed
+}

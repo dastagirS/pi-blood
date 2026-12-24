@@ -39,6 +39,8 @@ pub struct LayoutFrame {
     pub primary_scroll_view: Option<ScrollViewComp> = .None,
     pub primary_scroll_path: Option<Vec<u64>> = .None,
     pub render_cache: LayoutRenderCache = LayoutRenderCache {},
+    pub shifted_path: Vec<u64> = [],
+    pub row_shifts: Vec<ListShift> = [],
 }
 
 /// A scroll view hit at a frame point with its component path.
@@ -164,13 +166,13 @@ priv fn layout_component_rows(
     let .Some(component) = component_at_path(root, path, 0) else {
         return Vec.new<str>()
     }
-    match get_rendered_child_lines(component) {
-        .Some(rendered) => {
-            if rendered.width == width {
-                return rendered.rows(start, end)
-            }
-        },
-        .None => {},
+    if component is Component.List(list) && list.width == width {
+        return list.rows(start, end)
+    }
+    if component is Component.Container(container) && get_rendered_child_lines(component) is .Some(rendered) {
+        if rendered.width == width {
+            return container.rows(start, end)
+        }
     }
     layout_copy_rows(Component.render(component, width), start, end)
 }
@@ -372,6 +374,8 @@ priv struct LayoutContext {
     render_cache: LayoutRenderCache = LayoutRenderCache {},
     primary_scroll_view: Option<ScrollViewComp> = .None,
     primary_scroll_path: Option<Vec<u64>> = .None,
+    shifted_path: Vec<u64> = [],
+    row_shifts: Vec<ListShift> = [],
 }
 
 @derive(Copy, Eq)
@@ -524,6 +528,8 @@ priv fn render_layout_frame_inner(
         primary_scroll_view,
         primary_scroll_path,
         render_cache: context.render_cache,
+        shifted_path: context.shifted_path,
+        row_shifts: context.row_shifts,
     }
 }
 
@@ -609,6 +615,24 @@ priv fn layout_cursor_offset(lines: view Vec<str>, height: Option<u64>) -> u64 {
         index += 1
     }
     0
+}
+
+priv fn layout_update_container(mut root: Component, path: view Vec<u64>, change: |mut ContainerComp| -> () from { change }) {
+    let _ = component_update_at(mut root, path) { (mut node: Component) -> bool =>
+        let owned = std.mem.replace(mut node, component_placeholder())
+        match move owned {
+            Component.Container(value) => {
+                let next = value
+                change(mut next)
+                node = Component.Container(next)
+                true
+            },
+            other => {
+                node = other
+                false
+            },
+        }
+    }
 }
 
 priv fn layout_refresh_container(mut root: Component, path: view Vec<u64>, width: u64) -> LayoutContainerRows {
@@ -856,7 +880,55 @@ priv fn layout_resize_anchor(
             },
             .None => .None,
         },
+        Component.List(list) => if list.width == width {
+            .None
+        } else if state.resize_anchor is .Some(existing) {
+            .Some(existing.clone())
+        } else {
+            list.anchor_at(state.scroll_top)
+        },
         _ => .None,
+    }
+}
+
+priv fn layout_is_list(root: view Component, path: view Vec<u64>) -> bool {
+    match component_at_path(root, path, 0) {
+        .Some(component) => component is Component.List(_),
+        .None => false,
+    }
+}
+
+priv struct LayoutListRows {
+    refresh: ContainerRefresh = ContainerRefresh.Updated,
+    height: u64 = 0,
+    viewport_height: u64 = 0,
+    anchor_row: Option<u64> = .None,
+    top: u64 = 0,
+    shifts: Vec<ListShift> = [],
+}
+
+priv fn layout_show_list(mut list: ListComp, width: u64, frame: view LayoutScrollFrame, follows_end: bool) -> LayoutListRows {
+    let refresh = list.refresh(width)
+    let viewport_height = match frame.height {
+        .Some(height) => height,
+        .None => {
+            list.measure_rows(0, list.height())
+            list.height()
+        },
+    }
+    let anchor_row: Option<u64> = match frame.anchor {
+        .Some(anchor) => list.row_of(anchor),
+        .None => .None,
+    }
+    let top = anchor_row ?? list_shifted(list, 0, frame.previous_scroll_top)
+    let shown = list.show(top, viewport_height, follows_end)
+    LayoutListRows {
+        refresh,
+        height: shown.height,
+        viewport_height,
+        anchor_row: if anchor_row.is_some() { .Some(shown.top) } else { .None },
+        top: shown.top,
+        shifts: list.take_shifts(),
     }
 }
 
@@ -865,6 +937,7 @@ priv fn layout_schedule_scroll(root: view Component, move visit: LayoutVisit, mu
     let state = layout_scroll_state(root, visit.path)
     let content_width = state.get_content_width(width)
     let child_path = layout_child_path(visit.path, 0)
+    let is_list = layout_is_list(root, child_path)
     let anchor = layout_resize_anchor(root, child_path, state, layout_at_least_one(content_width))
     let child = LayoutVisit {
         path: child_path,
@@ -884,7 +957,11 @@ priv fn layout_schedule_scroll(root: view Component, move visit: LayoutVisit, mu
         previous_scroll_top: state.scroll_top,
         anchor,
     }))
-    work.push(LayoutWork.Visit(child))
+    if is_list {
+        work.push(LayoutWork.PushResult(LayoutResult { box: layout_leaf_box(move child, layout_at_least_one(content_width), 0, 0) }))
+    } else {
+        work.push(LayoutWork.Visit(child))
+    }
 }
 
 priv fn layout_anchor_row(
@@ -913,15 +990,41 @@ priv fn layout_finalize_scroll(
     let child = results.try_pop() ?? LayoutResult {}
     let content_height = layout_u64_from_i64(child.box.rect.height)
     let viewport_height = frame.height ?? content_height
+    let child_path = layout_child_path(frame.path, 0)
+    if frame.anchor is .Some(anchor) && anchor.path.len() > 0 {
+        let index = anchor.path[0]
+        layout_update_container(mut root, child_path) { mut container => container.keep_child(index) }
+    }
     let update = ScrollContentUpdate {
         changed: child.refresh != ContainerRefresh.Reused,
-        anchor_row: layout_anchor_row(root, layout_child_path(frame.path, 0), frame.anchor),
-        anchor: frame.anchor,
+        anchor_row: layout_anchor_row(root, child_path, frame.anchor),
+        anchor: frame.anchor.clone(),
+    }
+    if layout_is_list(root, child_path) {
+        let follows_end = layout_scroll_state(root, frame.path).following_end
+        let list_width = layout_u64_from_i64(child.box.rect.width)
+        let shown = component_update_at(mut root, child_path) { (mut node: Component) -> Option<LayoutListRows> =>
+            component_update_list(mut node) { mut list => layout_show_list(mut list, list_width, frame, follows_end) }
+        }
+        let rows = (shown ?? .None) ?? LayoutListRows {}
+        content_height = rows.height
+        viewport_height = rows.viewport_height
+        child.box.rect.height = layout_i64_from_u64(rows.height)
+        child.box.is_container = true
+        update.changed = rows.refresh != ContainerRefresh.Reused
+        update.anchor_row = rows.anchor_row
+        update.top = .Some(rows.top)
+        context.shifted_path = frame.path.clone()
+        context.row_shifts = rows.shifts
     }
     let updated = component_update_at(mut root, frame.path) { (mut node: Component) -> ScrollViewComp =>
         layout_update_scroll_node(mut node, content_height, viewport_height, update)
     }
     let state = updated ?? ScrollViewComp {}
+    let first_row = state.scroll_top
+    layout_update_container(mut root, child_path) { mut container =>
+        container.keep_rows(first_row, layout_saturating_add_u64(first_row, viewport_height))
+    }
     let rect = LayoutRect {
         x: frame.x,
         y: frame.y,

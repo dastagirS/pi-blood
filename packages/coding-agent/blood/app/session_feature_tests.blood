@@ -169,7 +169,7 @@ test "tree can go back to the very start" {
         assert app.session.messages.len() == 0
         record_session_turn(mut app, "new start", "ok")
         app.stop_session()
-        assert app.store.try_load("root")?.messages[0].content == "new start"
+        assert app.store.try_load("root")?.messages[0].content.text() == "new start"
     }
 }
 
@@ -449,7 +449,7 @@ test "a custom entry is saved without showing or reaching the model" {
         assert app.add_session_custom_entry("pi.bug", "not json", 21).is_err()
         record_session_turn(mut app, "next", "done")
         assert !app.session_save_failed
-        assert app.build_turn_request().messages.len() == 4
+        assert app.build_turn_request()?.messages.len() == 4
         assert !drawn_session(mut app).contains("pi.bug")
         let _ = app.store.write_pi_jsonl("noted", "/out/noted.jsonl", .CurrentBranch, 30)?
         assert std.sys.Fs.read_text("/out/noted.jsonl")?.contains("\"customType\":\"pi.bug\"")
@@ -541,7 +541,7 @@ test "resume lists both formats filters and opens a pi file as a copy" {
         }
         app.answer_session_request(RESUME_REQUEST, Option.Some(other.clone()), 32)
         assert app.session.id == "pi-there"
-        assert app.session.messages[0].content == "another folder needle"
+        assert app.session.messages[0].content.text() == "another folder needle"
         assert app.config.workspace_root == "/elsewhere"
         assert app.store.directory == "/agent/sessions/--elsewhere--"
         assert std.sys.Fs.read(other)? == before
@@ -638,5 +638,367 @@ test "a long import shows its progress and can be cancelled" {
             }
         }
         app.stop_session()
+    }
+}
+
+priv const OLD_SESSION_TEXT: str = "text that only the first session holds"
+
+priv fn left_session_holds(mut app: CodingApp, leave: str) -> str needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    record_session_turn(mut app, "a question of the first session", OLD_SESSION_TEXT)
+    app.rebuild_transcript(12)
+    let old = app.session.messages[1].content.clone()
+    if !(old is .Stored(_)) || !drawn_session(mut app).contains(OLD_SESSION_TEXT) {
+        return "the text was not stored and shown first"
+    }
+    match leave {
+        "new" => app.reset_to_new_session(20, true),
+        "resume" => app.load_session_by_id("other", 20),
+        "clone" => { let _ = app.run_session_command("clone", "", 20) },
+        "fork" => {
+            let _ = app.run_session_command("fork", "", 20)
+            pick_session_option(mut app, 0)
+        },
+        "import" => {
+            let _ = app.run_session_command("import", "other.jsonl", 20)
+            app.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 21)
+            app.answer_session_request(CWD_REQUEST, Option.Some(CONTINUE_CHOICE), 22)
+        },
+        _ => return "unknown way to leave",
+    }
+    app.session.record_user_message("a later text that must never show up as the old one", 30)
+    if old.text() != "" {
+        return "the old reference still reads: ${old.text()}"
+    }
+    let keeps_text = leave == "clone"
+    let texts = [message.content.text() for message in app.session.messages]
+    if texts.contains(OLD_SESSION_TEXT) != keeps_text {
+        return "$leave holds the wrong messages: ${std.text.join(texts, "|")}"
+    }
+    if drawn_session(mut app).contains(OLD_SESSION_TEXT) != keeps_text {
+        return "$leave shows the wrong session"
+    }
+    ""
+}
+
+test "leaving a session frees its text and old references read as empty" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all("/ws")?
+        std.sys.write_text("/ws/other.jsonl", "{\"type\":\"session\",\"version\":3,\"id\":\"far\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/ws\"}\n{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}}\n")?
+        for leave in ["new", "resume", "clone", "fork", "import"] {
+            let other = session_app("/s-$leave", "other", 1)
+            record_session_turn(mut other, "a question of the other session", "its answer")
+            other.stop_session()
+            let app = session_app("/s-$leave", "first", 1)
+            assert left_session_holds(mut app, leave) == ""
+            app.stop_session()
+        }
+    }
+}
+
+test "a failed switch keeps the open session readable" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "first", 1)
+        record_session_turn(mut app, OLD_SESSION_TEXT, "answer")
+        app.rebuild_transcript(12)
+        app.load_session_by_id("missing", 20)
+        assert app.session.messages[0].content.text() == OLD_SESSION_TEXT
+        assert drawn_session(mut app).contains(OLD_SESSION_TEXT)
+        app.stop_session()
+    }
+}
+
+test "a cleared transcript keeps the session text and can be shown again" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "first", 1)
+        record_session_turn(mut app, OLD_SESSION_TEXT, "answer")
+        app.ui.clear_transcript()
+        assert !drawn_session(mut app).contains(OLD_SESSION_TEXT)
+        assert app.session.messages[0].content.text() == OLD_SESSION_TEXT
+        app.rebuild_transcript(12)
+        assert drawn_session(mut app).contains(OLD_SESSION_TEXT)
+        app.stop_session()
+    }
+}
+
+priv fn streamed_reply(mut app: CodingApp, shown: [str], recorded: str, status: pi_provider.ProviderStatus) {
+    app.ui.begin_assistant_message(20)
+    for part in shown { app.ui.append_assistant_text(part) }
+    app.ui.finish_assistant_message(21)
+    if !(status is .Failed) {
+        let _ = app.record_reply(pi_provider.ProviderStreamResult { status, text: recorded.clone() }, 22)
+    }
+}
+
+test "a streamed reply stays on screen after success abort error and retry" {
+    provide { SessionTestHost } {
+        for (status, recorded, count) in [
+            (pi_provider.ProviderStatus.Ok, "first part of the reply and its second part", 1u64),
+            (pi_provider.ProviderStatus.Aborted, "first part of the reply and its second part", 1u64),
+            (pi_provider.ProviderStatus.Failed, "", 0u64),
+            (pi_provider.ProviderStatus.Ok, "and its second part", 1u64),
+        ] {
+            let app = session_app("/s", "streamed", 1)
+            streamed_reply(mut app, ["first part of the reply ", "and its second part"], recorded, status)
+            assert app.session.messages.len() == count
+            assert drawn_session(mut app).contains("first part of the reply and its second part")
+            if count == 1 { assert app.session.messages[0].content.text() == recorded }
+            app.ui.set_show_thinking(false)
+            assert drawn_session(mut app).contains("first part of the reply and its second part")
+        }
+    }
+}
+
+test "recording a large streamed reply leaves one stored copy and is quick" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "large", 1)
+        let reply = std.text.repeat("words of a large reply ✓\n\n", 80_000)
+        app.ui.begin_assistant_message(20)
+        app.ui.append_assistant_text(reply)
+        app.ui.finish_assistant_message(21)
+        let _ = app.ui.advance(500)
+        let result = pi_provider.ProviderStreamResult { text: reply.clone() }
+        let started = std.sys.Clock.now()
+        let _ = app.record_reply(result, 22)
+        assert std.sys.Clock.now() - started < 500_000_000
+        assert app.session.messages[0].content is .Stored(_)
+        assert app.session.messages[0].content.text() == reply
+        let before = std.perf.heap_bytes()
+        let _ = app.ui.advance(1_000)
+        assert std.perf.heap_bytes() - before < reply.len()
+        before = std.perf.heap_bytes()
+        app.ui.set_show_thinking(false)
+        assert std.perf.heap_bytes() - before < 100_000
+    }
+}
+
+priv const HANDLE_PROBES: u64 = 400
+
+priv fn live_handle_count() -> u64 {
+    let probes = Vec.with_capacity<u64>(HANDLE_PROBES)
+    let last_slot: u64 = 0
+    for _ in 0..HANDLE_PROBES {
+        let handle = std.hot.box_new<u64>(0)
+        last_slot = std.num.max<u64>(last_slot, handle & 0xFFFF)
+        probes.push(handle)
+    }
+    for handle in probes { std.hot.box_drop<u64>(handle) }
+    last_slot - HANDLE_PROBES
+}
+
+test "every way to load or leave a session frees the text it no longer shows" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "first", 1)
+        record_session_turn(mut app, "a question of the first session", OLD_SESSION_TEXT)
+        record_session_turn(mut app, "another question of the first session", OLD_SESSION_TEXT)
+        let other = session_app("/s", "other", 1)
+        record_session_turn(mut other, "a question of the other session", OLD_SESSION_TEXT)
+        other.stop_session()
+        other.session.release_text()
+        app.load_session_by_id("other", 20)
+        app.load_session_by_id("first", 21)
+        let live = live_handle_count()
+        for round in 0..6 {
+            app.load_session_by_id("other", 30)
+            app.load_session_by_id("missing", 31)
+            app.load_session_by_id("first", 32)
+            assert app.run_session_command("tree", "", 33)
+            pick_session_option(mut app, 1)
+            app.load_session_by_id("other", 34)
+            assert app.run_session_command("clone", "", 35 + round)
+            app.load_session_by_id("first", 36)
+            assert app.run_session_command("fork", "", 50 + round)
+            pick_session_option(mut app, 0)
+            app.reset_to_new_session(70 + round, true)
+            app.load_session_by_id("first", 80)
+        }
+        assert live_handle_count() == live
+        let _ = app.store.write_pi_jsonl("first", "/out/first.jsonl", .CurrentBranch, 90)?
+        let _ = app.store.list()
+        let _ = app.store.stats("first")?
+        assert live_handle_count() == live
+        app.stop_session()
+    }
+}
+
+test "text that is gone is never saved, cloned, compacted or sent as a blank message" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "gone", 1)
+        record_session_turn(mut app, "a question that is long enough", OLD_SESSION_TEXT)
+        app.session.record_user_message("an unsaved question that is long enough", 20)
+        app.session.texts.release()
+        app.persist_session()
+        assert app.session_save_failed
+        assert drawn_session(mut app).contains("Session not saved: The text of a message is no longer in memory")
+        assert try { let _ = app.build_turn_request()?; false } catch { tui_utils.TextReleased { .. } => true }
+        let result = app.stream_round(21)
+        assert result.status is .Failed && result.error_message.contains("no longer in memory")
+        assert app.session.messages.len() == 3
+        assert app.run_compaction_command("compact", "", 22)
+        assert app.session.compactions.len() == 0
+        app.ui.screen.scroll_to_bottom()
+        let screen = drawn_session(mut app)
+        assert screen.contains("Could not compact the conversation. The text of a message is no longer in memory")
+        app.stop_session()
+        let saved = app.store.try_load("gone")?
+        assert [message.content.text() for message in saved.messages] == ["a question that is long enough", OLD_SESSION_TEXT]
+    }
+}
+
+test "cloning unsaved messages fails when their text is gone and keeps them otherwise" {
+    provide { SessionTestHost } {
+        for is_gone in [true, false] {
+            let first = session_app("/s-$is_gone", "shared", 1)
+            record_session_turn(mut first, "a question that is long enough", OLD_SESSION_TEXT)
+            let second = session_app("/s-$is_gone", "start", 2)
+            second.load_session_by_id("shared", 3)
+            second.session.record_user_message("an unsaved question that is long enough", 20)
+            if is_gone { second.session.texts.release() }
+            let count = second.store.list().len()
+            assert second.run_session_command("clone", "", 23)
+            assert (second.session.id == "shared") == is_gone
+            assert (second.store.list().len() == count) == is_gone
+            let screen = drawn_session(mut second)
+            assert screen.contains("Could not clone the session: The text of a message is no longer in memory") == is_gone
+            assert (second.session.messages[2].content.text() == "an unsaved question that is long enough") != is_gone
+            second.stop_session()
+            first.stop_session()
+        }
+    }
+}
+
+priv layer FailingReadFs(fail_at: u64, keeps_failing: bool): std.sys.Fs needs { std.sys.Fs } {
+    let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let read = reads.with { mut count =>
+            count += 1
+            count
+        }
+        if read == fail_at || (keeps_failing && read > fail_at) {
+            fail std.sys.IoError { path: "broken disk", kind: std.sys.IoKind.TimedOut }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv const LOAD_READS_MAX: u64 = 60
+
+test "a load that fails at any read frees the text it had already taken" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "first", 1)
+        record_session_turn(mut app, "a question of the first session", OLD_SESSION_TEXT)
+        app.reset_to_new_session(20, true)
+        let failed: u64 = 0
+        let live = live_handle_count()
+        for fail_at in 1..LOAD_READS_MAX {
+            provide { FailingReadFs(fail_at, false) } {
+                let loaded: Option<pi_coding_core.AgentSession> = try { Option.Some(app.store.try_load("first")?) } catch { pi_coding_core.SessionError.Io { .. } => Option.None, _ => ? }
+                match move loaded {
+                    Option.Some(session) => {
+                        let owned = session
+                        owned.release_text()
+                    },
+                    Option.None => { failed += 1 },
+                }
+            }
+            assert live_handle_count() == live
+        }
+        assert failed >= 4 && failed < LOAD_READS_MAX - 1
+        let screen_failures: u64 = 0
+        for fail_at in 1..LOAD_READS_MAX {
+            provide { FailingReadFs(fail_at, true) } { app.load_session_by_id("first", 30) }
+            if app.session.id != "first" { screen_failures += 1 }
+            app.reset_to_new_session(40 + fail_at, true)
+            assert live_handle_count() == live
+        }
+        assert screen_failures >= 1
+        app.stop_session()
+    }
+}
+
+test "importing and cancelled imports free their handles" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all("/ws")?
+        long_pi_file("/ws/long.jsonl")?
+        let app = session_app("/s", "start", 1)
+        let live = live_handle_count()
+        for cancels in [true, false, true] {
+            assert app.run_session_command("import", "long.jsonl", 20)
+            app.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 21)
+            if cancels {
+                app.answer_session_request(PROGRESS_REQUEST, Option.Some(NO_CHOICE), 22)
+            } else {
+                for _ in 0..RESUME_TEST_ROUNDS { app.poll_session(30) }
+                assert app.session.id == "long"
+            }
+            app.reset_to_new_session(40, true)
+            assert live_handle_count() == live
+        }
+        app.stop_session()
+    }
+}
+
+priv const OPENED_TURNS: u64 = 40
+priv const OPENED_TEXT_COPIES_MAX: u64 = 8
+
+priv fn opened_app(directory: str, text: str) -> CodingApp needs { std.sys.Fs, std.sys.Env } {
+    let app = session_app(directory, "opened", 1)
+    for index in 0..OPENED_TURNS {
+        app.session.record_user_message("$index $text", 10)
+        app.session.messages[app.session.messages.len() - 1].custom_type = if index % 4 == 0 { "note" } else { "" }
+        let call = pi_provider.ProviderToolCall { id: "c$index", name: "run_command" }
+        let _ = app.session.record_assistant_result(pi_provider.ProviderStreamResult { text: "$index $text", thinking: text.clone(), tool_calls: [call.clone()] }, 11)
+        app.session.record_tool_result(call, pi_agent_tools.ToolResult { output: "$text$index-end", title: "Run" }, 12)
+    }
+    app
+}
+
+priv fn rebuild_bytes(mut app: CodingApp, shows_thinking: bool) -> u64 {
+    app.ui.set_show_thinking(shows_thinking)
+    app.rebuild_transcript(19)
+    let before = std.perf.heap_bytes()
+    app.rebuild_transcript(20)
+    std.perf.heap_bytes() - before
+}
+
+test "opening a session copies a few texts and not one per message" {
+    provide { SessionTestHost } {
+        let long = std.text.repeat("a line of a long text\n", 5_000)
+        let short_app = opened_app("/short", "a line of a long text\n")
+        let long_app = opened_app("/long", long)
+        for shows_thinking in [true, false] {
+            let extra = rebuild_bytes(mut long_app, shows_thinking) - rebuild_bytes(mut short_app, shows_thinking)
+            assert extra < long.len() * OPENED_TEXT_COPIES_MAX
+        }
+        long_app.ui.screen.start(1)
+        let _ = long_app.ui.advance(1)
+        long_app.ui.screen.scroll_to_top()
+        let _ = long_app.ui.advance(100)
+        assert std.text.join(long_app.ui.screen.get_screen_lines(), "\n").contains("[note] 0 a line")
+    }
+}
+
+test "opening a large saved session says so before it is read" {
+    provide { SessionTestHost } {
+        let writer = session_app("/s", "large", 1)
+        record_session_turn(mut writer, "a question", std.text.repeat("a long answer ", 1_300_000))
+        writer.stop_session()
+        for size in ["large", "small"] {
+            let app = session_app("/s", "start", 2)
+            app.ui.screen.start(2)
+            if size == "small" {
+                record_session_turn(mut app, "a question", "a short answer")
+                app.reset_to_new_session(3, true)
+            }
+            let id = if size == "small" { "start" } else { "large" }
+            std.sys.Fs.make_dir_all("/ws")?
+            app.session_feature.pending = PendingImport { path: app.store.file_path(id) ?? "", id: id.clone(), directory: "/s", cwd: "/ws", is_resume: true, is_own: true }
+            app.answer_session_request(COPY_REQUEST, Option.Some(YES_CHOICE), 4)
+            assert app.session.id == id
+            let messages = [entry.message.clone() for entry in app.ui.screen.flashes.entries]
+            assert std.text.join(messages, "|").contains("please wait") == (size == "large")
+            app.stop_session()
+        }
     }
 }

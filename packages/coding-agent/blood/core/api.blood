@@ -36,14 +36,15 @@ pub fn load_app_config(workspace_root: str) -> AppConfig needs { std.sys.Env, st
 
 pub struct ConversationMessage {
     pub role: pi_provider.ProviderRole = pi_provider.ProviderRole.User
-    pub content: str = ""
-    pub thinking: str = ""
+    pub content: tui_utils.HeldText = tui_utils.HeldText.Owned("")
+    pub thinking: tui_utils.HeldText = tui_utils.HeldText.Owned("")
     pub tool_call_id: str = ""
     pub tool_name: str = ""
     pub tool_calls: Vec<pi_provider.ProviderToolCall> = Vec.new<pi_provider.ProviderToolCall>()
     pub is_error: bool = false
-    pub tool_result: Option<pi_agent_tools.ToolResult> = .None
-    pub error: str = ""
+    pub tool_result: Option<std.Box<pi_agent_tools.ToolResult>> = .None
+    pub tool_output: tui_utils.HeldText = tui_utils.HeldText.Owned("")
+    pub error: tui_utils.HeldText = tui_utils.HeldText.Owned("")
     pub images: Vec<ImageRef> = Vec.new<ImageRef>()
     pub reply: pi_provider.ReplyDetails = pi_provider.ReplyDetails {}
     pub usage: pi_provider.TokenUsage = pi_provider.TokenUsage {}
@@ -60,6 +61,13 @@ pub fn ConversationMessage.is_prompt(message: view ConversationMessage) -> bool 
 
 pub fn ConversationMessage.is_sent(message: view ConversationMessage) -> bool {
     !message.is_omitted && !(message.role is .Assistant && message.stop_reason is .Aborted | .Error)
+}
+
+pub fn ConversationMessage.check_text(message: view ConversationMessage) fails { tui_utils.TextReleased } {
+    message.content.check()?
+    message.thinking.check()?
+    message.error.check()?
+    message.tool_output.check()?
 }
 
 pub struct AgentSession {
@@ -79,6 +87,7 @@ pub struct AgentSession {
     pub name: str = ""
     pub thinking_level: str = ""
     pub compactions: Vec<SessionCompaction> = Vec.new<SessionCompaction>()
+    pub texts: tui_utils.TextStore = tui_utils.TextStore.new()
 }
 
 pub fn AgentSession.new(
@@ -103,13 +112,13 @@ pub fn AgentSession.build_request(
     session: view AgentSession,
     config: view pi_provider.ProviderConfig,
     tools: Vec<pi_provider.ProviderToolSpec>,
-) -> pi_provider.ProviderRequest {
+) -> pi_provider.ProviderRequest fails { tui_utils.TextReleased } {
     let messages = Vec.new<pi_provider.ProviderMessage>()
     for message in session.messages {
         messages.push(pi_provider.ProviderMessage {
             role: message.role,
-            content: message.content.clone(),
-            thinking: message.thinking.clone(),
+            content: message.content.required_text()?,
+            thinking: message.thinking.required_text()?,
             tool_call_id: message.tool_call_id.clone(),
             tool_name: message.tool_name.clone(),
             tool_calls: message.tool_calls.clone(),
@@ -143,7 +152,46 @@ priv fn append_message(mut session: AgentSession, move message: ConversationMess
     if count > 0 && session.compactions[count - 1].first_kept_id == session.compactions[count - 1].id {
         session.compactions[count - 1].first_kept_id = message.id
     }
-    session.messages.push(message)
+    hold_message(mut session, move message)
+}
+
+priv fn hold_message(mut session: AgentSession, move message: ConversationMessage) {
+    let kept = message
+    let error_is_content = kept.error.same(kept.content)
+    let output_is_content = kept.tool_output.same(kept.content)
+    kept.content = session.texts.hold(kept.content)
+    kept.thinking = session.texts.hold(kept.thinking)
+    if error_is_content {
+        kept.error = kept.content.clone()
+    }
+    kept.tool_output = if output_is_content { kept.content.clone() } else { session.texts.hold(kept.tool_output) }
+    session.messages.push(kept)
+}
+
+pub fn AgentSession.detached_messages(session: view AgentSession) -> Vec<ConversationMessage> fails { tui_utils.TextReleased } {
+    let messages = Vec.with_capacity<ConversationMessage>(session.messages.len())
+    for message in session.messages {
+        let copy = message.clone()
+        copy.content = message.content.detached()?
+        copy.thinking = message.thinking.detached()?
+        copy.error = message.error.detached()?
+        copy.tool_output = message.tool_output.detached()?
+        messages.push(copy)
+    }
+    messages
+}
+
+pub fn AgentSession.replace_messages(mut session: AgentSession, move messages: Vec<ConversationMessage>) {
+    session.messages.clear()
+    session.texts.release()
+    for message in move messages {
+        hold_message(mut session, move message)
+    }
+}
+
+pub fn AgentSession.release_text(mut session: AgentSession) {
+    session.messages.clear()
+    session.texts.release()
 }
 
 pub fn AgentSession.record_user_message(mut session: AgentSession, text: str, now_ms: u64) {
@@ -170,7 +218,7 @@ pub fn AgentSession.record_user_message_with_images(
     }
     append_message(mut session, ConversationMessage {
         role: pi_provider.ProviderRole.User,
-        content: text.clone(),
+        content: tui_utils.HeldText.Owned(text.clone()),
         images,
     })
     session.updated_at_ms = now_ms
@@ -182,17 +230,16 @@ pub fn AgentSession.record_assistant_result(
     now_ms: u64,
 ) -> Vec<pi_provider.ProviderToolCall> {
     let is_error = result.status is .Failed
-    let error = result.error_message.clone()
     append_message(mut session, ConversationMessage {
         role: pi_provider.ProviderRole.Assistant,
-        content: result.text.clone(),
-        thinking: result.thinking.clone(),
+        content: tui_utils.HeldText.Owned(result.text.clone()),
+        thinking: tui_utils.HeldText.Owned(result.thinking.clone()),
         tool_calls: result.tool_calls.clone(),
         reply: result.reply.clone(),
         usage: result.usage,
         stop_reason: result.stop_reason,
         is_error: is_error,
-        error: error,
+        error: tui_utils.HeldText.Owned(result.error_message.clone()),
     })
     session.total_input_tokens += result.usage.input_tokens
     session.total_output_tokens += result.usage.output_tokens
@@ -219,15 +266,17 @@ pub fn AgentSession.record_tool_result_with_images(
     move images: Vec<ImageRef>,
     now_ms: u64,
 ) {
-    let error = if result.is_error { result.output.clone() } else { "" }
+    let details = result.clone()
+    details.output = ""
     append_message(mut session, ConversationMessage {
         role: pi_provider.ProviderRole.Tool,
-        content: result.output.clone(),
+        content: tui_utils.HeldText.Owned(result.output.clone()),
         tool_call_id: call.id.clone(),
         tool_name: call.name.clone(),
         is_error: result.is_error,
-        tool_result: Option.Some(result.clone()),
-        error: error,
+        tool_result: Option.Some(std.Box.new(details)),
+        tool_output: tui_utils.HeldText.Owned(result.output.clone()),
+        error: tui_utils.HeldText.Owned(if result.is_error { result.output.clone() } else { "" }),
         images,
     })
     session.updated_at_ms = now_ms
@@ -253,7 +302,7 @@ pub fn AgentSession.record_compaction(
 
 pub fn AgentSession.clear(mut session: AgentSession, now_ms: u64) {
     session.title = DEFAULT_SESSION_TITLE.clone()
-    session.messages.clear()
+    session.release_text()
     session.compactions.clear()
     session.total_input_tokens = 0
     session.total_output_tokens = 0

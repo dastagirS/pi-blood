@@ -10,6 +10,8 @@ priv const MESSAGE_HAS_DETAILS: u8 = 64
 priv const MESSAGE_IS_CUSTOM: u8 = 128
 priv const ID_HEX_DIGITS: u64 = 16
 
+priv const REPLY_BLOCK_BYTES_MIN: u64 = 14
+
 priv struct BodyReader { at: u64 = 0 }
 
 priv fn BodyReader.advance(mut r: BodyReader, bytes: [u8], count: u64) -> u64 fails { std.Malformed } {
@@ -185,6 +187,7 @@ priv fn take_reply_details(mut r: BodyReader, bytes: [u8], mut message: Conversa
     message.reply.thinking_level = r.text(bytes)?
     message.reply.provider_thinking_level = r.text(bytes)?
     let block_count = r.u32(bytes)?
+    message.reply.blocks = Vec.with_capacity<pi_provider.ReplyBlock>(std.num.min<u64>(block_count.to_u64(), bytes.len() / REPLY_BLOCK_BYTES_MIN))
     for _ in 0..block_count {
         message.reply.blocks.push(pi_provider.ReplyBlock {
             kind: reply_block_from_code(r.u8(bytes)?),
@@ -211,12 +214,13 @@ priv fn message_flags(message: view ConversationMessage) -> u8 {
     if message.custom_type.len() > 0 {
         flags |= MESSAGE_IS_CUSTOM
     }
-    if message.error.len() > 0 && message.error == message.content {
+    if message.error.len() > 0 && message.error.same(message.content) {
         flags |= MESSAGE_ERROR_IS_CONTENT
     }
-    if message.tool_result is .Some(result) {
+    if message.tool_result is .Some(holder) {
+        let result = holder.view()
         flags |= MESSAGE_HAS_RESULT
-        if result.output == message.content {
+        if message.tool_output.same(message.content) {
             flags |= MESSAGE_OUTPUT_IS_CONTENT
         }
         if result.is_error {
@@ -233,12 +237,12 @@ priv fn push_message(mut out: std.bytes.Bytes, message: view ConversationMessage
     let flags = message_flags(message)
     out.push_byte(role_code(message.role))
     out.push_byte(flags)
-    push_text(mut out, message.content)
-    push_text(mut out, message.thinking)
+    push_text(mut out, message.content.text())
+    push_text(mut out, message.thinking.text())
     push_text(mut out, message.tool_call_id)
     push_text(mut out, message.tool_name)
     if flags & MESSAGE_ERROR_IS_CONTENT == 0 {
-        push_text(mut out, message.error)
+        push_text(mut out, message.error.text())
     }
     out.push_u32_le(message.tool_calls.len().to_u32())
     for call in message.tool_calls {
@@ -254,13 +258,14 @@ priv fn push_message(mut out: std.bytes.Bytes, message: view ConversationMessage
         out.push_u32_le(image.height)
         push_text(mut out, image.mime_type)
     }
-    if message.tool_result is .Some(result) {
+    if message.tool_result is .Some(holder) {
+        let result = holder.view()
         push_text(mut out, result.call_id)
         push_text(mut out, result.name)
         push_text(mut out, result.title)
         push_text(mut out, result.diff)
         if flags & MESSAGE_OUTPUT_IS_CONTENT == 0 {
-            push_text(mut out, result.output)
+            push_text(mut out, message.tool_output.text())
         }
         out.push_u64_le(result.duration_ms)
         if result.exit_code is .Some(code) {
@@ -283,12 +288,12 @@ priv fn take_message(bytes: [u8]) -> ConversationMessage fails { std.Malformed }
     let message = ConversationMessage {
         role,
         is_error: flags & MESSAGE_IS_ERROR != 0,
-        content: r.text(bytes)?,
-        thinking: r.text(bytes)?,
+        content: tui_utils.HeldText.Owned(r.text(bytes)?),
+        thinking: tui_utils.HeldText.Owned(r.text(bytes)?),
         tool_call_id: r.text(bytes)?,
         tool_name: r.text(bytes)?,
     }
-    message.error = if flags & MESSAGE_ERROR_IS_CONTENT != 0 { message.content.clone() } else { r.text(bytes)? }
+    message.error = if flags & MESSAGE_ERROR_IS_CONTENT != 0 { message.content.clone() } else { tui_utils.HeldText.Owned(r.text(bytes)?) }
     let call_count = r.u32(bytes)?
     for _ in 0..call_count {
         message.tool_calls.push(pi_provider.ProviderToolCall {
@@ -315,12 +320,12 @@ priv fn take_message(bytes: [u8]) -> ConversationMessage fails { std.Malformed }
             diff: r.text(bytes)?,
             is_error: flags & MESSAGE_RESULT_IS_ERROR != 0,
         }
-        result.output = if flags & MESSAGE_OUTPUT_IS_CONTENT != 0 { message.content.clone() } else { r.text(bytes)? }
+        message.tool_output = if flags & MESSAGE_OUTPUT_IS_CONTENT != 0 { message.content.clone() } else { tui_utils.HeldText.Owned(r.text(bytes)?) }
         result.duration_ms = r.u64(bytes)?
         if flags & MESSAGE_HAS_EXIT_CODE != 0 {
             result.exit_code = .Some(r.u32(bytes)?.to_i32())
         }
-        message.tool_result = .Some(result)
+        message.tool_result = .Some(std.Box.new(result))
     }
     if flags & MESSAGE_HAS_DETAILS != 0 {
         take_reply_details(mut r, bytes, mut message)?
@@ -335,12 +340,12 @@ priv fn take_message(bytes: [u8]) -> ConversationMessage fails { std.Malformed }
 priv fn write_message(mut w: std.json.Writer, message: view ConversationMessage) {
     w.begin_object()
     w.field_str("role", role_name(message.role))
-    w.field_str("content", message.content)
-    w.field_str("thinking", message.thinking)
+    w.field_str("content", message.content.text())
+    w.field_str("thinking", message.thinking.text())
     w.field_str("tool_call_id", message.tool_call_id)
     w.field_str("tool_name", message.tool_name)
     w.field_bool("is_error", message.is_error)
-    w.field_str("error", message.error)
+    w.field_str("error", message.error.text())
     w.key("tool_calls")
     w.begin_array()
     for call in message.tool_calls {
@@ -363,14 +368,15 @@ priv fn write_message(mut w: std.json.Writer, message: view ConversationMessage)
         w.end_object()
     }
     w.end_array()
-    if message.tool_result is .Some(result) {
+    if message.tool_result is .Some(holder) {
+        let result = holder.view()
         w.key("tool_result")
         w.begin_object()
         w.field_str("call_id", result.call_id)
         w.field_str("name", result.name)
         w.field_str("title", result.title)
-        if result.output != message.content {
-            w.field_str("output", result.output)
+        if !message.tool_output.same(message.content) {
+            w.field_str("output", message.tool_output.text())
         }
         w.field_str("diff", result.diff)
         w.field_bool("is_error", result.is_error)
@@ -394,13 +400,12 @@ priv fn write_message(mut w: std.json.Writer, message: view ConversationMessage)
     w.end_object()
 }
 
-priv fn read_tool_result(c: std.json.Cursor, content: str) -> pi_agent_tools.ToolResult fails { std.json.Bad } {
+priv fn read_tool_result(c: std.json.Cursor) -> pi_agent_tools.ToolResult fails { std.json.Bad } {
     let exit_code: Option<i32> = if c.opt_i64("exit_code")? is .Some(code) { .Some(code.to_i32()) } else { .None }
     pi_agent_tools.ToolResult {
         call_id: c.str_or("call_id", "")?,
         name: c.str_or("name", "")?,
         title: c.str_or("title", "")?,
-        output: c.str_or("output", content)?,
         diff: c.str_or("diff", "")?,
         is_error: c.bool_or("is_error", false)?,
         exit_code,
@@ -411,12 +416,12 @@ priv fn read_tool_result(c: std.json.Cursor, content: str) -> pi_agent_tools.Too
 priv fn read_message(c: std.json.Cursor) -> ConversationMessage fails { std.json.Bad } {
     let message = ConversationMessage {
         role: role_from_name(c.str_or("role", "user")?),
-        content: c.str_or("content", "")?,
-        thinking: c.str_or("thinking", "")?,
+        content: tui_utils.HeldText.Owned(c.str_or("content", "")?),
+        thinking: tui_utils.HeldText.Owned(c.str_or("thinking", "")?),
         tool_call_id: c.str_or("tool_call_id", "")?,
         tool_name: c.str_or("tool_name", "")?,
         is_error: c.bool_or("is_error", false)?,
-        error: c.str_or("error", "")?,
+        error: tui_utils.HeldText.Owned(c.str_or("error", "")?),
         custom_type: c.str_or("custom_type", "")?,
         is_hidden: c.bool_or("is_hidden", false)?,
     }
@@ -439,7 +444,8 @@ priv fn read_message(c: std.json.Cursor) -> ConversationMessage fails { std.json
         })
     }
     if c.opt_field("tool_result")? is .Some(result) {
-        message.tool_result = .Some(read_tool_result(result, message.content)?)
+        message.tool_result = .Some(std.Box.new(read_tool_result(result)?))
+        message.tool_output = tui_utils.HeldText.Owned(result.str_or("output", message.content.text())?)
     }
     if c.opt_field("reply")? is .Some(reply) {
         message.reply = reply.decode<pi_provider.ReplyDetails>()?
