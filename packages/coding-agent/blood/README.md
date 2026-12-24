@@ -85,6 +85,5 @@ The binary links native clipboard/modifier/exit-restore integration through `tui
 
 ## Limits
 
-- Provider cancellation is observed between stream events and during retries/waits; a stalled TCP connection is bounded by the request timeout rather than interrupted immediately by keyboard input.
 - macOS and Windows native shims are implemented and statically reviewed but require those platforms to compile and run.
 - All real provider paths were verified against local HTTP/SSE/EventStream mocks, not live paid provider endpoints. Sign-in flows were verified against local mocks only. AWS profiles that use SSO or roles, and Google credential files, are not supported.
