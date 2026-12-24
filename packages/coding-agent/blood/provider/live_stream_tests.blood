@@ -1,0 +1,124 @@
+namespace pi_provider
+
+priv const LIVE_TEST_IDLE_TICKS: u64 = 5
+priv const LIVE_TEST_STOP_MS: u64 = 3_000
+priv const LIVE_TEST_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+priv const LIVE_TEST_TEXT: str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n"
+priv const LIVE_TEST_END: str = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+priv struct LiveRun {
+    result: ProviderStreamResult = ProviderStreamResult {}
+    text: str = ""
+    idle: u64 = 0
+    stopped_ms: u64 = 0
+    peer_closed: bool = false
+}
+
+priv fn live_test_serve(listener: std.os.Fd, reply: str, stays_open: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !image_test_wait(listener) {
+        return false
+    }
+    let received: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        let peer: std.os.Fd = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move peer) ?? () }
+        for _ in 0..IMAGE_TEST_READS_MAX {
+            if image_test_request_complete(received.view_of()) || !image_test_wait(peer) || std.sys.Net.recv_upto(peer, mut received, IMAGE_TEST_READ_BYTES)? == 0 {
+                break
+            }
+        }
+        if reply.len() > 0 {
+            std.sys.Net.send(peer, reply)?
+        }
+        stays_open && image_test_wait(peer) && std.sys.Net.recv_upto(peer, mut received, 1)? == 0
+    } catch {
+        std.sys.IoError { .. } => stays_open,
+    }
+}
+
+priv fn live_test_run(api: ProviderApi, provider: str, reply: str, stops: bool) -> LiveRun
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIATEST")
+    std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "test-key")
+    let config: ProviderConfig = ProviderConfig {
+        kind: ProviderKind.OpenAiCompatible,
+        provider_id: provider.clone(),
+        api,
+        model: login_wire_model(provider, "model", api),
+        base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}",
+        api_key: "test",
+    }
+    let run = LiveRun {}
+    scope {
+        let server = fork { live_test_serve(listener, reply, stops) }
+        let stopping_ns: u64 = 0
+        run.result = stream_provider_live(config, login_wire_request()) { (event: Option<ProviderEvent>) -> bool =>
+            if event is .Some(received) {
+                if received is ProviderEvent.TextDelta { text } {
+                    run.text.push(text)
+                }
+                return true
+            }
+            run.idle += 1
+            if stops && run.idle >= LIVE_TEST_IDLE_TICKS {
+                stopping_ns = std.sys.Clock.now()
+                return false
+            }
+            true
+        }
+        if stopping_ns > 0 {
+            run.stopped_ms = (std.sys.Clock.now() - stopping_ns) / 1_000_000
+        }
+        run.peer_closed = std.tasks.Task.join_ok(move server)
+    }
+    run
+}
+
+test "a provider that never answers keeps ticking and stops at once, for every api" {
+    let cases: [(ProviderApi, str); 8] = [
+        (ProviderApi.OpenAiCompletions, "openai"),
+        (ProviderApi.OpenAiResponses, "openai"),
+        (ProviderApi.AzureOpenAiResponses, "azure"),
+        (ProviderApi.AnthropicMessages, "anthropic"),
+        (ProviderApi.GoogleGenerativeAi, "google"),
+        (ProviderApi.BedrockConverseStream, "amazon-bedrock"),
+        (ProviderApi.MistralConversations, "mistral"),
+        (ProviderApi.PiMessages, "radius"),
+    ]
+    let problems = Vec.new<str>()
+    for case in cases {
+        for reply in ["", LIVE_TEST_HEAD] {
+            provide { LoginWireHost } {
+                let run = live_test_run(case.0, case.1, reply, true)?
+                let is_right = run.result.status == ProviderStatus.Aborted
+                    && run.idle == LIVE_TEST_IDLE_TICKS
+                    && run.stopped_ms < LIVE_TEST_STOP_MS
+                    && run.peer_closed
+                if !is_right {
+                    problems.push("${case.1} after ${reply.len()} bytes: ticks ${run.idle}, stopped after ${run.stopped_ms} ms, closed ${run.peer_closed}, ${run.result.error_message}")
+                }
+            }
+        }
+    }
+    assert problems == Vec.new<str>()
+}
+
+test "text before a silence is kept when the reply is stopped" {
+    provide { LoginWireHost } {
+        let run = live_test_run(ProviderApi.OpenAiCompletions, "openai", "${LIVE_TEST_HEAD}${LIVE_TEST_TEXT}", true)?
+        assert run.text == "partial" && run.result.text == "partial"
+        assert run.result.status == ProviderStatus.Aborted && run.peer_closed
+    }
+}
+
+test "a full reply arrives in order, also when it is longer than the queue" {
+    provide { LoginWireHost } {
+        let pieces = LIVE_EVENT_QUEUE * 4
+        let run = live_test_run(ProviderApi.OpenAiCompletions, "openai", "${LIVE_TEST_HEAD}${std.text.repeat(LIVE_TEST_TEXT, pieces)}${LIVE_TEST_END}", false)?
+        assert run.result.status == ProviderStatus.Ok
+        assert run.text == std.text.repeat("partial", pieces) && run.result.text == run.text
+    }
+}
