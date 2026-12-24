@@ -1,0 +1,293 @@
+namespace pi_agent_mcp
+
+test "stdio server initializes and lists every page of tools" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let manager = manager_for(stdio_config("my-mock", "normal", "")?)?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        assert first_status(manager).state is .Connecting
+        settle(mut manager)
+        let status = first_status(manager)
+        assert status.state is .Connected
+        assert status.error == ""
+        assert status.protocol_version == "2025-11-25"
+        assert status.server_name == "mock" && status.server_version == "1.2.3"
+        assert status.summary == "Serves tests."
+        assert status.tool_count == 19
+        assert manager.take_tools_changed() && !manager.take_tools_changed()
+        assert has_tool(manager, "mcp__my_mock__echo") && has_tool(manager, "mcp__my_mock__pid")
+        assert !has_tool(manager, "mcp__my_mock__a_b") && !has_tool(manager, "mcp__my_mock__bad")
+        assert has_tool(manager, READ_RESOURCE_TOOL)
+        let dash = mcp_tool_name("my-mock", "a-b", true)
+        let underscore = mcp_tool_name("my-mock", "a_b", true)
+        assert run(mut manager, dash, "{}").text == "dash"
+        assert run(mut manager, underscore, "{}").text == "underscore"
+        for spec in manager.tool_specs() {
+            if spec.name == "mcp__my_mock__bare" {
+                assert spec.description == "MCP tool bare from server my-mock"
+                assert spec.parameters_json == "{\"type\":\"object\",\"properties\":{}}"
+            }
+        }
+        let .Some(info) = manager.tool_info("mcp__my_mock__echo") else { assert false; return }
+        assert info.server == "my-mock" && info.tool == "echo" && info.title == "Echo" && info.read_only
+    }
+}
+
+test "stdio calls return text, structured content and error results" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let manager = manager_for(stdio_config("m", "normal", ",\"env\":{\"MCP_TEST_VALUE\":\"!printf from-command\"}")?)?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        let echoed = run(mut manager, "mcp__m__echo", "{\"a\":[1,\"line\\nbreak\"]}")
+        assert !echoed.is_error && echoed.server == "m" && echoed.tool == "echo"
+        assert echoed.text == "{\"a\":[1,\"line\\nbreak\"]}"
+        assert run(mut manager, "mcp__m__env", "").text == "from-command"
+        assert run(mut manager, "mcp__m__bare", "{}").text == "{\n  \"ok\": true\n}"
+        let failed = run(mut manager, "mcp__m__fail", "{}")
+        assert failed.is_error && failed.text == "it broke"
+        let refused = run(mut manager, "mcp__m__rpc_error", "{}")
+        assert refused.is_error && refused.text == "MCP error -32602: bad arguments"
+        let links = run(mut manager, "mcp__m__links", "{}").text
+        assert links == "[Resource mock://one \"One\" (2KB). Read it with read_mcp_resource (server \"m\")]\n[image image/png omitted]\n{}"
+        assert run(mut manager, "mcp__m__missing", "{}").text.contains("not available")
+        assert run(mut manager, "mcp__m__echo", "[1]").text.contains("must be a JSON object")
+        assert run(mut manager, "mcp__m__echo", "{").text.contains("not valid JSON")
+    }
+}
+
+test "stdio result text is bounded and keeps the full text apart" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let manager = manager_for(stdio_config("m", "normal", "")?)?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        let big = run(mut manager, "mcp__m__big", "{}")
+        assert big.truncated && big.full_text.len() == 40_004
+        assert big.text.len() < MAX_RESULT_TEXT_BYTES + 256
+        assert big.text.starts_with("Warning: truncated output (original token count: 10001)\nTotal output lines: 2\n\n")
+        assert big.text.contains("…9762 chars truncated…") && big.text.ends_with("\nend")
+    }
+}
+
+test "stdio call reports progress, which resets its timeout, and never blocks" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let manager = manager_for(stdio_config("m", "normal", "")?)?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        manager.connections[0].config.timeout_ms = 400
+        let started = std.sys.Clock.now()
+        let .Ok(id) = manager.start_call("mcp__m__progress", "{\"delay\":200}") else { assert false; return }
+        assert std.sys.Clock.now() - started < 50_000_000
+        let seen: Vec<str> = []
+        let text = ""
+        let slowest: u64 = 0
+        for _round in 0..TEST_POLLS_MAX {
+            let before = std.sys.Clock.now()
+            let state = manager.poll(id, 10)
+            slowest = std.num.max(slowest, std.sys.Clock.now() - before)
+            match state {
+                McpCallPoll.Running { progress } => if !progress.is_empty() && !seen.contains(progress) { seen.push(progress.clone()) },
+                McpCallPoll.Done { result } => {
+                    text = result.text.clone()
+                    break
+                },
+                McpCallPoll.Unknown => break,
+            }
+        }
+        assert text == "progressed"
+        assert seen == ["Progress 1/4", "Progress 2/4", "Progress 3/4", "almost"]
+        assert std.sys.Clock.now() - started > 900_000_000
+        assert slowest < 150_000_000
+    }
+}
+
+test "stdio timeout and cancel tell the server and keep the connection" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let manager = manager_for(stdio_config("m", "normal", "")?)?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        let .Ok(id) = manager.start_call("mcp__m__hang", "{}") else { assert false; return }
+        assert manager.poll(id, 20) is .Running { .. }
+        assert manager.cancel(id) && !manager.cancel(id)
+        assert manager.poll(id, 0) is .Unknown
+        manager.connections[0].config.timeout_ms = 150
+        let late = run(mut manager, "mcp__m__hang", "{}")
+        assert late.is_error && late.text == "MCP request timed out after 150ms"
+        manager.connections[0].config.timeout_ms = 5_000
+        assert run(mut manager, "mcp__m__cancelled", "{}").text == "[\"Aborted\",\"Request timed out\"]"
+        assert first_status(manager).state is .Connected
+    }
+}
+
+test "stdio server crash fails the call and the next call starts it again" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let manager = manager_for(stdio_config("m", "normal", "")?)?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        let first_pid = manager.process_ids()[0]
+        let crashed = run(mut manager, "mcp__m__crash", "{}")
+        assert crashed.is_error && crashed.text.contains("MCP connection closed")
+        let status = first_status(manager)
+        assert status.state is .Disconnected && status.error.contains("mock crashed on purpose")
+        assert run(mut manager, "mcp__m__echo", "{}").text == "{}"
+        assert manager.process_ids()[0] != first_pid
+        assert is_gone(first_pid)
+    }
+}
+
+test "stdio client skips malformed and oversized messages" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let manager = manager_for(stdio_config("m", "normal", "")?)?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        let _ = manager.take_notices()
+        assert run(mut manager, "mcp__m__garbage", "{}").text == "after garbage"
+        assert std.text.join(manager.take_notices(), "|").contains("ignored a malformed message")
+        assert run(mut manager, "mcp__m__oversized", "{}").text == "after oversized"
+        assert std.text.join(manager.take_notices(), "|").contains("ignored a message over")
+    }
+}
+
+test "stdio client answers server requests and follows tool list changes" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let manager = manager_for(stdio_config("m", "normal", "")?)?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        let answers = run(mut manager, "mcp__m__roots", "{}").text
+        assert answers.starts_with("[{\"roots\":[{\"uri\":\"file:///") && answers.ends_with(",{},-32601]")
+        let _ = manager.take_tools_changed()
+        assert !has_tool(manager, "mcp__m__added")
+        assert run(mut manager, "mcp__m__add_tool", "{}").text == "added"
+        for _round in 0..400 {
+            if has_tool(manager, "mcp__m__added") { break }
+            manager.pump(TEST_WAIT_MS)
+        }
+        assert has_tool(manager, "mcp__m__added") && manager.take_tools_changed()
+    }
+}
+
+test "stdio resources list, page, read and ping" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let manager = manager_for("${stdio_config("m", "normal", "")?},${stdio_config("n", "normal", "")?}")?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        assert run(mut manager, LIST_RESOURCES_TOOL, "{\"server\":\"m\"}").text == r#"{"server":"m","resources":[{"server":"m","uri":"mock://one","name":"One"}],"nextCursor":"next"}"#
+        assert run(mut manager, LIST_RESOURCES_TOOL, "{\"server\":\"m\",\"cursor\":\"next\"}").text == r#"{"server":"m","resources":[{"server":"m","uri":"mock://two","name":"Two"}]}"#
+        assert run(mut manager, LIST_RESOURCES_TOOL, "{}").text == r#"{"resources":[{"server":"m","uri":"mock://one","name":"One"},{"server":"m","uri":"mock://two","name":"Two"},{"server":"n","uri":"mock://one","name":"One"},{"server":"n","uri":"mock://two","name":"Two"}]}"#
+        assert run(mut manager, LIST_RESOURCE_TEMPLATES_TOOL, "{}").text == r#"{"resourceTemplates":[]}"#
+        assert run(mut manager, READ_RESOURCE_TOOL, "{\"server\":\"m\",\"uri\":\"mock://one\"}").text == "contents of mock://one"
+        assert run(mut manager, READ_RESOURCE_TOOL, "{\"server\":\"x\",\"uri\":\"mock://one\"}").text.contains("Servers with resources: m, n")
+        let .Ok(ping) = manager.start_ping("m") else { assert false; return }
+        assert finish(mut manager, ping).text == "pong"
+    }
+}
+
+test "stdio connection failures are reported with the reason" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let servers: Vec<str> = [
+            stdio_config("reject", "reject", "")?,
+            stdio_config("future", "future", "")?,
+            stdio_config("loop", "loop", "")?,
+            stdio_config("silent", "silent", ",\"timeout\":0.3")?,
+            stdio_config("old", "old", "")?,
+            "\"absent\":{\"command\":\"/nonexistent/mcp-server\"}",
+            "\"unset\":{\"command\":\"node\",\"env\":{\"K\":\"$${PI_MCP_TEST_UNSET_VARIABLE}\"}}",
+            "\"newer\":{\"command\":\"node\",\"protocol\":\"2026-07-28\"}",
+        ]
+        let manager = manager_for(std.text.join(servers, ","))?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        let found = manager.statuses()
+        assert found[0].state is .Failed && found[0].error.contains("missing licence")
+        assert found[1].state is .Failed && found[1].error.contains("unsupported protocol version 2099-01-01")
+        assert found[2].state is .Failed && found[2].error.contains("duplicate cursor")
+        assert found[3].state is .Failed && found[3].error.contains("timed out after 300ms")
+        assert found[4].state is .Connected && found[4].protocol_version == "2024-11-05"
+        assert found[5].state is .Failed && found[5].error.contains("could not start")
+        assert found[6].state is .Failed && found[6].error.contains("PI_MCP_TEST_UNSET_VARIABLE")
+        assert found[7].state is .Failed && found[7].error.contains("not supported")
+        assert manager.process_ids().len() == 1
+    }
+}
+
+test "disabled servers never start and hidden tools are not offered" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let off = stdio_config("off", "normal", ",\"enabled\":false")?
+        let some = stdio_config("some", "normal", ",\"exposure\":\"hidden\",\"toolExposure\":{\"ec*\":\"direct\"}")?
+        let manager = manager_for("$off,$some")?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        assert first_status(manager).state is .Disabled
+        assert manager.process_ids().len() == 1
+        let specs = manager.tool_specs()
+        assert specs.len() == 1 && specs[0].name == "mcp__some__echo"
+        assert run(mut manager, "mcp__some__fail", "{}").text.contains("not available")
+        assert manager.set_enabled("off", true)
+        settle(mut manager)
+        assert has_tool(manager, "mcp__off__echo")
+        assert manager.set_enabled("off", false)
+        assert !has_tool(manager, "mcp__off__echo")
+    }
+}
+
+test "shutdown leaves no child process behind" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let manager = manager_for("${stdio_config("normal", "normal", "")?},${stdio_config("orphan", "orphan", "")?},${stdio_config("stubborn", "stubborn", "")?}")?
+        manager.connect_all()
+        settle(mut manager)
+        let pids = manager.process_ids()
+        for name in ["mcp__orphan__pid", "mcp__stubborn__pid"] {
+            pids.push(std.num.parse_u64(run(mut manager, name, "{}").text) ?? 0)
+        }
+        let _ = manager.start_call("mcp__stubborn__hang", "{}")
+        manager.pump(TEST_WAIT_MS)
+        let running = true
+        for pid in pids { running = running && pid > 0 && is_running(pid) }
+        let started = std.sys.Clock.now()
+        McpManager.shutdown(move manager)
+        let elapsed = std.sys.Clock.now() - started
+        assert pids.len() == 5 && running
+        assert elapsed < 4_000_000_000
+        for pid in pids { assert is_gone(pid) }
+    }
+}
+
+test "a new configuration keeps unchanged servers and session choices" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let kept = stdio_config("kept", "normal", "")?
+        let off = stdio_config("off", "normal", "")?
+        let manager = manager_for("$kept,$off,${stdio_config("moved", "normal", "")?}")?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        assert manager.set_enabled("off", false)
+        let before = manager.process_ids()
+        let config = McpConfig {}
+        config.merge_text("{\"mcpServers\":{$kept,$off,${stdio_config("moved", "old", "")?},${stdio_config("added", "normal", "")?}}}", "test.json", McpScope.User)
+        manager.update_config(config)
+        settle(mut manager)
+        let found = manager.statuses()
+        assert found.len() == 4 && manager.process_ids()[0] == before[0]
+        assert found[1].state is .Disabled
+        assert found[2].state is .Connected && found[2].protocol_version == "2024-11-05"
+        assert found[3].state is .Connected && has_tool(manager, "mcp__added__echo")
+        manager.update_config(McpConfig {})
+        assert manager.statuses().is_empty() && manager.tool_specs().is_empty()
+        for pid in before {
+            for _round in 0..600 {
+                if !is_running(pid) { break }
+                manager.pump(TEST_WAIT_MS)
+            }
+            assert !is_running(pid)
+        }
+    }
+}

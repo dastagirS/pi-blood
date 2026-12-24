@@ -572,20 +572,15 @@ These low-level streams are observational. They preserve event order, but they d
 
 ## Blood implementation
 
-`agent-loop` has a TypeScript implementation in `src/agent-loop.ts` and a Blood implementation in `blood/agent_loop.blood`, loaded through `src/agent-loop-blood.ts`. `src/agent-loop-select.ts` chooses between them with `PI_BLOOD` (a comma-separated list of modules such as `agent-loop`, or `all`; unset selects TypeScript). The Blood implementation runs as WebAssembly in a worker thread and keeps loop control in Blood while calling shared TypeScript host operations for hooks, streaming, and tool execution.
-
-Blood has its own standalone tests in `blood/agent_loop_tests.blood`, run natively with `blood test` and a scripted `Host` layer (no Node, TypeScript, WASM, or worker). The TypeScript behavior tests run directly against `src/agent-loop.ts`; the bridge remains a separate integration path.
+`blood/agent_loop.blood` is a native Blood port of the loop in `src/agent-loop.ts`. This npm package runs only the TypeScript loop. The Blood loop reaches its surroundings through the `Host` service and is tested natively in `blood/agent_loop_tests.blood` with a scripted `Host` layer.
 
 From `packages/agent`:
 
 ```bash
-npm run build:blood                                    # rebuild src/blood/agent-loop.wasm (requires blood 0.0.19)
-npm run test:blood                                     # native Blood tests, scripted host, no TypeScript
-npm run bench:blood                                    # native Blood benchmark, no Node, TypeScript, or WASM
+npm run test:blood                                     # native Blood tests, scripted host
+npm run bench:blood                                    # native Blood benchmark
 npm test                                               # TypeScript behavior tests
-PI_BLOOD=agent-loop npm test                           # TypeScript tests with the Blood bridge active
-npm run bench:ts:direct                                # TypeScript direct with a minimal host, no Blood
-npm run bench                                          # compare both implementations through the bridge
+npm run bench                                          # TypeScript benchmark with a minimal host
 ```
 
 ## License

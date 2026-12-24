@@ -3,6 +3,7 @@ namespace pi_tui
 pub struct ContainerComp {
     pub children: Vec<Component> = [],
     priv child_lines: Option<ChildLines> = .None,
+    priv stale_paths: Vec<Vec<u64>> = [],
 }
 
 /// One child's contribution to a container's rendered rows: rendered lines or a nested plain container's child lines.
@@ -21,99 +22,155 @@ pub enum AnchorPlace {
 /// A place in container output that survives rewrapping.
 pub struct ChildLinesAnchor {
     pub path: Vec<u64>,
-    pub component: Component,
+    pub key: u64,
     pub text_before: u64,
     pub place: AnchorPlace,
 }
 
-/// A container's child rows kept in nested form until joined by the outermost container.
+/// A container's child rows kept in nested form, with the last row of each child for direct lookup.
 pub struct ChildLines {
     pub width: u64 = 0,
-    pub children: Vec<Component> = [],
     pub entries: Vec<ChildEntry> = [],
     pub height: u64 = 0,
+    priv keys: Vec<u64> = [],
+    priv row_ends: Vec<u64> = [],
 }
 
-/// Builds child lines and computes total height from the entries.
-pub fn ChildLines.new(width: u64, move children: Vec<Component>, move entries: Vec<ChildEntry>) -> ChildLines {
-    let height: u64 = 0
-    for entry in entries {
-        height += container_entry_height(entry)
-    }
-    ChildLines { width, children, entries, height }
+/// What bringing a container's cached rows up to date had to do.
+@derive(Copy, Eq)
+pub enum ContainerRefresh {
+    Reused,
+    Updated,
+    Rebuilt,
 }
 
 /// Joins the entries depth-first into one owned line array.
 pub fn ChildLines.join_lines(c: view ChildLines) -> Vec<str> {
-    let out = Vec.new<str>()
-    let path = Vec.new<u64>()
-    let nexts = Vec.new<u64>()
-    nexts.push(0)
-    let running = true
-    while running {
-        if nexts.len() == 0 {
-            running = false
-            continue
-        }
-        let depth = nexts.len() - 1
+    c.rows(0, c.height)
+}
 
-        let node: view ChildLines = c
-        let p: u64 = 0
-        let valid = true
-        while p < path.len() {
-            let path_index = path[p]
-            let entry_opt = node.entries.get_view(path_index)
-            let .Some(entry) = entry_opt else {
-                valid = false
-                break
-            }
-            match entry {
-                .Nested(inner) => {
-                    node = inner
-                },
-                _ => {
-                    valid = false
-                    break
-                },
-            }
-            p += 1
-        }
-        if !valid {
-            let _ = nexts.try_pop()
-            if nexts.len() > 0 {
-                let _ = path.try_pop()
-            }
-            continue
-        }
+/// Copies the rows from `start` up to `end`.
+pub fn ChildLines.rows(c: view ChildLines, start: u64, end: u64) -> Vec<str> {
+    let last = if end < c.height { end } else { c.height }
+    let out = Vec.with_capacity<str>(layout_saturating_sub_u64(last, start))
+    let row = start
+    while row < last {
+        row = child_lines_copy_leaf_rows(c, row, last, mut out)
+    }
+    out
+}
 
-        let cursor = nexts[depth]
-        if cursor >= node.entries.len() {
-            let _ = nexts.try_pop()
-            if nexts.len() > 0 {
-                let _ = path.try_pop()
-            }
-            continue
+/// Copies one row, or none past the end.
+pub fn ChildLines.row(c: view ChildLines, row: u64) -> Option<str> {
+    let found = c.rows(row, layout_saturating_add_u64(row, 1))
+    found.try_pop()
+}
+
+priv fn child_lines_copy_leaf_rows(c: view ChildLines, start: u64, end: u64, mut out: Vec<str>) -> u64 {
+    let current: view ChildLines = c
+    let first_row: u64 = 0
+    while start - first_row < current.height {
+        let index = child_lines_index_at(current, start - first_row)
+        if index > 0 {
+            first_row += current.row_ends[index - 1]
         }
-        nexts[depth] = cursor + 1
-        let entry_opt = node.entries.get_view(cursor)
-        let .Some(entry) = entry_opt else {
-            continue
+        let .Some(entry) = current.entries.get_view(index) else {
+            return end
         }
         match entry {
             .Lines(lines) => {
-                let line_index: u64 = 0
-                while line_index < lines.len() {
-                    out.push(lines[line_index].clone())
-                    line_index += 1
+                let row = start
+                while row < end && row - first_row < lines.len() {
+                    out.push(lines[row - first_row].clone())
+                    row += 1
                 }
+                return row
             },
-            .Nested(_) => {
-                path.push(cursor)
-                nexts.push(0)
+            .Nested(inner) => {
+                current = inner
             },
         }
     }
-    out
+    end
+}
+
+priv fn child_lines_index_at(c: view ChildLines, row: u64) -> u64 {
+    let low: u64 = 0
+    let high = c.row_ends.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if c.row_ends[middle] <= row {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+priv fn child_lines_push(mut c: ChildLines, move entry: ChildEntry, key: u64) {
+    c.height += container_entry_height(entry)
+    c.row_ends.push(c.height)
+    c.keys.push(key)
+    c.entries.push(entry)
+}
+
+priv fn child_lines_recount(mut c: ChildLines, from: u64) {
+    let total: u64 = if from > 0 { c.row_ends[from - 1] } else { 0 }
+    let index = from
+    while index < c.entries.len() {
+        total += container_entry_height(c.entries[index])
+        c.row_ends[index] = total
+        index += 1
+    }
+    c.height = total
+}
+
+priv fn child_lines_set(mut root: ChildLines, path: view Vec<u64>, move entry: ChildEntry, key: u64) -> bool {
+    let parents = Vec.new<ChildLines>()
+    let current = std.mem.replace(mut root, ChildLines {})
+    let depth: u64 = 0
+    let reachable = path.len() > 0
+    while reachable && depth + 1 < path.len() {
+        if path[depth] >= current.entries.len() {
+            reachable = false
+            continue
+        }
+        let taken = std.mem.replace(mut current.entries[path[depth]], ChildEntry.Lines([]))
+        match move taken {
+            .Nested(inner) => {
+                parents.push(current)
+                current = inner
+                depth += 1
+            },
+            other => {
+                current.entries[path[depth]] = other
+                reachable = false
+            },
+        }
+    }
+    if reachable && path[depth] <= current.entries.len() {
+        let index = path[depth]
+        if index == current.entries.len() {
+            child_lines_push(mut current, move entry, key)
+        } else {
+            current.entries[index] = entry
+            current.keys[index] = key
+            child_lines_recount(mut current, index)
+        }
+    } else {
+        reachable = false
+    }
+    while depth > 0 {
+        depth -= 1
+        let parent = std.mem.replace(mut parents[depth], ChildLines {})
+        parents.truncate(depth)
+        parent.entries[path[depth]] = ChildEntry.Nested(current)
+        child_lines_recount(mut parent, path[depth])
+        current = parent
+    }
+    root = current
+    reachable
 }
 
 /// Keeps the place at `row` as a path and text offset that can be found again after rewrapping.
@@ -126,23 +183,19 @@ pub fn ChildLines.anchor_at(c: view ChildLines, row: u64) -> Option<ChildLinesAn
         if current.entries.len() == 0 {
             return .None
         }
-        let index: u64 = 0
-        while index < current.entries.len() && offset >= container_entry_height(current.entries[index]) {
-            offset -= container_entry_height(current.entries[index])
-            index += 1
-        }
+        let index = child_lines_index_at(current, offset)
         if index >= current.entries.len() {
             return .None
+        }
+        if index > 0 {
+            offset -= current.row_ends[index - 1]
         }
         path.push(index)
         let entry_opt = current.entries.get_view(index)
         let .Some(entry) = entry_opt else {
             return .None
         }
-        let leaf_owned = match current.children.get_view(index) {
-            .Some(leaf) => leaf.to_owned(),
-            .None => return .None,
-        }
+        let key = current.keys[index]
         match entry {
             .Nested(inner) => {
                 current = inner
@@ -179,7 +232,7 @@ pub fn ChildLines.anchor_at(c: view ChildLines, row: u64) -> Option<ChildLinesAn
                 }
                 return .Some(ChildLinesAnchor {
                     path,
-                    component: leaf_owned,
+                    key,
                     text_before,
                     place,
                 })
@@ -200,26 +253,21 @@ pub fn ChildLines.row_of(c: view ChildLines, anchor: view ChildLinesAnchor) -> O
         if path_index >= current.entries.len() {
             return .None
         }
-        let previous: u64 = 0
-        while previous < path_index {
-            row += container_entry_height(current.entries[previous])
-            previous += 1
+        if path_index > 0 {
+            row += current.row_ends[path_index - 1]
         }
         let entry_opt = current.entries.get_view(path_index)
         let .Some(entry) = entry_opt else {
             return .None
         }
-        let leaf_owned = match current.children.get_view(path_index) {
-            .Some(leaf) => leaf.to_owned(),
-            .None => return .None,
-        }
+        let key = current.keys[path_index]
         let is_last = depth + 1 == path_len
         match entry {
             .Lines(lines) => {
                 if !is_last {
                     return .None
                 }
-                if !container_component_same(leaf_owned, anchor.component) {
+                if key != anchor.key {
                     return .None
                 }
                 let index: u64 = 0
@@ -288,10 +336,10 @@ pub fn Component.container(children: Vec<Component>) -> Component {
     Component.Container(ContainerComp { children: children.clone() })
 }
 
-/// Appends a child and discards cached child lines.
+/// Appends a child, keeping the cached rows of the others.
 pub fn ContainerComp.add_child(mut c: ContainerComp, child: Component) {
     c.children.push(child.clone())
-    container_invalidate_own(mut c)
+    container_mark_stale(mut c, [c.children.len() - 1])
 }
 
 /// Removes the child at `index`, returning whether one was removed.
@@ -341,13 +389,8 @@ pub fn ContainerComp.replace_child_at(mut c: ContainerComp, index: u64, child: C
     if index >= c.children.len() {
         return false
     }
-    let removed = c.children.try_remove(index)
-    let .Some(_) = removed else {
-        return false
-    }
-    let owned = child.clone()
-    container_insert_component(mut c.children, index, move owned)
-    container_invalidate_own(mut c)
+    c.children[index] = child.clone()
+    container_mark_stale(mut c, [index])
     true
 }
 
@@ -359,8 +402,9 @@ pub fn ContainerComp.clear(mut c: ContainerComp) {
 
 /// Discards cached child lines and cached state of every owned child component.
 pub fn ContainerComp.invalidate(mut c: ContainerComp) {
-    let updated = component_invalidate_tree(Component.Container(c.clone()))
-    match updated {
+    let owned = std.mem.replace(mut c, ContainerComp {})
+    let updated = component_invalidate_tree(Component.Container(owned))
+    match move updated {
         Component.Container(next) => {
             c = next
         },
@@ -368,76 +412,148 @@ pub fn ContainerComp.invalidate(mut c: ContainerComp) {
     }
 }
 
-/// Returns child lines kept by the last cached render of a plain container.
-pub fn get_rendered_child_lines(component: view Component) -> Option<ChildLines> {
+/// Borrows the cached child lines of a plain container when none of them is stale.
+pub fn get_rendered_child_lines(component: view Component) -> Option<view ChildLines> {
     match component {
-        Component.Container(s) => s.child_lines.clone(),
+        Component.Container(s) => {
+            if s.stale_paths.len() > 0 {
+                return .None
+            }
+            match s.child_lines {
+                .Some(lines) => .Some(lines),
+                .None => .None,
+            }
+        },
         _ => .None,
     }
 }
 
 /// Renders children into nested child lines without joining them.
 pub fn render_child_lines(children: Vec<Component>, width: u64) -> ChildLines {
-    let root_children = container_clone_components(children)
-    let stack = Vec.new<ChildLinesBuildFrame>()
-    stack.push(ChildLinesBuildFrame {
-        width,
-        children: root_children,
-        entries: Vec.new<ChildEntry>(),
-        index: 0,
-    })
-    let completed: Option<ChildLines> = .None
-    let running = true
-    while running {
-        if stack.len() == 0 {
-            running = false
-            continue
-        }
+    child_lines_build(children, [], width)
+}
+
+priv fn child_component_at(children: view Vec<Component>, path: view Vec<u64>) -> Option<view Component> {
+    if path.len() == 0 || path[0] >= children.len() {
+        return .None
+    }
+    component_at_path(children[path[0]], path, 1)
+}
+
+priv fn child_lines_build(children: view Vec<Component>, base: Vec<u64>, width: u64) -> ChildLines {
+    let path = base.clone()
+    let stack = Vec.new<ChildLines>()
+    let cursors = Vec.new<u64>()
+    stack.push(ChildLines { width })
+    cursors.push(0)
+    while stack.len() > 0 {
         let top = stack.len() - 1
-        let index = stack[top].index
-        if index >= stack[top].children.len() {
-            let popped = stack.try_pop()
-            let .Some(frame) = popped else {
-                running = false
-                continue
-            }
-            let built = ChildLines.new(frame.width, move frame.children, move frame.entries)
-            if stack.len() == 0 {
-                completed = .Some(built)
-                running = false
-            } else {
-                let parent_top = stack.len() - 1
-                stack[parent_top].entries.push(ChildEntry.Nested(built))
-            }
-            continue
-        }
-        stack[top].index = index + 1
-        let child_opt = stack[top].children.get_view(index)
-        let .Some(child) = child_opt else {
-            continue
-        }
-        let build = match child {
-            Component.Container(sub) => ContainerChildBuild.Nested(container_clone_components(sub.children)),
-            _ => ContainerChildBuild.Lines(Component.render(child, width)),
-        }
-        match build {
-            ContainerChildBuild.Nested(nested_children) => {
-                stack.push(ChildLinesBuildFrame {
-                    width,
-                    children: nested_children,
-                    entries: Vec.new<ChildEntry>(),
-                    index: 0,
-                })
+        path.push(cursors[top])
+        cursors[top] += 1
+        let step = match child_component_at(children, path) {
+            .Some(child) => match child {
+                Component.Container(_) => ChildLinesStep.Descend,
+                _ => {
+                    child_lines_push(mut stack[top], ChildEntry.Lines(Component.render(child, width)), container_component_key(child))
+                    ChildLinesStep.Rendered
+                },
             },
-            ContainerChildBuild.Lines(lines) => {
-                stack[top].entries.push(ChildEntry.Lines(lines))
+            .None => ChildLinesStep.Exhausted,
+        }
+        match step {
+            ChildLinesStep.Descend => {
+                stack.push(ChildLines { width })
+                cursors.push(0)
+            },
+            ChildLinesStep.Rendered => {
+                let _ = path.try_pop()
+            },
+            ChildLinesStep.Exhausted => {
+                let _ = path.try_pop()
+                let _ = cursors.try_pop()
+                let built = std.mem.replace(mut stack[top], ChildLines {})
+                stack.truncate(top)
+                if stack.len() == 0 {
+                    return built
+                }
+                let _ = path.try_pop()
+                child_lines_push(mut stack[top - 1], ChildEntry.Nested(built), CONTAINER_NESTED_KEY)
             },
         }
     }
-    match completed {
-        .Some(value) => value,
-        .None => ChildLines.new(width, Vec.new<Component>(), Vec.new<ChildEntry>()),
+    ChildLines { width }
+}
+
+/// Brings the cached rows up to date at `width`, rendering only children that changed since the last call.
+pub fn ContainerComp.refresh(mut c: ContainerComp, width: u64) -> ContainerRefresh {
+    let cached = std.mem.replace(mut c.child_lines, .None)
+    let stale = std.mem.replace(mut c.stale_paths, [])
+    let .Some(current) = cached else {
+        c.child_lines = .Some(render_child_lines(c.children, width))
+        return ContainerRefresh.Updated
     }
+    let lines = current
+    if lines.width != width {
+        c.child_lines = .Some(render_child_lines(c.children, width))
+        return ContainerRefresh.Rebuilt
+    }
+    let result = if stale.len() == 0 { ContainerRefresh.Reused } else { ContainerRefresh.Updated }
+    for path in stale {
+        let applied = match child_component_at(c.children, path) {
+            .Some(child) => match child {
+                Component.Container(_) => child_lines_set(
+                    mut lines,
+                    path,
+                    ChildEntry.Nested(child_lines_build(c.children, path, width)),
+                    CONTAINER_NESTED_KEY,
+                ),
+                _ => child_lines_set(
+                    mut lines,
+                    path,
+                    ChildEntry.Lines(Component.render(child, width)),
+                    container_component_key(child),
+                ),
+            },
+            .None => false,
+        }
+        if !applied {
+            c.child_lines = .Some(render_child_lines(c.children, width))
+            return ContainerRefresh.Updated
+        }
+    }
+    c.child_lines = .Some(lines)
+    result
+}
+
+priv fn container_path_starts_with(path: view Vec<u64>, prefix: view Vec<u64>) -> bool {
+    if prefix.len() > path.len() {
+        return false
+    }
+    let index: u64 = 0
+    while index < prefix.len() {
+        if path[index] != prefix[index] {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+priv fn container_mark_stale(mut c: ContainerComp, path: Vec<u64>) {
+    if c.child_lines.is_none() {
+        return
+    }
+    let kept = Vec.new<Vec<u64>>()
+    for existing in c.stale_paths {
+        if container_path_starts_with(path, existing) {
+            return
+        }
+        if !container_path_starts_with(existing, path) {
+            kept.push(existing.clone())
+        }
+    }
+    kept.push(path.clone())
+    c.stale_paths = kept
 }
 
 /// Renders a container's child lines fresh at `width`.
@@ -445,18 +561,26 @@ pub fn container_render_child_lines(c: view ContainerComp, width: u64) -> ChildL
     render_child_lines(c.children, width)
 }
 
-/// Renders the container's children joined into one line array.
+/// Renders the container's children joined into one line array, reusing current cached rows.
 pub fn render_container(c: view ContainerComp, width: u64) -> Vec<str> {
+    if c.stale_paths.len() == 0 {
+        match c.child_lines {
+            .Some(lines) => {
+                if lines.width == width {
+                    return lines.join_lines()
+                }
+            },
+            .None => {},
+        }
+    }
     let layout = render_child_lines(c.children, width)
     layout.join_lines()
 }
 
-/// Renders the container and records its child lines in the component state.
+/// Renders the container and keeps its child lines in the component state.
 pub fn render_container_cached(mut c: ContainerComp, width: u64) -> Vec<str> {
-    let layout = render_child_lines(c.children, width)
-    let lines = layout.join_lines()
-    c.child_lines = .Some(layout)
-    lines
+    let _ = c.refresh(width)
+    render_container(c, width)
 }
 
 pub fn container_handle_input(mut c: ContainerComp, data: str) -> KeyOutcome {
@@ -505,16 +629,11 @@ priv enum ComponentTag {
     AltScreenFlash,
 }
 
-priv enum ContainerChildBuild {
-    Lines(Vec<str>),
-    Nested(Vec<Component>),
-}
-
-priv struct ChildLinesBuildFrame {
-    width: u64,
-    children: Vec<Component>,
-    entries: Vec<ChildEntry>,
-    index: u64,
+@derive(Copy, Eq)
+priv enum ChildLinesStep {
+    Descend,
+    Rendered,
+    Exhausted,
 }
 
 @derive(Copy)
@@ -529,12 +648,8 @@ priv struct MouseDispatchFrame {
     child_index: u64,
 }
 
-priv struct InvalidateFrame {
-    parent: Component,
-    pending: Vec<Component>,
-    rebuilt: Vec<Component>,
-}
-
+priv const CONTAINER_NESTED_KEY: u64 = 0
+priv const CONTAINER_KEY_SALT: u64 = 0x9e3779b97f4a7c15
 priv const CONTAINER_ESC_BYTE: u8 = 27
 priv const CONTAINER_SPACE_CODE: u64 = 0x20
 priv const CONTAINER_NBSP_CODE: u64 = 0xA0
@@ -556,206 +671,89 @@ priv fn container_insert_component(mut children: Vec<Component>, index: u64, mov
     }
 }
 
-priv fn container_clone_components(children: Vec<Component>) -> Vec<Component> {
-    let out = Vec.new<Component>()
-    for child in children {
-        out.push(child.clone())
-    }
-    out
-}
-
-priv fn container_attach_children(move parent: Component, move children: Vec<Component>) -> Component {
-    match parent {
-        Component.Container(container_binding) => {
-            let container = container_binding
-            container.children = children
-            Component.Container(container)
-        },
-        Component.Box(box_binding) => {
-            let box = box_binding
-            box.children = children
-            Component.Box(box)
-        },
-        other => other,
-    }
-}
-
 priv fn component_invalidate_tree(move root: Component) -> Component {
-    let current = root
-    let stack = Vec.new<InvalidateFrame>()
-    let entering = true
-    while true {
-        if entering {
-            let copy = current.clone()
-            match move copy {
-                Component.Container(container_binding) => {
-                    let container = container_binding
-                    container_invalidate_own(mut container)
-                    let pending = container.children
-                    container.children = Vec.new<Component>()
-                    if pending.len() == 0 {
-                        current = Component.Container(container)
-                        entering = false
-                    } else {
-                        pending.reverse()
-                        let first_opt = pending.try_pop()
-                        match move first_opt {
-                            .Some(first) => {
-                                let owned_first = first
-                                stack.push(InvalidateFrame {
-                                    parent: Component.Container(container),
-                                    pending,
-                                    rebuilt: Vec.new<Component>(),
-                                })
-                                current = owned_first
-                            },
-                            .None => {
-                                current = Component.Container(container)
-                                entering = false
-                            },
-                        }
-                    }
-                },
-                Component.Box(box_binding) => {
-                    let box = box_binding
-                    box_clear_all_cache(mut box)
-                    let pending = box.children
-                    box.children = Vec.new<Component>()
-                    if pending.len() == 0 {
-                        current = Component.Box(box)
-                        entering = false
-                    } else {
-                        pending.reverse()
-                        let first_opt = pending.try_pop()
-                        match move first_opt {
-                            .Some(first) => {
-                                let owned_first = first
-                                stack.push(InvalidateFrame {
-                                    parent: Component.Box(box),
-                                    pending,
-                                    rebuilt: Vec.new<Component>(),
-                                })
-                                current = owned_first
-                            },
-                            .None => {
-                                current = Component.Box(box)
-                                entering = false
-                            },
-                        }
-                    }
-                },
-                Component.Text(s) => {
-                    let next = s
-                    TextComp.invalidate(mut next)
-                    current = Component.Text(next)
-                    entering = false
-                },
-                Component.TruncatedText(s) => {
-                    let next = s
-                    TruncatedTextComp.invalidate(mut next)
-                    current = Component.TruncatedText(next)
-                    entering = false
-                },
-                Component.Spacer(s) => {
-                    let next = s
-                    SpacerComp.invalidate(mut next)
-                    current = Component.Spacer(next)
-                    entering = false
-                },
-                Component.Input(s) => {
-                    let next = s
-                    InputComp.invalidate(mut next)
-                    current = Component.Input(next)
-                    entering = false
-                },
-                Component.Editor(s) => {
-                    let next = s
-                    EditorComp.invalidate(mut next)
-                    current = Component.Editor(next)
-                    entering = false
-                },
-                Component.SelectList(s) => {
-                    let next = s
-                    SelectListComp.invalidate(mut next)
-                    current = Component.SelectList(next)
-                    entering = false
-                },
-                Component.Loader(s) => {
-                    let next = s
-                    LoaderComp.invalidate(mut next)
-                    current = Component.Loader(next)
-                    entering = false
-                },
-                Component.CancellableLoader(s) => {
-                    let next = s
-                    CancellableLoaderComp.invalidate(mut next)
-                    current = Component.CancellableLoader(next)
-                    entering = false
-                },
-                Component.Markdown(s) => {
-                    let next = s
-                    MarkdownComp.invalidate(mut next)
-                    current = Component.Markdown(next)
-                    entering = false
-                },
-                Component.Image(s) => {
-                    let next = s
-                    ImageComp.invalidate(mut next)
-                    current = Component.Image(next)
-                    entering = false
-                },
-                Component.AltScreenFlash(s) => {
-                    let next = s
-                    AltScreenFlashComp.invalidate(mut next)
-                    current = Component.AltScreenFlash(next)
-                    entering = false
-                },
-                _ => {
-                    entering = false
-                },
-            }
-        } else {
-            let top = stack.len()
-            if top == 0 {
-                return current
-            } else {
-                let top_index = top - 1
-                stack[top_index].rebuilt.push(current.clone())
-                let next_opt = stack[top_index].pending.try_pop()
-                match move next_opt {
-                    .Some(next_child) => {
-                        let owned_next = next_child
-                        current = owned_next
-                        entering = true
-                    },
-                    .None => {
-                        let popped = stack.try_pop()
-                        match move popped {
-                            .Some(frame_binding) => {
-                                let frame = frame_binding
-                                current = container_attach_children(move frame.parent, move frame.rebuilt)
-                                entering = false
-                            },
-                            .None => {
-                                return current
-                            },
-                        }
-                    },
-                }
-            }
+    let tree = root
+    let pending = Vec.new<Vec<u64>>()
+    pending.push(Vec.new<u64>())
+    while pending.len() > 0 {
+        let .Some(path) = pending.try_pop() else {
+            break
+        }
+        let updated = component_update_at(mut tree, path) { (mut node: Component) -> u64 =>
+            component_invalidate_shallow(mut node)
+        }
+        let child_count = updated ?? 0
+        let index: u64 = 0
+        while index < child_count {
+            let child_path = path.clone()
+            child_path.push(index)
+            pending.push(child_path)
+            index += 1
         }
     }
-    return current
+    tree
+}
+
+priv fn component_invalidate_shallow(mut c: Component) -> u64 {
+    let owned = std.mem.replace(mut c, component_placeholder())
+    match move owned {
+        Component.Container(v) => {
+            let next = v
+            container_invalidate_own(mut next)
+            let count = next.children.len()
+            c = Component.Container(next)
+            count
+        },
+        Component.Box(v) => {
+            let next = v
+            box_clear_all_cache(mut next)
+            let count = next.children.len()
+            c = Component.Box(next)
+            count
+        },
+        Component.VStack(v) => {
+            let count = v.children.len()
+            c = Component.VStack(v)
+            count
+        },
+        Component.HStack(v) => {
+            let count = v.children.len()
+            c = Component.HStack(v)
+            count
+        },
+        Component.ScrollView(v) => {
+            let count = v.children.len()
+            c = Component.ScrollView(v)
+            count
+        },
+        Component.MouseRegion(v) => {
+            let count = v.children.len()
+            c = Component.MouseRegion(v)
+            count
+        },
+        other => {
+            c = other
+            Component.invalidate(mut c)
+            0
+        },
+    }
 }
 
 priv fn container_invalidate_own(mut c: ContainerComp) {
     c.child_lines = .None
+    c.stale_paths = []
 }
 
 priv fn container_entry_height(entry: view ChildEntry) -> u64 {
     match entry {
-        .Lines(lines) => lines.len(),
-        .Nested(child_lines) => child_lines.height,
+        .Lines(value) => {
+            let lines: view Vec<str> = value
+            lines.len()
+        },
+        .Nested(value) => {
+            let nested: view ChildLines = value
+            nested.height
+        },
     }
 }
 
@@ -821,6 +819,46 @@ priv fn container_component_same(a: view Component, b: view Component) -> bool {
     }
 }
 
+priv fn container_tag_key(tag: ComponentTag) -> u64 {
+    match tag {
+        ComponentTag.Container => 1,
+        ComponentTag.Spacer => 2,
+        ComponentTag.Text => 3,
+        ComponentTag.TruncatedText => 4,
+        ComponentTag.Box => 5,
+        ComponentTag.VStack => 6,
+        ComponentTag.HStack => 7,
+        ComponentTag.ScrollView => 8,
+        ComponentTag.Input => 9,
+        ComponentTag.Editor => 10,
+        ComponentTag.SelectList => 11,
+        ComponentTag.SettingsList => 12,
+        ComponentTag.Loader => 13,
+        ComponentTag.CancellableLoader => 14,
+        ComponentTag.Markdown => 15,
+        ComponentTag.Image => 16,
+        ComponentTag.MouseRegion => 17,
+        ComponentTag.AltScreenFlash => 18,
+    }
+}
+
+priv fn container_padding_seed(padding_x: u64, padding_y: u64) -> u64 {
+    std.hash.wymix(padding_x + 1, padding_y + CONTAINER_KEY_SALT)
+}
+
+priv fn container_component_key(c: view Component) -> u64 {
+    match c {
+        Component.Text(text) => std.hash.xxh64(text.text, container_padding_seed(text.padding_x, text.padding_y)),
+        Component.TruncatedText(text) => std.hash.xxh64(text.text, container_padding_seed(text.padding_x, text.padding_y) + 1),
+        Component.Spacer(spacer) => std.hash.wymix(spacer.lines + 1, container_tag_key(ComponentTag.Spacer)),
+        Component.Box(box) => std.hash.wymix(
+            container_padding_seed(box.padding_x, box.padding_y),
+            box.children.len() + container_tag_key(ComponentTag.Box),
+        ),
+        _ => container_tag_key(container_component_tag(c)),
+    }
+}
+
 priv fn container_count_text(line: str) -> u64 {
     let count: u64 = 0
     let i: u64 = 0
@@ -872,10 +910,9 @@ priv fn container_select_from(layout: view ChildLines, y: u64) -> Option<ChildSe
 }
 
 priv fn container_child_selection(c: view ContainerComp, width: u64, y: u64) -> Option<ChildSelection> {
-    let cached = c.child_lines
-    match cached {
+    match c.child_lines {
         .Some(layout) => {
-            if layout.width == width {
+            if layout.width == width && c.stale_paths.len() == 0 {
                 return container_select_from(layout, y)
             }
         },
@@ -886,8 +923,7 @@ priv fn container_child_selection(c: view ContainerComp, width: u64, y: u64) -> 
 }
 
 priv fn box_child_selection(c: view BoxComp, content_width: u64, content_y: u64) -> Option<ChildSelection> {
-    let cached = c.child_lines.clone()
-    match cached {
+    match c.child_lines {
         .Some(layout) => {
             if layout.width == content_width {
                 return container_select_from(layout, content_y)
@@ -904,6 +940,7 @@ priv fn dispatch_restore_child(move parent: Component, child_index: u64, move ch
         Component.Container(container) => {
             let next = container
             container_insert_component(mut next.children, child_index, move child)
+            container_mark_stale(mut next, [child_index])
             Component.Container(next)
         },
         Component.Box(box_value) => {

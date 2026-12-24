@@ -1,0 +1,412 @@
+namespace pi_coding_core
+
+pub const MAX_ENTRY_BYTES: u64 = 67_108_864
+pub const MAX_IMAGE_BYTES: u64 = 67_108_864
+
+priv const BINARY_MAGIC: str = "PIBLSES\n"
+priv const BINARY_VERSION: u64 = 1
+priv const BINARY_HEADER_BYTES: u64 = 16
+priv const JSONL_HEADER_PREFIX: str = "{\"pi_blood_session\":"
+priv const JSONL_VERSION: u64 = 1
+priv const JSONL_HEADER: str = "{\"pi_blood_session\":1}\n"
+priv const HEADER_PROBE_BYTES: u64 = 64
+
+priv const FRAME_MAGIC: u32 = 0x4652_4950
+priv const FRAME_END_MAGIC: u32 = 0x444E_4550
+priv const FRAME_FIXED_BYTES: u64 = 128
+priv const FRAME_SUM_AT: u64 = 8
+priv const FRAME_SUMMED_FROM: u64 = 12
+priv const FRAME_TRAILER_BYTES: u64 = 12
+priv const HEAD_BYTES_MAX: u64 = 4096
+priv const MIME_BYTES_MAX: u64 = 255
+priv const HASH_BYTES: u64 = 32
+priv const BLOB_HASH_AT: u64 = 136
+priv const BLOB_MIME_AT: u64 = 172
+priv const SUM_HEX_DIGITS: u64 = 8
+
+priv const LINE_START: str = "{\"sum\":\""
+priv const LINE_HEAD: str = "\",\"head\":"
+priv const LINE_BODY: str = ",\"body\":"
+priv const LINE_END: str = ",\"end\":\""
+priv const LINE_CLOSE: str = "\"}\n"
+
+priv const KIND_UNKNOWN: u16 = 0
+priv const KIND_META: u16 = 1
+priv const KIND_MESSAGE: u16 = 2
+priv const KIND_MODEL: u16 = 3
+priv const KIND_THINKING: u16 = 4
+priv const KIND_COMPACTION: u16 = 5
+priv const KIND_LEAF: u16 = 6
+priv const KIND_TITLE: u16 = 7
+priv const KIND_USAGE: u16 = 8
+priv const KIND_BLOB: u16 = 9
+priv const KIND_NAMES: [str; 10] = ["unknown", "meta", "message", "model", "thinking", "compaction", "leaf", "title", "usage", "blob"]
+
+priv const FLAG_NODE: u16 = 1
+priv const FLAG_IMAGES: u16 = 2
+priv const FLAG_ROLE_SHIFT: u16 = 4
+priv const FLAG_ROLE_MASK: u16 = 3
+
+@derive(Copy, Eq)
+priv struct SessionState {
+    leaf: u64 = 0
+    messages: u64 = 0
+    meta_at: u64 = 0
+    title_at: u64 = 0
+    model_at: u64 = 0
+    thinking_at: u64 = 0
+    usage_at: u64 = 0
+}
+
+priv struct BlobMeta {
+    mime_type: str = ""
+    width: u32 = 0
+    height: u32 = 0
+    byte_length: u64 = 0
+    hash: [u8; 32] = [0; 32]
+}
+
+priv struct FrameHead {
+    kind: u16 = 0
+    flags: u16 = 0
+    id: u64 = 0
+    parent: u64 = 0
+    at_ms: u64 = 0
+    state: SessionState = SessionState {}
+    body_length: u64 = 0
+    body_sum: u32 = 0
+    blob: BlobMeta = BlobMeta {}
+    head_length: u64 = 0
+}
+
+priv fn header_length(format: SessionFormat) -> u64 {
+    match format {
+        SessionFormat.Binary => BINARY_HEADER_BYTES,
+        SessionFormat.Jsonl => JSONL_HEADER.len(),
+    }
+}
+
+priv fn trailer_length(format: SessionFormat) -> u64 {
+    match format {
+        SessionFormat.Binary => FRAME_TRAILER_BYTES,
+        SessionFormat.Jsonl => LINE_END.len() + ID_HEX_DIGITS + LINE_CLOSE.len(),
+    }
+}
+
+priv fn frame_length(format: SessionFormat, head: view FrameHead) -> u64 {
+    head.head_length + head.body_length + trailer_length(format)
+}
+
+priv fn encode_header(format: SessionFormat) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(HEADER_PROBE_BYTES)
+    match format {
+        SessionFormat.Binary => {
+            out.push_str(BINARY_MAGIC)
+            out.push_u64_le(BINARY_VERSION)
+        },
+        SessionFormat.Jsonl => out.push_str(JSONL_HEADER),
+    }
+    out
+}
+
+priv fn check_header(format: SessionFormat, bytes: [u8]) fails { SessionError } {
+    match format {
+        SessionFormat.Binary => {
+            if bytes.len < BINARY_HEADER_BYTES || !std.bytes.starts_with(bytes, BINARY_MAGIC) {
+                fail SessionError.UnknownFormat
+            }
+            let version = std.bytes.load_u64_le(bytes, BINARY_MAGIC.len())
+            if version != BINARY_VERSION {
+                fail SessionError.UnsupportedVersion { version }
+            }
+        },
+        SessionFormat.Jsonl => {
+            if std.bytes.starts_with(bytes, JSONL_HEADER) {
+                return
+            }
+            if !std.bytes.starts_with(bytes, JSONL_HEADER_PREFIX) {
+                fail SessionError.UnknownFormat
+            }
+            let end = std.bytes.find_byte(bytes, 0, bytes.len, '\n')
+            let version = std.json.Cursor.new(bytes[0..end]).field("pi_blood_session")?.as_u64() catch {
+                std.json.Bad { .. } => fail SessionError.UnknownFormat,
+            }
+            if version == JSONL_VERSION {
+                fail SessionError.UnknownFormat
+            }
+            fail SessionError.UnsupportedVersion { version }
+        },
+    }
+}
+
+priv fn body_limit(format: SessionFormat, kind: u16) -> u64 {
+    if kind != KIND_BLOB {
+        return MAX_ENTRY_BYTES
+    }
+    match format {
+        SessionFormat.Binary => MAX_IMAGE_BYTES,
+        SessionFormat.Jsonl => blob_body_length(SessionFormat.Jsonl, MAX_IMAGE_BYTES),
+    }
+}
+
+priv fn blob_body_length(format: SessionFormat, byte_length: u64) -> u64 {
+    match format {
+        SessionFormat.Binary => byte_length,
+        SessionFormat.Jsonl => std.enc.base64_encoded_len(byte_length, std.enc.Base64.Standard) + 2,
+    }
+}
+
+priv fn encode_head(mut out: std.bytes.Bytes, format: SessionFormat, offset: u64, head: view FrameHead) {
+    match format {
+        SessionFormat.Binary => encode_binary_head(mut out, offset, head),
+        SessionFormat.Jsonl => encode_line_head(mut out, head),
+    }
+}
+
+priv fn encode_binary_head(mut out: std.bytes.Bytes, offset: u64, head: view FrameHead) {
+    let start = out.len()
+    let is_blob = head.kind == KIND_BLOB
+    let blob_bytes: u64 = if is_blob { 8 + HASH_BYTES + 4 + head.blob.mime_type.len() } else { 0 }
+    out.push_u32_le(FRAME_MAGIC)
+    out.push_u32_le((FRAME_FIXED_BYTES + blob_bytes).to_u32())
+    out.push_u32_le(0)
+    out.push_u16_le(head.kind)
+    out.push_u16_le(head.flags)
+    out.push_u64_le(offset)
+    out.push_u64_le(head.body_length)
+    out.push_u32_le(head.body_sum)
+    out.push_u32_le(0)
+    out.push_u64_le(head.id)
+    out.push_u64_le(head.parent)
+    out.push_u64_le(head.at_ms)
+    out.push_u64_le(head.state.leaf)
+    out.push_u64_le(head.state.messages)
+    out.push_u64_le(head.state.meta_at)
+    out.push_u64_le(head.state.title_at)
+    out.push_u64_le(head.state.model_at)
+    out.push_u64_le(head.state.thinking_at)
+    out.push_u64_le(head.state.usage_at)
+    out.push_u64_le(0)
+    if is_blob {
+        out.push_u32_le(head.blob.width)
+        out.push_u32_le(head.blob.height)
+        out.push_bytes(head.blob.hash)
+        push_text(mut out, head.blob.mime_type)
+    }
+    let sum = std.hash.crc32c(out.view_range(start + FRAME_SUMMED_FROM, out.len()))
+    out.put_u32_le(start + FRAME_SUM_AT, sum)
+}
+
+priv fn encode_line_head(mut out: std.bytes.Bytes, head: view FrameHead) {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("kind", KIND_NAMES[if head.kind < KIND_NAMES.len() { head.kind.to_u64() } else { 0 }])
+    w.field_u64("flags", head.flags.to_u64())
+    w.field_str("id", session_id_hex(head.id))
+    w.field_str("parent", session_id_hex(head.parent))
+    w.field_u64("at_ms", head.at_ms)
+    w.field_str("leaf", session_id_hex(head.state.leaf))
+    w.field_u64("messages", head.state.messages)
+    w.field_u64("meta_at", head.state.meta_at)
+    w.field_u64("title_at", head.state.title_at)
+    w.field_u64("model_at", head.state.model_at)
+    w.field_u64("thinking_at", head.state.thinking_at)
+    w.field_u64("usage_at", head.state.usage_at)
+    w.field_u64("body_length", head.body_length)
+    w.field_u64("body_sum", head.body_sum.to_u64())
+    if head.kind == KIND_BLOB {
+        w.field_str("mime_type", head.blob.mime_type)
+        w.field_u64("width", head.blob.width.to_u64())
+        w.field_u64("height", head.blob.height.to_u64())
+        w.field_u64("byte_length", head.blob.byte_length)
+        w.field_str("hash", std.enc.hex_32(head.blob.hash))
+    }
+    w.end_object()
+    out.push_str(LINE_START)
+    out.push_hex(std.hash.crc32c(w.view_of()).to_u64(), SUM_HEX_DIGITS, std.enc.Case.Lower)
+    out.push_str(LINE_HEAD)
+    out.push_bytes(w.view_of())
+    out.push_str(LINE_BODY)
+}
+
+priv fn encode_trailer(mut out: std.bytes.Bytes, format: SessionFormat, length: u64) {
+    match format {
+        SessionFormat.Binary => {
+            out.push_u64_le(length)
+            out.push_u32_le(FRAME_END_MAGIC)
+        },
+        SessionFormat.Jsonl => {
+            out.push_str(LINE_END)
+            out.push_hex(length, ID_HEX_DIGITS, std.enc.Case.Lower)
+            out.push_str(LINE_CLOSE)
+        },
+    }
+}
+
+priv fn parse_trailer(format: SessionFormat, bytes: [u8]) -> Option<u64> {
+    if bytes.len != trailer_length(format) {
+        return .None
+    }
+    match format {
+        SessionFormat.Binary => {
+            if std.bytes.load_u32_le(bytes, 8) != FRAME_END_MAGIC {
+                return .None
+            }
+            .Some(std.bytes.load_u64_le(bytes, 0))
+        },
+        SessionFormat.Jsonl => {
+            let digits = LINE_END.len()
+            if !std.bytes.starts_with(bytes, LINE_END) || !std.bytes.starts_with(bytes[digits + ID_HEX_DIGITS..], LINE_CLOSE) {
+                return .None
+            }
+            hex_to_u64(bytes[digits..digits + ID_HEX_DIGITS])
+        },
+    }
+}
+
+priv fn parse_head(format: SessionFormat, offset: u64, bytes: [u8]) -> Option<FrameHead> {
+    let head: Option<FrameHead> = try {
+        match format {
+            SessionFormat.Binary => parse_binary_head(offset, bytes)?,
+            SessionFormat.Jsonl => parse_line_head(bytes)?,
+        }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.json.Bad { .. } => Option.None,
+    }
+    if head is .Some(value) {
+        if value.body_length > body_limit(format, value.kind) {
+            return .None
+        }
+        if value.kind == KIND_BLOB && value.body_length != blob_body_length(format, value.blob.byte_length) {
+            return .None
+        }
+    }
+    head
+}
+
+priv fn parse_binary_head(offset: u64, bytes: [u8]) -> Option<FrameHead> fails { std.Malformed } {
+    if bytes.len < FRAME_FIXED_BYTES || std.bytes.load_u32_le(bytes, 0) != FRAME_MAGIC {
+        return .None
+    }
+    let length = std.bytes.load_u32_le(bytes, 4).to_u64()
+    if length < FRAME_FIXED_BYTES || length > bytes.len {
+        return .None
+    }
+    if std.hash.crc32c(bytes[FRAME_SUMMED_FROM..length]) != std.bytes.load_u32_le(bytes, FRAME_SUM_AT) {
+        return .None
+    }
+    if std.bytes.load_u64_le(bytes, 16) != offset {
+        return .None
+    }
+    let head = FrameHead {
+        kind: std.bytes.load_u16_le(bytes, 12),
+        flags: std.bytes.load_u16_le(bytes, 14),
+        body_length: std.bytes.load_u64_le(bytes, 24),
+        body_sum: std.bytes.load_u32_le(bytes, 32),
+        id: std.bytes.load_u64_le(bytes, 40),
+        parent: std.bytes.load_u64_le(bytes, 48),
+        at_ms: std.bytes.load_u64_le(bytes, 56),
+        state: SessionState {
+            leaf: std.bytes.load_u64_le(bytes, 64),
+            messages: std.bytes.load_u64_le(bytes, 72),
+            meta_at: std.bytes.load_u64_le(bytes, 80),
+            title_at: std.bytes.load_u64_le(bytes, 88),
+            model_at: std.bytes.load_u64_le(bytes, 96),
+            thinking_at: std.bytes.load_u64_le(bytes, 104),
+            usage_at: std.bytes.load_u64_le(bytes, 112),
+        },
+        head_length: length,
+    }
+    if head.kind == KIND_BLOB {
+        if length < BLOB_MIME_AT || length - BLOB_MIME_AT != std.bytes.load_u32_le(bytes, BLOB_MIME_AT - 4).to_u64() {
+            return .None
+        }
+        head.blob.width = std.bytes.load_u32_le(bytes, FRAME_FIXED_BYTES)
+        head.blob.height = std.bytes.load_u32_le(bytes, FRAME_FIXED_BYTES + 4)
+        for index in 0..HASH_BYTES {
+            head.blob.hash[index] = bytes[BLOB_HASH_AT + index]
+        }
+        head.blob.mime_type = std.bytes.to_str(bytes[BLOB_MIME_AT..length])?
+        head.blob.byte_length = head.body_length
+    }
+    .Some(head)
+}
+
+priv fn kind_from_name(name: [u8]) -> u16 {
+    for index in 0..KIND_NAMES.len() {
+        if std.bytes.eq(name, KIND_NAMES[index]) {
+            return index.to_u16()
+        }
+    }
+    KIND_UNKNOWN
+}
+
+priv fn parse_line_head(bytes: [u8]) -> Option<FrameHead> fails { std.Malformed, std.json.Bad } {
+    let json_at = LINE_START.len() + SUM_HEX_DIGITS + LINE_HEAD.len()
+    if bytes.len < json_at || !std.bytes.starts_with(bytes, LINE_START) {
+        return .None
+    }
+    if !std.bytes.starts_with(bytes[LINE_START.len() + SUM_HEX_DIGITS..], LINE_HEAD) {
+        return .None
+    }
+    let end = std.bytes.find(bytes, json_at, bytes.len, LINE_BODY)
+    if end == bytes.len {
+        return .None
+    }
+    let .Some(sum) = hex_to_u64(bytes[LINE_START.len()..LINE_START.len() + SUM_HEX_DIGITS]) else {
+        return .None
+    }
+    if std.hash.crc32c(bytes[json_at..end]).to_u64() != sum {
+        return .None
+    }
+    let head = FrameHead { head_length: end + LINE_BODY.len() }
+    let fields = std.json.Cursor.new(bytes[json_at..end])
+    while fields.next_field()? is .Some(field) {
+        let value = field.value
+        match std.bytes.to_str(field.key_raw)? {
+            "kind" => { head.kind = kind_from_name(value.as_str_raw()?) },
+            "flags" => { head.flags = value.as_u64()?.to_u16() },
+            "id" => { head.id = hex_to_u64(value.as_str_raw()?) ?? 0 },
+            "parent" => { head.parent = hex_to_u64(value.as_str_raw()?) ?? 0 },
+            "at_ms" => { head.at_ms = value.as_u64()? },
+            "leaf" => { head.state.leaf = hex_to_u64(value.as_str_raw()?) ?? 0 },
+            "messages" => { head.state.messages = value.as_u64()? },
+            "meta_at" => { head.state.meta_at = value.as_u64()? },
+            "title_at" => { head.state.title_at = value.as_u64()? },
+            "model_at" => { head.state.model_at = value.as_u64()? },
+            "thinking_at" => { head.state.thinking_at = value.as_u64()? },
+            "usage_at" => { head.state.usage_at = value.as_u64()? },
+            "body_length" => { head.body_length = value.as_u64()? },
+            "body_sum" => { head.body_sum = value.as_u64()?.to_u32() },
+            "mime_type" => { head.blob.mime_type = value.as_str()? },
+            "width" => { head.blob.width = value.as_u64()?.to_u32() },
+            "height" => { head.blob.height = value.as_u64()?.to_u32() },
+            "byte_length" => { head.blob.byte_length = value.as_u64()? },
+            "hash" => {
+                if std.enc.hex_decode(value.as_str()?, mut head.blob.hash)? != HASH_BYTES {
+                    return .None
+                }
+            },
+            _ => (),
+        }
+    }
+    .Some(head)
+}
+
+priv fn advance_state(state: SessionState, kind: u16, offset: u64) -> SessionState {
+    let next = state
+    if kind == KIND_META {
+        next.meta_at = offset
+        next.title_at = offset
+    } else if kind == KIND_MODEL {
+        next.model_at = offset
+    } else if kind == KIND_THINKING {
+        next.thinking_at = offset
+    } else if kind == KIND_TITLE {
+        next.title_at = offset
+    } else if kind == KIND_USAGE {
+        next.usage_at = offset
+    }
+    next
+}

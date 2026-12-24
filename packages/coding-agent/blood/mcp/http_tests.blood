@@ -1,0 +1,175 @@
+namespace pi_agent_mcp
+
+priv fn http_config(name: str, port: u64, path: str, extra: str) -> str {
+    "\"$name\":{\"url\":\"http://127.0.0.1:$port$path\"$extra}"
+}
+
+test "http server initializes, pages tools and carries headers and session" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let mock = start_mock_http("plain")?
+        defer stop_mock_http(move mock)
+        let manager = manager_for("${http_config("web", mock.port, "/mcp", ",\"headers\":{\"Authorization\":\"Bearer t1\",\"X-Key\":\"$$$$k\",\"User-Agent\":\"custom\"}")},${http_config("sse", mock.port, "/sse", "")}")?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        for status in manager.statuses() {
+            assert status.state is .Connected && status.tool_count == 19 && status.protocol_version == "2025-11-25"
+        }
+        assert run(mut manager, "mcp__web__echo", "{\"special\":\"headers\"}").text == r#"{"authorization":"Bearer t1","x-key":"$k","user-agent":"custom","mcp-protocol-version":"2025-11-25","accept":"application/json, text/event-stream"}"#
+        assert run(mut manager, "mcp__sse__echo", "{\"a\":1}").text == "{\"a\":1}"
+        let failed = run(mut manager, "mcp__web__fail", "{}")
+        assert failed.is_error && failed.text == "it broke"
+        assert run(mut manager, READ_RESOURCE_TOOL, "{\"server\":\"web\",\"uri\":\"mock://one\"}").text == "contents of mock://one"
+        assert run(mut manager, "mcp__web__echo", "{\"special\":\"sessions\"}").text == "2"
+        assert manager.set_enabled("sse", false)
+        for _round in 0..100 { manager.pump(TEST_WAIT_MS) }
+        assert run(mut manager, "mcp__web__echo", "{\"special\":\"sessions\"}").text == "1"
+    }
+}
+
+test "http call streams progress, resumes a dropped stream and follows list changes" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let mock = start_mock_http("plain")?
+        defer stop_mock_http(move mock)
+        let manager = manager_for(http_config("web", mock.port, "/mcp", ""))?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        manager.connections[0].config.timeout_ms = 400
+        let .Ok(id) = manager.start_call("mcp__web__progress", "{\"delay\":200}") else { assert false; return }
+        let seen: Vec<str> = []
+        let text = ""
+        for _round in 0..TEST_POLLS_MAX {
+            match manager.poll(id, 10) {
+                McpCallPoll.Running { progress } => if !progress.is_empty() && !seen.contains(progress) { seen.push(progress.clone()) },
+                McpCallPoll.Done { result } => {
+                    text = result.text.clone()
+                    break
+                },
+                McpCallPoll.Unknown => break,
+            }
+        }
+        assert text == "progressed" && seen.len() == 4
+        manager.connections[0].config.timeout_ms = 5_000
+        assert run(mut manager, "mcp__web__echo", "{\"special\":\"resume\"}").text == "{\"special\":\"resume\"}"
+        assert run(mut manager, "mcp__web__add_tool", "{}").text == "added"
+        for _round in 0..400 {
+            if has_tool(manager, "mcp__web__added") { break }
+            manager.pump(TEST_WAIT_MS)
+        }
+        assert has_tool(manager, "mcp__web__added")
+    }
+}
+
+test "http timeout and cancel close the request and tell the server" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let mock = start_mock_http("plain")?
+        defer stop_mock_http(move mock)
+        let manager = manager_for(http_config("web", mock.port, "/no-stream", ""))?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        assert manager.take_notices().len() == 1
+        let .Ok(id) = manager.start_call("mcp__web__hang", "{}") else { assert false; return }
+        for _round in 0..20 { assert manager.poll(id, TEST_WAIT_MS) is .Running { .. } }
+        assert manager.cancel(id)
+        for _round in 0..20 { manager.pump(TEST_WAIT_MS) }
+        manager.connections[0].config.timeout_ms = 200
+        let late = run(mut manager, "mcp__web__hang", "{}")
+        assert late.is_error && late.text == "MCP request timed out after 200ms"
+        for _round in 0..20 { manager.pump(TEST_WAIT_MS) }
+        manager.connections[0].config.timeout_ms = 5_000
+        let told = run(mut manager, "mcp__web__cancelled", "{}").text
+        assert told.contains("Aborted") && told.contains("Request timed out")
+        assert told.split("disconnected").len() == 3
+        assert manager.take_notices().is_empty()
+    }
+}
+
+test "http failures stay with their call and an expired session is renewed" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let mock = start_mock_http("plain")?
+        defer stop_mock_http(move mock)
+        let manager = manager_for(http_config("web", mock.port, "/mcp", ""))?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        assert run(mut manager, "mcp__web__garbage", "{}").text == "MCP server sent invalid JSON"
+        assert run(mut manager, "mcp__web__oversized", "{}").text.contains("exceeds 16777216 bytes")
+        assert run(mut manager, "mcp__web__crash", "{}").text.contains("connection closed before the response was complete")
+        assert run(mut manager, "mcp__web__echo", "{\"special\":\"status\"}").text == "MCP HTTP request failed with status 500: broken inside"
+        assert run(mut manager, "mcp__web__echo", "{\"special\":\"expire\"}").text == "{\"special\":\"expire\"}"
+        let renewed = run(mut manager, "mcp__web__echo", "{\"after\":true}")
+        assert !renewed.is_error && renewed.text == "{\"after\":true}"
+        assert first_status(manager).state is .Connected
+    }
+}
+
+test "http connection retries, sign-in and refused connections" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let mock = start_mock_http("plain")?
+        defer stop_mock_http(move mock)
+        let flaky = http_config("flaky", mock.port, "/flaky", "")
+        let locked = http_config("locked", mock.port, "/auth", ",\"headers\":{\"Authorization\":\"hunter2\"}")
+        let corp = http_config("corp", mock.port, "/mcp", ",\"auth\":{\"provider\":\"corp\"}")
+        let closed = "\"closed\":{\"url\":\"http://127.0.0.1:1/mcp\"}"
+        let manager = manager_for("$flaky,$locked,$corp,$closed")?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        let found = manager.statuses()
+        assert found[0].state is .Connected
+        assert found[1].state is .NeedsAuth && found[1].error.contains("requires sign-in") && !found[1].error.contains("hunter2")
+        assert found[2].state is .NeedsAuth && found[2].error.contains("/login corp")
+        assert found[3].state is .Failed && found[3].error.contains("could not connect to 127.0.0.1")
+        assert manager.auth_provider("corp") == "corp"
+        assert manager.set_bearer("corp", "fresh") && manager.reconnect("corp")
+        settle(mut manager)
+        assert run(mut manager, "mcp__corp__echo", "{\"special\":\"headers\"}").text.contains("\"authorization\":\"Bearer fresh\"")
+    }
+}
+
+test "https server works over TLS and an untrusted certificate is refused" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let mock = start_mock_http("tls")?
+        defer stop_mock_http(move mock)
+        provide { std.sys.TlsRoots.Test, http.tls.Live } {
+            let manager = manager_for("\"safe\":{\"url\":\"https://localhost:${mock.port}/mcp\"}")?
+            defer McpManager.shutdown(move manager)
+            manager.connect_all()
+            settle(mut manager)
+            assert !(first_status(manager).state is .Connected)
+            std.sys.TlsRoots.Test.set_pem(mock.certificate)
+            assert manager.reconnect("safe")
+            settle(mut manager)
+            assert first_status(manager).error == ""
+            assert run(mut manager, "mcp__safe__echo", "{\"a\":1}").text == "{\"a\":1}"
+        }
+    }
+}
+
+test "http stream of tiny lines keeps a bounded buffer" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let mock = start_mock_http("plain")?
+        defer stop_mock_http(move mock)
+        let manager = manager_for(http_config("web", mock.port, "/no-stream", ""))?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        let .Ok(id) = manager.start_call("mcp__web__echo", "{\"special\":\"flood\"}") else { assert false; return }
+        let largest: u64 = 0
+        let text = ""
+        for _round in 0..TEST_POLLS_MAX {
+            if manager.poll(id, TEST_WAIT_MS) is .Done(result) {
+                text = result.text.clone()
+                break
+            }
+            for i in 0..manager.connections[0].http[0].exchanges.len_linear() {
+                let exchange = manager.connections[0].http[0].exchanges[i]
+                largest = std.num.max(largest, exchange.incoming.len() + exchange.events.lines.pending.len())
+            }
+        }
+        assert text == "{\"special\":\"flood\"}"
+        assert largest > 0 && largest <= READ_CHUNK_BYTES * 2
+    }
+}

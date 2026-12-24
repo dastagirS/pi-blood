@@ -1,0 +1,277 @@
+namespace pi_agent_resources
+
+priv const TRUST_FILE_NAME: str = "trust.json"
+priv const TRUST_LOCK_ATTEMPTS_MAX: u64 = 10
+priv const TRUST_LOCK_DELAY_NS: i64 = 20_000_000
+priv const TRUST_LOCK_STALE_NS: i64 = 10_000_000_000
+priv const TRUST_REQUIRING_ENTRIES: [str; 8] = [
+    "settings.json", "mcp.json", "extensions", "skills", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md",
+]
+
+@derive(Copy, Eq)
+pub enum DefaultProjectTrust {
+    Ask,
+    Always,
+    Never,
+}
+
+@derive(Copy, Eq)
+pub enum ProjectTrust {
+    Trusted,
+    Untrusted,
+    NeedsPrompt,
+}
+
+@derive(Eq)
+pub struct TrustEntry {
+    pub path: str
+    pub trusted: bool
+}
+
+@derive(Eq)
+pub struct TrustUpdate {
+    pub path: str
+    pub decision: Option<bool>
+}
+
+@derive(Eq)
+pub struct TrustOption {
+    pub label: str
+    pub trusted: bool
+    pub updates: Vec<TrustUpdate>
+}
+
+pub struct ProjectTrustRequest {
+    pub cwd: str
+    pub agent_dir: str
+    pub home_dir: str = ""
+    pub override_decision: Option<bool> = .None
+    pub default_trust: DefaultProjectTrust = .Ask
+}
+
+pub fn resolve_project_trust(
+    request: ProjectTrustRequest,
+) -> ProjectTrust needs { std.sys.Fs, std.sys.Clock } fails { ResourceDiagnostic } {
+    if request.override_decision is .Some(trusted) {
+        return trust_state(trusted)
+    }
+    if read_trust_decision(request.agent_dir, request.cwd)? is .Some(entry) {
+        return trust_state(entry.trusted)
+    }
+    if trust_requiring_resources(request.cwd, request.home_dir).len() == 0 {
+        return .Trusted
+    }
+    match request.default_trust {
+        .Always => .Trusted,
+        .Never => .Untrusted,
+        .Ask => .NeedsPrompt,
+    }
+}
+
+priv fn trust_state(trusted: bool) -> ProjectTrust {
+    if trusted { .Trusted } else { .Untrusted }
+}
+
+pub fn trust_requiring_resources(cwd: str, home_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let locations = resolve_locations(cwd, "", home_dir)
+    let directory = canonical_path(locations.cwd)
+    let found = Vec.new<str>()
+    for name in TRUST_REQUIRING_ENTRIES {
+        let path = std.path.join(std.path.join(directory, PROJECT_CONFIG_DIRECTORY), name)
+        if !(path_kind(path) is .Missing) {
+            found.push(path)
+        }
+    }
+    let user_directory = if locations.home_dir.len() == 0 {
+        ""
+    } else {
+        user_agents_skill_directory(canonical_path(locations.home_dir))
+    }
+    for ancestor in ancestors(directory) {
+        let path = std.path.join(ancestor, ".agents/skills")
+        if path != user_directory && !(path_kind(path) is .Missing) {
+            found.push(path)
+        }
+    }
+    found
+}
+
+pub fn project_trust_options(cwd: str, include_session_only: bool) -> Vec<TrustOption> needs { std.sys.Fs } {
+    let path = canonical_path(resolve_locations(cwd, "", "").cwd)
+    let options = Vec.new<TrustOption>()
+    options.push(TrustOption {
+        label: "Trust",
+        trusted: true,
+        updates: [TrustUpdate { path: path.clone(), decision: .Some(true) }],
+    })
+    let parent = std.path.parent(path) ?? path.clone()
+    if parent != path {
+        options.push(TrustOption {
+            label: "Trust parent folder (${parent})",
+            trusted: true,
+            updates: [
+                TrustUpdate { path: parent.clone(), decision: .Some(true) },
+                TrustUpdate { path: path.clone(), decision: .None },
+            ],
+        })
+    }
+    if include_session_only {
+        options.push(TrustOption { label: "Trust (this session only)", trusted: true, updates: [] })
+    }
+    options.push(TrustOption {
+        label: "Do not trust",
+        trusted: false,
+        updates: [TrustUpdate { path, decision: .Some(false) }],
+    })
+    if include_session_only {
+        options.push(TrustOption { label: "Do not trust (this session only)", trusted: false, updates: [] })
+    }
+    options
+}
+
+pub fn read_trust_decision(
+    agent_dir: str,
+    cwd: str,
+) -> Option<TrustEntry> needs { std.sys.Fs, std.sys.Clock } fails { ResourceDiagnostic } {
+    let path = trust_file_path(agent_dir)
+    if path_kind(path) is .Missing {
+        return .None
+    }
+    lock_trust_file(path)?
+    let read = try read_trust_file(path)
+    unlock_trust_file(path)?
+    let entries = read?
+    for directory in ancestors(canonical_path(resolve_locations(cwd, "", "").cwd)) {
+        for entry in entries {
+            if entry.path == directory && entry.decision is .Some(trusted) {
+                return .Some(TrustEntry { path: directory.clone(), trusted })
+            }
+        }
+    }
+    .None
+}
+
+pub fn save_trust_decisions(
+    agent_dir: str,
+    updates: Vec<TrustUpdate>,
+) needs { std.sys.Fs, std.sys.Clock } fails { ResourceDiagnostic } {
+    let path = trust_file_path(agent_dir)
+    std.sys.Fs.make_dir_all(parent_directory(path)) catch {
+        std.sys.IoError { kind, .. } => fail trust_failure("could not create the agent folder: ${kind.message()}", path),
+    }
+    lock_trust_file(path)?
+    let written = try update_trust_file(path, updates)
+    unlock_trust_file(path)?
+    written?
+}
+
+priv fn update_trust_file(
+    path: str,
+    updates: Vec<TrustUpdate>,
+) needs { std.sys.Fs } fails { ResourceDiagnostic } {
+    let entries = if path_kind(path) is .Missing { Vec.new<TrustUpdate>() } else { read_trust_file(path)? }
+    for update in updates {
+        let key = canonical_path(resolve_locations(update.path, "", "").cwd)
+        entries.retain { entry => entry.path != key }
+        if update.decision is .Some(_) {
+            entries.push(TrustUpdate { path: key, decision: update.decision })
+        }
+    }
+    entries.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0..entries.len() {
+        out.push_str(if i == 0 { "\n  " } else { ",\n  " })
+        std.json.push_str(mut out, entries[i].path)
+        out.push_str(match entries[i].decision {
+            .Some(trusted) => if trusted { ": true" } else { ": false" },
+            .None => ": null",
+        })
+    }
+    out.push_str(if entries.len() == 0 { "}\n" } else { "\n}\n" })
+    std.sys.Fs.write(canonical_path(path), std.bytes.Bytes.into_vec(move out)) catch {
+        std.sys.IoError { kind, .. } => fail trust_failure("could not write trust store: ${kind.message()}", path),
+    }
+}
+
+priv fn read_trust_file(path: str) -> Vec<TrustUpdate> needs { std.sys.Fs } fails { ResourceDiagnostic } {
+    let content = read_text_file(path) catch {
+        ReadFailure { message } => fail trust_failure("Failed to read trust store: ${message}", path),
+    }
+    let json = std.json.Doc.parse(content) catch {
+        bad => fail trust_failure("Failed to read trust store: ${bad.format_in(std.bytes.of_str(content))}", path),
+    }
+    let root = json.root()
+    if !root.is_object() {
+        fail trust_failure("Invalid trust store: expected an object", path)
+    }
+    let index_by_path = Map.new<str, u64>()
+    let entries = Vec.new<TrustUpdate>()
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        let decision = field.value.as_bool()
+        if decision is .None && !field.value.is_null() {
+            fail trust_failure("Invalid trust store: value for \"${key}\" must be true, false, or null", path)
+        }
+        if index_by_path.lookup(key) is .Some(index) {
+            entries[index].decision = decision
+            continue
+        }
+        index_by_path.insert(key.clone(), entries.len())
+        entries.push(TrustUpdate { path: key, decision })
+    }
+    entries
+}
+
+priv fn trust_file_path(agent_dir: str) -> str needs { std.sys.Fs } {
+    std.path.join(canonical_unless_absolute(agent_dir), TRUST_FILE_NAME)
+}
+
+priv fn trust_failure(message: str, path: str) -> ResourceDiagnostic {
+    ResourceDiagnostic { severity: .Error, kind: .ProjectTrust, message: message.clone(), path: path.clone() }
+}
+
+priv fn lock_trust_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { ResourceDiagnostic } {
+    let lock_path = "${path}.lock"
+    for attempt in 0..TRUST_LOCK_ATTEMPTS_MAX {
+        let created = try std.sys.Fs.create_dir(lock_path)
+        match created {
+            .Ok(_) => return,
+            .Err(error) => {
+                if !(error.kind is .Exists) {
+                    fail trust_failure("could not lock trust store: ${error.kind.message()}", path)
+                }
+            }
+        }
+        if is_stale_lock(lock_path) {
+            std.sys.Fs.remove(lock_path) catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .NotFound) {
+                        fail trust_failure("could not remove a stale trust store lock: ${kind.message()}", path)
+                    }
+                }
+            }
+            continue
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: TRUST_LOCK_DELAY_NS })
+    }
+    fail trust_failure("trust store is locked by another process", path)
+}
+
+priv fn is_stale_lock(lock_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let stat = std.sys.Fs.stat(lock_path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    std.sys.Clock.wall().ns - stat.modified.ns > TRUST_LOCK_STALE_NS
+}
+
+priv fn unlock_trust_file(path: str) needs { std.sys.Fs } fails { ResourceDiagnostic } {
+    std.sys.Fs.remove("${path}.lock") catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) {
+                fail trust_failure("could not unlock trust store: ${kind.message()}", path)
+            }
+        }
+    }
+}

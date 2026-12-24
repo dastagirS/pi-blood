@@ -1,0 +1,592 @@
+namespace pi_coding_agent
+
+pub const IMAGE_PREVIEW_PIXELS_MAX: u64 = 16_000_000
+pub const IMAGE_PREVIEW_EDGE_MAX: u64 = 1_200
+pub const IMAGE_PREVIEW_BYTES_MAX: u64 = 16_777_216
+pub const IMAGE_PREVIEW_CACHE_BYTES_MAX: u64 = 33_554_432
+pub const IMAGE_IDLE_MS: u64 = 250
+pub const IMAGES_SUPPLIED_PER_POLL_MAX: u64 = 4
+pub const IMAGE_BYTES_SUPPLIED_PER_POLL_MAX: u64 = 8_388_608
+pub const REQUEST_IMAGE_BYTES_MAX: u64 = 20_971_520
+pub const REQUEST_IMAGES_MAX: u64 = 100
+pub const ATTACHED_IMAGES_MAX: u64 = 20
+priv const IMAGE_HEADER_CHUNKS_MAX: u64 = 4_096
+priv const IMAGE_COMMAND: str = "image"
+priv const FILE_URL_PREFIX: str = "file://"
+
+pub struct ImagesFeature {
+    priv ids_by_blob: Map<u64, u64> = Map.new<u64, u64>()
+    priv known: Vec<KnownImage> = Vec.new<KnownImage>()
+    priv previews: Map<u64, str> = Map.new<u64, str>()
+    priv preview_bytes: u64 = 0
+    priv failed: Set<u64> = Set.new<u64>()
+    priv lane: u64 = 0
+    priv converting: Option<u64> = .None
+    priv attached: Vec<AttachedImage> = Vec.new<AttachedImage>()
+    priv attached_session_id: str = ""
+    priv omitted: OmittedImages = OmittedImages {}
+    priv omitted_so_far: OmittedImages = OmittedImages {}
+    priv omitted_shown: OmittedImages = OmittedImages {}
+}
+
+@derive(Copy)
+priv struct KnownImage {
+    blob_id: u64
+    display: tui_terminal.ImageDimensions
+}
+
+priv struct AttachedImage {
+    name: str
+    image: pi_coding_core.ImageRef
+}
+
+@derive(Copy, Eq)
+priv struct OmittedImages {
+    over_limit: u64 = 0
+    unreadable: u64 = 0
+}
+
+priv struct ImageJob {
+    image_id: u64
+    bytes: Vec<u8>
+}
+
+priv struct ConvertedImage {
+    image_id: u64
+    preview: Option<str>
+}
+
+priv linear struct ImageLane {
+    jobs: std.sync.Sink<ImageJob>
+    done: std.sync.Shared<std.sync.Mutex<Vec<ConvertedImage>>>
+}
+
+pub fn images_commands() -> Vec<pi_coding_ui.UiCommand> {
+    [pi_coding_ui.UiCommand {
+        name: IMAGE_COMMAND.clone(),
+        description: "Attach an image to the next prompt, or remove attached images",
+        argument_hint: "<path>|clear",
+    }]
+}
+
+pub fn run_with_image_worker(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let jobs = std.sync.Channel.new<ImageJob>(1)
+    let done = std.sync.Shared.new_mutex<Vec<ConvertedImage>>([])
+    open_image_lane(mut app, jobs, done)
+    let code: u8 = 1
+    scope {
+        let worker = fork { convert_queued_images(jobs, done.share()) }
+        code = run_coding_agent(mut app)
+        close_image_lane(mut app, jobs)
+        let _ = std.tasks.Task.join(move worker).is_ok()
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move done)
+    code
+}
+
+priv fn open_image_lane(
+    mut app: CodingApp,
+    jobs: view std.sync.Channel<ImageJob>,
+    done: view std.sync.Shared<std.sync.Mutex<Vec<ConvertedImage>>>,
+) {
+    app.images_feature.lane = match move std.hot.try_box_new<ImageLane>(ImageLane { jobs: jobs.sink(), done: done.share() }) {
+        Result.Ok(handle) => handle,
+        Result.Err(back) => {
+            release_lane(move back)
+            0
+        },
+    }
+}
+
+priv fn close_image_lane(mut app: CodingApp, jobs: view std.sync.Channel<ImageJob>) {
+    match move std.hot.try_box_take<ImageLane>(app.images_feature.lane) {
+        Option.Some(lane) => release_lane(move lane),
+        Option.None => (),
+    }
+    app.images_feature.lane = 0
+    app.images_feature.converting = Option.None
+    std.sync.Channel.close(jobs)
+}
+
+priv fn release_lane(move lane: ImageLane) {
+    let ImageLane { jobs, done } = move lane
+    std.sync.Sink.release(move jobs)
+    std.sync.Shared.release_mutex(move done)
+}
+
+priv fn convert_queued_images(
+    jobs: view std.sync.Channel<ImageJob>,
+    move done: std.sync.Shared<std.sync.Mutex<Vec<ConvertedImage>>>,
+) {
+    let running = true
+    while running {
+        let next: Option<ImageJob> = try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None }
+        match move next {
+            Option.Some(job) => {
+                let preview = image_preview(job.bytes)
+                std.sync.Shared.with_mutex(done) { mut items => items.push(ConvertedImage { image_id: job.image_id, preview }) }
+            },
+            Option.None => {
+                running = false
+            },
+        }
+    }
+    std.sync.Shared.release_mutex(move done)
+}
+
+priv fn image_preview(bytes: [u8]) -> Option<str> {
+    match move display_png(bytes) {
+        Option.Some(png) => Option.Some(std.enc.base64_str(png, std.enc.Base64.Standard)),
+        Option.None => Option.None,
+    }
+}
+
+priv fn display_png(bytes: [u8]) -> Option<Vec<u8>> {
+    let caps = image.Caps { max_pixels: IMAGE_PREVIEW_PIXELS_MAX, max_chunks: IMAGE_HEADER_CHUNKS_MAX }
+    try {
+        let decoded = image.decode(bytes, caps)?
+        let display = display_dimensions(decoded.w.to_u64(), decoded.h.to_u64())
+        if display.width_px != decoded.w.to_u64() || display.height_px != decoded.h.to_u64() {
+            decoded = image.resample(decoded, display.width_px.to_u32(), display.height_px.to_u32(), .Box)?
+        } else if pi_agent_tools.image_mime_type(bytes) == Option.Some("image/png") {
+            let original = Vec.with_capacity<u8>(bytes.len)
+            original.push_bytes(bytes)
+            return Option.Some(original)
+        }
+        Option.Some(image.png_encode(decoded)?)
+    } catch {
+        image.Error.Malformed => Option.None,
+        image.Error.Unsupported => Option.None,
+        image.Error.PixelLimit { .. } => Option.None,
+    }
+}
+
+priv fn display_dimensions(width: u64, height: u64) -> tui_terminal.ImageDimensions {
+    let longest = std.num.max(width, height)
+    if longest <= IMAGE_PREVIEW_EDGE_MAX {
+        return tui_terminal.ImageDimensions { width_px: width, height_px: height }
+    }
+    tui_terminal.ImageDimensions {
+        width_px: std.num.max(width * IMAGE_PREVIEW_EDGE_MAX / longest, 1),
+        height_px: std.num.max(height * IMAGE_PREVIEW_EDGE_MAX / longest, 1),
+    }
+}
+
+pub fn CodingApp.start_images(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let _ = now_ms
+    app.ui.screen.set_terminal_environment(tui_terminal.TerminalEnvironment.from_process())
+}
+
+pub fn CodingApp.poll_images(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    app.drop_attachments_of_other_session(now_ms)
+    app.attach_pasted_image(now_ms)
+    app.show_omitted_images(now_ms)
+    app.collect_previews()
+    app.supply_visible_images()
+    let is_idle = !app.busy && now_ms >= app.ui.last_input_ms + IMAGE_IDLE_MS
+    if is_idle && app.images_feature.converting.is_none() {
+        if app.next_image_to_convert() is .Some(image_id) {
+            app.convert_image(image_id)
+            app.supply_visible_images()
+        }
+    }
+}
+
+pub fn CodingApp.stop_images(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    app.images_feature.previews.clear()
+    app.images_feature.preview_bytes = 0
+}
+
+priv fn CodingApp.collect_previews(mut app: CodingApp) {
+    let finished = std.hot.try_with_box_mut<ImageLane, Vec<ConvertedImage>>(app.images_feature.lane) { mut lane =>
+        std.sync.Shared.try_with_mutex(lane.done) { mut items => std.mem.take(mut items) } ?? []
+    } ?? []
+    for converted in move finished {
+        app.images_feature.converting = Option.None
+        keep_preview(mut app.images_feature, converted.image_id, converted.preview)
+    }
+}
+
+priv fn keep_preview(mut feature: ImagesFeature, image_id: u64, preview: Option<str>) {
+    let .Some(png_base64) = preview else {
+        let _ = feature.failed.insert(image_id)
+        return
+    }
+    if png_base64.len() > IMAGE_PREVIEW_CACHE_BYTES_MAX {
+        let _ = feature.failed.insert(image_id)
+        return
+    }
+    while feature.previews.len() > 0 && feature.preview_bytes + png_base64.len() > IMAGE_PREVIEW_CACHE_BYTES_MAX {
+        let oldest = feature.previews.keys_view()[0]
+        if feature.previews.shift_remove(oldest) is .Some(evicted) {
+            feature.preview_bytes -= evicted.len()
+        }
+    }
+    feature.preview_bytes += png_base64.len()
+    feature.previews.insert(image_id, png_base64.clone())
+}
+
+priv fn CodingApp.supply_visible_images(mut app: CodingApp) {
+    let requests = app.ui.screen.image_requests.clone()
+    let supplied: u64 = 0
+    let supplied_bytes: u64 = 0
+    for image_id in requests {
+        if app.images_feature.failed.contains(image_id) {
+            app.ui.screen.mark_image_unavailable(image_id)
+        } else if supplied < IMAGES_SUPPLIED_PER_POLL_MAX && supplied_bytes < IMAGE_BYTES_SUPPLIED_PER_POLL_MAX {
+            let sent = app.supply_preview(image_id)
+            if sent > 0 {
+                supplied += 1
+                supplied_bytes += sent
+            }
+        }
+    }
+}
+
+priv fn CodingApp.supply_preview(mut app: CodingApp, image_id: u64) -> u64 {
+    let .Some(png_base64) = app.images_feature.previews.shift_remove(image_id) else {
+        return 0
+    }
+    let sent = png_base64.len()
+    app.ui.screen.supply_image(image_id, png_base64.clone(), app.images_feature.known[image_id - 1].display)
+    app.images_feature.previews.insert(image_id, png_base64)
+    sent
+}
+
+priv fn CodingApp.next_image_to_convert(app: view CodingApp) -> Option<u64> {
+    let feature: view ImagesFeature = app.images_feature
+    for image_id in app.ui.screen.image_requests {
+        if !feature.previews.contains(image_id) && !feature.failed.contains(image_id) {
+            return Option.Some(image_id)
+        }
+    }
+    if !(app.ui.screen.image_protocol is .Kitty) {
+        return Option.None
+    }
+    for attached in feature.attached {
+        if feature.ids_by_blob.lookup(attached.image.blob_id) is .Some(image_id) {
+            if !feature.previews.contains(image_id) && !feature.failed.contains(image_id) && preview_problem(attached.image).is_none() {
+                return Option.Some(image_id)
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn CodingApp.convert_image(mut app: CodingApp, image_id: u64) needs { std.sys.Fs } {
+    let bytes = match move app.read_session_image(app.images_feature.known[image_id - 1].blob_id) {
+        Result.Ok(value) => value,
+        Result.Err(_) => {
+            keep_preview(mut app.images_feature, image_id, Option.None)
+            return
+        },
+    }
+    if app.images_feature.lane == 0 {
+        keep_preview(mut app.images_feature, image_id, image_preview(bytes))
+        return
+    }
+    let queued = std.hot.try_with_box_mut<ImageLane, bool>(app.images_feature.lane) { mut lane =>
+        lane.jobs.try_send(ImageJob { image_id, bytes: std.mem.take(mut bytes) }).is_ok()
+    } ?? false
+    if queued {
+        app.images_feature.converting = Option.Some(image_id)
+    }
+}
+
+pub fn CodingApp.run_images_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if name != IMAGE_COMMAND {
+        return false
+    }
+    let path = argument.trim()
+    if path == "clear" {
+        app.clear_attachments()
+        app.ui.flash("Attached images removed", now_ms)
+    } else if path.len() == 0 {
+        app.ui.flash("Use /image <path> to attach an image, or /image clear", now_ms)
+    } else {
+        match attach_image(mut app, path, now_ms) {
+            Result.Ok(message) => app.ui.flash(message, now_ms),
+            Result.Err(reason) => app.ui.add_error_message(reason),
+        }
+    }
+    true
+}
+
+pub fn CodingApp.answer_images_request(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let _ = answer.is_some()
+    app.ui.flash("Unknown request ${request_id}", now_ms)
+}
+
+priv fn CodingApp.attach_pasted_image(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(pasted) = app.ui.pasted_image_path() else {
+        return
+    }
+    let exists: bool = try { std.sys.Fs.exists(app.image_file_path(pasted))? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        app.ui.finish_pasted_image(false)
+        return
+    }
+    match attach_image(mut app, pasted, now_ms) {
+        Result.Ok(message) => {
+            app.ui.finish_pasted_image(true)
+            app.ui.flash(message, now_ms)
+        },
+        Result.Err(reason) => {
+            app.ui.finish_pasted_image(false)
+            app.ui.flash(reason, now_ms)
+        },
+    }
+}
+
+priv fn CodingApp.image_file_path(app: view CodingApp, typed: str) -> str needs { std.sys.Env } {
+    let path = typed.trim()
+    if path.len() >= 2 && (path.starts_with("\"") && path.ends_with("\"") || path.starts_with("'") && path.ends_with("'")) {
+        path = path[1..path.len() - 1].clone()
+    } else if path.starts_with(FILE_URL_PREFIX) {
+        let decoded = ""
+        std.enc.push_percent_decode_lossy(mut decoded, path[FILE_URL_PREFIX.len()..])
+        path = decoded
+    } else if !std.os.windows() {
+        path = unescaped_path(path)
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+            return std.path.join(home, path[2..].clone())
+        }
+    }
+    std.path.join(app.config.workspace_root, path)
+}
+
+priv fn unescaped_path(path: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < path.len() {
+        if path.byte(at) == '\\' && at + 1 < path.len() {
+            out.push(path[from..at])
+            from = at + 1
+            at += 1
+        }
+        at += 1
+    }
+    out.push(path[from..path.len()])
+    out
+}
+
+priv fn attach_image(mut app: CodingApp, typed: str, now_ms: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if app.images_feature.attached.len() >= ATTACHED_IMAGES_MAX {
+        return Result.Err("At most ${ATTACHED_IMAGES_MAX} images can be attached to one prompt")
+    }
+    let path = app.image_file_path(typed)
+    let name = std.path.file_name(path) ?? path.clone()
+    let read: Result<std.bytes.Bytes, str> = try {
+        let size = std.sys.Fs.stat(path)?.len
+        if size > pi_agent_tools.IMAGE_FILE_BYTES_MAX {
+            return Result.Err("${name} is ${size} bytes; the limit for an image is ${pi_agent_tools.IMAGE_FILE_BYTES_MAX} bytes")
+        }
+        Result.Ok(std.sys.Fs.read_regular_bounded(path, pi_agent_tools.IMAGE_FILE_BYTES_MAX)?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err("Could not read ${name}: ${kind.message()}"),
+    }
+    let bytes = match move read {
+        Result.Ok(value) => value,
+        Result.Err(reason) => return Result.Err(reason),
+    }
+    let .Some(mime_type) = pi_agent_tools.image_mime_type(bytes.view_of()) else {
+        return Result.Err("${name} is not a PNG, JPEG, GIF or WebP image")
+    }
+    let size = pi_coding_core.image_size(bytes.view_of())
+    if size.width == 0 || size.height == 0 {
+        return Result.Err("${name} is damaged: its size could not be read")
+    }
+    match app.add_session_image(mime_type, bytes.view_of(), now_ms) {
+        Result.Ok(stored) => {
+            let _ = app.image_id_for(stored)
+            app.images_feature.attached.push(AttachedImage { name: tui_utils.replace_control_characters(name), image: stored.clone() })
+            app.images_feature.attached_session_id = app.session.id.clone()
+            app.show_attachments()
+        },
+        Result.Err(reason) => return Result.Err("Could not store ${name}: ${reason}"),
+    }
+    if app.config.provider.model.supports_images {
+        Result.Ok("Attached ${name}")
+    } else {
+        Result.Ok("Attached ${name}, but ${app.config.provider.model.id} cannot see images and gets a note instead")
+    }
+}
+
+priv fn CodingApp.show_attachments(mut app: CodingApp) {
+    let names = Vec.new<str>()
+    for attached in app.images_feature.attached {
+        names.push(attached.name.clone())
+    }
+    app.ui.set_attachments(names)
+}
+
+priv fn CodingApp.clear_attachments(mut app: CodingApp) {
+    app.images_feature.attached.clear()
+    app.show_attachments()
+}
+
+priv fn CodingApp.drop_attachments_of_other_session(mut app: CodingApp, now_ms: u64) {
+    if app.images_feature.attached.len() > 0 && app.images_feature.attached_session_id != app.session.id {
+        app.clear_attachments()
+        app.ui.flash("Attached images were removed because the session changed", now_ms)
+    }
+}
+
+pub fn CodingApp.take_attached_images(mut app: CodingApp) -> Vec<pi_coding_core.ImageRef> {
+    let taken = Vec.new<pi_coding_core.ImageRef>()
+    if app.images_feature.attached.len() == 0 {
+        return taken
+    }
+    if app.images_feature.attached_session_id == app.session.id {
+        for attached in app.images_feature.attached {
+            taken.push(attached.image.clone())
+        }
+    }
+    app.clear_attachments()
+    for stored in taken {
+        let _ = app.supply_preview(app.image_id_for(stored))
+    }
+    taken
+}
+
+pub fn CodingApp.store_tool_image(mut app: CodingApp, mut result: pi_agent_tools.ToolResult, now_ms: u64) -> Vec<pi_coding_core.ImageRef> needs { std.sys.Fs } {
+    let images = Vec.new<pi_coding_core.ImageRef>()
+    let .Some(read) = std.mem.take(mut result.image) else {
+        return images
+    }
+    match app.add_session_image(read.mime_type, read.bytes.view_of(), now_ms) {
+        Result.Ok(stored) => images.push(stored.clone()),
+        Result.Err(reason) => {
+            result.is_error = true
+            result.output = "The image could not be stored: ${reason}"
+        },
+    }
+    images
+}
+
+pub fn CodingApp.message_images(mut app: CodingApp, message: view pi_coding_core.ConversationMessage) -> Vec<pi_provider.ProviderImage> needs { std.sys.Fs } {
+    let images = Vec.with_capacity<pi_provider.ProviderImage>(message.images.len())
+    if !app.config.provider.model.supports_images {
+        for stored in message.images {
+            images.push(pi_provider.ProviderImage { mime_type: stored.mime_type.clone() })
+        }
+        return images
+    }
+    let later = later_request_images(app.session, message.id)
+    let count = later.count
+    let bytes = later.bytes
+    let omitted = app.images_feature.omitted_so_far
+    for stored in message.images {
+        count += 1
+        bytes += encoded_image_bytes(stored)
+        if count > REQUEST_IMAGES_MAX || bytes > REQUEST_IMAGE_BYTES_MAX {
+            omitted.over_limit += 1
+            continue
+        }
+        match app.read_session_image(stored.blob_id) {
+            Result.Ok(data) => images.push(pi_provider.ProviderImage {
+                mime_type: stored.mime_type.clone(),
+                data: std.enc.base64_str(data, std.enc.Base64.Standard),
+            }),
+            Result.Err(_) => {
+                omitted.unreadable += 1
+            },
+        }
+    }
+    if later.count == 0 {
+        app.images_feature.omitted = omitted
+        omitted = OmittedImages {}
+    }
+    app.images_feature.omitted_so_far = omitted
+    images
+}
+
+@derive(Copy)
+priv struct RequestImages {
+    count: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn encoded_image_bytes(stored: view pi_coding_core.ImageRef) -> u64 {
+    std.enc.base64_encoded_len(std.num.min(stored.byte_length, REQUEST_IMAGE_BYTES_MAX), std.enc.Base64.Standard)
+}
+
+priv fn later_request_images(session: view pi_coding_core.AgentSession, message_id: u64) -> RequestImages {
+    let later = RequestImages {}
+    let index = session.messages.len()
+    while index > 0 {
+        index -= 1
+        if session.messages[index].id == message_id || later.count > REQUEST_IMAGES_MAX || later.bytes > REQUEST_IMAGE_BYTES_MAX {
+            return later
+        }
+        for stored in session.messages[index].images {
+            later.count += 1
+            later.bytes += encoded_image_bytes(stored)
+        }
+    }
+    RequestImages {}
+}
+
+priv fn CodingApp.show_omitted_images(mut app: CodingApp, now_ms: u64) {
+    let omitted = app.images_feature.omitted
+    let shown = app.images_feature.omitted_shown
+    if omitted == shown {
+        return
+    }
+    app.images_feature.omitted_shown = omitted
+    if omitted.over_limit > shown.over_limit {
+        app.ui.flash("${omitted.over_limit} older images were left out to keep the request small", now_ms)
+    } else if omitted.unreadable > shown.unreadable {
+        app.ui.flash("${omitted.unreadable} images could not be read and were not sent", now_ms)
+    }
+}
+
+priv fn CodingApp.image_id_for(mut app: CodingApp, stored: view pi_coding_core.ImageRef) -> u64 {
+    if app.images_feature.ids_by_blob.lookup(stored.blob_id) is .Some(image_id) {
+        return image_id
+    }
+    app.images_feature.known.push(KnownImage {
+        blob_id: stored.blob_id,
+        display: display_dimensions(stored.width.to_u64(), stored.height.to_u64()),
+    })
+    let image_id = app.images_feature.known.len()
+    app.images_feature.ids_by_blob.insert(stored.blob_id, image_id)
+    image_id
+}
+
+priv fn preview_problem(stored: view pi_coding_core.ImageRef) -> Option<str> {
+    let width = stored.width.to_u64()
+    let height = stored.height.to_u64()
+    if width == 0 || height == 0 {
+        return Option.Some("[Image: [${stored.mime_type}] has no readable size and cannot be shown]")
+    }
+    if width * height > IMAGE_PREVIEW_PIXELS_MAX || stored.byte_length > IMAGE_PREVIEW_BYTES_MAX {
+        return Option.Some("[Image: [${stored.mime_type}] ${width}x${height} is too large to preview]")
+    }
+    Option.None
+}
+
+pub fn CodingApp.show_message_images(mut app: CodingApp, images: Vec<pi_coding_core.ImageRef>) {
+    if images.len() == 0 {
+        return
+    }
+    let shown = Vec.with_capacity<pi_coding_ui.UiImage>(images.len())
+    for stored in images {
+        let image_id = app.image_id_for(stored)
+        let display = app.images_feature.known[image_id - 1].display
+        shown.push(pi_coding_ui.UiImage {
+            image_id,
+            mime_type: stored.mime_type.clone(),
+            width_px: stored.width.to_u64(),
+            height_px: stored.height.to_u64(),
+            display_width_px: display.width_px,
+            display_height_px: display.height_px,
+            note: preview_problem(stored) ?? "",
+        })
+    }
+    app.ui.add_images(shown)
+}

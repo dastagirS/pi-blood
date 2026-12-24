@@ -1,0 +1,313 @@
+namespace pi_agent_resources
+
+priv const MAX_DESCRIPTION_PREVIEW_LENGTH: u64 = 60
+priv const MAX_EXPANDED_PROMPT_BYTES: u64 = 4_194_304
+priv const ALL_ARGUMENTS_NAME: str = "ARGUMENTS"
+
+@derive(Eq)
+pub struct PromptTemplate {
+    pub name: str
+    pub description: str
+    pub argument_hint: Option<str> = .None
+    pub content: str
+    pub path: str
+    pub origin: ResourceOrigin
+}
+
+@derive(Copy, Eq)
+pub struct ExpansionTooLarge {
+    pub limit_bytes: u64
+}
+
+@derive(Copy)
+priv enum ArgumentTarget {
+    All,
+    Position { number: u64 },
+}
+
+priv struct Placeholder {
+    value: str
+    end: u64
+}
+
+@derive(Copy)
+priv struct ParsedNumber {
+    value: u64
+    end: u64
+}
+
+pub fn load_prompt_templates(
+    options: ResourceOptions,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) -> Vec<PromptTemplate> needs { std.sys.Fs } {
+    let locations = resolve_locations(options.cwd, options.agent_dir, options.home_dir)
+    let spec = ResourceSpec {
+        kind: .PromptTemplate,
+        label: "prompt template",
+        directory: "prompts",
+        extension: ".md",
+        discover: options.discover_prompts,
+        discovered_mode: .DirectChildren,
+        configured_mode: .Recursive,
+        explicit_mode: .DirectChildrenUnfiltered,
+    }
+    let templates = Vec.new<PromptTemplate>()
+    let index_by_name = Map.new<str, u64>()
+    for candidate in collect_resource_files(options, locations, spec, mut diagnostics) {
+        let .Some(template) = load_template_file(candidate.path, candidate.origin, mut diagnostics) else { continue }
+        if index_by_name.lookup(template.name) is .Some(index) {
+            diagnostics.push(collision(.PromptTemplate, "/${template.name}", templates[index].path, template.path))
+            continue
+        }
+        index_by_name.insert(template.name.clone(), templates.len())
+        templates.push(template)
+    }
+    templates
+}
+
+priv fn load_template_file(
+    path: str,
+    origin: ResourceOrigin,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) -> Option<PromptTemplate> needs { std.sys.Fs } {
+    let content = read_text_file(path) catch {
+        ReadFailure { message } => {
+            diagnostics.push(warning(.PromptTemplate, message, path))
+            return .None
+        }
+    }
+    let frontmatter = parse_frontmatter(content) catch {
+        FrontmatterError { message } => {
+            diagnostics.push(warning(.PromptTemplate, message, path))
+            return .None
+        }
+    }
+    let file_name = std.path.file_name(path) ?? ""
+    let description = frontmatter_text(frontmatter, "description")
+    if description.len() == 0 {
+        description = first_line_preview(frontmatter.body)
+    }
+    let argument_hint = frontmatter_text(frontmatter, "argument-hint")
+    .Some(PromptTemplate {
+        name: std.text.strip_suffix(file_name, ".md") ?? file_name,
+        description,
+        argument_hint: if argument_hint.len() == 0 { .None } else { .Some(argument_hint) },
+        content: std.mem.take(mut frontmatter.body),
+        path: path.clone(),
+        origin,
+    })
+}
+
+priv fn first_line_preview(body: str) -> str {
+    let start: u64 = 0
+    while start < body.len() {
+        let end = body.find_from("\n", start) ?? body.len()
+        if skip_unicode_space(body[start..end], 0) == end - start {
+            start = end + 1
+            continue
+        }
+        let at = start
+        let length: u64 = 0
+        while at < end {
+            let decoded = std.text.decode_char(body, at)
+            length += if decoded.c >= SUPPLEMENTARY_PLANE_START { 2 } else { 1 }
+            if length > MAX_DESCRIPTION_PREVIEW_LENGTH {
+                return "${body[start..at]}..."
+            }
+            at += decoded.len
+        }
+        return body[start..end].clone()
+    }
+    ""
+}
+
+pub fn expand_prompt_template(text: str, templates: Vec<PromptTemplate>) -> CommandExpansion {
+    if !text.starts_with("/") {
+        return .NotCommand
+    }
+    let name_end: u64 = 1
+    while name_end < text.len() {
+        let decoded = std.text.decode_char(text, name_end)
+        if is_unicode_space(decoded.c) {
+            break
+        }
+        name_end += decoded.len
+    }
+    let name: view str = text[1..name_end]
+    for template in templates {
+        if template.name != name {
+            continue
+        }
+        let arguments = parse_command_arguments(text[name_end..])
+        let expanded = substitute_arguments(template.content, arguments) catch {
+            ExpansionTooLarge { limit_bytes } => {
+                return .Failed {
+                    diagnostic: warning(.PromptTemplate, "expanded prompt exceeds ${limit_bytes} bytes", template.path),
+                }
+            }
+        }
+        return .Expanded { text: expanded }
+    }
+    .NotCommand
+}
+
+pub fn parse_command_arguments(text: str) -> Vec<str> {
+    let arguments = Vec.new<str>()
+    let current = ""
+    let has_token = false
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if is_unicode_space(decoded.c) {
+            if has_token {
+                arguments.push(std.mem.take(mut current))
+                has_token = false
+            }
+            at += decoded.len
+            continue
+        }
+        if !has_token && (decoded.c == '"' || decoded.c == '\'') {
+            has_token = true
+            if find_closing_quote(text, at) is .Some(end) {
+                let quote: view str = text[at..at + 1]
+                let quoted = text[at + 1..end].clone()
+                current.push(quoted.replace("\\${quote}", quote))
+                at = end + 1
+                continue
+            }
+        }
+        has_token = true
+        current.push(text[at..at + decoded.len])
+        at += decoded.len
+    }
+    if has_token {
+        arguments.push(current)
+    }
+    arguments
+}
+
+priv fn find_closing_quote(text: str, opening: u64) -> Option<u64> {
+    let quote = text.byte(opening)
+    let at = opening + 1
+    while at < text.len() {
+        if text.byte(at) == '\\' && at + 1 < text.len() && text.byte(at + 1) == quote {
+            at += 2
+            continue
+        }
+        if text.byte(at) == quote {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+pub fn substitute_arguments(content: str, arguments: Vec<str>) -> str fails { ExpansionTooLarge } {
+    let all_arguments = std.text.join(arguments, " ")
+    let expanded = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < content.len() {
+        if content.byte(at) != '$' {
+            at += 1
+            continue
+        }
+        let .Some(placeholder) = parse_placeholder(content, at + 1, arguments, all_arguments) else {
+            at += 1
+            continue
+        }
+        if expanded.len() + (at - copied) + placeholder.value.len() > MAX_EXPANDED_PROMPT_BYTES {
+            fail ExpansionTooLarge { limit_bytes: MAX_EXPANDED_PROMPT_BYTES }
+        }
+        expanded.push(content[copied..at])
+        expanded.push(placeholder.value)
+        at = placeholder.end
+        copied = at
+    }
+    expanded.push(content[copied..])
+    expanded
+}
+
+priv fn parse_placeholder(
+    content: str,
+    start: u64,
+    arguments: Vec<str>,
+    all_arguments: str,
+) -> Option<Placeholder> {
+    if start == content.len() {
+        return .None
+    }
+    if content.byte(start) != '{' {
+        let end = start
+        let target = parse_argument_target(content, mut end)?
+        return .Some(Placeholder { value: argument_value(target, arguments, all_arguments), end })
+    }
+    let at = start + 1
+    let target = parse_argument_target(content, mut at)?
+    if std.text.matches_at(content, at, ":-") {
+        let default_start = at + 2
+        let close = content.find_from("}", default_start) catch {
+            std.NotFound {} => return .None,
+        }
+        let value = argument_value(target, arguments, all_arguments)
+        if value.len() == 0 {
+            value = content[default_start..close].clone()
+        }
+        return .Some(Placeholder { value, end: close + 1 })
+    }
+    if !std.text.matches_at(content, start, "{@:") {
+        return .None
+    }
+    let first = parse_number(content, at + 1)?
+    let from = std.num.min(if first.value == 0 { 0 } else { first.value - 1 }, arguments.len())
+    let to = arguments.len()
+    let end = first.end
+    if end < content.len() && content.byte(end) == ':' {
+        let length = parse_number(content, end + 1)?
+        to = from + std.num.min(length.value, arguments.len() - from)
+        end = length.end
+    }
+    if end == content.len() || content.byte(end) != '}' {
+        return .None
+    }
+    let value = ""
+    for i in from..to {
+        if i > from {
+            value.push(" ")
+        }
+        value.push(arguments[i])
+    }
+    .Some(Placeholder { value, end: end + 1 })
+}
+
+priv fn parse_argument_target(content: str, mut at: u64) -> Option<ArgumentTarget> {
+    if std.text.matches_at(content, at, "@") {
+        at += 1
+        return .Some(.All)
+    }
+    if std.text.matches_at(content, at, ALL_ARGUMENTS_NAME) {
+        at += ALL_ARGUMENTS_NAME.len()
+        return .Some(.All)
+    }
+    let number = parse_number(content, at)?
+    at = number.end
+    .Some(.Position { number: number.value })
+}
+
+priv fn argument_value(target: ArgumentTarget, arguments: Vec<str>, all_arguments: str) -> str {
+    match target {
+        .All => all_arguments.clone(),
+        .Position { number } => if number == 0 || number > arguments.len() { "" } else { arguments[number - 1].clone() },
+    }
+}
+
+priv fn parse_number(content: str, start: u64) -> Option<ParsedNumber> {
+    let end = start
+    while end < content.len() && std.text.is_ascii_digit(content.byte(end)) {
+        end += 1
+    }
+    if end == start {
+        return .None
+    }
+    .Some(ParsedNumber { value: std.num.parse_u64(content[start..end]) ?? std.u64.MAX, end })
+}

@@ -1,0 +1,472 @@
+namespace pi_agent_login
+
+priv const BROWSER_TIMEOUT_NS: u64 = 600_000_000_000
+priv const WORK_TIMEOUT_NS: u64 = 120_000_000_000
+priv const RADIUS_GATEWAY_ENV: str = "PI_RADIUS_GATEWAY"
+priv const RADIUS_GATEWAY_DEFAULT: str = "https://radius.pi.dev"
+priv const KIMI_HOST_DEFAULT: str = "https://auth.kimi.com"
+
+@derive(Copy, Eq)
+pub enum LoginPhase {
+    Working,
+    WaitingForBrowser,
+    WaitingForCode,
+    WaitingForDevice,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+pub struct LoginOptions {
+    pub provider: str = "",
+    pub method_id: str = "",
+    pub auth_path: str = "",
+    pub enterprise_domain: str = "",
+    pub device_id: str = "",
+    pub google_client_id: str = "",
+    pub google_client_secret: str = "",
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Discover,
+    DeviceStart,
+    DevicePoll,
+    Browser,
+    Exchange,
+    CopilotToken,
+    CopilotModels,
+    CopilotPolicy,
+    MetaKey,
+    RefreshLock,
+    Refresh,
+    Finished,
+}
+
+priv struct FlowSecrets {
+    verifier: str = "",
+    state: str = "",
+    nonce: str = "",
+    device_code: str = "",
+    refresh: str = "",
+    dpop_scalar: str = "",
+    dpop_nonce: str = "",
+}
+
+pub struct LoginFlow {
+    pub provider: str,
+    pub phase: LoginPhase = LoginPhase.Working,
+    pub message: str = "",
+    pub url: str = "",
+    pub user_code: str = "",
+    pub error: LoginError = LoginError {},
+    priv account: Account,
+    priv method: LoginMethodKind,
+    priv auth_path: str,
+    priv handle: u64,
+    priv stage: Stage,
+    priv queued: Option<HttpSpec> = Option.None,
+    priv not_before_ns: u64 = 0,
+    priv deadline_ns: u64 = 0,
+    priv origin: str = "",
+    priv redirect_uri: str = "",
+    priv callback: CallbackRule = CallbackRule {},
+    priv secrets: FlowSecrets = FlowSecrets {},
+    priv interval_ns: u64 = 0,
+    priv slowed: bool = false,
+    priv retries: u64 = 0,
+    priv retry_until_ns: u64 = 0,
+    priv refreshing: bool = false,
+    priv device_id: str = "",
+    priv client_id: str = "",
+    priv client_secret: str = "",
+    priv proof_time: u64 = 0,
+    priv copilot: CopilotLogin = CopilotLogin {},
+    priv mock_origin: str = "",
+}
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        Option.Some(value) => value.trim(),
+        Option.None => "",
+    }
+}
+
+priv fn configured_origin(account: Account) -> Option<str> needs { std.sys.Env } {
+    let configured = match account {
+        Account.Radius => env_text(RADIUS_GATEWAY_ENV),
+        Account.Kimi => {
+            let primary = env_text("KIMI_CODE_OAUTH_HOST")
+            if primary.is_empty() { env_text("KIMI_OAUTH_HOST") } else { primary }
+        },
+        _ => return Option.Some(""),
+    }
+    if !configured.is_empty() {
+        return url_origin(configured)
+    }
+    Option.Some(if account == Account.Radius { RADIUS_GATEWAY_DEFAULT } else { KIMI_HOST_DEFAULT })
+}
+
+priv fn now_unix_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns.to_u64() / NANOS_PER_MILLI }
+}
+
+priv fn new_flow(options: LoginOptions, account: Account, method: LoginMethodKind, stage: Stage, mock_origin: str) -> Result<LoginFlow, LoginError>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(origin) = configured_origin(account) else {
+        return Result.Err(login_error(LoginErrorKind.NotConfigured, "The configured ${account_label(account)} address is not valid"))
+    }
+    if account == Account.GoogleUltra && (!is_secret(options.google_client_id) || !is_secret(options.google_client_secret)) {
+        return Result.Err(login_error(LoginErrorKind.NotConfigured, "The app has no Google OAuth client configured"))
+    }
+    let allow_http = !mock_origin.is_empty() || origin.starts_with("http://")
+    let handle: u64 = match move open_flow_io(allow_http) {
+        Option.Some(io) => match move std.hot.try_box_new<FlowIo>(move io) {
+            Result.Ok(raw) => raw,
+            Result.Err(back) => {
+                close_flow_io(move back)
+                return Result.Err(login_error(LoginErrorKind.Internal, "Could not start the login"))
+            },
+        },
+        Option.None => return Result.Err(login_error(LoginErrorKind.Network, "Could not open a network connection")),
+    }
+    Result.Ok(LoginFlow {
+        provider: options.provider.clone(),
+        account,
+        method,
+        auth_path: if options.auth_path.is_empty() { pi_provider.auth_path() } else { options.auth_path.clone() },
+        handle,
+        stage,
+        origin,
+        device_id: options.device_id.trim(),
+        client_id: options.google_client_id.clone(),
+        client_secret: options.google_client_secret.clone(),
+        mock_origin: mock_origin.clone(),
+        deadline_ns: std.sys.Clock.now() + WORK_TIMEOUT_NS,
+    })
+}
+
+pub fn start_login(options: LoginOptions) -> Result<LoginFlow, LoginError>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    start_login_against(options, "")
+}
+
+priv fn start_login_against(options: LoginOptions, mock_origin: str) -> Result<LoginFlow, LoginError>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(method) = find_method(options.provider, options.method_id) else {
+        return Result.Err(login_error(LoginErrorKind.Unsupported, "This provider has no such login method"))
+    }
+    let .Some(account) = account_of(options.provider) else {
+        return Result.Err(login_error(LoginErrorKind.Unsupported, "This provider only takes an API key"))
+    }
+    if method.kind == LoginMethodKind.ApiKey {
+        return Result.Err(login_error(LoginErrorKind.Unsupported, "Use save_api_key for this login method"))
+    }
+    let domain = COPILOT_DEFAULT_DOMAIN
+    let enterprise = options.enterprise_domain.trim()
+    if account == Account.Copilot && !enterprise.is_empty() {
+        let .Some(host) = url_host(enterprise) else {
+            return Result.Err(login_error(LoginErrorKind.InvalidInput, "The GitHub Enterprise URL or domain is not valid"))
+        }
+        domain = host
+    }
+    let device = method.kind == LoginMethodKind.DeviceCode
+    let stage = if device { Stage.DeviceStart } else if account == Account.Radius { Stage.Discover } else { Stage.Browser }
+    let flow: LoginFlow = match new_flow(options, account, method.kind, stage, mock_origin) {
+        Result.Ok(value) => value,
+        Result.Err(error) => return Result.Err(error),
+    }
+    flow.copilot.domain = domain
+    flow.message = "Starting sign-in"
+    if device {
+        flow.queued = Option.Some(device_start_spec(flow))
+        return Result.Ok(flow)
+    }
+    if stage == Stage.Discover {
+        flow.queued = Option.Some(HttpSpec { url: "${flow.origin}/v1/oauth" })
+        return Result.Ok(flow)
+    }
+    begin_browser(mut flow, authorize_endpoint(account))
+    if flow.phase == LoginPhase.Failed {
+        return Result.Err(flow.error.clone())
+    }
+    Result.Ok(flow)
+}
+
+priv fn begin_browser(mut flow: LoginFlow, endpoint: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match move std.hot.try_box_take<FlowIo>(flow.handle) {
+        Option.Some(io) => {
+            open_browser(mut flow, mut io, endpoint)
+            restore_io(mut flow, move io)
+        },
+        Option.None => fail_flow(mut flow, login_error(LoginErrorKind.Internal, "The login is no longer active")),
+    }
+    settle(mut flow)
+}
+
+priv fn restore_io(mut flow: LoginFlow, move io: FlowIo) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match move std.hot.try_box_put<FlowIo>(flow.handle, move io) {
+        Option.Some(back) => {
+            close_flow_io(move back)
+            fail_flow(mut flow, login_error(LoginErrorKind.Internal, "The login is no longer active"))
+        },
+        Option.None => (),
+    }
+}
+
+priv fn wipe_secrets(mut flow: LoginFlow) {
+    std.text.zeroize(mut flow.secrets.verifier)
+    std.text.zeroize(mut flow.secrets.state)
+    std.text.zeroize(mut flow.secrets.nonce)
+    std.text.zeroize(mut flow.secrets.device_code)
+    std.text.zeroize(mut flow.secrets.refresh)
+    std.text.zeroize(mut flow.secrets.dpop_scalar)
+    std.text.zeroize(mut flow.secrets.dpop_nonce)
+    std.text.zeroize(mut flow.copilot.access)
+    std.text.zeroize(mut flow.callback.state)
+    std.text.zeroize(mut flow.user_code)
+    match move std.mem.replace<Option<HttpSpec>>(mut flow.queued, Option.None) {
+        Option.Some(spec) => std.text.zeroize(mut spec.body),
+        Option.None => (),
+    }
+}
+
+priv fn settle(mut flow: LoginFlow) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if flow.stage != Stage.Finished || flow.handle == 0 {
+        return
+    }
+    wipe_secrets(mut flow)
+    match move std.hot.try_box_into_inner<FlowIo>(flow.handle) {
+        Option.Some(io) => close_flow_io(move io),
+        Option.None => (),
+    }
+    flow.handle = 0
+}
+
+priv fn finish_flow(mut flow: LoginFlow, phase: LoginPhase, message: str) {
+    flow.stage = Stage.Finished
+    flow.phase = phase
+    flow.message = message.clone()
+    flow.url = ""
+}
+
+priv fn fail_flow(mut flow: LoginFlow, error: LoginError) {
+    finish_flow(mut flow, LoginPhase.Failed, error.message)
+    flow.error = error.clone()
+}
+
+priv fn queue_request(mut flow: LoginFlow, stage: Stage, move spec: HttpSpec, message: str) needs { std.sys.Clock } {
+    flow.stage = stage
+    flow.phase = LoginPhase.Working
+    flow.message = message.clone()
+    flow.not_before_ns = 0
+    flow.deadline_ns = std.sys.Clock.now() + WORK_TIMEOUT_NS
+    flow.queued = Option.Some(spec)
+}
+
+pub fn LoginFlow.is_finished(flow: LoginFlow) -> bool {
+    flow.stage == Stage.Finished
+}
+
+pub fn LoginFlow.poll(mut flow: LoginFlow) -> LoginPhase
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } {
+    if flow.stage == Stage.Finished {
+        return flow.phase
+    }
+    match move std.hot.try_box_take<FlowIo>(flow.handle) {
+        Option.Some(io) => {
+            step(mut flow, mut io)
+            restore_io(mut flow, move io)
+        },
+        Option.None => fail_flow(mut flow, login_error(LoginErrorKind.Internal, "The login is no longer active")),
+    }
+    settle(mut flow)
+    flow.phase
+}
+
+pub fn LoginFlow.cancel(mut flow: LoginFlow) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if flow.stage == Stage.Finished || (flow.refreshing && flow.stage != Stage.RefreshLock) {
+        return false
+    }
+    finish_flow(mut flow, LoginPhase.Cancelled, "Login cancelled")
+    settle(mut flow)
+    true
+}
+
+pub fn LoginFlow.submit_code(mut flow: LoginFlow, input: str) -> Option<LoginError> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Fs } {
+    if flow.stage != Stage.Browser {
+        return Option.Some(login_error(LoginErrorKind.Closed, "This login is not waiting for a code"))
+    }
+    let grant: CallbackGrant = match read_pasted(flow, input) {
+        CallbackResult.Granted { grant } => grant.clone(),
+        CallbackResult.Refused { error_code } => {
+            fail_flow(mut flow, denied_error(flow.account, error_code))
+            settle(mut flow)
+            return Option.None
+        },
+        CallbackResult.Rejected { error } => return Option.Some(error.clone()),
+        CallbackResult.Waiting => return Option.Some(login_error(LoginErrorKind.InvalidInput, "Paste the code or the full address from the browser")),
+    }
+    begin_exchange(mut flow, grant)
+    settle(mut flow)
+    Option.None
+}
+
+priv fn denied_error(account: Account, code: str) -> LoginError {
+    let known = public_oauth_error(code)
+    let label = account_label(account)
+    if known.is_empty() {
+        login_error(LoginErrorKind.Denied, "${label} did not authorize this sign-in")
+    } else {
+        login_error(LoginErrorKind.Denied, "${label} did not authorize this sign-in: ${known}")
+    }
+}
+
+priv fn step(mut flow: LoginFlow, mut io: FlowIo)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } {
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= flow.deadline_ns {
+        fail_flow(mut flow, deadline_error(flow))
+        return
+    }
+    if flow.stage == Stage.RefreshLock {
+        step_refresh_lock(mut flow, mut io)
+        return
+    }
+    if flow.stage == Stage.Browser {
+        match pump_callback(mut io, flow.callback) {
+            CallbackResult.Granted { grant } => begin_exchange(mut flow, grant),
+            CallbackResult.Refused { error_code } => fail_flow(mut flow, denied_error(flow.account, error_code)),
+            CallbackResult.Rejected { error } => fail_flow(mut flow, error),
+            CallbackResult.Waiting => (),
+        }
+        return
+    }
+    if flow.queued.is_some() {
+        if now_ns < flow.not_before_ns {
+            return
+        }
+        send_queued(mut flow, mut io)
+        return
+    }
+    match pump_http(mut io) {
+        HttpProgress.Pending => (),
+        HttpProgress.Failed { error } => handle_network_failure(mut flow, error),
+        HttpProgress.Replied { reply } => handle_reply(mut flow, mut io, reply),
+    }
+}
+
+priv fn send_queued(mut flow: LoginFlow, mut io: FlowIo)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } {
+    match move std.mem.replace<Option<HttpSpec>>(mut flow.queued, Option.None) {
+        Option.Some(spec) => {
+            spec.url = mocked_url(spec.url, flow.mock_origin)
+            let failure = send_http(mut io, spec)
+            std.text.zeroize(mut spec.body)
+            if failure is .Some(error) {
+                handle_network_failure(mut flow, error)
+            }
+        },
+        Option.None => (),
+    }
+}
+
+priv fn mocked_url(url: str, mock_origin: str) -> str {
+    if mock_origin.is_empty() {
+        return url.clone()
+    }
+    let parsed: http.Url = http.parse_url(url) catch {
+        http.BadUrl { .. } => return mock_origin.clone(),
+    }
+    "${mock_origin}${parsed.target}"
+}
+
+priv fn deadline_error(flow: LoginFlow) -> LoginError {
+    match flow.stage {
+        Stage.DevicePoll => if flow.slowed {
+            login_error(LoginErrorKind.Expired, "The device code expired after the server asked to slow down. If this keeps happening, check that this machine's clock is right")
+        } else {
+            login_error(LoginErrorKind.Expired, "The device code expired. Start the login again")
+        },
+        Stage.Browser => login_error(LoginErrorKind.TimedOut, "The sign-in was not completed in time"),
+        Stage.RefreshLock => login_error(LoginErrorKind.TimedOut, "Another process is still renewing this sign-in"),
+        _ => login_error(LoginErrorKind.TimedOut, "The sign-in server did not answer in time"),
+    }
+}
+
+priv fn handle_network_failure(mut flow: LoginFlow, error: LoginError) needs { std.sys.Clock, std.sys.Fs } {
+    if flow.stage == Stage.CopilotPolicy {
+        next_copilot_policy(mut flow, false)
+        return
+    }
+    if flow.refreshing && flow.account == Account.Kimi && retry_kimi(mut flow) {
+        return
+    }
+    fail_flow(mut flow, error)
+}
+
+priv fn radius_page(gateway: str, page: str) -> Option<str> {
+    if url_origin(page).is_none() {
+        return Option.None
+    }
+    trusted_url(page, !gateway.starts_with("http://"))
+}
+
+priv fn is_success(status: u16) -> bool {
+    status >= 200 && status < 300
+}
+
+priv fn handle_reply(mut flow: LoginFlow, mut io: FlowIo, reply: HttpReply)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match flow.stage {
+        Stage.Discover => {
+            let endpoint: Option<str> = if is_success(reply.status) { radius_page(flow.origin, json_text_or_empty(reply.body, "authorizationEndpoint")) } else { Option.None }
+            match endpoint {
+                Option.Some(url) => open_browser(mut flow, mut io, url),
+                Option.None => fail_flow(mut flow, rejected_error("Loading the Radius sign-in settings", reply.status, "")),
+            }
+        },
+        Stage.DeviceStart => handle_device_start(mut flow, reply),
+        Stage.DevicePoll => handle_device_poll(mut flow, reply),
+        Stage.Exchange | Stage.Refresh => handle_token_reply(mut flow, reply),
+        Stage.CopilotToken => handle_copilot_token(mut flow, reply),
+        Stage.CopilotModels => handle_copilot_models(mut flow, reply),
+        Stage.CopilotPolicy => handle_copilot_policy(mut flow, reply),
+        Stage.MetaKey => handle_meta_key(mut flow, reply),
+        Stage.Browser | Stage.RefreshLock | Stage.Finished => (),
+    }
+}
+
+priv fn complete_flow(mut flow: LoginFlow, credential: pi_provider.Credential) needs { std.sys.Fs } {
+    let saved: Result<bool, LoginError> = if flow.refreshing {
+        match pi_provider.replace_auth_credential_at(flow.auth_path, flow.secrets.refresh, credential) {
+            Result.Ok(replaced) => Result.Ok(replaced),
+            Result.Err(error) => Result.Err(storage_error(error)),
+        }
+    } else {
+        match save_credential(flow.auth_path, credential) {
+            Result.Ok(_) => Result.Ok(true),
+            Result.Err(error) => Result.Err(error),
+        }
+    }
+    match saved {
+        Result.Ok(stored) => if stored {
+            finish_flow(mut flow, LoginPhase.Succeeded, "Signed in to ${account_label(flow.account)}")
+        } else {
+            fail_flow(mut flow, login_error(LoginErrorKind.Closed, "This sign-in was replaced or removed while it was renewed"))
+        },
+        Result.Err(error) => fail_flow(mut flow, error),
+    }
+}
+
+/// Ends the flow even while a token is being renewed. The renewed token is lost, so poll first.
+pub fn LoginFlow.abandon(mut flow: LoginFlow)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if flow.stage != Stage.Finished {
+        finish_flow(mut flow, LoginPhase.Cancelled, "Login cancelled")
+    }
+    settle(mut flow)
+}

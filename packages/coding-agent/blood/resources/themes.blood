@@ -1,0 +1,424 @@
+namespace pi_agent_resources
+
+priv const MAX_THEME_VARIABLES: u64 = 4_096
+priv const MAX_THEME_ERRORS: u64 = 100
+priv const MAX_COLOR_INDEX: f64 = 255.0
+priv const FIRST_FIXED_COLOR_INDEX: u8 = 16
+priv const APPEARANCE_LIGHTNESS_MIDPOINT: f64 = 0.5
+priv const RESERVED_THEME_NAME: str = "system"
+priv const COLOR_VALUE_MESSAGE: str = "must be a string or an integer from 0 to 255"
+
+@derive(Copy, Eq)
+pub enum ThemeAppearance {
+    Dark,
+    Light,
+}
+
+@derive(Copy, Eq)
+pub enum ThemeColor {
+    TerminalDefault,
+    Fixed { color: tui_colors.Color },
+}
+
+@derive(Eq)
+pub struct ThemeTokenColor {
+    pub token: str
+    pub slot: ThemeSlot
+    pub color: ThemeColor
+}
+
+@derive(Eq)
+pub struct ThemeExportColors {
+    pub page_background: Option<ThemeColor> = .None
+    pub card_background: Option<ThemeColor> = .None
+    pub info_background: Option<ThemeColor> = .None
+}
+
+@derive(Copy, Eq)
+pub enum ThemeOrigin {
+    BuiltIn,
+    Loaded { origin: ResourceOrigin },
+}
+
+@derive(Eq)
+pub struct Theme {
+    pub name: str
+    pub path: str
+    pub origin: ThemeOrigin
+    pub appearance: Option<ThemeAppearance>
+    pub colors: Vec<ThemeTokenColor>
+    pub export_colors: ThemeExportColors
+}
+
+pub struct ThemeError {
+    pub message: str
+}
+
+pub struct ParsedTheme {
+    pub theme: Theme
+    pub warnings: Vec<str>
+}
+
+priv enum RawColor {
+    Index { index: u8 },
+    Text { value: str },
+}
+
+priv struct ThemeDocument {
+    name: str = ""
+    appearance: Option<ThemeAppearance> = .None
+    variables: Map<str, RawColor>
+    colors: Map<str, RawColor>
+    export_colors: Map<str, RawColor>
+    errors: Vec<str>
+}
+
+pub fn load_themes(
+    options: ResourceOptions,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) -> Vec<Theme> needs { std.sys.Fs } {
+    let locations = resolve_locations(options.cwd, options.agent_dir, options.home_dir)
+    let spec = ResourceSpec {
+        kind: .Theme,
+        label: "theme",
+        directory: "themes",
+        extension: ".json",
+        discover: options.discover_themes,
+        discovered_mode: .DirectChildren,
+        configured_mode: .Recursive,
+        explicit_mode: .DirectChildrenUnfiltered,
+    }
+    let themes = Vec.new<Theme>()
+    for candidate in collect_resource_files(options, locations, spec, mut diagnostics) {
+        let .Some(theme) = load_theme_file(candidate.path, candidate.origin, mut diagnostics) else { continue }
+        if find_theme(themes, theme.name) is .Some(existing) {
+            diagnostics.push(collision(.Theme, theme.name, existing.path, theme.path))
+            continue
+        }
+        themes.push(theme)
+    }
+    for theme in move builtin_themes() {
+        if find_theme(themes, theme.name) is .None {
+            themes.push(theme)
+        }
+    }
+    themes
+}
+
+priv fn load_theme_file(
+    path: str,
+    origin: ResourceOrigin,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) -> Option<Theme> needs { std.sys.Fs } {
+    let content = read_text_file(path) catch {
+        ReadFailure { message } => {
+            diagnostics.push(warning(.Theme, message, path))
+            return .None
+        }
+    }
+    let parsed = parse_theme(content, path, .Loaded { origin }) catch {
+        ThemeError { message } => {
+            diagnostics.push(warning(.Theme, message, path))
+            return .None
+        }
+    }
+    for message in parsed.warnings {
+        diagnostics.push(warning(.Theme, message, path))
+    }
+    .Some(parsed.theme)
+}
+
+pub fn builtin_themes() -> Vec<Theme> {
+    let themes = Vec.new<Theme>()
+    for source in [BUILTIN_DARK_THEME_JSON, BUILTIN_LIGHT_THEME_JSON] {
+        let parsed = parse_theme(source, "<builtin>", .BuiltIn) catch {
+            ThemeError { .. } => continue,
+        }
+        themes.push(parsed.theme)
+    }
+    themes
+}
+
+pub fn find_theme(themes: Vec<Theme>, name: str) -> Option<view Theme> from { themes } {
+    for i in 0..themes.len() {
+        if themes[i].name == name {
+            return themes.get_view(i)
+        }
+    }
+    .None
+}
+
+pub fn Theme.color(theme: Theme, token: str) -> Option<ThemeColor> {
+    for entry in theme.colors {
+        if entry.token == token {
+            return .Some(entry.color)
+        }
+    }
+    .None
+}
+
+pub fn parse_theme(content: str, path: str, origin: ThemeOrigin) -> ParsedTheme fails { ThemeError } {
+    let document = read_theme_document(content, path)?
+    let missing = Vec.new<str>()
+    for token in THEME_TOKENS {
+        if token.fallback.len() == 0 && !document.colors.contains(token.name) {
+            missing.push(token.name.clone())
+        }
+    }
+    if missing.len() > 0 || document.errors.len() > 0 {
+        fail ThemeError { message: format_theme_errors(path, move missing, document.errors) }
+    }
+    if document.name == RESERVED_THEME_NAME {
+        fail ThemeError { message: "Invalid theme name \"${RESERVED_THEME_NAME}\": the name is reserved for the generated terminal theme." }
+    }
+    let colors = Vec.with_capacity<ThemeTokenColor>(THEME_TOKENS.len())
+    for token in THEME_TOKENS {
+        let source: view str = if document.colors.contains(token.name) { token.name } else { token.fallback }
+        let .Some(raw) = document.colors.get_view(source) else {
+            fail ThemeError { message: "Theme token ${token.name} has unresolved fallback ${token.fallback}" }
+        }
+        colors.push(ThemeTokenColor {
+            token: token.name.clone(),
+            slot: token.slot,
+            color: resolve_theme_color(raw, document.variables)?,
+        })
+    }
+    let warnings = Vec.new<str>()
+    let export_colors = ThemeExportColors {
+        page_background: resolve_export_color(document, "pageBg", mut warnings),
+        card_background: resolve_export_color(document, "cardBg", mut warnings),
+        info_background: resolve_export_color(document, "infoBg", mut warnings),
+    }
+    ParsedTheme {
+        theme: Theme {
+            name: document.name.clone(),
+            path: path.clone(),
+            origin,
+            appearance: if document.appearance is .None { detect_appearance(colors) } else { document.appearance },
+            colors,
+            export_colors,
+        },
+        warnings,
+    }
+}
+
+priv fn read_theme_document(content: str, path: str) -> ThemeDocument fails { ThemeError } {
+    let json = std.json.Doc.parse(content) catch {
+        bad => fail ThemeError { message: "Failed to parse theme ${path}: ${bad.format_in(std.bytes.of_str(content))}" },
+    }
+    let document = ThemeDocument {
+        variables: Map.new<str, RawColor>(),
+        colors: Map.new<str, RawColor>(),
+        export_colors: Map.new<str, RawColor>(),
+        errors: Vec.new<str>(),
+    }
+    let root = json.root()
+    if !root.is_object() {
+        document.errors.push("/: must be object")
+        return document
+    }
+    let has_name = false
+    let has_colors = false
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        let value = field.value
+        if key == "name" {
+            has_name = true
+            read_theme_name(value, mut document)?
+        } else if key == "appearance" {
+            read_theme_appearance(value, mut document)
+        } else if key == "colors" {
+            has_colors = true
+            document.colors = read_color_map(value, "/colors", mut document.errors)
+        } else if key == "vars" {
+            document.variables = read_color_map(value, "/vars", mut document.errors)
+        } else if key == "export" {
+            document.export_colors = read_color_map(value, "/export", mut document.errors)
+        } else if key != "$$schema" {
+            push_theme_error(mut document.errors, "/: must not have additional property ${key}")
+        } else if !value.is_str() {
+            push_theme_error(mut document.errors, "/$$schema: must be string")
+        }
+    }
+    if !has_name {
+        push_theme_error(mut document.errors, "/: must have required property name")
+    }
+    if !has_colors {
+        push_theme_error(mut document.errors, "/: must have required property colors")
+    }
+    reject_unknown_colors(mut document)
+    document
+}
+
+priv fn read_theme_name(value: std.json.DocNode, mut document: ThemeDocument) fails { ThemeError } {
+    let .Some(name) = value.as_str() else {
+        push_theme_error(mut document.errors, "/name: must be string")
+        return
+    }
+    if name.contains("/") {
+        fail ThemeError {
+            message: "Invalid theme name \"${name}\": theme names cannot contain \"/\" because it is reserved for automatic light/dark theme settings.",
+        }
+    }
+    if name.len() == 0 {
+        push_theme_error(mut document.errors, "/name: must not be empty")
+    }
+    document.name = name
+}
+
+priv fn read_theme_appearance(value: std.json.DocNode, mut document: ThemeDocument) {
+    let name = value.as_str() ?? ""
+    if name == "dark" {
+        document.appearance = .Some(.Dark)
+    } else if name == "light" {
+        document.appearance = .Some(.Light)
+    } else {
+        push_theme_error(mut document.errors, "/appearance: must be \"dark\" or \"light\"")
+    }
+}
+
+priv fn read_color_map(value: std.json.DocNode, location: str, mut errors: Vec<str>) -> Map<str, RawColor> {
+    let colors = Map.new<str, RawColor>()
+    if !value.is_object() {
+        push_theme_error(mut errors, "${location}: must be object")
+        return colors
+    }
+    if value.len() > MAX_THEME_VARIABLES {
+        push_theme_error(mut errors, "${location}: must have at most ${MAX_THEME_VARIABLES} entries")
+        return colors
+    }
+    let fields = value.fields()
+    while fields.next(value) is .Some(field) {
+        let key = field.key_str()
+        if field.value.as_str() is .Some(text) {
+            colors.insert(key, .Text { value: text })
+            continue
+        }
+        let number = field.value.as_f64() ?? -1.0
+        if number < 0.0 || number > MAX_COLOR_INDEX || number.floor() != number {
+            push_theme_error(mut errors, "${location}/${key}: ${COLOR_VALUE_MESSAGE}")
+            colors.insert(key, .Index { index: 0 })
+            continue
+        }
+        colors.insert(key, .Index { index: number.to_u8() })
+    }
+    colors
+}
+
+priv fn reject_unknown_colors(mut document: ThemeDocument) {
+    for key in document.colors.keys_view() {
+        let is_known = false
+        for token in THEME_TOKENS {
+            is_known = is_known || token.name == key
+        }
+        if !is_known {
+            push_theme_error(mut document.errors, "/colors: must not have additional property ${key}")
+        }
+    }
+    for key in document.export_colors.keys_view() {
+        if key != "pageBg" && key != "cardBg" && key != "infoBg" {
+            push_theme_error(mut document.errors, "/export: must not have additional property ${key}")
+        }
+    }
+}
+
+priv fn push_theme_error(mut errors: Vec<str>, message: str) {
+    if errors.len() < MAX_THEME_ERRORS {
+        errors.push(message.clone())
+    }
+}
+
+priv fn format_theme_errors(path: str, move missing: Vec<str>, errors: Vec<str>) -> str {
+    let message = "Invalid theme \"${path}\":"
+    if missing.len() > 0 {
+        missing.sort()
+        message.push("\n\nMissing required color tokens:")
+        for name in missing {
+            message.push("\n  - ${name}")
+        }
+        message.push("\n\nPlease add these colors to your theme's \"colors\" object.")
+    }
+    if errors.len() > 0 {
+        message.push("\n\nOther errors:")
+        for error in errors {
+            message.push("\n  - ${error}")
+        }
+    }
+    message
+}
+
+priv fn resolve_theme_color(raw: RawColor, variables: Map<str, RawColor>) -> ThemeColor fails { ThemeError } {
+    let current: view RawColor = raw
+    for step in 0..variables.len() + 1 {
+        let text: view str = match current {
+            .Index { index } => {
+                return .Fixed { color: tui_colors.Color.Indexed(tui_colors.IndexedColor { index }) }
+            }
+            .Text { value } => value,
+        }
+        if text.len() == 0 {
+            return .TerminalDefault
+        }
+        if text.starts_with("#") || has_color_function(text) {
+            let color = tui_colors.parse_color(text) catch {
+                _ => fail ThemeError { message: "Invalid color value: ${text}" },
+            }
+            return .Fixed { color }
+        }
+        let .Some(next) = variables.get_view(text) else {
+            fail ThemeError { message: "Variable reference not found: ${text}" }
+        }
+        current = next
+    }
+    fail ThemeError { message: "Circular variable reference detected" }
+}
+
+priv fn has_color_function(text: str) -> bool {
+    text.len() >= 6
+        && text.is_char_boundary(6)
+        && (std.text.eq_ignore_ascii_case(text[..6], "oklch(") || std.text.eq_ignore_ascii_case(text[..6], "okhsl("))
+}
+
+priv fn resolve_export_color(document: ThemeDocument, name: str, mut warnings: Vec<str>) -> Option<ThemeColor> {
+    let raw = document.export_colors.get_view(name)?
+    try {
+        .Some(resolve_theme_color(raw, document.variables)?)
+    } catch {
+        ThemeError { message } => {
+            warnings.push("export.${name} is ignored: ${message}")
+            .None
+        }
+    }
+}
+
+priv fn detect_appearance(colors: Vec<ThemeTokenColor>) -> Option<ThemeAppearance> {
+    let foreground = average_lightness(colors, .Foreground)
+    let background = average_lightness(colors, .Background)
+    if background is .Some(back) {
+        let limit = foreground ?? APPEARANCE_LIGHTNESS_MIDPOINT
+        return .Some(if back < limit { .Dark } else { .Light })
+    }
+    let front = foreground?
+    .Some(if front > APPEARANCE_LIGHTNESS_MIDPOINT { .Dark } else { .Light })
+}
+
+priv fn average_lightness(colors: Vec<ThemeTokenColor>, slot: ThemeSlot) -> Option<f64> {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for entry in colors {
+        if entry.slot != slot {
+            continue
+        }
+        let color = match entry.color {
+            .TerminalDefault => continue,
+            .Fixed { color } => color,
+        }
+        if color is tui_colors.Color.Indexed(indexed) && indexed.index < FIRST_FIXED_COLOR_INDEX {
+            continue
+        }
+        sum += tui_colors.color_to_oklch(color).l
+        count += 1
+    }
+    if count == 0 { .None } else { .Some(sum / count.to_f64()) }
+}

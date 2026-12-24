@@ -1,0 +1,217 @@
+namespace pi_provider
+
+priv const IMAGE_USER_OMITTED_NOTE: str = "(image omitted: model does not support images)"
+priv const IMAGE_TOOL_OMITTED_NOTE: str = "(tool image omitted: model does not support images)"
+priv const IMAGE_ERROR_MOVED_NOTE: str = "(image attached after the tool results)"
+priv const IMAGE_SEE_ATTACHED_TEXT: str = "(see attached image)"
+priv const IMAGE_TOOL_RESULT_CAPTION: str = "Attached image(s) from tool result:"
+priv const IMAGE_JSON_OVERHEAD_BYTES: u64 = 256u64
+priv const MESSAGE_JSON_OVERHEAD_BYTES: u64 = 256u64
+priv const REQUEST_JSON_OVERHEAD_BYTES: u64 = 4_096u64
+priv const TEXT_ESCAPE_SLACK_DIVISOR: u64 = 4u64
+priv const JSON_REOPENED_STRING_BYTES: u64 = 2u64
+
+@derive(Copy)
+priv struct ImageDataUrl {
+    image: view ProviderImage
+}
+
+impl std.Json for ImageDataUrl {
+    fn to_json(x: ImageDataUrl, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, "data:${x.image.mime_type};base64,")
+        let separator_at: u64 = at - JSON_REOPENED_STRING_BYTES
+        at = separator_at
+        std.json.put_str(mut out, mut at, x.image.data)
+        std.json.put(mut out, mut separator_at, ",")
+    }
+
+    fn from_json(_bytes: [u8], mut at: u64) -> ImageDataUrl fails { std.json.Bad } {
+        fail std.json.Bad { at, expected: "write-only image data URL", found: std.json.Token.Other }
+    }
+
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> ImageDataUrl fails { std.json.Bad } {
+        fail std.json.Bad { at, expected: "write-only image data URL", found: std.json.Token.Other }
+    }
+
+    fn absent() -> ImageDataUrl fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, expected: "write-only image data URL", found: std.json.Token.Missing }
+    }
+}
+
+priv fn image_write_data_url(mut w: std.json.Writer, name: str, image: view ProviderImage) {
+    w.key(name)
+    w.value(ImageDataUrl { image })
+}
+
+priv fn image_append_note(text: str, note: str) -> str {
+    if text.is_empty() || text == note {
+        return note.clone()
+    }
+    "${text}\n${note}"
+}
+
+priv fn image_tool_text(message: view ProviderMessage, accepts_images: bool) -> str {
+    if message.images.is_empty() {
+        return message.content.clone()
+    }
+    if !accepts_images {
+        return image_append_note(message.content, IMAGE_TOOL_OMITTED_NOTE)
+    }
+    if message.content.trim().is_empty() {
+        return IMAGE_SEE_ATTACHED_TEXT.clone()
+    }
+    message.content.clone()
+}
+
+priv fn image_moves_after_error(message: view ProviderMessage, accepts_images: bool) -> bool {
+    message.role == ProviderRole.Tool && message.is_error && accepts_images && !message.images.is_empty()
+}
+
+priv fn image_error_caption(message: view ProviderMessage) -> str {
+    "Images from the error result of tool call ${message.tool_call_id} (${message.tool_name}):"
+}
+
+priv fn image_write_text_block(mut w: std.json.Writer, block_type: str, text: str) {
+    w.begin_object()
+    w.field_str("type", block_type)
+    w.field_str("text", text)
+    w.end_object()
+}
+
+priv fn image_write_content(
+    mut w: std.json.Writer,
+    message: view ProviderMessage,
+    accepts_images: bool,
+    has_text: bool,
+    text_type: str,
+    write_image: (mut std.json.Writer, view ProviderImage) -> (),
+) {
+    w.key("content")
+    w.begin_array()
+    if has_text {
+        image_write_text_block(mut w, text_type, message.content)
+    }
+    if accepts_images {
+        for image in message.images {
+            write_image(mut w, image)
+        }
+    } else if !has_text || message.content != IMAGE_USER_OMITTED_NOTE {
+        image_write_text_block(mut w, text_type, IMAGE_USER_OMITTED_NOTE)
+    }
+    w.end_array()
+}
+
+priv fn image_range_has_tool_images(messages: view Vec<ProviderMessage>, start: u64, end: u64) -> bool {
+    for index in start..end {
+        if messages[index].role == ProviderRole.Tool && !messages[index].images.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn image_tool_run_end(messages: view Vec<ProviderMessage>, start: u64) -> u64 {
+    let end: u64 = start
+    while end < messages.len()
+        && (messages[end].role == ProviderRole.Tool || messages[end].role == ProviderRole.System) {
+        end += 1u64
+    }
+    end
+}
+
+priv fn image_write_tool_images_message(
+    mut w: std.json.Writer,
+    messages: view Vec<ProviderMessage>,
+    start: u64,
+    end: u64,
+    accepts_images: bool,
+    write_image: (mut std.json.Writer, view ProviderImage) -> (),
+) {
+    if !accepts_images || !image_range_has_tool_images(messages, start, end) {
+        return
+    }
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    w.begin_array()
+    image_write_text_block(mut w, "text", IMAGE_TOOL_RESULT_CAPTION)
+    for index in start..end {
+        if messages[index].role == ProviderRole.Tool {
+            for image in messages[index].images {
+                write_image(mut w, image)
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn image_write_responses_block(mut w: std.json.Writer, image: view ProviderImage) {
+    w.begin_object()
+    w.field_str("type", "input_image")
+    w.field_str("detail", "auto")
+    image_write_data_url(mut w, "image_url", image)
+    w.end_object()
+}
+
+priv fn image_write_responses_user(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool) {
+    w.begin_object()
+    w.field_str("role", "user")
+    if message.images.is_empty() {
+        w.key("content")
+        w.begin_array()
+        image_write_text_block(mut w, "input_text", message.content)
+        w.end_array()
+    } else {
+        image_write_content(mut w, message, accepts_images, !message.content.is_empty(), "input_text", { mut out, image =>
+            image_write_responses_block(mut out, image)
+        })
+    }
+    w.end_object()
+}
+
+priv fn image_write_responses_tool_output(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool) {
+    w.begin_object()
+    w.field_str("type", "function_call_output")
+    w.field_str("call_id", message.tool_call_id)
+    if message.images.is_empty() || !accepts_images {
+        w.field_str("output", image_tool_text(message, accepts_images))
+    } else {
+        w.key("output")
+        w.begin_array()
+        if !message.content.trim().is_empty() {
+            image_write_text_block(mut w, "input_text", message.content)
+        }
+        for image in message.images {
+            image_write_responses_block(mut w, image)
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn request_json_writer(request: view ProviderRequest) -> std.json.Writer {
+    let text_bytes: u64 = request.system_prompt.len()
+    let fixed_bytes: u64 = REQUEST_JSON_OVERHEAD_BYTES
+    for message in request.messages {
+        text_bytes += message.content.len() + message.thinking.len()
+        fixed_bytes += MESSAGE_JSON_OVERHEAD_BYTES
+        for call in message.tool_calls {
+            text_bytes += call.arguments_json.len()
+            fixed_bytes += MESSAGE_JSON_OVERHEAD_BYTES
+        }
+        for image in message.images {
+            fixed_bytes += image.data.len() + IMAGE_JSON_OVERHEAD_BYTES
+        }
+    }
+    for tool in request.tools {
+        text_bytes += tool.description.len() + tool.parameters_json.len()
+        fixed_bytes += MESSAGE_JSON_OVERHEAD_BYTES
+    }
+    std.json.Writer.with_capacity(fixed_bytes + text_bytes + text_bytes / TEXT_ESCAPE_SLACK_DIVISOR)
+}
+
+priv fn request_with_json_payload(move request: http.ClientRequest, move payload: str) -> http.ClientRequest {
+    request.body = http.ClientBody.Json { data: payload }
+    request
+}

@@ -1,0 +1,275 @@
+namespace pi_coding_agent
+
+priv const COMPACTION_TEST_TURNS: u64 = 6
+priv const COMPACTION_TEST_TURN_TOKENS: u64 = 10_000
+
+bundle CompactionTestHost = {
+    std.sys.MemFs,
+    std.sys.Env.Empty,
+    std.sys.Clock.Live,
+    std.sys.Poll.Test,
+    std.sys.Stdio.Null,
+    std.sys.Tty.Live,
+    std.sys.Process.Test,
+    std.sys.Net.Live,
+    std.sys.Dns.Live,
+    std.sys.Random.Fixed,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    http.DnsLookup,
+    http.TlsNone,
+    tui_native.NativePlatform.Unavailable
+}
+
+priv fn compaction_app(scenario: pi_provider.FauxScenario) -> CodingApp needs { std.sys.Fs, std.sys.Env } {
+    let config = pi_coding_core.AppConfig.default("/ws")
+    config.session_id = "compacted"
+    config.provider.faux_scenario = scenario
+    config.provider.faux_chunk_delay_ms = 0
+    CodingApp.new(pi_tui.Terminal.memory(80, 24), config, 1)
+}
+
+priv fn add_turns(mut app: CodingApp, count: u64, tokens: u64) {
+    for turn in 0..count {
+        app.session.record_user_message("question ${turn}", turn + 1)
+        let _ = app.session.record_assistant_result(
+            pi_provider.ProviderStreamResult { text: "answer ${turn} ${std.text.repeat("abcd", tokens)}" },
+            turn + 1,
+        )
+    }
+}
+
+priv fn overflow_result() -> pi_provider.ProviderStreamResult {
+    pi_provider.ProviderStreamResult {
+        status: pi_provider.ProviderStatus.Failed,
+        stop_reason: pi_provider.StopReason.Error,
+        error_message: "HTTP 400: prompt is too long: 213462 tokens > 200000 maximum",
+        status_code: 400,
+    }
+}
+
+priv fn result_using(input_tokens: u64) -> pi_provider.ProviderStreamResult {
+    pi_provider.ProviderStreamResult {
+        text: "done",
+        usage: pi_provider.TokenUsage { input_tokens, output_tokens: 1 },
+    }
+}
+
+test "compaction request holds the summary and only the kept messages after a reload" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Auto)
+        add_turns(mut app, 3, 1)
+        app.session.record_compaction("EARLIER WORK", app.session.messages[4].id, 900, 10)
+        app.session.record_user_message("latest", 11)
+        app.persist_session()
+        assert !app.session_save_failed
+        let reloaded = compaction_app(pi_provider.FauxScenario.Auto)
+        reloaded.load_session_by_id("compacted", 12)
+        for request in [app.build_turn_request(), reloaded.build_turn_request()] {
+            assert request.messages.len() == 4
+            assert request.messages[0].role is .User
+            assert request.messages[0].content == pi_agent_compaction.compaction_summary_message("EARLIER WORK").content
+            assert request.messages[1].content == "question 2"
+            assert request.messages[2].content == "answer 2 abcd"
+            assert request.messages[3].content == "latest"
+            assert request.system_prompt == app.effective_system_prompt()
+            assert request.tools.len() == app.turn_tools().len()
+        }
+        assert reloaded.session.messages.len() == 7
+    }
+}
+
+test "compaction with an unknown kept message sends the whole conversation" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Auto)
+        add_turns(mut app, 2, 1)
+        app.session.record_compaction("LOST", 12_345, 900, 10)
+        let request = app.build_turn_request()
+        assert request.messages.len() == 4
+        assert request.messages[0].content == "question 0"
+    }
+}
+
+test "compaction request carries the images of each message" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Auto)
+        let image = pi_coding_core.ImageRef { blob_id: 7, mime_type: "image/png", width: 1, height: 1, byte_length: 3 }
+        app.session.record_user_message_with_images("look", [image], 1)
+        let message = app.session.messages[0].clone()
+        let expected = app.message_images(message)
+        assert app.build_turn_request().messages[0].images == expected
+    }
+}
+
+test "automatic compaction runs once when the reported usage passes the limit" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Auto)
+        add_turns(mut app, COMPACTION_TEST_TURNS, COMPACTION_TEST_TURN_TOKENS)
+        app.session.record_user_message("next", 20)
+        app.begin_busy("Thinking", 20)
+        app.compact_before_request()
+        assert app.session.compactions.is_empty()
+        let result = result_using(120_000)
+        assert !app.finish_provider_round(result)
+        let _ = app.session.record_assistant_result(result, 21)
+        app.compact_before_request()
+        assert app.session.compactions.len() == 1
+        assert app.session.compactions[0].tokens_before == 120_001
+        assert app.activity == "Thinking"
+        let request = app.build_turn_request()
+        assert request.messages.len() < app.session.messages.len()
+        assert request.messages[0].content.starts_with(pi_agent_compaction.COMPACTION_SUMMARY_PREFIX)
+        assert request.messages[request.messages.len() - 1].content == "done"
+        app.compact_before_request()
+        assert app.session.compactions.len() == 1
+        let .Some(saved) = app.store.load("compacted") else {
+            assert false
+            return
+        }
+        assert saved.compactions == app.session.compactions
+    }
+}
+
+test "automatic compaction estimates a conversation without reported usage" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Auto)
+        add_turns(mut app, 12, COMPACTION_TEST_TURN_TOKENS)
+        app.begin_busy("Thinking", 20)
+        app.compact_before_request()
+        assert app.session.compactions.len() == 1
+        assert app.session.compactions[0].tokens_before > 120_000
+    }
+}
+
+test "automatic compaction settles below the limit of a small context window" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Auto)
+        app.config.provider.model.context_window = 32_000
+        add_turns(mut app, 15, 2_000)
+        app.begin_busy("Thinking", 20)
+        app.compact_before_request()
+        assert app.session.compactions.len() == 1
+        app.compact_before_request()
+        add_turns(mut app, 1, 1_000)
+        app.compact_before_request()
+        assert app.session.compactions.len() == 1
+    }
+}
+
+test "context overflow compacts and retries only once" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Auto)
+        add_turns(mut app, COMPACTION_TEST_TURNS, COMPACTION_TEST_TURN_TOKENS)
+        app.session.record_user_message("next", 20)
+        app.begin_busy("Thinking", 20)
+        assert app.finish_provider_round(overflow_result())
+        assert app.session.compactions.len() == 1
+        assert !app.finish_provider_round(overflow_result())
+        assert !app.finish_provider_round(overflow_result())
+        assert app.session.compactions.len() == 1
+        let recovered = result_using(30_000)
+        assert !app.finish_provider_round(recovered)
+        let _ = app.session.record_assistant_result(recovered, 21)
+        add_turns(mut app, COMPACTION_TEST_TURNS, COMPACTION_TEST_TURN_TOKENS)
+        assert app.finish_provider_round(overflow_result())
+        assert app.session.compactions.len() == 2
+    }
+}
+
+test "other provider errors and short conversations are not retried" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Auto)
+        add_turns(mut app, COMPACTION_TEST_TURNS, COMPACTION_TEST_TURN_TOKENS)
+        app.begin_busy("Thinking", 20)
+        let failed = overflow_result()
+        failed.error_message = "HTTP 429: Too many requests"
+        assert !app.finish_provider_round(failed)
+        assert app.session.compactions.is_empty()
+        let short = compaction_app(pi_provider.FauxScenario.Auto)
+        add_turns(mut short, 1, 1)
+        short.begin_busy("Thinking", 20)
+        assert !short.finish_provider_round(overflow_result())
+        assert short.session.compactions.is_empty()
+    }
+}
+
+test "escape cancels a compaction and leaves the session unchanged" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.LongStreaming)
+        add_turns(mut app, COMPACTION_TEST_TURNS, COMPACTION_TEST_TURN_TOKENS)
+        app.persist_session()
+        let updated_at_ms = app.session.updated_at_ms
+        let _ = app.stdin_buffer.feed("\u{1b}", 1)
+        app.handle_command("compact", "", 20)
+        assert app.session.compactions.is_empty()
+        assert app.session.messages.len() == COMPACTION_TEST_TURNS * 2
+        assert app.session.total_output_tokens == 0
+        assert app.session.updated_at_ms == updated_at_ms
+        assert !app.busy && !app.abort_requested
+        app.begin_busy("Thinking", 21)
+        let _ = app.stdin_buffer.feed("\u{1b}", 21)
+        assert !app.finish_provider_round(overflow_result())
+        assert app.abort_requested
+        assert app.session.compactions.is_empty()
+        app.end_busy(22)
+        app.begin_busy("Thinking", 23)
+        assert app.finish_provider_round(overflow_result())
+        assert app.session.compactions.len() == 1
+    }
+}
+
+test "a failed compaction leaves the session unchanged and is tried once per prompt" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Error)
+        add_turns(mut app, 12, COMPACTION_TEST_TURN_TOKENS)
+        app.persist_session()
+        let updated_at_ms = app.session.updated_at_ms
+        app.handle_command("compact", "", 20)
+        assert !app.finish_provider_round(overflow_result())
+        app.begin_busy("Thinking", 20)
+        app.compact_before_request()
+        assert app.session.compactions.is_empty()
+        assert app.session.total_output_tokens == 0
+        assert app.session.updated_at_ms == updated_at_ms
+        app.config.provider.faux_scenario = pi_provider.FauxScenario.Auto
+        app.compact_before_request()
+        assert app.session.compactions.is_empty()
+        app.session.record_user_message("again", 30)
+        app.compact_before_request()
+        assert app.session.compactions.len() == 1
+    }
+}
+
+test "the compact command compacts by hand and counts its tokens" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Auto)
+        app.handle_command("compact", "", 1)
+        assert app.session.compactions.is_empty()
+        add_turns(mut app, COMPACTION_TEST_TURNS, COMPACTION_TEST_TURN_TOKENS)
+        app.handle_command("compact", "keep the file names", 20)
+        assert app.session.compactions.len() == 1
+        assert app.session.total_input_tokens > 0
+        assert app.session.total_output_tokens > 0
+        assert !app.busy
+        app.handle_command("compact", "", 21)
+        assert app.session.compactions.len() == 1
+    }
+}
+
+test "escape during automatic compaction does not start the reply" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.LongStreaming)
+        add_turns(mut app, 12, COMPACTION_TEST_TURN_TOKENS)
+        app.ui.screen.start(1)
+        app.begin_busy("Thinking", 20)
+        let _ = app.stdin_buffer.feed("\u{1b}", 20)
+        let result = app.stream_round(20)
+        let _ = app.ui.screen.terminal.take_output()
+        let _ = app.ui.screen.render_now(true, 21)
+        let drawn = app.ui.screen.terminal.take_output()
+        assert result.status is .Aborted
+        assert app.session.compactions.is_empty()
+        assert std.text.contains(drawn, "Compaction cancelled")
+        assert !std.text.contains(drawn, "Assistant")
+    }
+}

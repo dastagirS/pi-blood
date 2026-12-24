@@ -1,0 +1,157 @@
+namespace pi_agent_compaction
+
+pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384
+pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000
+
+priv const NO_PRIOR_HISTORY: str = "No prior history."
+priv const TURN_CONTEXT_SEPARATOR: str = "\n\n---\n\n**Turn Context (split turn):**\n\n"
+
+@derive(Eq, Copy)
+pub struct CompactionSettings {
+    pub enabled: bool = true
+    pub reserve_tokens: u64 = DEFAULT_RESERVE_TOKENS
+    pub keep_recent_tokens: u64 = DEFAULT_KEEP_RECENT_TOKENS
+}
+
+@derive(Eq, Copy)
+pub enum SummaryPart { History, TurnPrefix }
+
+pub struct CompactionPlan {
+    pub first_kept_index: u64 = 0
+    pub history_start_index: u64 = 0
+    pub history_end_index: u64 = 0
+    pub parts: Vec<SummaryPart> = Vec.new<SummaryPart>()
+    pub previous_summary: str = ""
+    pub files: FileLists = FileLists {}
+}
+
+pub fn should_compact(context_tokens: u64, context_window: u64, settings: CompactionSettings) -> bool {
+    settings.enabled
+        && context_window > 0
+        && context_tokens > context_window.saturating_sub(settings.reserve_tokens)
+}
+
+pub fn prepare_compaction(
+    messages: [pi_provider.ProviderMessage],
+    settings: CompactionSettings,
+) -> Option<CompactionPlan> {
+    let start_index: u64 = 0
+    while start_index < messages.len() && messages[start_index].role is .System {
+        start_index += 1
+    }
+    let previous_summary = ""
+    if start_index < messages.len() {
+        if previous_compaction_summary(messages[start_index]) is .Some(text) {
+            previous_summary = text
+            start_index += 1
+        }
+    }
+    let cut = find_cut_point(messages, start_index, settings.keep_recent_tokens)
+    let history_end_index = cut.turn_start_index ?? cut.first_kept_index
+    let parts = Vec.new<SummaryPart>()
+    if has_conversation(messages[start_index..history_end_index]) {
+        parts.push(SummaryPart.History)
+    }
+    if history_end_index < cut.first_kept_index {
+        parts.push(SummaryPart.TurnPrefix)
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(CompactionPlan {
+        first_kept_index: cut.first_kept_index,
+        history_start_index: start_index,
+        history_end_index,
+        parts,
+        previous_summary,
+        files: collect_files(messages[..cut.first_kept_index]),
+    })
+}
+
+pub fn build_compaction_request(
+    config: view pi_provider.ProviderConfig,
+    messages: [pi_provider.ProviderMessage],
+    plan: view CompactionPlan,
+    part: SummaryPart,
+    instructions: str,
+) -> pi_provider.ProviderRequest {
+    let prompt = std.text.Builder.new()
+    match part {
+        SummaryPart.History => {
+            prompt.push_str("<conversation>\n")
+            push_conversation(mut prompt, messages[plan.history_start_index..plan.history_end_index])
+            prompt.push_str("\n</conversation>\n\n")
+            if plan.previous_summary.is_empty() {
+                prompt.push_str(SUMMARIZATION_PROMPT)
+            } else {
+                prompt.push_str("<previous-summary>\n")
+                prompt.push_str(plan.previous_summary)
+                prompt.push_str("\n</previous-summary>\n\n")
+                prompt.push_str(UPDATE_SUMMARIZATION_PROMPT)
+            }
+        },
+        SummaryPart.TurnPrefix => {
+            prompt.push_str("# Conversation\n")
+            push_conversation(mut prompt, messages[plan.history_end_index..plan.first_kept_index])
+            prompt.push_str("\n\n# Instructions\n")
+            prompt.push_str(TURN_PREFIX_SUMMARIZATION_PROMPT)
+        },
+    }
+    push_focus(mut prompt, instructions)
+    summary_request(config, prompt.finish())
+}
+
+pub fn finish_compaction_summary(
+    plan: view CompactionPlan,
+    texts: Vec<str>,
+) -> str fails { SummaryError } {
+    if texts.len() != plan.parts.len() {
+        fail SummaryError.PartCountMismatch { expected: plan.parts.len(), actual: texts.len() }
+    }
+    let summary = ""
+    for i in 0..plan.parts.len() {
+        if texts[i].trim_view().is_empty() {
+            fail SummaryError.Empty
+        }
+        match plan.parts[i] {
+            SummaryPart.History => summary.push(texts[i]),
+            SummaryPart.TurnPrefix => {
+                if summary.is_empty() {
+                    summary.push(if plan.previous_summary.is_empty() { NO_PRIOR_HISTORY } else { plan.previous_summary })
+                }
+                summary.push(TURN_CONTEXT_SEPARATOR)
+                summary.push(texts[i])
+            },
+        }
+    }
+    push_file_lists(mut summary, plan.files)
+    summary
+}
+
+pub fn replacement_messages(
+    messages: [pi_provider.ProviderMessage],
+    first_kept_index: u64,
+    summary: str,
+) -> Vec<pi_provider.ProviderMessage> {
+    let kept_index = std.num.min<u64>(first_kept_index, messages.len())
+    let replacement = Vec.with_capacity<pi_provider.ProviderMessage>(messages.len() - kept_index + 1)
+    for message in messages[..kept_index] {
+        if message.role is .System {
+            replacement.push(message.clone())
+        }
+    }
+    replacement.push(compaction_summary_message(summary))
+    for message in messages[kept_index..] {
+        replacement.push(message.clone())
+    }
+    replacement
+}
+
+priv fn has_conversation(messages: [pi_provider.ProviderMessage]) -> bool {
+    for message in messages {
+        if !(message.role is .System) {
+            return true
+        }
+    }
+    false
+}

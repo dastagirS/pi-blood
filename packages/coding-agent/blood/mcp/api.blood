@@ -1,0 +1,693 @@
+namespace pi_agent_mcp
+
+priv const MAX_ACTIVE_CALLS: u64 = 64
+priv const MAX_ARGUMENT_BYTES: u64 = 4_194_304
+priv const MAX_TOOL_OWNERS: u64 = 65_536
+priv const MAX_POLL_WAIT_MS: u64 = 100
+priv const MAX_PUMP_ROUNDS: u64 = 256
+priv const IDLE_WAIT_NS: u64 = 2_000_000
+priv const CALL_CONNECT_WAIT_NS: u64 = 60_000_000_000
+priv const SHUTDOWN_LIMIT_NS: u64 = 3_000_000_000
+priv const MAX_SHUTDOWN_ROUNDS: u64 = 2_000
+priv const MAX_CALL_ATTEMPTS: u64 = 2
+
+pub struct McpServerStatus {
+    pub name: str
+    pub state: McpServerState
+    pub error: str
+    pub tool_count: u64
+    pub has_resources: bool
+    pub exposure: McpExposure
+    pub scope: McpScope
+    pub source: str
+    pub override_source: str
+    pub protocol_version: str
+    pub server_name: str
+    pub server_version: str
+    pub summary: str
+}
+
+pub struct McpToolInfo {
+    pub name: str
+    pub server: str
+    pub tool: str
+    pub title: str
+    pub exposure: McpExposure
+    pub read_only: bool
+    pub destructive: bool
+}
+
+/// A finished call. `full_text` holds the whole text only when `text` was cut.
+pub struct McpCallResult {
+    pub server: str
+    pub tool: str
+    pub text: str
+    pub is_error: bool
+    pub truncated: bool = false
+    pub full_text: str = ""
+}
+
+pub enum McpCallPoll {
+    Running { progress: str },
+    Done { result: McpCallResult },
+    Unknown,
+}
+
+@derive(Copy, Eq)
+priv enum CallKind { Tool, Read, Resources, Templates, Ping }
+
+priv struct ActiveCall {
+    id: u64
+    kind: CallKind
+    label: str
+    subject: str = ""
+    arguments: str = ""
+    server_index: u64
+    remaining: Vec<u64> = []
+    all_servers: bool = false
+    request_id: u64 = 0
+    reconnected: bool = false
+    attempts: u64 = 1
+    retry_at_ns: u64 = 0
+    connect_deadline_ns: u64
+    progress: str = ""
+    result: Option<McpCallResult> = .None
+    items: std.bytes.Bytes = std.bytes.Bytes.new()
+    errors: std.bytes.Bytes = std.bytes.Bytes.new()
+    cursors: Vec<str> = []
+}
+
+/// The MCP servers of one session. It owns child processes, so it must end in `McpManager.shutdown`.
+pub struct McpManager {
+    priv cwd: str
+    priv connections: Vec<Connection>
+    priv names: Vec<Vec<str>> = []
+    priv owners: Map<str, str> = Map.new()
+    priv calls: Vec<ActiveCall> = []
+    priv next_call_id: u64 = 1
+    priv tools_changed: bool = false
+    priv notices: Vec<str> = []
+}
+
+/// Creates the servers of `config` without connecting them. `cwd` is an absolute path.
+pub fn McpManager.new(config: McpConfig, cwd: str) -> McpManager {
+    let connections: Vec<Connection> = Vec.new_linear()
+    let names: Vec<Vec<str>> = []
+    for server in config.servers {
+        connections.push_linear(connection_new(server))
+        names.push([])
+    }
+    McpManager { cwd: cwd.clone(), connections, names }
+}
+
+priv fn server_index(manager: McpManager, name: str) -> Option<u64> {
+    for i in 0..manager.connections.len_linear() {
+        if manager.connections[i].config.name == name && !manager.connections[i].retired { return .Some(i) }
+    }
+    .None
+}
+
+/// Applies a newly read configuration. Unchanged servers keep running, missing ones stop, and choices made with `set_enabled` stay.
+pub fn McpManager.update_config(mut manager: McpManager, config: McpConfig) {
+    let known = manager.connections.len_linear()
+    for i in 0..known {
+        if find_server(config.servers, manager.connections[i].config.name) is .None { connection_retire(mut manager.connections[i]) }
+    }
+    for server in config.servers {
+        let index: u64 = 0
+        while index < known && manager.connections[index].config.name != server.name { index += 1 }
+        if index < known {
+            connection_configure(mut manager.connections[index], server)
+        } else {
+            manager.connections.push_linear(connection_new(server))
+            manager.names.push([])
+            connection_start(mut manager.connections[manager.connections.len_linear() - 1])
+        }
+    }
+    refresh_tools(mut manager)
+    manager.tools_changed = true
+}
+
+/// Starts connecting every enabled server. Progress happens in `pump` and `poll`.
+pub fn McpManager.connect_all(mut manager: McpManager) {
+    for i in 0..manager.connections.len_linear() { connection_start(mut manager.connections[i]) }
+}
+
+/// Drops a server's connection and connects it again. Returns false for unknown or disabled servers.
+pub fn McpManager.reconnect(mut manager: McpManager, server: str) -> bool {
+    let .Some(index) = server_index(manager, server) else { return false }
+    if manager.connections[index].state is .Disabled { return false }
+    connection_stop(mut manager.connections[index], McpServerState.Idle, link_failure("MCP server is reconnecting"))
+    connection_start(mut manager.connections[index])
+    true
+}
+
+/// Enables or disables a server for this session. Nothing is written to `mcp.json`.
+pub fn McpManager.set_enabled(mut manager: McpManager, server: str, enabled: bool) -> bool {
+    let .Some(index) = server_index(manager, server) else { return false }
+    let disabled = manager.connections[index].state is .Disabled
+    if enabled && disabled {
+        manager.connections[index].state = McpServerState.Idle
+        connection_start(mut manager.connections[index])
+    } else if !enabled && !disabled {
+        connection_stop(mut manager.connections[index], McpServerState.Disabled, link_failure("MCP server is disabled"))
+        manager.connections[index].error = ""
+    }
+    manager.connections[index].config.enabled = enabled
+    manager.tools_changed = true
+    true
+}
+
+/// Sets the bearer token of a server configured with `auth.provider`. It is used from the next connection on.
+pub fn McpManager.set_bearer(mut manager: McpManager, server: str, token: str) -> bool {
+    let .Some(index) = server_index(manager, server) else { return false }
+    manager.connections[index].bearer = token.clone()
+    if manager.connections[index].http.len_linear() > 0 { manager.connections[index].http[0].bearer = token.clone() }
+    true
+}
+
+/// The provider whose credential the server needs, or an empty string.
+pub fn McpManager.auth_provider(manager: McpManager, server: str) -> str {
+    let .Some(index) = server_index(manager, server) else { return "" }
+    if manager.connections[index].config.endpoint is .Http { auth_provider, .. } { auth_provider.clone() } else { "" }
+}
+
+/// State of every configured server, in configuration order.
+pub fn McpManager.statuses(manager: McpManager) -> Vec<McpServerStatus> {
+    let out: Vec<McpServerStatus> = []
+    for i in 0..manager.connections.len_linear() {
+        let c = manager.connections[i]
+        if c.retired { continue }
+        out.push(McpServerStatus {
+            name: c.config.name.clone(),
+            state: c.state,
+            error: clean_text(c.error),
+            tool_count: c.tools.len(),
+            has_resources: c.has_resources,
+            exposure: c.config.exposure,
+            scope: c.config.scope,
+            source: c.config.source.clone(),
+            override_source: c.config.override_source.clone(),
+            protocol_version: clean_text(c.protocol_version),
+            server_name: clean_text(c.server_name),
+            server_version: clean_text(c.server_version),
+            summary: clean_text(mcp_server_summary(c.config.description, c.instructions)),
+        })
+    }
+    out
+}
+
+/// Whether any enabled server is still connecting.
+pub fn McpManager.is_connecting(manager: McpManager) -> bool {
+    for i in 0..manager.connections.len_linear() {
+        if manager.connections[i].state is .Connecting { return true }
+    }
+    false
+}
+
+/// Server log messages and protocol problems since the last call.
+pub fn McpManager.take_notices(mut manager: McpManager) -> Vec<str> { std.mem.replace(mut manager.notices, []) }
+
+/// Whether the declared tools changed since the last call, so `tool_specs` should be read again.
+pub fn McpManager.take_tools_changed(mut manager: McpManager) -> bool { std.mem.replace(mut manager.tools_changed, false) }
+
+priv fn refresh_server_names(mut manager: McpManager, index: u64) {
+    let tools = [tool.name.clone() for tool in manager.connections[index].tools]
+    manager.names[index] = assign_tool_names(manager.connections[index].config.name, tools, mut manager.owners)
+}
+
+priv fn refresh_tools(mut manager: McpManager) {
+    for i in 0..manager.connections.len_linear() {
+        if !manager.connections[i].tools_changed { continue }
+        manager.connections[i].tools_changed = false
+        manager.tools_changed = true
+        if manager.owners.len() > MAX_TOOL_OWNERS {
+            manager.owners = Map.new()
+            for j in 0..manager.connections.len_linear() { refresh_server_names(mut manager, j) }
+        } else {
+            refresh_server_names(mut manager, i)
+        }
+        for tool in manager.connections[i].tools {
+            if !(is_schema_declarable(tool.schema_json) ?? false) {
+                push_notice(mut manager.notices, manager.connections[i].config.name, "tool \"${tool.name}\" has parameters that cannot be declared to a model")
+            }
+        }
+    }
+}
+
+priv fn has_visible_resources(c: Connection) -> bool {
+    c.has_resources && c.config.enabled && !(c.config.exposure is .Hidden)
+}
+
+priv fn resource_tool_spec(name: str) -> pi_provider.ProviderToolSpec {
+    let list_schema = r#"{"type":"object","properties":{"server":{"type":"string","description":"MCP server name. Omit to list every server with resources."},"cursor":{"type":"string","description":"Opaque cursor from a previous call with the same server; omit for the first page."}},"additionalProperties":false}"#
+    if name == LIST_RESOURCES_TOOL {
+        return pi_provider.ProviderToolSpec {
+            name: name.clone(),
+            description: "Lists resources provided by MCP servers, such as files, database schemas, or application-specific information. Prefer resources over web search when possible.",
+            parameters_json: list_schema,
+        }
+    }
+    if name == LIST_RESOURCE_TEMPLATES_TOOL {
+        return pi_provider.ProviderToolSpec {
+            name: name.clone(),
+            description: "Lists resource templates provided by MCP servers: resources that take parameters. Prefer resource templates over web search when possible.",
+            parameters_json: list_schema,
+        }
+    }
+    pi_provider.ProviderToolSpec {
+        name: name.clone(),
+        description: "Read a specific resource from an MCP server given the server name and resource URI.",
+        parameters_json: r#"{"type":"object","properties":{"server":{"type":"string","description":"MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources."},"uri":{"type":"string","description":"Resource URI to read. Must be one of the URIs returned by list_mcp_resources."}},"required":["server","uri"],"additionalProperties":false}"#,
+    }
+}
+
+/// Every reachable tool as a model tool: all exposures but `hidden`, plus the resource tools when a server has resources.
+pub fn McpManager.tool_specs(manager: McpManager) -> Vec<pi_provider.ProviderToolSpec> {
+    let specs: Vec<pi_provider.ProviderToolSpec> = []
+    let has_resources = false
+    for i in 0..manager.connections.len_linear() {
+        let c = manager.connections[i]
+        if !c.config.enabled { continue }
+        if has_visible_resources(c) { has_resources = true }
+        for j in 0..manager.names[i].len() {
+            let tool = c.tools[j]
+            if c.config.exposure_of(tool.name) is .Hidden || !(is_schema_declarable(tool.schema_json) ?? false) { continue }
+            let fallback = if tool.title.is_empty() { "MCP tool ${tool.name} from server ${c.config.name}" } else { tool.title.clone() }
+            specs.push(pi_provider.ProviderToolSpec {
+                name: manager.names[i][j].clone(),
+                description: clean_text(if tool.description.is_empty() { fallback } else { tool.description.clone() }),
+                parameters_json: tool.schema_json.clone(),
+            })
+        }
+    }
+    if has_resources {
+        for name in [LIST_RESOURCES_TOOL, LIST_RESOURCE_TEMPLATES_TOOL, READ_RESOURCE_TOOL] { specs.push(resource_tool_spec(name)) }
+    }
+    specs
+}
+
+priv fn find_tool(manager: McpManager, name: str) -> Option<(u64, u64)> {
+    for i in 0..manager.names.len() {
+        for j in 0..manager.names[i].len() {
+            if manager.names[i][j] == name { return .Some((i, j)) }
+        }
+    }
+    .None
+}
+
+/// What a declared server tool stands for, for approval prompts and labels.
+pub fn McpManager.tool_info(manager: McpManager, name: str) -> Option<McpToolInfo> {
+    let .Some((i, j)) = find_tool(manager, name) else { return .None }
+    let tool = manager.connections[i].tools[j]
+    .Some(McpToolInfo {
+        name: name.clone(),
+        server: manager.connections[i].config.name.clone(),
+        tool: clean_text(tool.name),
+        title: clean_text(tool.title),
+        exposure: manager.connections[i].config.exposure_of(tool.name),
+        read_only: tool.read_only,
+        destructive: tool.destructive,
+    })
+}
+
+priv fn add_call(mut manager: McpManager, move call: ActiveCall) -> Result<u64, str> {
+    if manager.calls.len() >= MAX_ACTIVE_CALLS { return Result.Err("too many MCP calls are running") }
+    let id = manager.next_call_id
+    manager.next_call_id += 1
+    call.id = id
+    manager.calls.push(call)
+    Result.Ok(id)
+}
+
+priv fn string_argument(arguments: std.json.Cursor, key: str) -> Result<str, str> {
+    let value = arguments.opt_str(key) catch { std.json.Bad { .. } => { return Result.Err("$key must be a string") } }
+    Result.Ok((value ?? "").trim())
+}
+
+priv fn resource_server(manager: McpManager, name: str) -> Result<u64, str> {
+    let available: Vec<str> = []
+    for i in 0..manager.connections.len_linear() {
+        if !has_visible_resources(manager.connections[i]) { continue }
+        if manager.connections[i].config.name == name { return Result.Ok(i) }
+        available.push(manager.connections[i].config.name.clone())
+    }
+    let hint = if available.is_empty() { "" } else { ". Servers with resources: ${std.text.join(available, ", ")}" }
+    Result.Err("MCP server \"$name\" has no resources$hint")
+}
+
+/// Starts a call of a declared tool without waiting for it. `Ok` holds the call id for `poll` and `cancel`.
+pub fn McpManager.start_call(mut manager: McpManager, name: str, arguments_json: str) -> Result<u64, str> needs { std.sys.Clock } {
+    if arguments_json.len() > MAX_ARGUMENT_BYTES { return Result.Err("tool arguments are too large") }
+    let source = if arguments_json.trim().is_empty() { "{}" } else { arguments_json.clone() }
+    let arguments = json_document(source) catch { std.json.Bad { .. } => { return Result.Err("tool arguments are not valid JSON") } }
+    let is_object = try { arguments.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_object { return Result.Err("tool arguments must be a JSON object") }
+    if name == LIST_RESOURCES_TOOL || name == LIST_RESOURCE_TEMPLATES_TOOL {
+        return start_listing(mut manager, name == LIST_RESOURCE_TEMPLATES_TOOL, string_argument(arguments, "server")?, string_argument(arguments, "cursor")?)
+    }
+    if name == READ_RESOURCE_TOOL { return manager.start_read_resource(string_argument(arguments, "server")?, string_argument(arguments, "uri")?) }
+    let .Some((i, j)) = find_tool(manager, name) else { return Result.Err("MCP tool \"$name\" is not available") }
+    let c = manager.connections[i]
+    let tool = c.tools[j].name.clone()
+    if !c.config.enabled { return Result.Err("MCP server \"${c.config.name}\" is disabled") }
+    if c.config.exposure_of(tool) is .Hidden { return Result.Err("MCP tool \"$name\" is not available") }
+    add_call(mut manager, ActiveCall {
+        id: 0,
+        kind: CallKind.Tool,
+        label: tool,
+        arguments: source,
+        server_index: i,
+        connect_deadline_ns: std.sys.Clock.now() + CALL_CONNECT_WAIT_NS,
+    })
+}
+
+priv fn start_listing(mut manager: McpManager, templates: bool, server: str, cursor: str) -> Result<u64, str> needs { std.sys.Clock } {
+    let targets: Vec<u64> = []
+    if server.is_empty() {
+        if !cursor.is_empty() { return Result.Err("cursor can only be used when a server is specified") }
+        for i in 0..manager.connections.len_linear() {
+            if has_visible_resources(manager.connections[i]) { targets.push(i) }
+        }
+        targets.sort_by { a, b => std.text.cmp(manager.connections[b].config.name, manager.connections[a].config.name) }
+    } else {
+        targets.push(resource_server(manager, server)?)
+    }
+    let first = targets.pop() catch { std.NotFound { .. } => { return Result.Err("no MCP server has resources") } }
+    add_call(mut manager, ActiveCall {
+        id: 0,
+        kind: if templates { CallKind.Templates } else { CallKind.Resources },
+        label: if templates { LIST_RESOURCE_TEMPLATES_TOOL } else { LIST_RESOURCES_TOOL },
+        subject: cursor.clone(),
+        server_index: first,
+        remaining: targets,
+        all_servers: server.is_empty(),
+        connect_deadline_ns: std.sys.Clock.now() + CALL_CONNECT_WAIT_NS,
+    })
+}
+
+/// Lists resources: one page of `server` from `cursor`, or everything when `server` is empty. The result is JSON text.
+pub fn McpManager.start_list_resources(mut manager: McpManager, server: str, cursor: str) -> Result<u64, str> needs { std.sys.Clock } {
+    start_listing(mut manager, false, server, cursor)
+}
+
+/// Lists resource templates like `start_list_resources`.
+pub fn McpManager.start_list_resource_templates(mut manager: McpManager, server: str, cursor: str) -> Result<u64, str> needs { std.sys.Clock } {
+    start_listing(mut manager, true, server, cursor)
+}
+
+/// Reads one resource of a server.
+pub fn McpManager.start_read_resource(mut manager: McpManager, server: str, uri: str) -> Result<u64, str> needs { std.sys.Clock } {
+    if server.is_empty() { return Result.Err("server must be provided") }
+    if uri.is_empty() { return Result.Err("uri must be provided") }
+    let index = resource_server(manager, server)?
+    add_call(mut manager, ActiveCall {
+        id: 0,
+        kind: CallKind.Read,
+        label: READ_RESOURCE_TOOL,
+        subject: uri.clone(),
+        server_index: index,
+        connect_deadline_ns: std.sys.Clock.now() + CALL_CONNECT_WAIT_NS,
+    })
+}
+
+/// Checks that a server answers.
+pub fn McpManager.start_ping(mut manager: McpManager, server: str) -> Result<u64, str> needs { std.sys.Clock } {
+    let .Some(index) = server_index(manager, server) else { return Result.Err("unknown MCP server \"$server\"") }
+    add_call(mut manager, ActiveCall {
+        id: 0,
+        kind: CallKind.Ping,
+        label: "ping",
+        server_index: index,
+        connect_deadline_ns: std.sys.Clock.now() + CALL_CONNECT_WAIT_NS,
+    })
+}
+
+priv fn finish_call(mut call: ActiveCall, server: str, text: str, is_error: bool) {
+    let shown = clean_text(text)
+    let limited = limit_text(shown)
+    call.result = .Some(McpCallResult {
+        server: if call.all_servers { "" } else { server.clone() },
+        tool: call.label.clone(),
+        text: limited.text,
+        is_error,
+        truncated: limited.truncated,
+        full_text: if limited.truncated { shown } else { "" },
+    })
+}
+
+priv fn finish_listing(mut call: ActiveCall, server: str, cursor: str) {
+    let out = std.bytes.Bytes.with_capacity(call.items.len() + call.errors.len() + MAX_NOTICE_BYTES)
+    out.push_byte('{')
+    if !call.all_servers { out.push_str("\"server\":${json_quote(server)},") }
+    out.push_str(if call.kind is .Templates { "\"resourceTemplates\":[" } else { "\"resources\":[" })
+    out.push_bytes(call.items)
+    out.push_byte(']')
+    if !cursor.is_empty() { out.push_str(",\"nextCursor\":${json_quote(cursor)}") }
+    if !call.errors.is_empty() {
+        out.push_str(",\"errors\":[")
+        out.push_bytes(call.errors)
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    finish_call(mut call, server, out.into_str_lossy(), false)
+}
+
+priv fn next_listing_server(mut call: ActiveCall, server: str, now_ns: u64) {
+    let next = call.remaining.pop() catch {
+        std.NotFound { .. } => {
+            finish_listing(mut call, server, "")
+            return
+        },
+    }
+    call.server_index = next
+    call.subject = ""
+    call.cursors = []
+    call.reconnected = false
+    call.attempts = 1
+    call.connect_deadline_ns = now_ns + CALL_CONNECT_WAIT_NS
+}
+
+priv fn call_failed(mut call: ActiveCall, server: str, message: str, now_ns: u64) {
+    if !call.all_servers {
+        finish_call(mut call, server, message, true)
+        return
+    }
+    if !call.errors.is_empty() { call.errors.push_byte(',') }
+    call.errors.push_str("{\"server\":${json_quote(server)},\"error\":${json_quote(message)}}")
+    next_listing_server(mut call, server, now_ns)
+}
+
+priv fn accept_page(mut call: ActiveCall, server: str, result: [u8], now_ns: u64) fails { std.json.Bad, LinkFailure } {
+    let root = json_document(result)?
+    push_listed_items(server, root.field(if call.kind is .Templates { "resourceTemplates" } else { "resources" })?, mut call.items)?
+    if call.items.len() > MAX_MESSAGE_BYTES { fail link_failure("MCP servers list too many resources") }
+    if !call.all_servers {
+        finish_listing(mut call, server, root.opt_str("nextCursor")? ?? "")
+        return
+    }
+    let cursor = next_cursor(root, mut call.cursors, call.label)?
+    if cursor.is_empty() { next_listing_server(mut call, server, now_ns) } else { call.subject = cursor }
+}
+
+priv fn call_succeeded(mut call: ActiveCall, server: str, result: [u8], now_ns: u64) {
+    try {
+        match call.kind {
+            CallKind.Tool => {
+                let (text, is_error) = tool_result_text(server, call.label, result)?
+                finish_call(mut call, server, text, is_error)
+            },
+            CallKind.Read => finish_call(mut call, server, read_result_text(call.subject, result)?, false),
+            CallKind.Resources | CallKind.Templates => accept_page(mut call, server, result, now_ns)?,
+            CallKind.Ping => finish_call(mut call, server, "pong", false),
+        }
+    } catch {
+        std.json.Bad { .. } => call_failed(mut call, server, "MCP server sent an invalid result", now_ns),
+        LinkFailure { message, .. } => call_failed(mut call, server, message, now_ns),
+    }
+}
+
+priv fn call_method(kind: CallKind) -> str {
+    match kind {
+        CallKind.Tool => "tools/call",
+        CallKind.Read => "resources/read",
+        CallKind.Resources => "resources/list",
+        CallKind.Templates => "resources/templates/list",
+        CallKind.Ping => "ping",
+    }
+}
+
+priv fn call_params(call: ActiveCall, id: u64) -> str {
+    match call.kind {
+        CallKind.Tool => "{\"name\":${json_quote(call.label)},\"arguments\":${call.arguments},\"_meta\":{\"progressToken\":$id}}",
+        CallKind.Read => "{\"uri\":${json_quote(call.subject)}}",
+        CallKind.Resources | CallKind.Templates => cursor_params(call.subject),
+        CallKind.Ping => "",
+    }
+}
+
+priv fn dispatch_call(mut call: ActiveCall, mut c: Connection, now_ns: u64) {
+    let server = c.config.name.clone()
+    match c.state {
+        McpServerState.Connected => {
+            if c.renewing || now_ns < call.retry_at_ns { return }
+            let params = call_params(call, c.next_id)
+            match connection_request(mut c, RequestKind.Call, call_method(call.kind), params, now_ns) {
+                .Some(id) => call.request_id = id,
+                .None => call_failed(mut call, server, "MCP server \"$server\" cannot take another request", now_ns),
+            }
+        },
+        McpServerState.Connecting => if now_ns >= call.connect_deadline_ns {
+            call_failed(mut call, server, "MCP server \"$server\" is still connecting", now_ns)
+        },
+        McpServerState.Disabled => call_failed(mut call, server, "MCP server \"$server\" is disabled", now_ns),
+        _ => if call.reconnected {
+            call_failed(mut call, server, "MCP server \"$server\" failed to connect: ${c.error}", now_ns)
+        } else {
+            call.reconnected = true
+            connection_start(mut c)
+        },
+    }
+}
+
+priv fn call_request_failed(mut call: ActiveCall, mut c: Connection, failure: LinkFailure, now_ns: u64) {
+    let server = c.config.name.clone()
+    if failure.session_expired {
+        c.renewing = c.state is .Connected
+        if call.attempts < MAX_CALL_ATTEMPTS {
+            call.attempts += 1
+            call.reconnected = true
+            return
+        }
+    }
+    if failure.transient && failure.status > 0 && !(call.kind is .Tool) && call.attempts < MAX_CALL_ATTEMPTS {
+        call.attempts += 1
+        call.retry_at_ns = now_ns + FIRST_RETRY_NS
+        return
+    }
+    if call.kind is .Templates && failure.code == METHOD_NOT_FOUND {
+        if call.all_servers { next_listing_server(mut call, server, now_ns) } else { finish_listing(mut call, server, "") }
+        return
+    }
+    if failure.status == 401 {
+        let message = sign_in_message(c.config)
+        connection_stop(mut c, McpServerState.NeedsAuth, LinkFailure { message: message.clone(), ..failure })
+        call_failed(mut call, server, message, now_ns)
+        return
+    }
+    call_failed(mut call, server, failure.message, now_ns)
+}
+
+priv fn deliver_completions(mut manager: McpManager, now_ns: u64) {
+    for i in 0..manager.connections.len_linear() {
+        if manager.connections[i].completed.is_empty() { continue }
+        let completed = std.mem.replace(mut manager.connections[i].completed, [])
+        for completion in completed {
+            for call in mut manager.calls {
+                if call.server_index != i || call.request_id != completion.request_id { continue }
+                if !completion.progress.is_empty() {
+                    call.progress = completion.progress.clone()
+                    break
+                }
+                call.request_id = 0
+                if completion.failure is .Some(failure) {
+                    call_request_failed(mut call, mut manager.connections[i], failure, now_ns)
+                } else {
+                    call_succeeded(mut call, manager.connections[i].config.name, completion.result, now_ns)
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn pump_once(mut manager: McpManager) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let now_ns = std.sys.Clock.now()
+    let progressed = false
+    for i in 0..manager.connections.len_linear() {
+        let before = manager.connections[i].state
+        if connection_pump(mut manager.connections[i], manager.cwd, now_ns, mut manager.notices) { progressed = true }
+        let after = manager.connections[i].state
+        if after != before && (after is .Failed || after is .Disconnected || after is .NeedsAuth) {
+            push_notice(mut manager.notices, manager.connections[i].config.name, manager.connections[i].error)
+        }
+    }
+    refresh_tools(mut manager)
+    deliver_completions(mut manager, now_ns)
+    for call in mut manager.calls {
+        if call.result is .Some(_) || call.request_id != 0 { continue }
+        dispatch_call(mut call, mut manager.connections[call.server_index], now_ns)
+        if call.request_id != 0 { progressed = true }
+    }
+    progressed
+}
+
+/// Moves every connection and call forward, waiting at most `max_wait_ms` (capped at 100) for something to happen.
+pub fn McpManager.pump(mut manager: McpManager, max_wait_ms: u64) needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let deadline_ns = std.sys.Clock.now() + std.num.min(max_wait_ms, MAX_POLL_WAIT_MS) * NANOS_PER_MILLI
+    for _round in 0..MAX_PUMP_ROUNDS {
+        if pump_once(mut manager) || std.sys.Clock.now() >= deadline_ns { return }
+        std.sys.Clock.sleep(std.time.nanos(IDLE_WAIT_NS))
+    }
+}
+
+priv fn call_index(manager: McpManager, call_id: u64) -> Option<u64> {
+    for i in 0..manager.calls.len() {
+        if manager.calls[i].id == call_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Pumps for at most `max_wait_ms` (capped at 100) and reports a call. `Done` is delivered once.
+pub fn McpManager.poll(mut manager: McpManager, call_id: u64, max_wait_ms: u64) -> McpCallPoll needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let .Some(index) = call_index(manager, call_id) else { return McpCallPoll.Unknown }
+    if manager.calls[index].result is .None { manager.pump(max_wait_ms) }
+    if manager.calls[index].result is .None { return McpCallPoll.Running { progress: manager.calls[index].progress.clone() } }
+    let call = manager.calls.remove(index) catch { std.NotFound { .. } => { return McpCallPoll.Unknown } }
+    match std.mem.replace(mut call.result, .None) {
+        .Some(result) => McpCallPoll.Done { result },
+        .None => McpCallPoll.Unknown,
+    }
+}
+
+/// Gives up on a call and tells the server. Its id is unknown afterwards.
+pub fn McpManager.cancel(mut manager: McpManager, call_id: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let .Some(index) = call_index(manager, call_id) else { return false }
+    let request_id = manager.calls[index].request_id
+    let server = manager.calls[index].server_index
+    manager.calls.remove(index) catch { std.NotFound { .. } => { return false } }
+    if request_id != 0 && take_pending(mut manager.connections[server], request_id) is .Some(_) {
+        connection_cancel(mut manager.connections[server], request_id, "Aborted")
+    }
+    manager.pump(0)
+    true
+}
+
+/// Process ids of the running stdio servers.
+pub fn McpManager.process_ids(manager: McpManager) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..manager.connections.len_linear() {
+        for j in 0..manager.connections[i].stdio.len_linear() { out.push(manager.connections[i].stdio[j].children[0].pid().to_u64()) }
+    }
+    out
+}
+
+/// Ends every session and process. Takes at most about three seconds, then kills what is left.
+pub fn McpManager.shutdown(move manager: McpManager) needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let deadline_ns = std.sys.Clock.now() + SHUTDOWN_LIMIT_NS
+    for i in 0..manager.connections.len_linear() {
+        connection_stop(mut manager.connections[i], McpServerState.Disabled, link_failure("MCP is shutting down"))
+    }
+    for _round in 0..MAX_SHUTDOWN_ROUNDS {
+        let now_ns = std.sys.Clock.now()
+        let closed = true
+        for i in 0..manager.connections.len_linear() {
+            let _ = connection_pump(mut manager.connections[i], manager.cwd, now_ns, mut manager.notices)
+            if !connection_is_closed(manager.connections[i]) { closed = false }
+        }
+        if closed || now_ns >= deadline_ns { break }
+        std.sys.Clock.sleep(std.time.nanos(IDLE_WAIT_NS))
+    }
+    let McpManager { connections, .. } = move manager
+    Vec.drain_with(move connections) { move c => connection_release(move c) }
+}

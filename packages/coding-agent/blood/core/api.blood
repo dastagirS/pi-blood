@@ -1,7 +1,6 @@
 namespace pi_coding_core
 
 pub const DEFAULT_SESSION_TITLE: str = "New session"
-pub const SESSION_FORMAT_VERSION: u64 = 1
 pub const MAX_SESSION_ID_LENGTH: u64 = 128
 
 priv const MAX_TITLE_BYTES: u64 = 60
@@ -16,6 +15,7 @@ pub struct AppConfig {
     pub show_tool_details: bool = true
     pub session_id: str = ""
     pub system_prompt: str = ""
+    pub session_format: SessionFormat = SessionFormat.Binary
 }
 
 pub fn AppConfig.default(workspace_root: str) -> AppConfig {
@@ -44,6 +44,8 @@ pub struct ConversationMessage {
     pub is_error: bool = false
     pub tool_result: Option<pi_agent_tools.ToolResult> = .None
     pub error: str = ""
+    pub images: Vec<ImageRef> = Vec.new<ImageRef>()
+    pub id: u64 = 0
 }
 
 pub struct AgentSession {
@@ -58,6 +60,8 @@ pub struct AgentSession {
     pub total_input_tokens: u64 = 0
     pub total_output_tokens: u64 = 0
     pub total_cost_usd: f64 = 0.0
+    pub thinking_level: str = ""
+    pub compactions: Vec<SessionCompaction> = Vec.new<SessionCompaction>()
 }
 
 pub fn AgentSession.new(
@@ -103,7 +107,34 @@ pub fn AgentSession.build_request(
     pi_provider.build_request(config, messages, tools, prompt)
 }
 
+pub fn AgentSession.leaf(session: view AgentSession) -> u64 {
+    session_leaf(session)
+}
+
+pub fn AgentSession.parent_of(session: view AgentSession, message_id: u64) -> Option<u64> {
+    for node in session_nodes(session) {
+        if node.id == message_id && !node.is_compaction {
+            return .Some(node.parent)
+        }
+    }
+    .None
+}
+
+priv fn append_message(mut session: AgentSession, move message: ConversationMessage) {
+    message.id = message_id(session_leaf(session), message)
+    session.messages.push(message)
+}
+
 pub fn AgentSession.record_user_message(mut session: AgentSession, text: str, now_ms: u64) {
+    session.record_user_message_with_images(text, Vec.new<ImageRef>(), now_ms)
+}
+
+pub fn AgentSession.record_user_message_with_images(
+    mut session: AgentSession,
+    text: str,
+    move images: Vec<ImageRef>,
+    now_ms: u64,
+) {
     let has_user = false
     for message in session.messages {
         if message.role is .User {
@@ -116,9 +147,10 @@ pub fn AgentSession.record_user_message(mut session: AgentSession, text: str, no
             session.title = title
         }
     }
-    session.messages.push(ConversationMessage {
+    append_message(mut session, ConversationMessage {
         role: pi_provider.ProviderRole.User,
         content: text.clone(),
+        images,
     })
     session.updated_at_ms = now_ms
 }
@@ -130,7 +162,7 @@ pub fn AgentSession.record_assistant_result(
 ) -> Vec<pi_provider.ProviderToolCall> {
     let is_error = result.status is .Failed
     let error = result.error_message.clone()
-    session.messages.push(ConversationMessage {
+    append_message(mut session, ConversationMessage {
         role: pi_provider.ProviderRole.Assistant,
         content: result.text.clone(),
         thinking: result.thinking.clone(),
@@ -151,8 +183,18 @@ pub fn AgentSession.record_tool_result(
     result: pi_agent_tools.ToolResult,
     now_ms: u64,
 ) {
+    session.record_tool_result_with_images(call, result, Vec.new<ImageRef>(), now_ms)
+}
+
+pub fn AgentSession.record_tool_result_with_images(
+    mut session: AgentSession,
+    call: pi_provider.ProviderToolCall,
+    result: pi_agent_tools.ToolResult,
+    move images: Vec<ImageRef>,
+    now_ms: u64,
+) {
     let error = if result.is_error { result.output.clone() } else { "" }
-    session.messages.push(ConversationMessage {
+    append_message(mut session, ConversationMessage {
         role: pi_provider.ProviderRole.Tool,
         content: result.output.clone(),
         tool_call_id: call.id.clone(),
@@ -160,122 +202,37 @@ pub fn AgentSession.record_tool_result(
         is_error: result.is_error,
         tool_result: Option.Some(result.clone()),
         error: error,
+        images,
     })
+    session.updated_at_ms = now_ms
+}
+
+pub fn AgentSession.record_compaction(
+    mut session: AgentSession,
+    summary: str,
+    first_kept_id: u64,
+    tokens_before: u64,
+    now_ms: u64,
+) {
+    let compaction = SessionCompaction {
+        summary: summary.clone(),
+        first_kept_id,
+        tokens_before,
+        message_count: session.messages.len(),
+    }
+    compaction.id = compaction_id(session_leaf(session), compaction)
+    session.compactions.push(compaction)
     session.updated_at_ms = now_ms
 }
 
 pub fn AgentSession.clear(mut session: AgentSession, now_ms: u64) {
     session.title = DEFAULT_SESSION_TITLE.clone()
     session.messages.clear()
+    session.compactions.clear()
     session.total_input_tokens = 0
     session.total_output_tokens = 0
     session.total_cost_usd = 0.0
     session.updated_at_ms = now_ms
-}
-
-pub struct SessionSummary {
-    pub id: str = ""
-    pub title: str = ""
-    pub updated_at_ms: u64 = 0
-    pub message_count: u64 = 0
-    pub model_id: str = ""
-}
-
-pub struct SessionStore {
-    pub directory: str = ""
-}
-
-pub fn SessionStore.new(directory: str) -> SessionStore {
-    SessionStore { directory: directory.clone() }
-}
-
-pub fn SessionStore.list(store: view SessionStore) -> Vec<SessionSummary> needs { std.sys.Fs } {
-    let summaries = Vec.new<SessionSummary>()
-    let listed: Option<Vec<std.sys.DirEntry>> = try {
-        Option.Some(std.sys.Fs.list(store.directory)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    let entries = match listed {
-        Option.Some(value) => value,
-        Option.None => return summaries,
-    }
-    for entry in entries {
-        match session_id_from_file_name(entry.name) {
-            Option.Some(id) => {
-                let path = session_file_path(store.directory, id)
-                match read_session_text(path) {
-                    Option.Some(text) => match decode_session(text, id) {
-                        Option.Some(session) => {
-                            summaries.push(SessionSummary {
-                                id: session.id.clone(),
-                                title: session.title.clone(),
-                                updated_at_ms: session.updated_at_ms,
-                                message_count: session.messages.len(),
-                                model_id: session.model.id.clone(),
-                            })
-                        },
-                        Option.None => (),
-                    },
-                    Option.None => (),
-                }
-            },
-            Option.None => (),
-        }
-    }
-    summaries.sort_by { a, b =>
-        if a.updated_at_ms > b.updated_at_ms {
-            std.Ordering.Less
-        } else if a.updated_at_ms < b.updated_at_ms {
-            std.Ordering.Greater
-        } else {
-            std.text.cmp(a.id, b.id)
-        }
-    }
-    summaries
-}
-
-pub fn SessionStore.save(store: view SessionStore, session: view AgentSession) -> bool needs { std.sys.Fs } {
-    match sanitize_session_id(session.id.clone()) {
-        Option.Some(id) => {
-            if !ensure_session_directory(store.directory) {
-                return false
-            }
-            let path = session_file_path(store.directory, id)
-            let text = encode_session(session)
-            write_session_text(path, text)
-        },
-        Option.None => false,
-    }
-}
-
-pub fn SessionStore.load(store: view SessionStore, id: str) -> Option<AgentSession> needs { std.sys.Fs } {
-    match sanitize_session_id(id) {
-        Option.Some(valid_id) => {
-            let path = session_file_path(store.directory, valid_id)
-            match read_session_text(path) {
-                Option.Some(text) => decode_session(text, valid_id),
-                Option.None => Option.None,
-            }
-        },
-        Option.None => Option.None,
-    }
-}
-
-pub fn SessionStore.delete(store: view SessionStore, id: str) -> bool needs { std.sys.Fs } {
-    match sanitize_session_id(id) {
-        Option.Some(valid_id) => {
-            let path = session_file_path(store.directory, valid_id)
-            let removed: bool = try {
-                std.sys.Fs.remove(path)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            removed
-        },
-        Option.None => false,
-    }
 }
 
 pub struct ParsedCommand {

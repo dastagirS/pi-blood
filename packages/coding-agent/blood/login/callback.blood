@@ -1,0 +1,214 @@
+namespace pi_agent_login
+
+priv const CALLBACK_PEERS_MAX: u64 = 8
+priv const CALLBACK_REQUEST_MAX_BYTES: u64 = 16_384
+priv const CALLBACK_READ_BYTES: u64 = 4_096
+priv const CALLBACK_PEER_TIMEOUT_NS: u64 = 10_000_000_000
+priv const CALLBACK_BACKLOG: i32 = 8
+
+priv struct CallbackPeer {
+    fd: std.os.Fd,
+    received: std.bytes.Bytes,
+    opened_ns: u64,
+}
+
+priv struct CallbackRule {
+    path: str = "",
+    state: str = "",
+    needs_client_id: bool = false,
+}
+
+priv struct CallbackGrant {
+    code: str = "",
+    client_id: str = "",
+}
+
+priv enum CallbackResult {
+    Waiting,
+    Granted { grant: CallbackGrant },
+    Refused { error_code: str },
+    Rejected { error: LoginError },
+}
+
+@derive(Copy)
+priv enum PeerRead {
+    Idle,
+    Ready { end: u64 },
+    Gone,
+}
+
+priv fn close_peer(move peer: CallbackPeer) needs { std.sys.Net } {
+    let CallbackPeer { fd, received, .. } = move peer
+    received.zeroize()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn listen_loopback(mut io: FlowIo, port: u16) -> Option<u16> needs { std.sys.Net } {
+    close_fd_slot(mut io.listener)
+    let opened: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: CALLBACK_BACKLOG })?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match move opened {
+        Option.Some(fd) => {
+            let bound: Option<u16> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                Option.Some(std.sys.Net.local_port(fd)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            if bound.is_none() {
+                std.sys.Net.close_quiet(move fd)
+                return Option.None
+            }
+            match move std.mem.replace<Option<std.os.Fd>>(mut io.listener, Option.Some(move fd)) {
+                Option.Some(old) => std.sys.Net.close_quiet(move old),
+                Option.None => (),
+            }
+            bound
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn accept_peers(mut io: FlowIo) needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..CALLBACK_PEERS_MAX {
+        if io.peers.len_linear() >= CALLBACK_PEERS_MAX {
+            return
+        }
+        let accepted: Option<std.os.Fd> = match io.listener {
+            Option.Some(listener) => try {
+                Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            },
+            Option.None => Option.None,
+        }
+        match move accepted {
+            Option.Some(fd) => io.peers.push_linear(CallbackPeer {
+                fd,
+                received: std.bytes.Bytes.new(),
+                opened_ns: std.sys.Clock.now(),
+            }),
+            Option.None => return,
+        }
+    }
+}
+
+priv fn read_peer(mut peer: CallbackPeer) -> PeerRead needs { std.sys.Net } {
+    let read: Option<u64> = try {
+        Option.Some(std.sys.Net.recv_upto(peer.fd, mut peer.received, CALLBACK_READ_BYTES)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { Option.None } else { return PeerRead.Gone },
+    }
+    if peer.received.len() > CALLBACK_REQUEST_MAX_BYTES || read == Option.Some(0) {
+        return PeerRead.Gone
+    }
+    let scan: u64 = 0
+    let end: Option<u64> = try {
+        Option.Some(http.scan_head(peer.received.view_of(), mut scan)?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+    match end {
+        Option.Some(at) => PeerRead.Ready { end: at },
+        Option.None => PeerRead.Idle,
+    }
+}
+
+priv fn callback_page(status_line: str, title: str, message: str) -> std.bytes.Bytes {
+    let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>${title}</title><style>:root{color-scheme:light dark}body{font-family:system-ui,sans-serif;text-align:center;margin:20vh 24px}</style></head><body><h1>${title}</h1><p>${message}</p></body></html>"
+    let page = std.bytes.Bytes.new()
+    page.push_str("HTTP/1.1 ${status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n")
+    page.push_str(html)
+    page
+}
+
+priv fn answer_peer(fd: std.os.Fd, page: std.bytes.Bytes) needs { std.sys.Net } {
+    try {
+        let _ = std.sys.Net.send_from(fd, page, 0)?
+        std.sys.Net.shutdown_write(fd)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+priv fn query_value(query: str, name: str) -> str {
+    std.url.query_param(query, name) catch {
+        std.NotFound { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn failure_page(status_line: str, message: str) -> std.bytes.Bytes {
+    callback_page(status_line, "Authentication failed", message)
+}
+
+priv fn answer_callback(peer: CallbackPeer, end: u64, rule: CallbackRule) -> CallbackResult needs { std.sys.Net } {
+    let bytes: [u8] = peer.received.view_of()
+    let head: http.RequestHead = http.parse_head(bytes, end) catch {
+        http.Rejected { .. } => {
+            answer_peer(peer.fd, failure_page("400 Bad Request", "The request could not be read."))
+            return CallbackResult.Waiting
+        },
+    }
+    if !(head.method is http.Method.Get) || http.path(bytes, head) != rule.path {
+        answer_peer(peer.fd, failure_page("404 Not Found", "Callback route not found."))
+        return CallbackResult.Waiting
+    }
+    let query = http.query_text(bytes, head)
+    if !rule.state.is_empty() && !std.crypto.ct_eq(query_value(query, "state"), rule.state) {
+        answer_peer(peer.fd, failure_page("400 Bad Request", "State mismatch."))
+        return CallbackResult.Waiting
+    }
+    let error_code = query_value(query, "error")
+    if !error_code.is_empty() {
+        answer_peer(peer.fd, failure_page("400 Bad Request", "The provider did not authorize this sign-in. You can close this page."))
+        return CallbackResult.Refused(error_code)
+    }
+    let grant = CallbackGrant { code: query_value(query, "code"), client_id: query_value(query, "client_id") }
+    if !is_secret(grant.code) || (rule.needs_client_id && !is_secret(grant.client_id)) {
+        answer_peer(peer.fd, failure_page("400 Bad Request", "The authorization code is missing."))
+        return CallbackResult.Waiting
+    }
+    answer_peer(peer.fd, callback_page("200 OK", "Authorization received", "You can close this page and return to Pi."))
+    CallbackResult.Granted(grant)
+}
+
+priv fn pump_callback(mut io: FlowIo, rule: CallbackRule) -> CallbackResult needs { std.sys.Net, std.sys.Clock } {
+    accept_peers(mut io)
+    let now_ns = std.sys.Clock.now()
+    let peers = std.mem.replace<Vec<CallbackPeer>>(mut io.peers, Vec.new_linear<CallbackPeer>())
+    let result = CallbackResult.Waiting
+    Vec.drain_with<CallbackPeer>(move peers, { move peer =>
+        match read_peer(mut peer) {
+            PeerRead.Ready { end } => {
+                if result is .Waiting {
+                    result = answer_callback(peer, end, rule)
+                } else {
+                    answer_peer(peer.fd, failure_page("409 Conflict", "This sign-in has already been handled."))
+                }
+                close_peer(move peer)
+            },
+            PeerRead.Gone => close_peer(move peer),
+            PeerRead.Idle => {
+                if now_ns - peer.opened_ns > CALLBACK_PEER_TIMEOUT_NS {
+                    close_peer(move peer)
+                } else {
+                    io.peers.push_linear(move peer)
+                }
+            },
+        }
+    })
+    if !(result is .Waiting) {
+        close_callback(mut io)
+    }
+    result
+}
+
+priv fn close_callback(mut io: FlowIo) needs { std.sys.Net } {
+    close_fd_slot(mut io.listener)
+    let peers = std.mem.replace<Vec<CallbackPeer>>(mut io.peers, Vec.new_linear<CallbackPeer>())
+    Vec.drain_with<CallbackPeer>(move peers, { move peer => close_peer(move peer) })
+}

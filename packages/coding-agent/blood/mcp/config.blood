@@ -1,0 +1,404 @@
+namespace pi_agent_mcp
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000
+pub const STATELESS_PROTOCOL_VERSION: str = "2026-07-28"
+
+priv const MAX_CONFIG_BYTES: u64 = 1_048_576
+priv const MAX_SERVERS: u64 = 256
+priv const MAX_CONFIG_ERRORS: u64 = 256
+priv const MAX_CONFIG_ENTRIES: u64 = 4_096
+priv const MILLIS_PER_SECOND: f64 = 1_000.0
+priv const MAX_TIMEOUT_MS: f64 = 604_800_000.0
+priv const EXPOSURE_CHOICES: str = "\"codemode\", \"deferred\", \"direct\", \"hidden\""
+
+@derive(Copy, Eq, Show)
+pub enum McpExposure { Codemode, Deferred, Direct, Hidden }
+
+@derive(Eq)
+pub struct McpToolExposure {
+    pub pattern: str
+    pub exposure: McpExposure
+}
+
+@derive(Eq)
+pub struct McpPair {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq)
+pub enum McpEndpoint {
+    Stdio { command: str, args: Vec<str>, env: Vec<McpPair>, cwd: str },
+    Http { url: str, headers: Vec<McpPair>, auth_provider: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum McpScope { User, Project }
+
+/// One validated server entry. `env` and `headers` values are unexpanded.
+pub struct McpServerConfig {
+    pub name: str
+    pub endpoint: McpEndpoint
+    pub enabled: bool = true
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    pub description: str = ""
+    pub exposure: McpExposure = McpExposure.Codemode
+    pub tool_exposure: Vec<McpToolExposure> = []
+    pub stateless_only: bool = false
+    pub source: str = ""
+    pub scope: McpScope = McpScope.User
+    pub override_source: str = ""
+}
+
+pub struct McpConfig {
+    pub servers: Vec<McpServerConfig> = []
+    pub errors: Vec<str> = []
+    pub auto_enable_codemode: Option<bool> = .None
+}
+
+/// Exposure of one tool: its exact `toolExposure` entry, else the first matching pattern, else the server's.
+pub fn McpServerConfig.exposure_of(config: McpServerConfig, tool: str) -> McpExposure {
+    for entry in config.tool_exposure {
+        if entry.pattern == tool { return entry.exposure }
+    }
+    for entry in config.tool_exposure {
+        if entry.pattern.contains("*") && tool_pattern_matches(entry.pattern, tool) { return entry.exposure }
+    }
+    config.exposure
+}
+
+priv fn push_config_error(mut config: McpConfig, message: str) {
+    if config.errors.len() < MAX_CONFIG_ERRORS { config.errors.push(message.clone()) }
+}
+
+priv fn json_document(raw: [u8]) -> std.json.Cursor from { raw } fails { std.json.Bad } {
+    let scan = std.json.Cursor.new(raw)
+    if scan.next_doc()? is .None {
+        fail std.json.Bad { at: 0, expected: "a JSON value", found: std.json.Token.End }
+    }
+    if scan.next_doc()? is .Some(extra) {
+        fail std.json.Bad { at: extra.offset(), expected: "one JSON value", found: std.json.Token.Other }
+    }
+    std.json.Cursor.new(raw)
+}
+
+priv fn json_problem(error: std.json.Bad, raw: [u8]) -> str {
+    let location = error.location(raw)
+    "invalid JSON at line ${location.line}, column ${location.column}"
+}
+
+priv fn read_string(value: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if value.kind()? is .Str { .Some(value.as_str()?) } else { .None }
+}
+
+priv fn read_string_list(value: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
+    if !(value.kind()? is .Array) { return .None }
+    let out: Vec<str> = []
+    let items = value
+    while items.next_elem()? is .Some(item) {
+        let .Some(text) = read_string(item)? else { return .None }
+        if out.len() >= MAX_CONFIG_ENTRIES { return .None }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+priv fn put_pair(mut pairs: Vec<McpPair>, move name: str, move value: str) {
+    for pair in mut pairs {
+        if pair.name == name {
+            pair.value = value
+            return
+        }
+    }
+    pairs.push(McpPair { name, value })
+}
+
+priv fn read_string_map(value: std.json.Cursor) -> Option<Vec<McpPair>> fails { std.json.Bad } {
+    if !(value.kind()? is .Object) { return .None }
+    let out: Vec<McpPair> = []
+    let fields = value
+    while fields.next_field()? is .Some(field) {
+        let .Some(text) = read_string(field.value)? else { return .None }
+        if out.len() >= MAX_CONFIG_ENTRIES { return .None }
+        put_pair(mut out, field.key_str()?, text)
+    }
+    .Some(out)
+}
+
+priv fn read_exposure(value: std.json.Cursor) -> Option<McpExposure> fails { std.json.Bad } {
+    let .Some(name) = read_string(value)? else { return .None }
+    if name == "codemode" || name == "codemode-deferred" { return .Some(McpExposure.Codemode) }
+    if name == "deferred" { return .Some(McpExposure.Deferred) }
+    if name == "direct" { return .Some(McpExposure.Direct) }
+    if name == "hidden" { return .Some(McpExposure.Hidden) }
+    .None
+}
+
+priv struct BadEntry { message: str }
+
+priv fn is_server_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let bytes: [u8] = name
+    for i in 0..bytes.len() {
+        if !is_alphanumeric(bytes[i]) && bytes[i] != '_' && bytes[i] != '-' { return false }
+    }
+    true
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+}
+
+priv fn apply_exposure(mut config: McpServerConfig, entry: std.json.Cursor) fails { std.json.Bad, BadEntry } {
+    if entry.get_field("exposure")? is .Some(value) {
+        let .Some(exposure) = read_exposure(value)? else {
+            fail BadEntry { message: "exposure must be one of $EXPOSURE_CHOICES" }
+        }
+        config.exposure = exposure
+    }
+    if entry.get_field("toolExposure")? is .Some(value) {
+        if !(value.kind()? is .Object) { fail BadEntry { message: "toolExposure must map tool names to exposures" } }
+        let rules: Vec<McpToolExposure> = []
+        let fields = value
+        while fields.next_field()? is .Some(field) {
+            let pattern = field.key_str()?
+            let .Some(exposure) = read_exposure(field.value)? else {
+                fail BadEntry { message: "toolExposure \"$pattern\" must be one of $EXPOSURE_CHOICES" }
+            }
+            if rules.len() >= MAX_CONFIG_ENTRIES { fail BadEntry { message: "toolExposure has too many entries" } }
+            rules.push(McpToolExposure { pattern, exposure })
+        }
+        config.tool_exposure = rules
+    }
+}
+
+priv fn apply_enabled(mut config: McpServerConfig, entry: std.json.Cursor) fails { std.json.Bad, BadEntry } {
+    if entry.get_field("enabled")? is .Some(value) {
+        if !(value.kind()? is .Bool) { fail BadEntry { message: "enabled must be a boolean" } }
+        config.enabled = value.as_bool()?
+    }
+}
+
+priv fn read_timeout_ms(value: std.json.Cursor) -> u64 fails { std.json.Bad, BadEntry } {
+    if value.kind()? is .Number {
+        let seconds = value.as_f64()?
+        if seconds > 0.0 {
+            let millis = seconds * MILLIS_PER_SECOND
+            if millis >= MAX_TIMEOUT_MS { return MAX_TIMEOUT_MS.to_u64() }
+            return std.num.max(millis.to_u64(), 1)
+        }
+    }
+    fail BadEntry { message: "timeout must be a positive number of seconds" }
+}
+
+priv fn read_auth_provider(entry: std.json.Cursor, url: http.Url) -> str fails { std.json.Bad, BadEntry } {
+    let .Some(auth) = entry.get_field("auth")? else { return "" }
+    let provider = ""
+    if auth.kind()? is .Object {
+        if auth.get_field("provider")? is .Some(value) { provider = read_string(value)? ?? "" }
+    }
+    if provider.is_empty() { fail BadEntry { message: "auth.provider must be a provider name" } }
+    if !(url.scheme is http.Scheme.Https) && !is_loopback_host(url.host) {
+        fail BadEntry { message: "auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]" }
+    }
+    provider
+}
+
+priv fn read_http_endpoint(entry: std.json.Cursor, url: str) -> McpEndpoint fails { std.json.Bad, BadEntry } {
+    let parsed = http.parse_url(url) catch {
+        http.BadUrl { .. } => fail BadEntry { message: "url must be an http or https URL" },
+    }
+    let headers: Vec<McpPair> = []
+    if entry.get_field("headers")? is .Some(value) {
+        let .Some(pairs) = read_string_map(value)? else { fail BadEntry { message: "headers must map names to strings" } }
+        headers = pairs
+    }
+    if entry.get_field("oauth")? is .Some(value) {
+        if !(value.kind()? is .Object) { fail BadEntry { message: "oauth must be an object" } }
+    }
+    McpEndpoint.Http { url: url.clone(), headers, auth_provider: read_auth_provider(entry, parsed)? }
+}
+
+priv fn read_stdio_endpoint(entry: std.json.Cursor, command: str) -> McpEndpoint fails { std.json.Bad, BadEntry } {
+    let args: Vec<str> = []
+    if entry.get_field("args")? is .Some(value) {
+        let .Some(list) = read_string_list(value)? else { fail BadEntry { message: "args must be an array of strings" } }
+        args = list
+    }
+    let env: Vec<McpPair> = []
+    if entry.get_field("env")? is .Some(value) {
+        let .Some(pairs) = read_string_map(value)? else { fail BadEntry { message: "env must map names to strings" } }
+        env = pairs
+    }
+    let cwd = ""
+    if entry.get_field("cwd")? is .Some(value) {
+        let .Some(text) = read_string(value)? else { fail BadEntry { message: "cwd must be a string" } }
+        cwd = text
+    }
+    McpEndpoint.Stdio { command: command.clone(), args, env, cwd }
+}
+
+priv fn read_field_string(entry: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } {
+    match entry.get_field(name)? {
+        .Some(value) => read_string(value)?,
+        .None => .None,
+    }
+}
+
+priv fn read_server(name: str, entry: std.json.Cursor) -> McpServerConfig fails { std.json.Bad, BadEntry } {
+    let config = McpServerConfig {
+        name: name.clone(),
+        endpoint: McpEndpoint.Http { url: "", headers: [], auth_provider: "" },
+    }
+    apply_enabled(mut config, entry)?
+    if entry.get_field("protocol")? is .Some(value) {
+        let protocol = read_string(value)? ?? ""
+        if protocol != "auto" && protocol != STATELESS_PROTOCOL_VERSION {
+            fail BadEntry { message: "protocol must be \"auto\" or \"$STATELESS_PROTOCOL_VERSION\"" }
+        }
+        config.stateless_only = protocol == STATELESS_PROTOCOL_VERSION
+    }
+    if entry.get_field("description")? is .Some(value) {
+        let .Some(description) = read_string(value)? else { fail BadEntry { message: "description must be a string" } }
+        config.description = description
+    }
+    if entry.get_field("timeout")? is .Some(value) { config.timeout_ms = read_timeout_ms(value)? }
+    let has_type = entry.get_field("type")? is .Some(_)
+    let kind = read_field_string(entry, "type")? ?? ""
+    if kind == "sse" {
+        fail BadEntry { message: "legacy SSE transport is not supported; use the streamable HTTP URL" }
+    }
+    let url = read_field_string(entry, "url")?
+    let command = read_field_string(entry, "command")?
+    if url is .Some(address) && (!has_type || kind == "http" || kind == "streamable-http") {
+        config.endpoint = read_http_endpoint(entry, address)?
+    } else if command is .Some(program) && (!has_type || kind == "stdio") {
+        config.endpoint = read_stdio_endpoint(entry, program)?
+    } else {
+        fail BadEntry { message: "needs either \"command\" (stdio) or \"url\" (streamable HTTP)" }
+    }
+    apply_exposure(mut config, entry)?
+    config
+}
+
+priv fn find_server(servers: Vec<McpServerConfig>, name: str) -> Option<u64> {
+    for i in 0..servers.len() {
+        if servers[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_override(entry: std.json.Cursor) -> bool fails { std.json.Bad } {
+    entry.kind()? is .Object
+        && entry.get_field("command")? is .None
+        && entry.get_field("url")? is .None
+        && entry.get_field("type")? is .None
+}
+
+priv fn merge_override(mut config: McpConfig, name: str, entry: std.json.Cursor, path: str) fails { std.json.Bad, BadEntry } {
+    let .Some(index) = find_server(config.servers, name) else {
+        fail BadEntry { message: "needs \"command\" or \"url\", or a user-level server to override" }
+    }
+    let fields = entry
+    while fields.next_field()? is .Some(field) {
+        if !field.key_eq("enabled") && !field.key_eq("exposure") && !field.key_eq("toolExposure") {
+            fail BadEntry { message: "an override can only set enabled, exposure, toolExposure" }
+        }
+    }
+    let merged = config.servers[index].clone()
+    apply_enabled(mut merged, entry)?
+    apply_exposure(mut merged, entry)?
+    merged.override_source = path.clone()
+    config.servers[index] = merged
+}
+
+priv fn merge_server(mut config: McpConfig, name: str, entry: std.json.Cursor, path: str, scope: McpScope) fails { std.json.Bad, BadEntry } {
+    if !is_server_name(name) { fail BadEntry { message: "invalid server name (use letters, digits, \"_\" and \"-\")" } }
+    if !(entry.kind()? is .Object) { fail BadEntry { message: "must be an object" } }
+    let overrides = scope is .Project && is_override(entry)?
+    if overrides {
+        merge_override(mut config, name, entry, path)?
+        return
+    }
+    let server = read_server(name, entry)?
+    let namespace_name = mcp_namespace(name)
+    for other in config.servers {
+        if other.name != name && mcp_namespace(other.name) == namespace_name {
+            fail BadEntry { message: "conflicts with \"${other.name}\"" }
+        }
+    }
+    let wants_credential = server.endpoint is .Http { auth_provider, .. } && !auth_provider.is_empty()
+    if wants_credential && scope is .Project {
+        fail BadEntry { message: "auth is only allowed in the user-level mcp.json" }
+    }
+    server.source = path.clone()
+    server.scope = scope
+    if find_server(config.servers, name) is .Some(index) {
+        config.servers[index] = server
+    } else {
+        if config.servers.len() >= MAX_SERVERS { fail BadEntry { message: "too many servers (limit $MAX_SERVERS)" } }
+        config.servers.push(server)
+    }
+}
+
+/// Merges one `mcp.json` text into `config`. Problems are recorded and the entry skipped.
+pub fn McpConfig.merge_text(mut config: McpConfig, text: str, path: str, scope: McpScope) {
+    let bytes: [u8] = text
+    let start: u64 = if std.bytes.starts_with(bytes, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let raw: [u8] = bytes[start..]
+    try {
+        let root = json_document(raw)?
+        let servers: Option<std.json.Cursor> = if root.kind()? is .Object { root.get_field("mcpServers")? } else { .None }
+        let shape_ok = root.kind()? is .Object && match servers {
+            .Some(value) => value.kind()? is .Object,
+            .None => true,
+        }
+        if !shape_ok {
+            push_config_error(mut config, "$path: expected an object with an \"mcpServers\" object")
+            return
+        }
+        if root.get_field("autoEnableCodemode")? is .Some(value) {
+            if value.kind()? is .Bool {
+                config.auto_enable_codemode = .Some(value.as_bool()?)
+            } else {
+                push_config_error(mut config, "$path: autoEnableCodemode must be a boolean")
+            }
+        }
+        let .Some(entries) = servers else { return }
+        while entries.next_field()? is .Some(field) {
+            let name = field.key_str()?
+            try {
+                merge_server(mut config, name, field.value, path, scope)?
+            } catch {
+                BadEntry { message } => push_config_error(mut config, "$path: server \"$name\": $message"),
+                std.json.Bad { .. } => push_config_error(mut config, "$path: server \"$name\": invalid value"),
+            }
+        }
+    } catch {
+        error => push_config_error(mut config, "$path: ${json_problem(error, raw)}"),
+    }
+}
+
+priv fn merge_file(mut config: McpConfig, path: str, scope: McpScope) needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return }
+        if std.sys.Fs.stat(path)?.len > MAX_CONFIG_BYTES {
+            push_config_error(mut config, "$path: file is larger than $MAX_CONFIG_BYTES bytes")
+            return
+        }
+        config.merge_text(std.sys.Fs.read_text(path)?, path, scope)
+    } catch {
+        std.sys.IoError { kind, .. } => push_config_error(mut config, "$path: ${kind.message()}"),
+        std.Malformed { at } => push_config_error(mut config, "$path: invalid UTF-8 at byte $at"),
+    }
+}
+
+/// Reads `<agent_dir>/mcp.json` and, only when the project is trusted, `<cwd>/.pi/mcp.json`.
+pub fn load_mcp_config(agent_dir: str, cwd: str, project_trusted: bool) -> McpConfig needs { std.sys.Fs } {
+    let config = McpConfig {}
+    merge_file(mut config, std.path.join(agent_dir, "mcp.json"), McpScope.User)
+    if project_trusted {
+        merge_file(mut config, std.path.join(std.path.join(cwd, ".pi"), "mcp.json"), McpScope.Project)
+    }
+    config
+}

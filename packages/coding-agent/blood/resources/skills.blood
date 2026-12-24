@@ -1,0 +1,227 @@
+namespace pi_agent_resources
+
+priv const MAX_SKILL_NAME_LENGTH: u64 = 64
+priv const MAX_SKILL_DESCRIPTION_LENGTH: u64 = 1_024
+priv const SKILL_COMMAND_PREFIX: str = "/skill:"
+
+@derive(Eq)
+pub struct Skill {
+    pub name: str
+    pub description: str
+    pub path: str
+    pub base_dir: str
+    pub origin: ResourceOrigin
+    pub disable_model_invocation: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum SkillReader {
+    Read,
+    Bash,
+    Indirect,
+    Command,
+}
+
+pub fn load_skills(
+    options: ResourceOptions,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) -> Vec<Skill> needs { std.sys.Fs } {
+    let locations = resolve_locations(options.cwd, options.agent_dir, options.home_dir)
+    let spec = ResourceSpec {
+        kind: .Skill,
+        label: "skill",
+        directory: "skills",
+        extension: ".md",
+        discover: options.discover_skills,
+        discovered_mode: .PiSkills,
+        configured_mode: .PiSkills,
+        explicit_mode: .PiSkills,
+    }
+    let skills = Vec.new<Skill>()
+    let index_by_name = Map.new<str, u64>()
+    for candidate in collect_resource_files(options, locations, spec, mut diagnostics) {
+        let .Some(skill) = load_skill_file(candidate.path, candidate.origin, mut diagnostics) else { continue }
+        if index_by_name.lookup(skill.name) is .Some(index) {
+            diagnostics.push(collision(.Skill, skill.name, skills[index].path, skill.path))
+            continue
+        }
+        index_by_name.insert(skill.name.clone(), skills.len())
+        skills.push(skill)
+    }
+    skills
+}
+
+priv fn load_skill_file(
+    path: str,
+    origin: ResourceOrigin,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) -> Option<Skill> needs { std.sys.Fs } {
+    let is_declared = (std.path.file_name_view(path) ?? "") == SKILL_FILE_NAME
+    let content = read_text_file(path) catch {
+        ReadFailure { message } => {
+            diagnostics.push(warning(.Skill, message, path))
+            return .None
+        }
+    }
+    let frontmatter = parse_frontmatter(content) catch {
+        FrontmatterError { message } => {
+            if is_declared {
+                diagnostics.push(warning(.Skill, message, path))
+            }
+            return .None
+        }
+    }
+    let description = frontmatter_text(frontmatter, "description")
+    let has_description = trim_unicode(description).len() > 0
+    if !has_description {
+        if !is_declared {
+            return .None
+        }
+        diagnostics.push(warning(.Skill, "description is required", path))
+    }
+    let description_length = utf16_length(description)
+    if description_length > MAX_SKILL_DESCRIPTION_LENGTH {
+        diagnostics.push(warning(
+            .Skill,
+            "description exceeds ${MAX_SKILL_DESCRIPTION_LENGTH} characters (${description_length})",
+            path,
+        ))
+    }
+    let base_dir = parent_directory(path)
+    let name = frontmatter_text(frontmatter, "name")
+    if name.len() == 0 {
+        name = std.path.file_name(base_dir) ?? ""
+    }
+    validate_skill_name(name, path, mut diagnostics)
+    if !has_description {
+        return .None
+    }
+    .Some(Skill {
+        name,
+        description,
+        path: path.clone(),
+        base_dir,
+        origin,
+        disable_model_invocation: is_frontmatter_enabled(frontmatter, "disable-model-invocation"),
+    })
+}
+
+priv fn validate_skill_name(name: str, path: str, mut diagnostics: Vec<ResourceDiagnostic>) {
+    let length = utf16_length(name)
+    if length > MAX_SKILL_NAME_LENGTH {
+        diagnostics.push(warning(.Skill, "name exceeds ${MAX_SKILL_NAME_LENGTH} characters (${length})", path))
+    }
+    let is_valid = name.len() > 0
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        is_valid = is_valid && (byte == '-' || std.text.is_ascii_lower(byte) || std.text.is_ascii_digit(byte))
+    }
+    if !is_valid {
+        diagnostics.push(warning(
+            .Skill,
+            "name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)",
+            path,
+        ))
+    }
+    if name.starts_with("-") || name.ends_with("-") {
+        diagnostics.push(warning(.Skill, "name must not start or end with a hyphen", path))
+    }
+    if name.contains("--") {
+        diagnostics.push(warning(.Skill, "name must not contain consecutive hyphens", path))
+    }
+}
+
+pub fn expand_skill_command(text: str, skills: Vec<Skill>) -> CommandExpansion needs { std.sys.Fs } {
+    if !text.starts_with(SKILL_COMMAND_PREFIX) {
+        return .NotCommand
+    }
+    let name_end = text.find(" ") ?? text.len()
+    let name: view str = text[SKILL_COMMAND_PREFIX.len()..name_end]
+    for skill in skills {
+        if skill.name != name {
+            continue
+        }
+        let block = read_skill(skill) catch {
+            diagnostic => {
+                return .Failed { diagnostic }
+            }
+        }
+        let arguments = trim_unicode(text[name_end..])
+        if arguments.len() > 0 {
+            block.push("\n\n")
+            block.push(arguments)
+        }
+        return .Expanded { text: block }
+    }
+    .NotCommand
+}
+
+pub fn read_skill(skill: Skill) -> str needs { std.sys.Fs } fails { ResourceDiagnostic } {
+    let content = read_text_file(skill.path) catch {
+        ReadFailure { message } => fail warning(.Skill, message, skill.path),
+    }
+    let frontmatter = parse_frontmatter(content) catch {
+        FrontmatterError { message } => fail warning(.Skill, message, skill.path),
+    }
+    let block = "<skill name=\"${skill.name}\" location=\"${skill.path}\">\n"
+    block.push("References are relative to ${skill.base_dir}.\n\n")
+    block.push(trim_unicode(frontmatter.body))
+    block.push("\n</skill>")
+    block
+}
+
+pub fn format_skills_section(skills: Vec<Skill>, reader: SkillReader) -> str {
+    let section = ""
+    let by_command = reader == SkillReader.Command
+    for skill in skills {
+        if skill.disable_model_invocation {
+            continue
+        }
+        if section.len() == 0 {
+            section.push("The following skills provide specialized instructions for specific tasks.\n")
+            section.push(match reader {
+                .Read => "Use the read tool to load a skill's file when the task matches its description.",
+                .Bash => "Use bash to load a skill's file when the task matches its description.",
+                .Indirect => "Load a skill's file when the task matches its description.",
+                .Command => "Only the user can load a skill, by typing /skill:<name> followed by a request. When a task matches a skill that is not loaded yet, tell the user which command to type. Do not search for skill files.",
+            })
+            if !by_command {
+                section.push("\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.")
+            }
+            section.push("\n\n<available_skills>\n")
+        }
+        section.push("  <skill>\n    <name>")
+        push_xml_escaped(mut section, skill.name)
+        section.push("</name>\n    <description>")
+        push_xml_escaped(mut section, skill.description)
+        section.push("</description>\n")
+        if !by_command {
+            section.push("    <location>")
+            push_xml_escaped(mut section, skill.path)
+            section.push("</location>\n")
+        }
+        section.push("  </skill>\n")
+    }
+    if section.len() > 0 {
+        section.push("</available_skills>")
+    }
+    section
+}
+
+priv fn push_xml_escaped(mut out: str, text: str) {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let entity = match text.byte(i) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            _ => continue,
+        }
+        out.push(text[start..i])
+        out.push(entity)
+        start = i + 1
+    }
+    out.push(text[start..])
+}

@@ -1,0 +1,94 @@
+namespace pi_agent_mcp
+
+priv const MOCK_FOLDER: str = "coding-agent/blood/mcp/test"
+priv const TEST_LIMIT_NS: u64 = 20_000_000_000
+priv const TEST_POLLS_MAX: u64 = 20_000
+priv const TEST_WAIT_MS: u64 = 5
+
+priv struct MockHttp {
+    children: Vec<std.sys.IoChild>
+    port: u64
+    certificate: str
+}
+
+priv fn mock_path(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.path.resolve("$MOCK_FOLDER/$name")?
+}
+
+priv fn stdio_config(name: str, mode: str, extra: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    "\"$name\":{\"command\":\"node\",\"args\":[${json_quote(mock_path("mock-stdio.mjs")?)},\"$mode\"]$extra}"
+}
+
+priv fn manager_for(servers: str) -> McpManager needs { std.sys.Fs } fails { std.sys.IoError } {
+    let config = McpConfig {}
+    config.merge_text("{\"mcpServers\":{$servers}}", "test.json", McpScope.User)
+    McpManager.new(config, std.path.resolve(".")?)
+}
+
+priv fn start_mock_http(mode: str) -> MockHttp needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("node")
+    std.sys.arg(mut command, mock_path("mock-http.mjs")?)
+    std.sys.arg(mut command, mode)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let line = std.bytes.Bytes.new()
+    for _step in 0..64 {
+        let count = child.read_stdout_within(mut line, TEST_LIMIT_NS) ?? 0
+        if count == 0 || std.bytes.find_byte(line, 0, line.len(), '\n') < line.len() { break }
+    }
+    let children: Vec<std.sys.IoChild> = Vec.new_linear()
+    children.push_linear(move child)
+    let hello = std.text.from_utf8_lossy(line)
+    let port = try { std.json.Cursor.new(hello).field("port")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
+    let certificate = try { std.json.Cursor.new(hello).field("certificate")?.as_str()? } catch { std.json.Bad { .. } => "" }
+    MockHttp { children, port, certificate }
+}
+
+priv fn stop_mock_http(move mock: MockHttp) needs { std.sys.Process } {
+    let MockHttp { children, .. } = move mock
+    Vec.drain_with(move children) { move child => std.sys.IoChild.abort(move child) }
+}
+
+priv fn settle(mut manager: McpManager) needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let deadline = std.sys.Clock.now() + TEST_LIMIT_NS
+    for _round in 0..TEST_POLLS_MAX {
+        if !manager.is_connecting() || std.sys.Clock.now() > deadline { return }
+        manager.pump(TEST_WAIT_MS)
+    }
+}
+
+priv fn finish(mut manager: McpManager, call_id: u64) -> McpCallResult needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let deadline = std.sys.Clock.now() + TEST_LIMIT_NS
+    for _round in 0..TEST_POLLS_MAX {
+        if manager.poll(call_id, TEST_WAIT_MS) is .Done(result) { return result.clone() }
+        if std.sys.Clock.now() > deadline { break }
+    }
+    McpCallResult { server: "", tool: "", text: "test timed out", is_error: true }
+}
+
+priv fn run(mut manager: McpManager, name: str, arguments: str) -> McpCallResult needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    match manager.start_call(name, arguments) {
+        .Ok(id) => finish(mut manager, id),
+        .Err(message) => McpCallResult { server: "", tool: "", text: "not started: $message", is_error: true },
+    }
+}
+
+priv fn has_tool(manager: McpManager, name: str) -> bool {
+    for spec in manager.tool_specs() {
+        if spec.name == name { return true }
+    }
+    false
+}
+
+priv fn is_running(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { code } => code != std.os.ESRCH }
+}
+
+priv fn is_gone(pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _round in 0..200 {
+        if !is_running(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn first_status(manager: McpManager) -> McpServerStatus { manager.statuses()[0].clone() }

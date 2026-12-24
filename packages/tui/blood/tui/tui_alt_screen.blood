@@ -28,6 +28,8 @@ pub const ALT_SCREEN_PAGE_SCROLL_OVERLAP: u64 = 4
 pub const ALT_SCREEN_ALT_WHEEL_SCROLL_MULTIPLIER: i64 = 5
 /// Maximum offscreen Kitty images retained for placement-only reuse.
 pub const ALT_SCREEN_MAX_CACHED_OFFSCREEN_KITTY_IMAGES: u64 = 16
+priv const ALT_SCREEN_IMAGE_UNAVAILABLE: str = "[Image could not be loaded]"
+priv const ALT_SCREEN_IMAGE_LOADING: str = "[Loading image]"
 /// Maximum offscreen Kitty transmission bytes retained for reuse.
 pub const ALT_SCREEN_MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES: u64 = 32 * 1024 * 1024
 /// Maximum offscreen Kitty decoded raster bytes retained for reuse.
@@ -127,7 +129,7 @@ pub struct AltScreenClickTarget {
 pub struct AltScreenComponentClick {
     pub timestamp_ms: u64 = 0,
     pub count: u64 = 1,
-    pub component: Component = Component.Spacer(SpacerComp { lines: 0 }),
+    pub layout_path: Option<Vec<u64>> = .None,
     pub x: i64 = 0,
     pub y: i64 = 0,
     pub location: AltScreenFocusLocation = AltScreenFocusLocation.None,
@@ -213,17 +215,23 @@ pub struct AltScreenCachedKittyImage {
 pub struct AltScreenPreparedKittyScreen {
     pub lines: Vec<str> = Vec.new<str>(),
     pub evicted_image_deletion: str = "",
+    pub uploads: str = "",
+}
+
+/// PNG data supplied by the host for an image that is waiting to be shown.
+pub struct AltScreenImagePayload {
+    pub png_base64: str = "",
+    pub decoded_bytes: u64 = 0,
 }
 
 /// Resolved target of one DOM-style mouse dispatch.
 pub struct AltScreenMouseDispatchTarget {
-    pub component: Component = Component.Spacer(SpacerComp { lines: 0 }),
+    pub layout_path: Option<Vec<u64>> = .None,
     pub origin_x: i64 = 0,
     pub origin_y: i64 = 0,
     pub width: u64 = 0,
     pub height: u64 = 0,
     pub overlay_id: Option<u64> = .None,
-    pub root_path: Option<Vec<u64>> = .None,
     pub location: AltScreenFocusLocation = AltScreenFocusLocation.None,
 }
 
@@ -278,21 +286,25 @@ pub struct AltScreenMousePoint {
 pub struct TuiAltScreen {
     pub terminal: Terminal = Terminal {},
     pub base: TuiBaseState = TuiBaseState {},
-    pub children: Vec<Component> = Vec.new<Component>(),
-    pub layout_root: Option<Component> = .None,
+    pub explicit_root: Component = component_placeholder(),
+    pub has_explicit_root: bool = false,
+    pub implicit_root: Component = alt_implicit_root(),
     pub current_layout: Option<LayoutFrame> = .None,
     pub previous_screen: Vec<str> = Vec.new<str>(),
     pub last_document: Vec<str> = Vec.new<str>(),
     pub previous_screen_width: u64 = 0,
     pub previous_screen_height: u64 = 0,
-    pub implicit_scroll_view: ScrollViewComp = ScrollViewComp {},
-    pub implicit_root_dirty: bool = true,
     pub flashes: AltScreenFlashComp = AltScreenFlashComp {},
     pub alt_screen_active: bool = false,
     pub image_protocol: tui_terminal.ImageProtocol = tui_terminal.ImageProtocol.None,
     pub image_state: tui_terminal.TerminalImageState = tui_terminal.TerminalImageState {},
+    pub terminal_environment: tui_terminal.TerminalEnvironment = tui_terminal.TerminalEnvironment {},
     pub saved_capabilities: Option<tui_terminal.TerminalCapabilities> = .None,
     pub uploaded_kitty_images: Vec<AltScreenCachedKittyImage> = Vec.new<AltScreenCachedKittyImage>(),
+    pub image_requests: Vec<u64> = Vec.new<u64>(),
+    pub image_payloads: Map<u64, AltScreenImagePayload> = Map.new<u64, AltScreenImagePayload>(),
+    pub unavailable_images: Set<u64> = Set.new<u64>(),
+    pub image_data_changed: bool = false,
     pub selection_anchor: Option<AltScreenSelectionPoint> = .None,
     pub selection_focus: Option<AltScreenSelectionPoint> = .None,
     pub selection_granularity: u64 = 0,
@@ -359,15 +371,9 @@ pub fn TuiAltScreen.new(
         is_macos: options.platform_macos,
     })
     let wheel_scroll = tui_fuzzy.WheelScrollAccelerator.new(options.wheel_scroll_lines, accelerate)
-    let implicit_child = Component.Container(ContainerComp {})
-    let implicit_scroll_view = ScrollViewComp.with_options(
-        implicit_child,
-        ScrollViewOptions { follow: ScrollFollow.End, primary: true },
-    )
     TuiAltScreen {
         terminal: terminal.clone(),
         base: TuiBaseState.new(show_hardware_cursor, log_directory),
-        implicit_scroll_view,
         wheel_scroll,
         mouse_enabled: options.mouse,
         search_match_style: options.search_match_style.clone(),
@@ -435,7 +441,10 @@ pub fn TuiAltScreen.get_screen_lines(t: view TuiAltScreen) -> Vec<str> {
 
 /// Returns the current focused component, if any.
 pub fn TuiAltScreen.get_focused_component(t: view TuiAltScreen) -> Option<Component> {
-    t.focused_component.clone()
+    match alt_focused_component(t) {
+        Option.Some(component) => Option.Some(component.to_owned()),
+        Option.None => Option.None,
+    }
 }
 
 /// Returns the focus location of the focused component.
@@ -508,61 +517,126 @@ pub fn TuiAltScreen.set_clear_on_shrink(mut t: TuiAltScreen, enabled: bool) {
     t.base.clear_on_shrink = enabled
 }
 
+priv fn alt_implicit_root() -> Component {
+    Component.ScrollView(ScrollViewComp.with_options(
+        Component.Container(ContainerComp {}),
+        ScrollViewOptions { follow: ScrollFollow.End, primary: true },
+    ))
+}
+
+priv fn alt_component_view(component: view Option<Component>) -> Option<view Component> {
+    match component {
+        Option.Some(root) => Option.Some(root),
+        Option.None => Option.None,
+    }
+}
+
+priv fn alt_root(t: view TuiAltScreen) -> view Component {
+    if t.has_explicit_root { t.explicit_root } else { t.implicit_root }
+}
+
+priv fn alt_update_at_layout_path<R>(
+    mut t: TuiAltScreen,
+    path: view Vec<u64>,
+    f: |mut Component| -> R from { f },
+) -> Option<R> {
+    if t.has_explicit_root {
+        component_update_at(mut t.explicit_root, path, f)
+    } else {
+        component_update_at(mut t.implicit_root, path, f)
+    }
+}
+
+priv fn alt_update_children<R>(mut t: TuiAltScreen, f: |mut ContainerComp| -> R from { f }) -> Option<R> {
+    let root = std.mem.replace(mut t.implicit_root, component_placeholder())
+    let result: Option<R> = Option.None
+    match move root {
+        Component.ScrollView(value) => {
+            let scroll = value
+            let child = std.mem.replace(mut scroll.children[0], component_placeholder())
+            match move child {
+                Component.Container(owned) => {
+                    let container = owned
+                    result = Option.Some(f(mut container))
+                    scroll.children[0] = Component.Container(container)
+                },
+                other => {
+                    scroll.children[0] = other
+                },
+            }
+            t.implicit_root = Component.ScrollView(scroll)
+        },
+        other => {
+            t.implicit_root = other
+        },
+    }
+    result
+}
+
+/// Returns how many transcript and dock children are mounted.
+pub fn TuiAltScreen.child_count(t: view TuiAltScreen) -> u64 {
+    match component_child_at(t.implicit_root, 0) {
+        Option.Some(container) => component_child_count(container),
+        Option.None => 0,
+    }
+}
+
 /// Appends a transcript or dock child component.
 pub fn TuiAltScreen.add_child(mut t: TuiAltScreen, component: Component) {
-    t.children.push(component.clone())
-    t.implicit_root_dirty = true
-    t.content_changed = true
+    let _ = alt_update_children(mut t) { (mut container: ContainerComp) -> bool =>
+        container.add_child(component)
+        true
+    }
     t.request_render(false)
 }
 
 /// Removes and returns the child at `index`, keeping focus indices valid.
 pub fn TuiAltScreen.remove_child_at(mut t: TuiAltScreen, index: u64) -> Option<Component> {
-    if index >= t.children.len() {
+    let removed = t.get_child(index)
+    if removed.is_none() {
         return Option.None
     }
-    let removed = t.children.try_remove(index)
-    if removed.is_some() {
-        t.implicit_root_dirty = true
-        t.content_changed = true
-        t.request_render(false)
-        match t.focus_location.clone() {
-            AltScreenFocusLocation.Root(path) => {
-                if path.len() > 0 {
-                    let first = path[0]
-                    if first == index {
-                        t.set_focus_snapshot(Option.None, AltScreenFocusLocation.None)
-                    } else if first > index {
-                        let adjusted = path.clone()
-                        adjusted[0] = first - 1
-                        t.focus_location = AltScreenFocusLocation.Root(adjusted)
-                        alt_mirror_base_focus(mut t)
-                    }
+    let _ = alt_update_children(mut t) { (mut container: ContainerComp) -> bool =>
+        container.remove_child_at(index)
+    }
+    t.request_render(false)
+    match t.focus_location.clone() {
+        AltScreenFocusLocation.Root(path) => {
+            if path.len() > 0 {
+                let first = path[0]
+                if first == index {
+                    t.set_focus_snapshot(Option.None, AltScreenFocusLocation.None)
+                } else if first > index {
+                    let adjusted = path.clone()
+                    adjusted[0] = first - 1
+                    t.focus_location = AltScreenFocusLocation.Root(adjusted)
+                    alt_mirror_base_focus(mut t)
                 }
-            },
-            _ => (),
-        }
+            }
+        },
+        _ => (),
     }
     removed
 }
 
 /// Replaces a root child component.
 pub fn TuiAltScreen.set_child(mut t: TuiAltScreen, index: u64, component: Component) -> bool {
-    if index >= t.children.len() {
+    let replaced = alt_update_children(mut t) { (mut container: ContainerComp) -> bool =>
+        container.replace_child_at(index, component)
+    }
+    if !(replaced ?? false) {
         return false
     }
-    t.children[index] = component.clone()
-    t.implicit_root_dirty = true
-    t.content_changed = true
     t.request_render(false)
     true
 }
 
 /// Removes every root child.
 pub fn TuiAltScreen.clear_children(mut t: TuiAltScreen) {
-    t.children.clear()
-    t.implicit_root_dirty = true
-    t.content_changed = true
+    let _ = alt_update_children(mut t) { (mut container: ContainerComp) -> bool =>
+        container.clear()
+        true
+    }
     t.request_render(false)
     match t.focus_location.clone() {
         AltScreenFocusLocation.Root(_) => t.set_focus_snapshot(Option.None, AltScreenFocusLocation.None),
@@ -572,88 +646,71 @@ pub fn TuiAltScreen.clear_children(mut t: TuiAltScreen) {
 
 /// Returns a copy of the root child at `index`.
 pub fn TuiAltScreen.get_child(t: view TuiAltScreen, index: u64) -> Option<Component> {
-    if index < t.children.len() {
-        Option.Some(t.children[index].clone())
-    } else {
-        Option.None
+    let path: Vec<u64> = [0, index]
+    match component_at_path(t.implicit_root, path, 0) {
+        Option.Some(component) => Option.Some(component.to_owned()),
+        Option.None => Option.None,
     }
 }
 
 /// Sets or clears an explicit layout root component.
 pub fn TuiAltScreen.set_layout_root(mut t: TuiAltScreen, component: Option<Component>) {
-    match component.clone() {
-        Option.Some(next) => {
-            if t.layout_root.is_none() {
-                t.layout_root = Option.Some(next)
-            } else {
-                let same = match t.layout_root.clone() {
-                    Option.Some(existing) => false,
-                    Option.None => false,
-                }
-                if same {
-                    return
-                }
-                t.layout_root = Option.Some(next)
-            }
-        },
-        Option.None => {
-            if t.layout_root.is_none() {
-                return
-            }
-            t.layout_root = Option.None
-        },
+    if component.is_none() && !t.has_explicit_root {
+        return
     }
-    t.current_layout = Option.None
+    t.has_explicit_root = component.is_some()
+    t.explicit_root = component.clone() ?? component_placeholder()
     t.reset_render_state()
     t.request_render(false)
 }
 
+/// Changes the component at `path` under the active root in place and requests a frame.
+pub fn TuiAltScreen.update_component<R>(
+    mut t: TuiAltScreen,
+    path: view Vec<u64>,
+    f: |mut Component| -> R from { f },
+) -> Option<R> {
+    let result = alt_update_at_layout_path(mut t, path, f)
+    if result.is_some() {
+        t.request_render(false)
+    }
+    result
+}
+
+/// Returns a copy of the component at `path` under the active root.
+pub fn TuiAltScreen.get_component(t: view TuiAltScreen, path: view Vec<u64>) -> Option<Component> {
+    match component_at_path(alt_root(t), path, 0) {
+        Option.Some(component) => Option.Some(component.to_owned()),
+        Option.None => Option.None,
+    }
+}
+
 /// Returns the explicit layout root, if set.
 pub fn TuiAltScreen.get_layout_root(t: view TuiAltScreen) -> Option<Component> {
-    t.layout_root.clone()
+    if t.has_explicit_root { Option.Some(t.explicit_root.clone()) } else { Option.None }
 }
 
 /// Renders the mounted document at `width` using the explicit layout root when present.
 pub fn TuiAltScreen.render_lines(t: view TuiAltScreen, width: u64) -> Vec<str> {
-    match t.layout_root.clone() {
-        Option.Some(root) => Component.render(root, width),
-        Option.None => {
-            let container = Component.Container(ContainerComp { children: t.children.clone() })
-            Component.render(container, width)
-        },
+    if t.has_explicit_root {
+        return Component.render(t.explicit_root, width)
+    }
+    match component_child_at(t.implicit_root, 0) {
+        Option.Some(container) => Component.render(container, width),
+        Option.None => Vec.new<str>(),
     }
 }
 
 /// Invalidates root children and visible overlays.
 pub fn TuiAltScreen.invalidate(mut t: TuiAltScreen) {
-    let root_count = if t.layout_root.is_some() { 1 } else { t.children.len() }
-    let root_index: u64 = 0
-    while root_index < root_count {
-        if t.layout_root.is_some() {
-            match t.layout_root.clone() {
-                Option.Some(component) => {
-                    let next = component
-                    Component.invalidate(mut next)
-                    t.layout_root = Option.Some(next)
-                },
-                Option.None => (),
-            }
-        } else {
-            let component = t.children[root_index].clone()
-            Component.invalidate(mut component)
-            t.children[root_index] = component
-        }
-        root_index += 1
+    let root_path: Vec<u64> = []
+    let _ = alt_update_at_layout_path(mut t, root_path) { (mut root: Component) -> bool =>
+        Component.invalidate(mut root)
+        true
     }
-    let overlay_count = t.base.overlay_stack.len()
     let overlay_index: u64 = 0
-    while overlay_index < overlay_count {
-        let entry = t.base.overlay_stack[overlay_index].clone()
-        let component = entry.component.clone()
-        Component.invalidate(mut component)
-        let updated = entry.clone()
-        updated.component = component
-        t.base.overlay_stack[overlay_index] = updated
+    while overlay_index < t.base.overlay_stack.len() {
+        Component.invalidate(mut t.base.overlay_stack[overlay_index].component)
         overlay_index += 1
     }
     let flash_copy = t.flashes.clone()
@@ -662,122 +719,9 @@ pub fn TuiAltScreen.invalidate(mut t: TuiAltScreen) {
     t.content_changed = true
 }
 
-/// Returns whether a component is structurally the same as another for root replacement.
-priv fn alt_component_same(a: view Component, b: view Component) -> bool {
-    match a {
-        Component.Container(ca) => match b {
-            Component.Container(cb) => ca.children.len() == cb.children.len(),
-            _ => false,
-        },
-        Component.VStack(ca) => match b {
-            Component.VStack(cb) => ca.children.len() == cb.children.len() && ca.gap == cb.gap,
-            _ => false,
-        },
-        Component.HStack(ca) => match b {
-            Component.HStack(cb) => ca.children.len() == cb.children.len() && ca.gap == cb.gap,
-            _ => false,
-        },
-        Component.ScrollView(ca) => match b {
-            Component.ScrollView(cb) => ca.scroll_top == cb.scroll_top && ca.children.len() == cb.children.len(),
-            _ => false,
-        },
-        Component.Box(ca) => match b {
-            Component.Box(cb) => ca.children.len() == cb.children.len() && ca.padding_x == cb.padding_x &&
-                ca.padding_y == cb.padding_y,
-            _ => false,
-        },
-        Component.Spacer(ca) => match b {
-            Component.Spacer(cb) => ca.lines == cb.lines,
-            _ => false,
-        },
-        Component.Text(ca) => match b {
-            Component.Text(cb) => ca.text == cb.text && ca.padding_x == cb.padding_x && ca.padding_y == cb.padding_y,
-            _ => false,
-        },
-        Component.MouseRegion(ca) => match b {
-            Component.MouseRegion(cb) => ca.children.len() == cb.children.len(),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-priv fn alt_component_child_count(c: view Component) -> u64 {
-    match c {
-        Component.Container(v) => v.children.len(),
-        Component.Box(v) => v.children.len(),
-        Component.VStack(v) => v.children.len(),
-        Component.HStack(v) => v.children.len(),
-        Component.ScrollView(v) => v.children.len(),
-        Component.MouseRegion(v) => v.children.len(),
-        _ => 0,
-    }
-}
-
-priv fn alt_component_child_at(c: view Component, index: u64) -> Option<Component> {
-    if index >= alt_component_child_count(c) {
-        return Option.None
-    }
-    match c {
-        Component.Container(v) => Option.Some(v.children[index].clone()),
-        Component.Box(v) => Option.Some(v.children[index].clone()),
-        Component.VStack(v) => Option.Some(v.children[index].clone()),
-        Component.HStack(v) => Option.Some(v.children[index].clone()),
-        Component.ScrollView(v) => Option.Some(v.children[index].clone()),
-        Component.MouseRegion(v) => Option.Some(v.children[index].clone()),
-        _ => Option.None,
-    }
-}
-
-priv fn Component.alt_set_child(mut c: Component, index: u64, child: Component) -> bool {
-    if index >= alt_component_child_count(c) {
-        return false
-    }
-    let next = c.clone()
-    match next {
-        Component.Container(v) => {
-            let updated = v
-            updated.children[index] = child.clone()
-            c = Component.Container(updated)
-            true
-        },
-        Component.Box(v) => {
-            let updated = v
-            updated.children[index] = child.clone()
-            c = Component.Box(updated)
-            true
-        },
-        Component.VStack(v) => {
-            let updated = v
-            updated.children[index] = child.clone()
-            c = Component.VStack(updated)
-            true
-        },
-        Component.HStack(v) => {
-            let updated = v
-            updated.children[index] = child.clone()
-            c = Component.HStack(updated)
-            true
-        },
-        Component.ScrollView(v) => {
-            let updated = v
-            updated.children[index] = child.clone()
-            c = Component.ScrollView(updated)
-            true
-        },
-        Component.MouseRegion(v) => {
-            let updated = v
-            updated.children[index] = child.clone()
-            c = Component.MouseRegion(updated)
-            true
-        },
-        _ => false,
-    }
-}
-
 priv fn Component.alt_set_focused(mut c: Component, focused: bool) -> bool {
-    let copy = c.clone()
-    match copy {
+    let owned = std.mem.replace(mut c, component_placeholder())
+    match move owned {
         Component.Input(s) => {
             let next = s
             next.focused = focused
@@ -802,141 +746,112 @@ priv fn Component.alt_set_focused(mut c: Component, focused: bool) -> bool {
             c = Component.SettingsList(next)
             true
         },
-        _ => false,
+        other => {
+            c = other
+            false
+        },
     }
 }
 
 priv fn alt_mounted_root_count(t: view TuiAltScreen) -> u64 {
-    if t.layout_root.is_some() { 1 } else { t.children.len() }
+    if t.has_explicit_root { 1 } else { t.child_count() }
 }
 
-priv fn alt_mounted_root_at(t: view TuiAltScreen, index: u64) -> Option<Component> {
-    if t.layout_root.is_some() {
-        if index == 0 {
-            return t.layout_root.clone()
-        }
+priv fn alt_layout_path_from_mounted(t: view TuiAltScreen, path: view Vec<u64>) -> Option<Vec<u64>> {
+    if path.len() == 0 {
         return Option.None
     }
-    if index < t.children.len() {
-        Option.Some(t.children[index].clone())
+    let result = Vec.new<u64>()
+    let index: u64 = 0
+    if t.has_explicit_root {
+        if path[0] != 0 {
+            return Option.None
+        }
+        index = 1
     } else {
-        Option.None
+        result.push(0)
     }
+    while index < path.len() {
+        result.push(path[index])
+        index += 1
+    }
+    Option.Some(result)
 }
 
-priv fn alt_mounted_root_set(mut t: TuiAltScreen, index: u64, component: Component) {
-    if t.layout_root.is_some() {
-        if index == 0 {
-            t.layout_root = Option.Some(component.clone())
+priv fn alt_mounted_path_from_layout(t: view TuiAltScreen, path: view Vec<u64>) -> Option<Vec<u64>> {
+    let result = Vec.new<u64>()
+    let index: u64 = 0
+    if t.has_explicit_root {
+        result.push(0)
+    } else {
+        if path.len() < 2 || path[0] != 0 {
+            return Option.None
         }
-        return
+        index = 1
     }
-    if index < t.children.len() {
-        t.children[index] = component.clone()
+    while index < path.len() {
+        result.push(path[index])
+        index += 1
     }
+    Option.Some(result)
 }
 
-priv fn alt_component_at_mounted_path(t: view TuiAltScreen, path: Vec<u64>) -> Option<Component> {
-    if path.len() == 0 {
+priv fn alt_component_at_mounted_path(t: view TuiAltScreen, path: view Vec<u64>) -> Option<view Component> {
+    let .Some(layout_path) = alt_layout_path_from_mounted(t, path) else {
         return Option.None
     }
-    let root = match alt_mounted_root_at(t, path[0]) {
-        Option.Some(value) => value,
-        Option.None => return Option.None,
-    }
-    let current = root
-    let index: u64 = 1
-    while index < path.len() {
-        let next = alt_component_child_at(current, path[index])
-        match next {
-            Option.Some(child) => {
-                current = child
-            },
-            Option.None => return Option.None,
-        }
-        index += 1
-    }
-    Option.Some(current)
+    component_at_path(alt_root(t), layout_path, 0)
 }
 
-priv fn alt_set_component_at_mounted_path(
-    mut t: TuiAltScreen,
-    path: Vec<u64>,
-    replacement: Component,
-) -> bool {
-    if path.len() == 0 {
-        return false
-    }
-    let root = match alt_mounted_root_at(t, path[0]) {
-        Option.Some(value) => value,
-        Option.None => return false,
-    }
-    let current = root
-    let frames = Vec.new<AltComponentPathFrame>()
-    let index: u64 = 1
-    while index < path.len() {
-        let child_index = path[index]
-        let child = match alt_component_child_at(current, child_index) {
-            Option.Some(value) => value,
-            Option.None => return false,
-        }
-        frames.push(AltComponentPathFrame { parent: current.clone(), index: child_index })
-        current = child
-        index += 1
-    }
-    let rebuilt = replacement.clone()
-    let frame_index = frames.len()
-    while frame_index > 0 {
-        frame_index -= 1
-        let frame = frames[frame_index].clone()
-        let parent = frame.parent
-        let _ = parent.alt_set_child(frame.index, rebuilt)
-        rebuilt = parent
-    }
-    alt_mounted_root_set(mut t, path[0], rebuilt)
-    true
-}
-
-priv fn alt_update_focus_flag_location(
-    mut t: TuiAltScreen,
-    location: AltScreenFocusLocation,
-    focused: bool,
-) -> Option<Component> {
-    match location {
-        AltScreenFocusLocation.None => Option.None,
-        AltScreenFocusLocation.Detached => {
-            if focused {
-                t.focused_component.clone()
-            } else {
-                Option.None
+priv fn alt_focused_component(t: view TuiAltScreen) -> Option<view Component> {
+    match t.focus_location {
+        AltScreenFocusLocation.Root(path) => {
+            let found = alt_component_at_mounted_path(t, path)
+            if found.is_some() {
+                return found
             }
         },
-        AltScreenFocusLocation.Root(path) => {
-            let current = alt_component_at_mounted_path(t, path)
-            match current {
-                Option.Some(component) => {
-                    let next = component
-                    let _ = next.alt_set_focused(focused)
-                    let _ = alt_set_component_at_mounted_path(mut t, path, next)
-                    Option.Some(next)
-                },
-                Option.None => Option.None,
+        AltScreenFocusLocation.Overlay(id) => {
+            let index = t.base.overlay_index(id) ?? t.base.overlay_stack.len()
+            if index < t.base.overlay_stack.len() {
+                return Option.Some(t.base.overlay_stack[index].component)
             }
+        },
+        _ => (),
+    }
+    alt_component_view(t.focused_component)
+}
+
+priv fn alt_update_at_location<R>(
+    mut t: TuiAltScreen,
+    location: view AltScreenFocusLocation,
+    f: |mut Component| -> R from { f },
+) -> Option<R> {
+    match location {
+        AltScreenFocusLocation.Root(path) => match alt_layout_path_from_mounted(t, path) {
+            Option.Some(layout_path) => alt_update_at_layout_path(mut t, layout_path, f),
+            Option.None => Option.None,
         },
         AltScreenFocusLocation.Overlay(id) => {
             let index = match t.base.overlay_index(id) {
                 Option.Some(value) => value,
                 Option.None => return Option.None,
             }
-            let entry = t.base.overlay_stack[index].clone()
-            let component = entry.component.clone()
-            let _ = component.alt_set_focused(focused)
-            let updated = entry.clone()
-            updated.component = component.clone()
-            t.base.overlay_stack[index] = updated
-            Option.Some(component)
+            Option.Some(f(mut t.base.overlay_stack[index].component))
         },
+        _ => Option.None,
     }
+}
+
+priv fn alt_update_focus_flag_location(
+    mut t: TuiAltScreen,
+    location: view AltScreenFocusLocation,
+    focused: bool,
+) -> bool {
+    let updated = alt_update_at_location(mut t, location) { (mut component: Component) -> bool =>
+        component.alt_set_focused(focused)
+    }
+    updated.is_some()
 }
 
 priv fn alt_mirror_base_focus(mut t: TuiAltScreen) {
@@ -950,9 +865,9 @@ priv fn alt_mirror_base_focus(mut t: TuiAltScreen) {
         },
         AltScreenFocusLocation.Root(path) => {
             if path.len() == 1 {
-                if t.layout_root.is_none() && path[0] < t.children.len() {
+                if !t.has_explicit_root && path[0] < t.child_count() {
                     FocusRef.Child(path[0])
-                } else if t.layout_root.is_some() && path[0] == 0 {
+                } else if t.has_explicit_root && path[0] == 0 {
                     FocusRef.Child(0)
                 } else {
                     FocusRef.None
@@ -966,45 +881,33 @@ priv fn alt_mirror_base_focus(mut t: TuiAltScreen) {
     t.base.focused = ref_value
 }
 
-/// Sets focus to an explicit component snapshot and location, syncing focus flags.
+/// Sets focus to a location, keeping `component` for a location outside the mounted tree.
 pub fn TuiAltScreen.set_focus_snapshot(
     mut t: TuiAltScreen,
     component: Option<Component>,
     location: AltScreenFocusLocation,
 ) {
     let previous_location = t.focus_location.clone()
-    let same_location = alt_focus_location_same(previous_location, location)
-    if !same_location {
+    if !alt_focus_location_same(previous_location, location) {
         let _ = alt_update_focus_flag_location(mut t, previous_location, false)
     }
     t.focus_location = location.clone()
-    t.focused_component = component.clone()
-    match location {
-        AltScreenFocusLocation.None => {
-            t.focused_component = Option.None
-        },
-        AltScreenFocusLocation.Detached => {
-            match t.focused_component.clone() {
-                Option.Some(copy) => {
-                    let next = copy
-                    let _ = next.alt_set_focused(true)
-                    t.focused_component = Option.Some(next)
-                },
-                Option.None => (),
-            }
-        },
-        AltScreenFocusLocation.Root(path) => {
-            let updated = alt_update_focus_flag_location(mut t, AltScreenFocusLocation.Root(path.clone()), true)
-            if updated.is_some() {
-                t.focused_component = updated
-            }
-        },
-        AltScreenFocusLocation.Overlay(id) => {
-            let updated = alt_update_focus_flag_location(mut t, AltScreenFocusLocation.Overlay(id), true)
-            if updated.is_some() {
-                t.focused_component = updated
-            }
-        },
+    let mounted = alt_update_focus_flag_location(mut t, location, true)
+    t.focused_component = if mounted || location is AltScreenFocusLocation.None {
+        Option.None
+    } else {
+        component.clone()
+    }
+    if location is AltScreenFocusLocation.Detached {
+        let detached = std.mem.replace(mut t.focused_component, Option.None)
+        match move detached {
+            Option.Some(value) => {
+                let next = value
+                let _ = next.alt_set_focused(true)
+                t.focused_component = Option.Some(next)
+            },
+            Option.None => (),
+        }
     }
     alt_mirror_base_focus(mut t)
     t.content_changed = true
@@ -1033,11 +936,10 @@ priv fn alt_focus_location_same(a: AltScreenFocusLocation, b: AltScreenFocusLoca
 
 /// Sets focus to a mounted component by mounted-root path.
 pub fn TuiAltScreen.set_focus_path(mut t: TuiAltScreen, path: Vec<u64>) -> bool {
-    let component = match alt_component_at_mounted_path(t, path) {
-        Option.Some(value) => value,
-        Option.None => return false,
+    if alt_component_at_mounted_path(t, path).is_none() {
+        return false
     }
-    t.set_focus_snapshot(Option.Some(component.clone()), AltScreenFocusLocation.Root(path.clone()));
+    t.set_focus_snapshot(Option.None, AltScreenFocusLocation.Root(path.clone()))
     true
 }
 
@@ -1075,215 +977,81 @@ priv fn alt_path_same(a: view Vec<u64>, b: view Vec<u64>) -> bool {
     true
 }
 
-priv fn alt_root_component(t: view TuiAltScreen) -> Component {
-    match t.layout_root.clone() {
-        Option.Some(value) => value,
-        Option.None => Component.ScrollView(t.implicit_scroll_view.clone()),
+priv fn alt_scroll_view_at_layout_path(t: view TuiAltScreen, path: view Vec<u64>) -> Option<ScrollViewComp> {
+    match component_at_path(alt_root(t), path, 0) {
+        Option.Some(component) => match component {
+            Component.ScrollView(scroll) => Option.Some(scroll.state()),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
     }
 }
 
-priv fn alt_component_at_layout_path(t: view TuiAltScreen, path: Vec<u64>) -> Option<Component> {
-    let current = alt_root_component(t)
-    let index: u64 = 0
-    while index < path.len() {
-        let child = alt_component_child_at(current, path[index])
-        match child {
-            Option.Some(value) => {
-                current = value
-            },
-            Option.None => return Option.None,
-        }
-        index += 1
-    }
-    Option.Some(current)
-}
-
-priv fn alt_scroll_view_at_layout_path(t: view TuiAltScreen, path: Vec<u64>) -> Option<ScrollViewComp> {
-    match alt_component_at_layout_path(t, path) {
-        Option.Some(Component.ScrollView(sv)) => Option.Some(sv.clone()),
-        _ => Option.None,
+priv fn alt_set_scroll_state(mut c: Component, state: view ScrollViewComp) -> bool {
+    let owned = std.mem.replace(mut c, component_placeholder())
+    match move owned {
+        Component.ScrollView(value) => {
+            let next = value
+            next.set_state(state)
+            c = Component.ScrollView(next)
+            true
+        },
+        other => {
+            c = other
+            false
+        },
     }
 }
 
 priv fn alt_store_scroll_view_at_layout_path(
     mut t: TuiAltScreen,
-    path: Vec<u64>,
-    sv: ScrollViewComp,
+    path: view Vec<u64>,
+    state: view ScrollViewComp,
 ) -> bool {
-    let root = alt_root_component(t)
-    let updated = alt_component_set_path_component(root, path, Component.ScrollView(sv.clone()))
-    let stored = match updated {
-        Option.Some(value) => value,
-        Option.None => return false,
+    let stored = alt_update_at_layout_path(mut t, path) { (mut component: Component) -> bool =>
+        alt_set_scroll_state(mut component, state)
     }
-    if t.layout_root.is_some() {
-        t.layout_root = Option.Some(stored)
-    } else {
-        match stored {
-            Component.ScrollView(value) => {
-                t.implicit_scroll_view = value
-            },
-            _ => return false,
-        }
+    if !(stored ?? false) {
+        return false
     }
-    match t.current_layout.clone() {
-        Option.Some(frame) => {
-            let updated_frame = alt_layout_frame_replace_scroll(frame, path, sv)
-            t.current_layout = Option.Some(updated_frame)
+    let layout = std.mem.replace(mut t.current_layout, Option.None)
+    match move layout {
+        Option.Some(value) => {
+            let frame = value
+            frame.set_scroll_state(path, state)
+            t.current_layout = Option.Some(frame)
         },
         Option.None => (),
     }
     true
 }
 
-priv fn alt_component_set_path_component(
-    root: Component,
-    path: Vec<u64>,
-    replacement: Component,
-) -> Option<Component> {
-    if path.len() == 0 {
-        return Option.Some(replacement.clone())
-    }
-    let frames = Vec.new<AltComponentPathFrame>()
-    let current = root.clone()
-    let index: u64 = 0
-    while index < path.len() {
-        let child_index = path[index]
-        let child = match alt_component_child_at(current, child_index) {
-            Option.Some(value) => value,
-            Option.None => return Option.None,
-        }
-        frames.push(AltComponentPathFrame { parent: current.clone(), index: child_index })
-        current = child
-        index += 1
-    }
-    let rebuilt = replacement.clone()
-    let frame_index = frames.len()
-    while frame_index > 0 {
-        frame_index -= 1
-        let frame = frames[frame_index].clone()
-        let parent = frame.parent
-        let _ = parent.alt_set_child(frame.index, rebuilt)
-        rebuilt = parent
-    }
-    Option.Some(rebuilt)
-}
-
-priv fn alt_layout_box_replace_scroll(
-    box_input: LayoutBox,
-    path: Vec<u64>,
-    sv_input: ScrollViewComp,
-) -> Option<LayoutBox> {
-    let box_value = box_input.clone()
-    let sv = sv_input.clone()
-    if path.len() == 0 {
-        if box_value.scroll_view.is_none() {
-            return Option.None
-        }
-        let updated = box_value
-        updated.scroll_view = Option.Some(sv)
-        return Option.Some(updated)
-    }
-    let frames = Vec.new<AltBoxPathFrame>()
-    let current = box_value.clone()
-    let index: u64 = 0
-    while index < path.len() {
-        let child_index = path[index]
-        if child_index >= current.children.len() {
-            return Option.None
-        }
-        frames.push(AltBoxPathFrame { parent: current.clone(), index: child_index })
-        current = current.children[child_index].clone()
-        index += 1
-    }
-    if current.scroll_view.is_none() {
-        return Option.None
-    }
-    let updated_leaf = current.clone()
-    updated_leaf.scroll_view = Option.Some(sv)
-    let rebuilt = updated_leaf
-    let frame_index = frames.len()
-    while frame_index > 0 {
-        frame_index -= 1
-        let frame = frames[frame_index].clone()
-        let parent = frame.parent
-        if frame.index >= parent.children.len() {
-            return Option.None
-        }
-        parent.children[frame.index] = rebuilt
-        rebuilt = parent
-    }
-    Option.Some(rebuilt)
-}
-
-priv fn alt_layout_frame_replace_scroll(
-    frame: LayoutFrame,
-    path: Vec<u64>,
-    sv: ScrollViewComp,
-) -> LayoutFrame {
-    let updated = frame.clone()
-    match alt_layout_box_replace_scroll(updated.root, path, sv) {
-        Option.Some(root_box) => {
-            updated.root = root_box
-        },
-        Option.None => (),
-    }
-    match updated.primary_scroll_path.clone() {
-        Option.Some(primary_path) => {
-            if alt_path_same(primary_path, path) {
-                updated.primary_scroll_view = Option.Some(sv.clone())
-            }
-        },
-        Option.None => (),
-    }
-    updated
-}
-
 priv fn alt_primary_scroll_path(t: view TuiAltScreen) -> Option<Vec<u64>> {
-    match t.current_layout.clone() {
-        Option.Some(frame) => match frame.primary_scroll_path {
-            Option.Some(path) => Option.Some(path),
-            Option.None => {
-                if t.layout_root.is_none() {
-                    Option.Some(Vec.new<u64>())
-                } else {
-                    Option.None
-                }
-            },
-        },
-        Option.None => {
-            if t.layout_root.is_none() {
-                Option.Some(Vec.new<u64>())
-            } else {
-                Option.None
+    match t.current_layout {
+        Option.Some(frame) => {
+            if frame.primary_scroll_path.is_some() {
+                return frame.primary_scroll_path.clone()
             }
         },
+        Option.None => (),
     }
+    if !t.has_explicit_root { Option.Some(Vec.new<u64>()) } else { Option.None }
 }
 
-/// Returns the live primary transcript scroll view state.
+/// Returns the live primary transcript scroll state without its content.
 pub fn TuiAltScreen.primary_scroll_view(t: view TuiAltScreen) -> ScrollViewComp {
     match alt_primary_scroll_path(t) {
-        Option.Some(path) => match alt_scroll_view_at_layout_path(t, path) {
-            Option.Some(sv) => sv,
-            Option.None => t.implicit_scroll_view.clone(),
-        },
-        Option.None => match t.current_layout.clone() {
-            Option.Some(frame) => match frame.primary_scroll_view {
-                Option.Some(sv) => sv,
-                Option.None => t.implicit_scroll_view.clone(),
-            },
-            Option.None => t.implicit_scroll_view.clone(),
-        },
+        Option.Some(path) => alt_scroll_view_at_layout_path(t, path) ?? ScrollViewComp {},
+        Option.None => ScrollViewComp {},
     }
 }
 
-priv fn alt_store_primary_scroll(mut t: TuiAltScreen, sv: ScrollViewComp) -> bool {
-    let path = match alt_primary_scroll_path(t) {
-        Option.Some(value) => value,
-        Option.None => return false,
+/// Replaces the primary transcript scroll state, keeping its content.
+pub fn TuiAltScreen.set_primary_scroll_state(mut t: TuiAltScreen, state: view ScrollViewComp) -> bool {
+    match alt_primary_scroll_path(t) {
+        Option.Some(path) => alt_store_scroll_view_at_layout_path(mut t, path, state),
+        Option.None => false,
     }
-    alt_store_scroll_view_at_layout_path(mut t, path, sv)
 }
 
 /// Resets cached previous frame and layout, forcing a full redraw on the next frame.
@@ -1296,6 +1064,54 @@ pub fn TuiAltScreen.reset_render_state(mut t: TuiAltScreen) {
     t.base.content_changed = true
 }
 
+/// Sets the environment used to detect image support, detecting again when the screen is already active.
+pub fn TuiAltScreen.set_terminal_environment(mut t: TuiAltScreen, environment: tui_terminal.TerminalEnvironment) {
+    t.terminal_environment = environment.clone()
+    t.saved_capabilities = Option.None
+    t.image_state.reset_capabilities_cache()
+    if t.alt_screen_active {
+        alt_detect_image_support(mut t)
+        alt_query_cell_size(mut t)
+        t.request_render(true)
+    }
+}
+
+priv fn alt_detect_image_support(mut t: TuiAltScreen) {
+    let capabilities = t.image_state.get_capabilities(t.terminal_environment, false)
+    t.image_protocol = capabilities.images
+    t.uploaded_kitty_images = Vec.new<AltScreenCachedKittyImage>()
+    t.unavailable_images = Set.new<u64>()
+    if capabilities.images == tui_terminal.ImageProtocol.Kitty {
+        tui_terminal.reserve_kitty_image_rows(mut t.image_state.registry, IMAGE_REFERENCE_ROWS_MAX)
+    }
+    if capabilities.images == tui_terminal.ImageProtocol.Iterm2 {
+        t.saved_capabilities = Option.Some(capabilities)
+        let without_images = capabilities
+        without_images.images = tui_terminal.ImageProtocol.None
+        t.image_state.set_capabilities(without_images)
+        t.invalidate()
+    }
+}
+
+priv fn alt_query_cell_size(mut t: TuiAltScreen) {
+    if t.image_protocol == tui_terminal.ImageProtocol.Kitty {
+        t.terminal.write(CELL_SIZE_QUERY)
+    }
+}
+
+/// Takes a cell size reply, returning whether `data` was one.
+pub fn TuiAltScreen.consume_cell_size_reply(mut t: TuiAltScreen, data: str) -> bool {
+    let .Some(dimensions) = parse_cell_size_response(data) else {
+        return false
+    }
+    if dimensions.width_px > 0 && dimensions.height_px > 0 && dimensions != t.image_state.cell_dimensions {
+        t.image_state.set_cell_dimensions(dimensions)
+        t.invalidate()
+        t.request_render(false)
+    }
+    true
+}
+
 /// Disposes timers and selections and captures terminal capabilities before entering alternate screen.
 pub fn TuiAltScreen.before_terminal_start(mut t: TuiAltScreen) {
     t.stop_selection_auto_scroll()
@@ -1304,19 +1120,7 @@ pub fn TuiAltScreen.before_terminal_start(mut t: TuiAltScreen) {
     t.stop_scrollbar_drag()
     t.flashes.dispose()
     t.alt_screen_active = true
-    let capabilities = t.image_state.get_capabilities(
-        tui_terminal.TerminalEnvironment { is_windows_console: false, home: "" },
-        false,
-    )
-    t.image_protocol = capabilities.images
-    t.uploaded_kitty_images = Vec.new<AltScreenCachedKittyImage>()
-    if capabilities.images == tui_terminal.ImageProtocol.Iterm2 {
-        t.saved_capabilities = Option.Some(capabilities)
-        let without_images = capabilities
-        without_images.images = tui_terminal.ImageProtocol.None
-        t.image_state.set_capabilities(without_images)
-        t.invalidate()
-    }
+    alt_detect_image_support(mut t)
     t.last_document = Vec.new<str>()
     t.selection_anchor = Option.None
     t.selection_focus = Option.None
@@ -1460,6 +1264,7 @@ pub fn TuiAltScreen.start(mut t: TuiAltScreen, now_ms: u64) {
     t.base.owns_terminal = true
     t.before_terminal_start()
     t.terminal.start()
+    alt_query_cell_size(mut t)
     t.terminal.hide_cursor()
     t.request_render(false)
     let _ = now_ms
@@ -1605,6 +1410,41 @@ pub fn TuiAltScreen.flash(
     }
     t.flashes.flash(message, duration, now_ms)
     t.request_render(false)
+}
+
+/// Takes the ids of visible images whose data the host still has to supply.
+pub fn TuiAltScreen.take_image_requests(mut t: TuiAltScreen) -> Vec<u64> {
+    std.mem.take(mut t.image_requests)
+}
+
+priv fn alt_finish_image_request(mut t: TuiAltScreen, image_id: u64) {
+    t.image_requests.retain { id => id != image_id }
+    t.image_data_changed = true
+    t.request_view_render()
+}
+
+/// Supplies PNG data for a requested image and schedules a frame that shows it.
+pub fn TuiAltScreen.supply_image(
+    mut t: TuiAltScreen,
+    image_id: u64,
+    move png_base64: str,
+    dimensions: tui_terminal.ImageDimensions,
+) {
+    if png_base64.len() == 0 {
+        t.mark_image_unavailable(image_id)
+        return
+    }
+    t.image_payloads.insert(image_id, AltScreenImagePayload {
+        png_base64,
+        decoded_bytes: dimensions.width_px * dimensions.height_px * 4,
+    })
+    alt_finish_image_request(mut t, image_id)
+}
+
+/// Shows a note in place of an image that the host cannot load.
+pub fn TuiAltScreen.mark_image_unavailable(mut t: TuiAltScreen, image_id: u64) {
+    let _ = t.unavailable_images.insert(image_id)
+    alt_finish_image_request(mut t, image_id)
 }
 
 /// Takes pending host-handled URL activation text.
@@ -1996,7 +1836,7 @@ pub fn TuiAltScreen.topmost_visible_overlay(t: view TuiAltScreen) -> Option<u64>
 
 /// Returns whether a component is focused.
 pub fn TuiAltScreen.component_is_focused(t: view TuiAltScreen) -> bool {
-    match t.focused_component.clone() {
+    match alt_focused_component(t) {
         Option.Some(component) => {
             match component {
                 Component.Input(v) => v.focused,
@@ -2008,16 +1848,6 @@ pub fn TuiAltScreen.component_is_focused(t: view TuiAltScreen) -> bool {
         },
         Option.None => false,
     }
-}
-
-priv struct AltComponentPathFrame {
-    parent: Component = Component.Spacer(SpacerComp { lines: 0 }),
-    index: u64 = 0,
-}
-
-priv struct AltBoxPathFrame {
-    parent: LayoutBox = LayoutBox {},
-    index: u64 = 0,
 }
 
 priv fn alt_strip_osc133_zones(line: str) -> str {
@@ -2274,7 +2104,7 @@ priv fn alt_refresh_search_inner(
     let path = match layout.primary_scroll_path {
         Option.Some(value) => value,
         Option.None => {
-            if t.layout_root.is_none() {
+            if !t.has_explicit_root {
                 Vec.new<u64>()
             } else {
                 Vec.new<u64>()
@@ -2285,17 +2115,6 @@ priv fn alt_refresh_search_inner(
         Option.Some(value) => value,
         Option.None => return (updated, false),
     }
-    let lines = match box.scroll_content_lines.clone() {
-        Option.Some(value) => value,
-        Option.None => {
-            updated.matches = Vec.new<AltScreenSearchMatch>()
-            updated.selected_index = -1
-            updated.selected_key = Option.None
-            updated.selection_mode = AltScreenSearchSelectionMode.Retain
-            updated.component.set_result(-1, 0)
-            return (updated, false)
-        },
-    }
     if updated.query.trim().len() == 0 {
         updated.matches = Vec.new<AltScreenSearchMatch>()
         updated.selected_index = -1
@@ -2305,7 +2124,8 @@ priv fn alt_refresh_search_inner(
         return (updated, false)
     }
     let should_reveal = updated.selection_mode != AltScreenSearchSelectionMode.Retain
-    let result = updated.index.search(lines.clone(), updated.query.clone())
+    let lines = scroll_box_rows(alt_root(t), box, 0, scroll_box_content_height(box))
+    let result = updated.index.search(lines, updated.query)
     let matches = result.matches
     updated.matches = matches.clone()
     if !result.changed && updated.selection_mode == AltScreenSearchSelectionMode.Retain {
@@ -2511,7 +2331,7 @@ priv fn alt_apply_search_highlights_detached(
     let path = match layout.primary_scroll_path {
         Option.Some(value) => value,
         Option.None => {
-            if t.layout_root.is_none() {
+            if !t.has_explicit_root {
                 Vec.new<u64>()
             } else {
                 Vec.new<u64>()
@@ -2755,18 +2575,15 @@ pub fn TuiAltScreen.get_active_selection_text(t: view TuiAltScreen) -> Option<st
         Option.Some(value) => value,
         Option.None => return Option.None,
     }
+    let source_first = if selection.start.scroll_path.is_some() { selection.start.row } else { 0 }
     let source_lines = match selection.start.scroll_path.clone() {
         Option.Some(path) => {
-            let frame = match t.current_layout.clone() {
+            let frame = match t.current_layout {
                 Option.Some(value) => value,
                 Option.None => return Option.None,
             }
-            let box_value = match get_scroll_view_box_by_path(frame, path) {
-                Option.Some(value) => value,
-                Option.None => return Option.None,
-            }
-            match box_value.scroll_content_lines.clone() {
-                Option.Some(lines) => lines,
+            match get_scroll_view_box_by_path(frame, path) {
+                Option.Some(box) => scroll_box_rows(alt_root(t), box, selection.start.row, selection.end.row + 1),
                 Option.None => return Option.None,
             }
         },
@@ -2782,8 +2599,8 @@ pub fn TuiAltScreen.get_active_selection_text(t: view TuiAltScreen) -> Option<st
     let lines = Vec.new<str>()
     let row: i64 = start_row
     while row <= end_row {
-        let line = if row >= 0 && row.to_u64() < source_lines.len() {
-            source_lines[row.to_u64()].clone()
+        let line = if row >= 0 && row.to_u64() - source_first < source_lines.len() {
+            source_lines[row.to_u64() - source_first].clone()
         } else {
             ""
         }
@@ -2947,7 +2764,7 @@ priv fn alt_get_scroll_selection_point(
     x: i64,
     y: i64,
 ) -> Option<AltScreenSelectionPoint> {
-    let frame = match t.current_layout.clone() {
+    let frame = match t.current_layout {
         Option.Some(value) => value,
         Option.None => return Option.None,
     }
@@ -2968,10 +2785,7 @@ priv fn alt_get_scroll_selection_point(
         return Option.None
     }
     let pointer_row = max_i64(visible_top, min_i64(visible_bottom, y))
-    let lines_len: i64 = match box.scroll_content_lines.clone() {
-        Option.Some(lines) => lines.len().to_i64(),
-        Option.None => 1,
-    }
+    let lines_len = scroll_box_content_height(box).to_i64()
     let max_content_row = if lines_len > 1 { lines_len - 1 } else { 0 }
     let scroll_top = match alt_scroll_view_at_layout_path(t, path) {
         Option.Some(sv) => sv.scroll_top.to_i64(),
@@ -3030,13 +2844,11 @@ priv fn alt_get_selection_source_line(
     point: AltScreenSelectionPoint,
 ) -> str {
     match point.scroll_path.clone() {
-        Option.Some(path) => match t.current_layout.clone() {
+        Option.Some(path) => match t.current_layout {
             Option.Some(frame) => match get_scroll_view_box_by_path(frame, path) {
-                Option.Some(box) => match box.scroll_content_lines {
-                    Option.Some(lines) => {
-                        if point.row < lines.len() { lines[point.row].clone() } else { "" }
-                    },
-                    Option.None => "",
+                Option.Some(box) => {
+                    let rows = scroll_box_rows(alt_root(t), box, point.row, point.row + 1)
+                    if rows.len() > 0 { rows[0].clone() } else { "" }
                 },
                 Option.None => "",
             },
@@ -3472,7 +3284,7 @@ priv fn alt_scroll_view_box_for_path(
     t: view TuiAltScreen,
     path: Vec<u64>,
 ) -> Option<(LayoutBox, ScrollViewComp)> {
-    let frame = match t.current_layout.clone() {
+    let frame = match t.current_layout {
         Option.Some(value) => value,
         Option.None => return Option.None,
     }
@@ -3510,7 +3322,7 @@ priv fn alt_scrollbar_target_at(
     if t.has_overlay() {
         return Option.None
     }
-    let frame = match t.current_layout.clone() {
+    let frame = match t.current_layout {
         Option.Some(value) => value,
         Option.None => return Option.None,
     }
@@ -3589,7 +3401,7 @@ pub fn TuiAltScreen.advance_scrollbar_timers(mut t: TuiAltScreen, now_ms: u64) -
     if !updated.advance_time(now_ms) {
         return false
     }
-    alt_store_primary_scroll(mut t, updated)
+    t.set_primary_scroll_state(updated)
 }
 
 priv fn alt_scroll_primary_by(mut t: TuiAltScreen, delta: i64) -> bool {
@@ -3600,7 +3412,7 @@ priv fn alt_scroll_primary_by(mut t: TuiAltScreen, delta: i64) -> bool {
     if updated.scroll_top == before {
         return false
     }
-    alt_store_primary_scroll(mut t, updated)
+    t.set_primary_scroll_state(updated)
 }
 
 /// Scrolls the transcript by a signed number of lines.
@@ -3620,7 +3432,7 @@ pub fn TuiAltScreen.scroll_to_top(mut t: TuiAltScreen) {
     let before = updated.scroll_top
     updated.scroll_to_start()
     if updated.scroll_top != before {
-        let _ = alt_store_primary_scroll(mut t, updated)
+        let _ = t.set_primary_scroll_state(updated)
         t.request_view_render()
     }
 }
@@ -3632,23 +3444,23 @@ pub fn TuiAltScreen.scroll_to_bottom(mut t: TuiAltScreen) {
     let before = updated.scroll_top
     updated.scroll_to_end()
     if updated.scroll_top != before || !updated.following_end {
-        let _ = alt_store_primary_scroll(mut t, updated)
+        let _ = t.set_primary_scroll_state(updated)
         t.request_view_render()
     }
 }
 
 priv fn alt_scroll_to_prompt(mut t: TuiAltScreen, direction: i64) {
-    let frame = match t.current_layout.clone() {
+    let frame = match t.current_layout {
         Option.Some(value) => value,
         Option.None => return,
     }
     let sv = t.primary_scroll_view()
-    let box_value = match get_scroll_view_box(frame, sv) {
+    let path = match alt_primary_scroll_path(t) {
         Option.Some(value) => value,
         Option.None => return,
     }
-    let lines = match box_value.scroll_content_lines {
-        Option.Some(value) => value,
+    let lines = match get_scroll_view_box_by_path(frame, path) {
+        Option.Some(box) => scroll_box_rows(alt_root(t), box, 0, scroll_box_content_height(box)),
         Option.None => return,
     }
     if lines.len() == 0 || direction == 0 {
@@ -3663,7 +3475,7 @@ priv fn alt_scroll_to_prompt(mut t: TuiAltScreen, direction: i64) {
         if alt_is_osc133_prompt_start(lines[mut_row.to_u64()].clone()) {
             let updated = sv.clone()
             updated.scroll_to(mut_row)
-            let _ = alt_store_primary_scroll(mut t, updated)
+            let _ = t.set_primary_scroll_state(updated)
             t.request_view_render()
             mut_steps = lines.len()
         } else {
@@ -3695,7 +3507,7 @@ priv fn alt_component_captures_viewport(c: view Component) -> bool {
 }
 
 priv fn alt_should_defer_viewport_input(t: view TuiAltScreen) -> bool {
-    match t.focused_component.clone() {
+    match alt_focused_component(t) {
         Option.Some(component) => {
             if alt_component_captures_viewport(component) {
                 return true
@@ -3739,31 +3551,6 @@ priv fn alt_clear_selection_for_focus_out(mut t: TuiAltScreen) {
     t.last_click = Option.None
 }
 
-priv fn alt_store_focused_component(
-    mut t: TuiAltScreen,
-    component: Component,
-) {
-    match t.focus_location.clone() {
-        AltScreenFocusLocation.Root(path) => {
-            let _ = alt_set_component_at_mounted_path(mut t, path, component)
-        },
-        AltScreenFocusLocation.Overlay(id) => {
-            match t.base.overlay_index(id) {
-                Option.Some(index) => {
-                    let entry = t.base.overlay_stack[index].clone()
-                    let updated = entry
-                    updated.component = component.clone()
-                    t.base.overlay_stack[index] = updated
-                },
-                Option.None => (),
-            }
-        },
-        AltScreenFocusLocation.Detached => (),
-        AltScreenFocusLocation.None => (),
-    }
-    t.focused_component = Option.Some(component.clone())
-}
-
 priv fn alt_forward_focused_component_input(
     mut t: TuiAltScreen,
     data: str,
@@ -3771,13 +3558,25 @@ priv fn alt_forward_focused_component_input(
     if tui_keys.is_key_release(data) {
         return false
     }
-    let component = match t.focused_component.clone() {
-        Option.Some(value) => value,
-        Option.None => return false,
+    let location = t.focus_location.clone()
+    let mounted = alt_update_at_location(mut t, location) { (mut component: Component) -> KeyOutcome =>
+        Component.handle_input(mut component, data)
     }
-    let next = component
-    let outcome = Component.handle_input(mut next, data)
-    alt_store_focused_component(mut t, next)
+    let outcome = match mounted {
+        Option.Some(value) => value,
+        Option.None => {
+            let detached = std.mem.replace(mut t.focused_component, Option.None)
+            match move detached {
+                Option.Some(value) => {
+                    let next = value
+                    let handled = Component.handle_input(mut next, data)
+                    t.focused_component = Option.Some(next)
+                    handled
+                },
+                Option.None => return false,
+            }
+        },
+    }
     t.request_render(false)
     outcome != KeyOutcome.Unhandled
 }
@@ -3822,7 +3621,7 @@ pub fn TuiAltScreen.handle_input(mut t: TuiAltScreen, data: str, now_ms: u64) ->
         alt_clear_selection_for_focus_out(mut t)
         return true
     }
-    if data == ALT_SCREEN_FOCUS_IN {
+    if data == ALT_SCREEN_FOCUS_IN || t.consume_cell_size_reply(data) {
         return true
     }
     let wheel = match alt_parse_wheel(data) {
@@ -3998,73 +3797,6 @@ pub fn TuiAltScreen.handle_key_input(mut t: TuiAltScreen, data: str) -> bool {
     false
 }
 
-priv fn alt_store_layout_path_component(
-    mut t: TuiAltScreen,
-    path: Vec<u64>,
-    component: Component,
-) -> bool {
-    if t.layout_root.is_some() {
-        let root = match t.layout_root.clone() {
-            Option.Some(value) => value,
-            Option.None => return false,
-        }
-        match alt_component_set_path_component(root, path, component) {
-            Option.Some(updated) => {
-                t.layout_root = Option.Some(updated)
-                true
-            },
-            Option.None => false,
-        }
-    } else {
-        let sv = t.implicit_scroll_view.clone()
-        if path.len() == 0 {
-            match component {
-                Component.ScrollView(updated_sv) => {
-                    t.implicit_scroll_view = updated_sv.clone()
-                    true
-                },
-                _ => false,
-            }
-        } else if path.len() == 1 && path[0] == 0 {
-            let mut_sv = sv.clone()
-            if mut_sv.children.len() == 0 {
-                mut_sv.children.push(component.clone())
-            } else {
-                mut_sv.children[0] = component.clone()
-            }
-            t.implicit_scroll_view = mut_sv
-            true
-        } else if path.len() >= 2 && path[0] == 0 {
-            let child_path = Vec.new<u64>()
-            let idx: u64 = 1
-            while idx < path.len() {
-                child_path.push(path[idx])
-                idx += 1
-            }
-            let wrapper = if sv.children.len() > 0 {
-                sv.children[0].clone()
-            } else {
-                Component.Container(ContainerComp {})
-            }
-            match alt_component_set_path_component(wrapper, child_path, component) {
-                Option.Some(updated) => {
-                    let mut_sv = sv.clone()
-                    if mut_sv.children.len() == 0 {
-                        mut_sv.children.push(updated)
-                    } else {
-                        mut_sv.children[0] = updated
-                    }
-                    t.implicit_scroll_view = mut_sv
-                    true
-                },
-                Option.None => false,
-            }
-        } else {
-            false
-        }
-    }
-}
-
 priv fn alt_mouse_to_overlay_event(
     mut t: TuiAltScreen,
     event: MouseEvent,
@@ -4108,20 +3840,13 @@ priv fn alt_mouse_to_overlay_event(
     local.y = event.screen_y - row_u
     local.width = bounds.width
     local.height = bounds.height
-    let component = entry.component.clone()
-    let mut_component = component
-    let result = Component.handle_mouse(mut mut_component, local)
-    let updated = entry.clone()
-    updated.component = mut_component.clone()
-    t.base.overlay_stack[found_index] = updated
+    let result = Component.handle_mouse(mut t.base.overlay_stack[found_index].component, local)
     let target = AltScreenMouseDispatchTarget {
-        component: mut_component,
         origin_x: bounds.col,
         origin_y: bounds.row,
         width: bounds.width,
         height: bounds.height,
         overlay_id: Option.Some(entry.id),
-        root_path: Option.None,
         location: AltScreenFocusLocation.Overlay(entry.id),
     }
     let handled = result.handled || result.focus || result.capture || result.render.is_some()
@@ -4141,65 +3866,57 @@ priv fn alt_mouse_to_layout_event(
     now_ms: u64,
 ) -> Option<AltScreenMouseDispatchResult> {
     let _ = now_ms
-    let frame = match t.current_layout.clone() {
-        Option.Some(value) => value,
+    let hits = match t.current_layout {
+        Option.Some(frame) => get_layout_leaves_at(frame, event.screen_x.to_i64(), event.screen_y.to_i64()),
         Option.None => return Option.None,
     }
-    let boxes = get_layout_boxes_at(frame, event.screen_x.to_i64(), event.screen_y.to_i64())
-    let index: u64 = 0
-    while index < boxes.len() {
-        let box_value = boxes[index].clone()
-        if box_value.children.len() > 0 {
-            index += 1
-            continue
+    for hit in hits {
+        let is_node = match component_at_path(alt_root(t), hit.path, 0) {
+            Option.Some(component) => has_layout_node(component),
+            Option.None => true,
         }
-        if get_layout_node(box_value.component).is_some() {
-            index += 1
+        if is_node {
             continue
         }
         let local = event
-        local.x = (event.screen_x.to_i64() - box_value.rect.x).to_u64()
-        local.y = (event.screen_y.to_i64() - box_value.rect.y).to_u64()
-        local.width = if box_value.rect.width > 0 { box_value.rect.width.to_u64() } else { 1 }
-        local.height = if box_value.rect.height > 0 { box_value.rect.height.to_u64() } else { 1 }
-        let comp = box_value.component.clone()
-        let mut_comp = comp
-        let result = Component.handle_mouse(mut mut_comp, local)
+        local.x = (event.screen_x.to_i64() - hit.rect.x).to_u64()
+        local.y = (event.screen_y.to_i64() - hit.rect.y).to_u64()
+        local.width = if hit.rect.width > 0 { hit.rect.width.to_u64() } else { 1 }
+        local.height = if hit.rect.height > 0 { hit.rect.height.to_u64() } else { 1 }
+        let dispatched = alt_update_at_layout_path(mut t, hit.path) { (mut component: Component) -> MouseResult =>
+            Component.handle_mouse(mut component, local)
+        }
+        let result = dispatched ?? MouseResult {}
         if result.handled || result.focus || result.capture || result.render.is_some() {
-            let path = box_value.path.clone()
-            let _ = alt_store_layout_path_component(mut t, path, mut_comp)
-            let focus_path: Option<Vec<u64>> = if t.layout_root.is_some() {
-                Option.Some(path.clone())
-            } else if path.len() >= 2 && path[0] == 0 {
-                let child_path = Vec.new<u64>()
-                let idx: u64 = 1
-                while idx < path.len() {
-                    child_path.push(path[idx])
-                    idx += 1
-                }
-                Option.Some(child_path)
-            } else {
-                Option.None
-            }
-            let location = match focus_path {
-                Option.Some(value) => AltScreenFocusLocation.Root(value.clone()),
+            let location = match alt_mounted_path_from_layout(t, hit.path) {
+                Option.Some(path) => AltScreenFocusLocation.Root(path),
                 Option.None => AltScreenFocusLocation.Detached,
             }
             let target = AltScreenMouseDispatchTarget {
-                component: mut_comp,
-                origin_x: box_value.rect.x,
-                origin_y: box_value.rect.y,
+                layout_path: Option.Some(hit.path.clone()),
+                origin_x: hit.rect.x,
+                origin_y: hit.rect.y,
                 width: local.width,
                 height: local.height,
-                overlay_id: Option.None,
-                root_path: focus_path,
                 location,
             }
             return Option.Some(AltScreenMouseDispatchResult { result, target })
         }
-        index += 1
     }
     Option.None
+}
+
+priv fn alt_detached_target_component(t: view TuiAltScreen, target: view AltScreenMouseDispatchTarget) -> Option<Component> {
+    if !(target.location is AltScreenFocusLocation.Detached) {
+        return Option.None
+    }
+    match target.layout_path {
+        Option.Some(path) => match component_at_path(alt_root(t), path, 0) {
+            Option.Some(component) => Option.Some(component.to_owned()),
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
 }
 
 priv fn alt_apply_mouse_result(
@@ -4211,17 +3928,11 @@ priv fn alt_apply_mouse_result(
     let _ = now_ms
     let target = result.target
     let previous_location = t.focus_location.clone()
-    let previous_component = t.focused_component.clone()
     let mut_focus_changed = false
     if result.result.focus {
-        let location_changed = !alt_focus_location_same(previous_location, target.location)
-        let component_changed = match previous_component {
-            Option.Some(value) => !alt_component_same(value, target.component),
-            Option.None => true,
-        }
-        if location_changed || component_changed {
+        if !alt_focus_location_same(previous_location, target.location) {
             mut_focus_changed = true
-            t.set_focus_snapshot(Option.Some(target.component.clone()), target.location)
+            t.set_focus_snapshot(alt_detached_target_component(t, target), target.location)
         } else {
             let _ = alt_update_focus_flag_location(
                 mut t,
@@ -4257,7 +3968,7 @@ priv fn alt_get_component_click_count(
                 now_ms - previous.timestamp_ms <= ALT_SCREEN_DOUBLE_CLICK_INTERVAL_MS &&
                 previous.x == x && previous.y == y &&
                 alt_focus_location_same(previous.location, target.location) &&
-                alt_component_same(previous.component, target.component)
+                alt_opt_path_same(previous.layout_path, target.layout_path)
             if same {
                 count = (previous.count % 3) + 1
             }
@@ -4267,7 +3978,7 @@ priv fn alt_get_component_click_count(
     t.last_component_click = Option.Some(AltScreenComponentClick {
         timestamp_ms: now_ms,
         count,
-        component: target.component.clone(),
+        layout_path: target.layout_path.clone(),
         x,
         y,
         location: target.location.clone(),
@@ -4286,32 +3997,19 @@ priv fn alt_dispatch_mouse_to_target(
     local.y = (event.screen_y.to_i64() - target.origin_y).to_u64()
     local.width = if target.width > 0 { target.width } else { 1 }
     local.height = if target.height > 0 { target.height } else { 1 }
-    let component = target.component.clone()
-    let mut_comp = component
-    let result = Component.handle_mouse(mut mut_comp, local)
-    let updated_target = target.clone()
-    updated_target.component = mut_comp.clone()
-    match target.location.clone() {
-        AltScreenFocusLocation.Overlay(id) => {
-            match t.base.overlay_index(id) {
-                Option.Some(index) => {
-                    let entry = t.base.overlay_stack[index].clone()
-                    let updated = entry
-                    updated.component = mut_comp.clone()
-                    t.base.overlay_stack[index] = updated
-                },
-                Option.None => (),
-            }
+    let in_layout = match target.layout_path {
+        Option.Some(path) => alt_update_at_layout_path(mut t, path) { (mut component: Component) -> MouseResult =>
+            Component.handle_mouse(mut component, local)
         },
-        AltScreenFocusLocation.Root(path) => {
-            let _ = alt_set_component_at_mounted_path(mut t, path, mut_comp)
+        Option.None => alt_update_at_location(mut t, target.location) { (mut component: Component) -> MouseResult =>
+            Component.handle_mouse(mut component, local)
         },
-        _ => (),
     }
+    let result = in_layout ?? MouseResult {}
     let _ = now_ms
     let handled = result.handled || result.focus || result.capture || result.render.is_some()
     if handled {
-        Option.Some(AltScreenMouseDispatchResult { result, target: updated_target })
+        Option.Some(AltScreenMouseDispatchResult { result, target: target.clone() })
     } else {
         Option.None
     }
@@ -4776,7 +4474,7 @@ priv fn alt_handle_selection_mouse(
     t.stop_selection_auto_scroll()
     t.selection_press_active = true
     let scroll_path: Option<Vec<u64>> = if !t.has_overlay() {
-        match t.current_layout.clone() {
+        match t.current_layout {
             Option.Some(frame) => {
                 let hits = get_scroll_view_hits_at(frame, raw.x, raw.y)
                 if hits.len() > 0 {
@@ -4899,7 +4597,7 @@ priv fn alt_route_wheel(
     delta: i64,
 ) {
     let mut_remaining = delta
-    let frame = match t.current_layout.clone() {
+    let frame = match t.current_layout {
         Option.Some(value) => value,
         Option.None => {
             let _ = alt_scroll_primary_by(mut t, delta)
@@ -4932,42 +4630,16 @@ priv fn alt_route_wheel(
     t.request_view_render()
 }
 
-priv fn alt_render_root(t: view TuiAltScreen) -> Component {
-    match t.layout_root.clone() {
-        Option.Some(root) => root,
-        Option.None => {
-            let sv = t.implicit_scroll_view.clone()
-            let container = Component.Container(ContainerComp { children: t.children.clone() })
-            let mut_sv = sv
-            if mut_sv.children.len() == 0 {
-                mut_sv.children.push(container)
-            } else {
-                mut_sv.children[0] = container
-            }
-            Component.ScrollView(mut_sv)
-        },
-    }
-}
-
-priv fn alt_sync_render_root(mut t: TuiAltScreen, frame: view LayoutFrame) {
-    let root = frame.root.component.clone()
-    if t.layout_root.is_some() {
-        t.layout_root = Option.Some(root)
+priv fn alt_layout_frame(
+    mut t: TuiAltScreen,
+    width: u64,
+    height: u64,
+    reusable: view LayoutRenderCache,
+) -> LayoutFrame {
+    if t.has_explicit_root {
+        render_layout_frame_reusing_with_registry(mut t.explicit_root, width, height, reusable, t.image_state.registry)
     } else {
-        match root {
-            Component.ScrollView(sv) => {
-                t.implicit_scroll_view = sv.clone()
-                if sv.children.len() > 0 {
-                    match sv.children[0] {
-                        Component.Container(container) => {
-                            t.children = container.children.clone()
-                        },
-                        _ => (),
-                    }
-                }
-            },
-            _ => (),
-        }
+        render_layout_frame_reusing_with_registry(mut t.implicit_root, width, height, reusable, t.image_state.registry)
     }
 }
 
@@ -5029,13 +4701,20 @@ priv fn alt_composite_scroll_to_end(
         Option.Some(value) => value,
         Option.None => return screen_input.clone(),
     }
-    let sv = t.primary_scroll_view()
-    if !sv.follow_end || sv.following_end {
-        return screen_input.clone()
+    let path = match layout.primary_scroll_path {
+        Option.Some(value) => value.clone(),
+        Option.None => return screen_input.clone(),
     }
-    let box_value = match get_scroll_view_box(layout, sv) {
+    let box_value = match get_scroll_view_box_by_path(layout, path) {
         Option.Some(value) => value,
         Option.None => return screen_input.clone(),
+    }
+    let following = match box_value.scroll_view {
+        Option.Some(state) => !state.follow_end || state.following_end,
+        Option.None => true,
+    }
+    if following {
+        return screen_input.clone()
     }
     let clip = box_value.clip
     if clip.width <= 0 || clip.height <= 0 {
@@ -5126,6 +4805,47 @@ priv fn alt_vec_contains_id(ids: view Vec<u64>, target: u64) -> bool {
     false
 }
 
+priv fn alt_touch_uploaded_image(mut t: TuiAltScreen, image_id: u64) -> bool {
+    let index: u64 = 0
+    while index < t.uploaded_kitty_images.len() {
+        if t.uploaded_kitty_images[index].image_id == image_id {
+            let cached = t.uploaded_kitty_images[index]
+            let _ = t.uploaded_kitty_images.try_remove(index)
+            t.uploaded_kitty_images.push(cached)
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+priv fn alt_prepare_reference_line(mut t: TuiAltScreen, image_id: u64, line: str, mut uploads: str) -> str {
+    if alt_touch_uploaded_image(mut t, image_id) {
+        return line.clone()
+    }
+    if t.unavailable_images.contains(image_id) {
+        return ALT_SCREEN_IMAGE_UNAVAILABLE
+    }
+    let supplied = t.image_payloads.remove(image_id)
+    match move supplied {
+        Option.Some(payload) => {
+            uploads.push(tui_terminal.encode_kitty_upload(payload.png_base64, image_id))
+            t.uploaded_kitty_images.push(AltScreenCachedKittyImage {
+                image_id,
+                transmission_bytes: payload.png_base64.len(),
+                estimated_decoded_bytes: payload.decoded_bytes,
+            })
+            line.clone()
+        },
+        Option.None => {
+            if !alt_vec_contains_id(t.image_requests, image_id) {
+                t.image_requests.push(image_id)
+            }
+            ALT_SCREEN_IMAGE_LOADING
+        },
+    }
+}
+
 priv fn alt_prepare_kitty_screen(
     mut t: TuiAltScreen,
     screen_input: Vec<str>,
@@ -5135,10 +4855,20 @@ priv fn alt_prepare_kitty_screen(
     }
     let visible_ids = Vec.new<u64>()
     let lines = Vec.new<str>()
+    let uploads = ""
+    t.image_requests = Vec.new<u64>()
     let registry = t.image_state.registry.clone()
     let index: u64 = 0
     while index < screen_input.len() {
         let line = screen_input[index].clone()
+        if tui_terminal.get_kitty_reference_id(line) is Option.Some(image_id) {
+            if !alt_vec_contains_id(visible_ids, image_id) {
+                visible_ids.push(image_id)
+            }
+            lines.push(alt_prepare_reference_line(mut t, image_id, line, mut uploads))
+            index += 1
+            continue
+        }
         match tui_terminal.get_kitty_image_placement(line, registry) {
             Option.Some(placement) => {
                 if !alt_vec_contains_id(visible_ids, placement.image_id) {
@@ -5226,14 +4956,16 @@ priv fn alt_prepare_kitty_screen(
         }
         mut_steps += 1
     }
-    AltScreenPreparedKittyScreen { lines, evicted_image_deletion: mut_evicted }
+    t.image_payloads = Map.new<u64, AltScreenImagePayload>()
+    t.image_data_changed = false
+    AltScreenPreparedKittyScreen { lines, evicted_image_deletion: mut_evicted, uploads }
 }
 
 priv fn alt_line_is_image(vec: view Vec<str>, row: u64) -> bool {
     if row >= vec.len() {
         false
     } else {
-        tui_terminal.is_image_line(vec[row].clone())
+        tui_terminal.is_image_line(vec[row])
     }
 }
 
@@ -5244,47 +4976,16 @@ pub fn TuiAltScreen.do_render_frame(mut t: TuiAltScreen, now_ms: u64) {
     }
     let width = if t.terminal.cols > 1 { t.terminal.cols } else { 1 }
     let height = if t.terminal.rows > 1 { t.terminal.rows } else { 1 }
-    let reusable: Option<LayoutRenderCache> = if t.content_changed {
-        Option.None
-    } else {
-        match t.current_layout.clone() {
-            Option.Some(frame) => Option.Some(frame.render_cache.clone()),
-            Option.None => Option.None,
-        }
+    let previous_layout = std.mem.replace(mut t.current_layout, Option.None)
+    let reusable = match move previous_layout {
+        Option.Some(previous) => if t.content_changed { LayoutRenderCache {} } else { previous.render_cache },
+        Option.None => LayoutRenderCache {},
     }
     t.content_changed = false
-    let mut_root = alt_render_root(t)
-    let mut_frame = match reusable {
-        Option.Some(cache) => render_layout_frame_reusing_with_registry(
-            mut mut_root,
-            width,
-            height,
-            cache,
-            t.image_state.registry.clone(),
-        ),
-        Option.None => render_layout_frame_with_registry(
-            mut mut_root,
-            width,
-            height,
-            t.image_state.registry.clone(),
-        ),
-    }
-    t.current_layout = Option.Some(mut_frame.clone())
-    alt_sync_render_root(mut t, mut_frame.clone())
-    let refreshed = t.refresh_search(mut_frame.clone())
-    if refreshed {
-        let mut_root_two = alt_render_root(t)
-        let cache_two = mut_frame.render_cache.clone()
-        let second_frame = render_layout_frame_reusing_with_registry(
-            mut mut_root_two,
-            width,
-            height,
-            cache_two,
-            t.image_state.registry.clone(),
-        )
-        mut_frame = second_frame
-        t.current_layout = Option.Some(mut_frame.clone())
-        alt_sync_render_root(mut t, mut_frame.clone())
+    let mut_frame = alt_layout_frame(mut t, width, height, reusable)
+    if t.refresh_search(mut_frame) {
+        let rendered = std.mem.replace(mut mut_frame.render_cache, LayoutRenderCache {})
+        mut_frame = alt_layout_frame(mut t, width, height, rendered)
     }
     let screen0 = Vec.new<str>()
     let raw_count = mut_frame.lines.len()
@@ -5294,9 +4995,9 @@ pub fn TuiAltScreen.do_render_frame(mut t: TuiAltScreen, now_ms: u64) {
         line_index += 1
     }
     let mut_screen = resolve_fake_cursors(screen0, t.base.show_hardware_cursor)
-    let mut_screen = alt_apply_search_highlights(mut t, mut_screen, mut_frame.clone())
+    let mut_screen = alt_apply_search_highlights(mut t, mut_screen, mut_frame)
     let mut_screen = alt_composite_search_overlay(mut t, mut_screen, width, height)
-    let mut_screen = alt_composite_scroll_to_end(mut t, mut_screen, mut_frame.clone(), width)
+    let mut_screen = alt_composite_scroll_to_end(mut t, mut_screen, mut_frame, width)
     let mut_screen = if t.base.overlay_stack.len() > 0 {
         composite_overlay_lines(
             mut t.base,
@@ -5325,7 +5026,7 @@ pub fn TuiAltScreen.do_render_frame(mut t: TuiAltScreen, now_ms: u64) {
     while trimmed.len() < height {
         trimmed.push("")
     }
-    let mut_screen = alt_apply_selection(t, trimmed, mut_frame.clone())
+    let mut_screen = alt_apply_selection(t, trimmed, mut_frame)
     let mut_screen = alt_composite_flashes(mut t, mut_screen, width, height)
     let mut_screen = if mut_screen.len() > height {
         let diff = mut_screen.len() - height
@@ -5370,35 +5071,25 @@ pub fn TuiAltScreen.do_render_frame(mut t: TuiAltScreen, now_ms: u64) {
     let mut_image_anchor = false
     let mut_image_cells = false
     let k_index: u64 = 0
-    while k_index < height {
-        if k_index < changed.len() && changed[k_index] {
-            if alt_line_is_image(final_screen, k_index) || alt_line_is_image(t.previous_screen, k_index) {
-                mut_image_anchor = true
-            }
-            if t.image_protocol == tui_terminal.ImageProtocol.Kitty &&
-                alt_line_is_image(final_screen, k_index) {
-                let placement_rows = tui_terminal.get_kitty_image_placement_rows(
-                    final_screen[k_index].clone(),
-                    t.image_state.registry,
-                )
-                match placement_rows {
-                    Option.Some(rows) => {
-                        let end_row = alt_min_u64(height, k_index + rows)
-                        let scan = k_index
-                        while scan < end_row {
-                            if scan < changed.len() && changed[scan] {
-                                mut_image_cells = true
-                            }
-                            scan += 1
-                        }
-                    },
-                    Option.None => (),
+    while k_index < height && k_index < changed.len() {
+        let shows_image = alt_line_is_image(final_screen, k_index)
+        if changed[k_index] && (shows_image || alt_line_is_image(t.previous_screen, k_index)) {
+            mut_image_anchor = true
+        }
+        if shows_image && t.image_protocol == tui_terminal.ImageProtocol.Kitty {
+            let rows = tui_terminal.get_kitty_image_placement_rows(final_screen[k_index], t.image_state.registry) ?? 0
+            let end_row = alt_min_u64(changed.len(), k_index + rows)
+            let covered_row = k_index
+            while covered_row < end_row {
+                if changed[covered_row] {
+                    mut_image_cells = true
                 }
+                covered_row += 1
             }
         }
         k_index += 1
     }
-    let images_need_redraw = mut_image_anchor || mut_image_cells
+    let images_need_redraw = mut_image_anchor || mut_image_cells || t.image_data_changed
     let redraw_images = full_redraw || images_need_redraw
     let had_uploaded_kitty = t.uploaded_kitty_images.len() > 0
     let prepared = if redraw_images && t.image_protocol == tui_terminal.ImageProtocol.Kitty {
@@ -5423,22 +5114,29 @@ pub fn TuiAltScreen.do_render_frame(mut t: TuiAltScreen, now_ms: u64) {
         }
     }
     mut_buffer.push(prepared.evicted_image_deletion)
+    mut_buffer.push(prepared.uploads)
+    let image_rows = Vec.new<u64>()
     let row_index: u64 = 0
     while row_index < height {
         let skip = !full_redraw && !images_need_redraw &&
             row_index < changed.len() && !changed[row_index]
         if !skip {
-            let line = if row_index < prepared.lines.len() {
-                prepared.lines[row_index].clone()
-            } else {
-                ""
-            }
             mut_buffer.push("\u{1b}[")
             std.text.push_u64(mut mut_buffer, row_index + 1)
             mut_buffer.push(";1H\u{1b}[2K")
-            mut_buffer.push(line)
+            if alt_line_is_image(prepared.lines, row_index) {
+                image_rows.push(row_index)
+            } else if row_index < prepared.lines.len() {
+                mut_buffer.push(prepared.lines[row_index])
+            }
         }
         row_index += 1
+    }
+    for image_row in image_rows {
+        mut_buffer.push("\u{1b}[")
+        std.text.push_u64(mut mut_buffer, image_row + 1)
+        mut_buffer.push(";1H")
+        mut_buffer.push(prepared.lines[image_row])
     }
     match cursor_pos {
         Option.Some(position) => {

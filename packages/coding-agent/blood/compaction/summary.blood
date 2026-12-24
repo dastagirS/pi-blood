@@ -1,0 +1,141 @@
+namespace pi_agent_compaction
+
+pub const COMPACTION_SUMMARY_PREFIX: str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+pub const COMPACTION_SUMMARY_SUFFIX: str = "\n</summary>"
+pub const BRANCH_SUMMARY_PREFIX: str = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n"
+pub const BRANCH_SUMMARY_SUFFIX: str = "</summary>"
+
+priv const CONTEXT_MARGIN_TOKENS: u64 = 4_096
+priv const CONTEXT_MARGIN_PERCENT: u64 = 15
+priv const OUTPUT_TOKENS_WITH_FULL_MARGIN: u64 = 32_768
+
+@derive(Eq)
+pub enum SummaryError {
+    Aborted,
+    ProviderFailed { message: str },
+    Incomplete,
+    CalledTool,
+    Empty,
+    PartCountMismatch { expected: u64, actual: u64 },
+}
+
+pub fn SummaryError.describe(error: SummaryError) -> str {
+    match error {
+        SummaryError.Aborted => "Summarization was cancelled",
+        SummaryError.ProviderFailed { message } => "Summarization failed: ${message}",
+        SummaryError.Incomplete => "Summarization failed: generation hit the token cap and the summary is incomplete",
+        SummaryError.CalledTool => "Summarization attempted to call a tool",
+        SummaryError.Empty => "Summarization returned no text",
+        SummaryError.PartCountMismatch { expected, actual } => "Summarization needs ${expected} parts but received ${actual}",
+    }
+}
+
+pub fn summary_text(result: view pi_provider.ProviderStreamResult) -> str fails { SummaryError } {
+    if result.status is .Aborted || result.stop_reason is .Aborted {
+        fail SummaryError.Aborted
+    }
+    if result.status is .Failed || result.stop_reason is .Error {
+        fail SummaryError.ProviderFailed {
+            message: if result.error_message.is_empty() { "Unknown error" } else { result.error_message.clone() },
+        }
+    }
+    if result.stop_reason is .ContentFilter {
+        fail SummaryError.ProviderFailed { message: "the provider's content filter stopped the response" }
+    }
+    if result.stop_reason is .Length {
+        fail SummaryError.Incomplete
+    }
+    if result.stop_reason is .ToolCalls || !result.tool_calls.is_empty() {
+        fail SummaryError.CalledTool
+    }
+    if result.text.trim_view().is_empty() {
+        fail SummaryError.Empty
+    }
+    result.text.clone()
+}
+
+pub fn compaction_summary_message(summary: str) -> pi_provider.ProviderMessage {
+    pi_provider.ProviderMessage {
+        role: pi_provider.ProviderRole.User,
+        content: "${COMPACTION_SUMMARY_PREFIX}${summary}${COMPACTION_SUMMARY_SUFFIX}",
+    }
+}
+
+pub fn branch_summary_message(summary: str) -> pi_provider.ProviderMessage {
+    pi_provider.ProviderMessage {
+        role: pi_provider.ProviderRole.User,
+        content: "${BRANCH_SUMMARY_PREFIX}${summary}${BRANCH_SUMMARY_SUFFIX}",
+    }
+}
+
+priv fn previous_compaction_summary(message: view pi_provider.ProviderMessage) -> Option<str> {
+    if !(message.role is .User) || !message.content.starts_with(COMPACTION_SUMMARY_PREFIX) {
+        return .None
+    }
+    let .Some(body) = summary_body(message.content) else { return .None }
+    let files = FileLists {}
+    let text_end = take_file_lists(mut files, body)
+    .Some(body[..text_end].clone())
+}
+
+priv fn summary_body(content: str) -> Option<view str> from { content } {
+    let is_compaction = content.starts_with(COMPACTION_SUMMARY_PREFIX)
+    let prefix = if is_compaction { COMPACTION_SUMMARY_PREFIX } else { BRANCH_SUMMARY_PREFIX }
+    let suffix = if is_compaction { COMPACTION_SUMMARY_SUFFIX } else { BRANCH_SUMMARY_SUFFIX }
+    if content.len() < prefix.len() + suffix.len() || !content.starts_with(prefix) || !content.ends_with(suffix) {
+        return .None
+    }
+    .Some(content[prefix.len()..content.len() - suffix.len()])
+}
+
+priv fn push_focus(mut prompt: std.text.Builder, instructions: str) {
+    let focus = instructions.trim_view()
+    if !focus.is_empty() {
+        prompt.push_str("\n\nAdditional focus: ")
+        prompt.push_str(focus)
+    }
+}
+
+priv fn summary_request(
+    config: view pi_provider.ProviderConfig,
+    move prompt: str,
+) -> pi_provider.ProviderRequest {
+    let input_tokens = bytes_to_tokens(SUMMARIZATION_SYSTEM_PROMPT.len() + prompt.len())
+    let messages = Vec.with_capacity<pi_provider.ProviderMessage>(1)
+    messages.push(pi_provider.ProviderMessage { role: pi_provider.ProviderRole.User, content: prompt })
+    pi_provider.ProviderRequest {
+        messages,
+        system_prompt: SUMMARIZATION_SYSTEM_PROMPT.clone(),
+        max_output_tokens: summary_output_tokens(config, input_tokens),
+        timeout_ms: config.timeout_ms,
+        max_retries: config.max_retries,
+        faux_scenario: config.faux_scenario,
+        faux_chunk_delay_ms: config.faux_chunk_delay_ms,
+    }
+}
+
+priv fn summary_output_tokens(config: view pi_provider.ProviderConfig, input_tokens: u64) -> Option<u64> {
+    let driver_sends_limit = config.api is .AnthropicMessages | .BedrockConverseStream
+    if !driver_sends_limit && config.max_output_tokens.is_none() {
+        return .None
+    }
+    let limit = if config.model.max_output_tokens > 0 {
+        config.model.max_output_tokens
+    } else {
+        config.max_output_tokens ?? 0
+    }
+    if limit == 0 {
+        return .None
+    }
+    let context_window = config.model.context_window
+    if context_window == 0 {
+        return .Some(limit)
+    }
+    let percent_margin = input_tokens.saturating_mul(CONTEXT_MARGIN_PERCENT) / 100
+    let free_tokens = context_window.saturating_sub(input_tokens)
+    let room = free_tokens.saturating_sub(std.num.max<u64>(CONTEXT_MARGIN_TOKENS, percent_margin))
+    if room < OUTPUT_TOKENS_WITH_FULL_MARGIN {
+        room = std.num.min<u64>(OUTPUT_TOKENS_WITH_FULL_MARGIN, free_tokens.saturating_sub(CONTEXT_MARGIN_TOKENS))
+    }
+    .Some(std.num.min<u64>(limit, std.num.max<u64>(1, room)))
+}

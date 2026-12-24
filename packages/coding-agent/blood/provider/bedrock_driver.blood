@@ -101,7 +101,6 @@ priv struct BedrockSignedHeaders {
 
 priv struct BedrockSignInput {
     endpoint: str = ""
-    payload: str = ""
     access_key: str = ""
     secret_key: str = ""
     aws_region: str = ""
@@ -124,21 +123,18 @@ pub fn bedrock_stream(
     if model_id.is_empty() {
         return bedrock_failure_result("Missing Amazon Bedrock model id", on_event)
     }
-    let payload_result: Result<str, std.json.Bad> = try {
-        Result.Ok { value: bedrock_encode_request(config.model, request)? }
-    } catch {
-        error => Result.Err { error },
+    match bedrock_unknown_image_type(request, config.model.supports_images) {
+        Option.Some(mime_type) => return bedrock_failure_result("Unknown image type: ${mime_type}", on_event),
+        Option.None => (),
     }
-    let payload: str = match payload_result {
-        Result.Ok { value } => value,
-        Result.Err { error } => {
-            let _ = error
+    let payload: str = bedrock_encode_request(config.model, request) catch {
+        std.json.Bad { .. } => {
             return bedrock_failure_result("Failed to encode Amazon Bedrock request JSON", on_event)
         },
     }
-    let profile_name: str = bedrock_profile_name()
+    let profile_name: str = bedrock_profile_name(config)
     let profile: BedrockProfile = bedrock_load_profile(profile_name)
-    let aws_region: str = bedrock_resolve_region(model_id, config.base_url, profile.aws_region)
+    let aws_region: str = bedrock_resolve_region(config, model_id, profile.aws_region)
     let endpoint: str = bedrock_endpoint(config.base_url, model_id, aws_region)
     let auth_resolution: BedrockAuthResolution = bedrock_resolve_auth(config, profile)
     let auth: BedrockAuth = match auth_resolution {
@@ -147,8 +143,8 @@ pub fn bedrock_stream(
             return bedrock_failure_result(message, on_event)
         },
     }
-    let built: BedrockBuild = bedrock_build_request(endpoint, aws_region, auth, payload, request.timeout_ms)
-    let base_request: http.ClientRequest = match built {
+    let built: BedrockBuild = bedrock_build_request(endpoint, aws_region, auth, move payload, request.timeout_ms)
+    let base_request: http.ClientRequest = match move built {
         BedrockBuild.Built { request: built_request } => built_request,
         BedrockBuild.Failed { message } => {
             return bedrock_failure_result(message, on_event)
@@ -175,6 +171,7 @@ pub fn bedrock_stream(
         )
         let emitted: bool = outcome.emitted
         let result: ProviderStreamResult = outcome.result
+        result.error_message = without_request_secrets(base_request, result.error_message)
         result.attempts = attempt
         let failed: bool = match result.status {
             ProviderStatus.Failed => true,
@@ -250,8 +247,8 @@ priv fn bedrock_env_trimmed(name: str) -> str needs { std.sys.Env } {
     }
 }
 
-priv fn bedrock_profile_name() -> str needs { std.sys.Env } {
-    let profile: str = bedrock_env_trimmed("AWS_PROFILE")
+priv fn bedrock_profile_name(config: view ProviderConfig) -> str needs { std.sys.Env } {
+    let profile: str = config_auth_env(config, "AWS_PROFILE")
     if !profile.is_empty() {
         return profile
     }
@@ -397,28 +394,25 @@ priv fn bedrock_resolve_auth(
     if !bearer.is_empty() {
         return BedrockAuthResolution.Resolved { auth: BedrockAuth.Bearer { token: bearer } }
     }
-    let profile_selected: bool = !bedrock_profile_name().is_empty()
-    if profile_selected && !profile.access_key.is_empty() && !profile.secret_key.is_empty() {
-        return BedrockAuthResolution.Resolved {
-            auth: BedrockAuth.SigV4 {
-                access_key: profile.access_key.clone(),
-                secret_key: profile.secret_key.clone(),
-                session_token: profile.session_token.clone(),
-            },
+    let stored_profile: str = auth_env_entry_value(config.auth_env, "AWS_PROFILE") ?? ""
+    let profile_has_keys: bool = !profile.access_key.is_empty() && !profile.secret_key.is_empty()
+    if !stored_profile.is_empty() && !profile_has_keys {
+        return BedrockAuthResolution.Missing {
+            message: "The stored AWS profile `${stored_profile}` has no access keys in the AWS credentials file. Profiles that use SSO or roles are not supported yet",
         }
     }
-    let env_access: str = bedrock_env_trimmed("AWS_ACCESS_KEY_ID")
-    let env_secret: str = bedrock_env_trimmed("AWS_SECRET_ACCESS_KEY")
-    if !env_access.is_empty() && !env_secret.is_empty() {
+    let env_access: str = config_auth_env(config, "AWS_ACCESS_KEY_ID")
+    let env_secret: str = config_auth_env(config, "AWS_SECRET_ACCESS_KEY")
+    if stored_profile.is_empty() && !env_access.is_empty() && !env_secret.is_empty() {
         return BedrockAuthResolution.Resolved {
             auth: BedrockAuth.SigV4 {
                 access_key: env_access,
                 secret_key: env_secret,
-                session_token: bedrock_env_trimmed("AWS_SESSION_TOKEN"),
+                session_token: config_auth_env(config, "AWS_SESSION_TOKEN"),
             },
         }
     }
-    if !profile.access_key.is_empty() && !profile.secret_key.is_empty() {
+    if profile_has_keys {
         return BedrockAuthResolution.Resolved {
             auth: BedrockAuth.SigV4 {
                 access_key: profile.access_key.clone(),
@@ -487,23 +481,23 @@ priv fn bedrock_standard_endpoint_region(base_url: str) -> Option<str> {
     }
 }
 
-priv fn bedrock_resolve_region(model_id: str, base_url: str, profile_region: str) -> str needs { std.sys.Env } {
+priv fn bedrock_resolve_region(config: view ProviderConfig, model_id: str, profile_region: str) -> str needs { std.sys.Env } {
     match bedrock_arn_region(model_id) {
         Option.Some(aws_region) => return aws_region,
         Option.None => (),
     }
-    let env_region: str = bedrock_env_trimmed("AWS_REGION")
+    let env_region: str = config_auth_env(config, "AWS_REGION")
     if !env_region.is_empty() {
         return env_region
     }
-    let default_region: str = bedrock_env_trimmed("AWS_DEFAULT_REGION")
+    let default_region: str = config_auth_env(config, "AWS_DEFAULT_REGION")
     if !default_region.is_empty() {
         return default_region
     }
     if !profile_region.is_empty() {
         return profile_region.clone()
     }
-    match bedrock_standard_endpoint_region(base_url) {
+    match bedrock_standard_endpoint_region(config.base_url) {
         Option.Some(aws_region) => return aws_region,
         Option.None => (),
     }
@@ -544,7 +538,8 @@ priv fn bedrock_percent_encode(text: str, keep_slash: bool) -> str {
 priv fn bedrock_endpoint(base_url: str, model_id: str, aws_region: str) -> str {
     let encoded_model: str = bedrock_percent_encode(model_id, false)
     let path: str = "/model/${encoded_model}/converse-stream"
-    let trimmed: str = base_url.trim()
+    let endpoint_region: str = bedrock_standard_endpoint_region(base_url) ?? aws_region
+    let trimmed: str = if endpoint_region == aws_region { base_url.trim() } else { "" }
     let root: str = ""
     if trimmed.is_empty() {
         let domain: str = if std.text.starts_with(aws_region, "cn-") {
@@ -581,17 +576,17 @@ priv fn bedrock_build_request(
     endpoint: str,
     aws_region: str,
     auth: BedrockAuth,
-    payload: str,
+    move payload: str,
     timeout_ms: u64,
 ) -> BedrockBuild needs { std.sys.Clock } {
     match auth {
         BedrockAuth.Bearer { token } => {
             let built: Result<http.ClientRequest, http.InvalidHeader> = try {
-                Result.Ok { value: bedrock_bearer_request(endpoint, payload, timeout_ms, token)? }
+                Result.Ok { value: bedrock_bearer_request(endpoint, move payload, timeout_ms, token)? }
             } catch {
                 error => Result.Err { error },
             }
-            match built {
+            match move built {
                 Result.Ok { value } => BedrockBuild.Built { request: value },
                 Result.Err { error } => {
                     let _ = error
@@ -602,13 +597,12 @@ priv fn bedrock_build_request(
         BedrockAuth.SigV4 { access_key, secret_key, session_token } => {
             let sign_input: BedrockSignInput = BedrockSignInput {
                 endpoint: endpoint.clone(),
-                payload: payload.clone(),
                 access_key: access_key.clone(),
                 secret_key: secret_key.clone(),
                 aws_region: aws_region.clone(),
                 session_token: session_token.clone(),
             }
-            let signed_opt: Option<BedrockSignedHeaders> = bedrock_sign_v4(sign_input)
+            let signed_opt: Option<BedrockSignedHeaders> = bedrock_sign_v4(sign_input, payload)
             let signed: BedrockSignedHeaders = match signed_opt {
                 Option.Some(value) => value,
                 Option.None => {
@@ -617,12 +611,12 @@ priv fn bedrock_build_request(
             }
             let built: Result<http.ClientRequest, http.InvalidHeader> = try {
                 Result.Ok {
-                    value: bedrock_sigv4_request(endpoint, payload, timeout_ms, signed, session_token)?,
+                    value: bedrock_sigv4_request(endpoint, move payload, timeout_ms, signed, session_token)?,
                 }
             } catch {
                 error => Result.Err { error },
             }
-            match built {
+            match move built {
                 Result.Ok { value } => BedrockBuild.Built { request: value },
                 Result.Err { error } => {
                     let _ = error
@@ -635,7 +629,7 @@ priv fn bedrock_build_request(
 
 priv fn bedrock_prepare_request(
     endpoint: str,
-    payload: str,
+    move payload: str,
     timeout_ms: u64,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
     let effective_timeout: u64 = bedrock_effective_timeout_ms(timeout_ms)
@@ -650,27 +644,27 @@ priv fn bedrock_prepare_request(
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
     let request: http.ClientRequest = request.with_header("Accept", bedrock_EVENTSTREAM_CONTENT_TYPE)?
     let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
-    request.with_json_body(payload)
+    request_with_json_payload(move request, move payload)
 }
 
 priv fn bedrock_bearer_request(
     endpoint: str,
-    payload: str,
+    move payload: str,
     timeout_ms: u64,
     token: str,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
-    let request: http.ClientRequest = bedrock_prepare_request(endpoint, payload, timeout_ms)?
+    let request: http.ClientRequest = bedrock_prepare_request(endpoint, move payload, timeout_ms)?
     request.with_bearer(token)?
 }
 
 priv fn bedrock_sigv4_request(
     endpoint: str,
-    payload: str,
+    move payload: str,
     timeout_ms: u64,
     signed: view BedrockSignedHeaders,
     session_token: str,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
-    let request: http.ClientRequest = bedrock_prepare_request(endpoint, payload, timeout_ms)?
+    let request: http.ClientRequest = bedrock_prepare_request(endpoint, move payload, timeout_ms)?
     let request: http.ClientRequest = request.with_header("X-Amz-Date", signed.amz_date)?
     let request: http.ClientRequest = request.with_header("X-Amz-Content-Sha256", signed.content_sha256)?
     if !session_token.is_empty() {
@@ -679,7 +673,7 @@ priv fn bedrock_sigv4_request(
     request.with_header("Authorization", signed.authorization)?
 }
 
-priv fn bedrock_sign_v4(input: view BedrockSignInput) -> Option<BedrockSignedHeaders> needs { std.sys.Clock } {
+priv fn bedrock_sign_v4(input: view BedrockSignInput, payload: str) -> Option<BedrockSignedHeaders> needs { std.sys.Clock } {
     let view: std.url.UrlView = try {
         std.url.parse_view(input.endpoint)?
     } catch {
@@ -710,7 +704,7 @@ priv fn bedrock_sign_v4(input: view BedrockSignInput) -> Option<BedrockSignedHea
     let datetime: std.time.DateTime = std.time.utc(now)
     let amz_date: str = std.time.format_civil(datetime, "%Y%m%dT%H%M%SZ")
     let datestamp: str = std.time.format_civil(datetime, "%Y%m%d")
-    let payload_bytes: [u8] = input.payload
+    let payload_bytes: [u8] = payload
     let payload_digest: [u8; 32] = std.crypto.sha256(payload_bytes)
     let payload_hash: str = std.enc.hex_32(payload_digest)
     let canonical_headers: str = "content-type:application/json\nhost:${host}\nx-amz-content-sha256:${payload_hash}\nx-amz-date:${amz_date}\n"
@@ -823,8 +817,92 @@ priv fn bedrock_write_tool_use(mut w: std.json.Writer, call: view ProviderToolCa
     w.end_object()
 }
 
-priv fn bedrock_write_tool_result(mut w: std.json.Writer, message: view ProviderMessage) {
-    let content: str = if message.content.trim().is_empty() { bedrock_EMPTY_TEXT.clone() } else { message.content.clone() }
+priv fn bedrock_image_format(mime_type: str) -> str {
+    if mime_type == "image/jpeg" || mime_type == "image/jpg" {
+        "jpeg"
+    } else if mime_type == "image/png" {
+        "png"
+    } else if mime_type == "image/gif" {
+        "gif"
+    } else if mime_type == "image/webp" {
+        "webp"
+    } else {
+        ""
+    }
+}
+
+priv fn bedrock_unknown_image_type(request: view ProviderRequest, accepts_images: bool) -> Option<str> {
+    if !accepts_images {
+        return Option.None
+    }
+    for message in request.messages {
+        if message.role == ProviderRole.User || message.role == ProviderRole.Tool {
+            for image in message.images {
+                if bedrock_image_format(image.mime_type).is_empty() {
+                    return Option.Some(image.mime_type.clone())
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn bedrock_write_image(mut w: std.json.Writer, image: view ProviderImage) {
+    w.begin_object()
+    w.key("image")
+    w.begin_object()
+    w.key("source")
+    w.begin_object()
+    w.field_str("bytes", image.data)
+    w.end_object()
+    w.field_str("format", bedrock_image_format(image.mime_type))
+    w.end_object()
+    w.end_object()
+}
+
+priv fn bedrock_write_message_blocks(
+    mut w: std.json.Writer,
+    message: view ProviderMessage,
+    accepts_images: bool,
+    omitted_note: str,
+) {
+    if message.images.is_empty() {
+        bedrock_write_required_text_block(mut w, message.content)
+        return
+    }
+    if !message.content.trim().is_empty() {
+        bedrock_write_text_block(mut w, message.content)
+    }
+    if accepts_images {
+        for image in message.images {
+            bedrock_write_image(mut w, image)
+        }
+    } else if message.content != omitted_note {
+        bedrock_write_text_block(mut w, omitted_note)
+    }
+}
+
+priv fn bedrock_write_error_images(
+    mut w: std.json.Writer,
+    model: view ModelSpec,
+    messages: view Vec<ProviderMessage>,
+    start: u64,
+    end: u64,
+) {
+    if !bedrock_is_claude(model) {
+        return
+    }
+    for index in start..end {
+        if image_moves_after_error(messages[index], model.supports_images) {
+            bedrock_write_text_block(mut w, image_error_caption(messages[index]))
+            for image in messages[index].images {
+                bedrock_write_image(mut w, image)
+            }
+        }
+    }
+}
+
+priv fn bedrock_write_tool_result(mut w: std.json.Writer, model: view ModelSpec, message: view ProviderMessage) {
     let status: str = if message.is_error { "error" } else { "success" }
     w.begin_object()
     w.key("toolResult")
@@ -832,9 +910,11 @@ priv fn bedrock_write_tool_result(mut w: std.json.Writer, message: view Provider
     w.field_str("toolUseId", message.tool_call_id)
     w.key("content")
     w.begin_array()
-    w.begin_object()
-    w.field_str("text", content)
-    w.end_object()
+    if bedrock_is_claude(model) && image_moves_after_error(message, model.supports_images) {
+        bedrock_write_message_blocks(mut w, message, false, IMAGE_ERROR_MOVED_NOTE)
+    } else {
+        bedrock_write_message_blocks(mut w, message, model.supports_images, IMAGE_TOOL_OMITTED_NOTE)
+    }
     w.end_array()
     w.field_str("status", status)
     w.end_object()
@@ -912,9 +992,11 @@ priv fn bedrock_write_messages(
     request: view ProviderRequest,
 ) fails { std.json.Bad } {
     let in_tool_group: bool = false
+    let group_start: u64 = 0u64
     w.key("messages")
     w.begin_array()
-    for message in request.messages {
+    for index in 0u64..request.messages.len() {
+        let message: view ProviderMessage = request.messages[index]
         if message.role == ProviderRole.System {
             ()
         } else if message.role == ProviderRole.Tool {
@@ -924,10 +1006,12 @@ priv fn bedrock_write_messages(
                 w.key("content")
                 w.begin_array()
                 in_tool_group = true
+                group_start = index
             }
-            bedrock_write_tool_result(mut w, message)
+            bedrock_write_tool_result(mut w, model, message)
         } else {
             if in_tool_group {
+                bedrock_write_error_images(mut w, model, request.messages, group_start, index)
                 w.end_array()
                 w.end_object()
                 in_tool_group = false
@@ -937,7 +1021,7 @@ priv fn bedrock_write_messages(
                 w.field_str("role", "user")
                 w.key("content")
                 w.begin_array()
-                bedrock_write_required_text_block(mut w, message.content)
+                bedrock_write_message_blocks(mut w, message, model.supports_images, IMAGE_USER_OMITTED_NOTE)
                 w.end_array()
                 w.end_object()
             } else if message.role == ProviderRole.Assistant {
@@ -946,6 +1030,7 @@ priv fn bedrock_write_messages(
         }
     }
     if in_tool_group {
+        bedrock_write_error_images(mut w, model, request.messages, group_start, request.messages.len())
         w.end_array()
         w.end_object()
     }
@@ -1002,7 +1087,7 @@ priv fn bedrock_encode_request(
     model: view ModelSpec,
     request: view ProviderRequest,
 ) -> str fails { std.json.Bad } {
-    let w: std.json.Writer = std.json.Writer.new()
+    let w: std.json.Writer = request_json_writer(request)
     w.begin_object()
     bedrock_write_system(mut w, request)
     bedrock_write_messages(mut w, model, request)?
@@ -1054,7 +1139,7 @@ priv fn bedrock_map_stop_reason(reason: str) -> Option<StopReason> {
     let normalized: str = std.text.lower(reason.trim())
     if normalized == "end_turn" || normalized == "stop_sequence" {
         Option.Some(StopReason.Stop)
-    } else if normalized == "max_tokens" || normalized == "model_context_window_exceeded" {
+    } else if normalized == "max_tokens" {
         Option.Some(StopReason.Length)
     } else if normalized == "tool_use" {
         Option.Some(StopReason.ToolCalls)
@@ -2085,9 +2170,8 @@ priv fn bedrock_run_attempt(
     on_event: ProviderEvent -> bool,
 ) -> BedrockAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let stream_config: http.StreamConfig = bedrock_stream_config()
-    let request_copy: http.ClientRequest = base_request.clone()
     let opened: Result<http.HttpStream, http.ClientError> = try {
-        Result.Ok { value: bedrock_open_stream(request_copy, cancel, stream_config)? }
+        Result.Ok { value: bedrock_open_stream(base_request, cancel, stream_config)? }
     } catch {
         error => Result.Err { error },
     }
@@ -2143,4 +2227,25 @@ priv fn bedrock_run_attempt(
         cancel,
         on_event,
     )
+}
+
+test "bedrock reports a full context window as an error the caller can recognize" {
+    let state: BedrockStreamState = BedrockStreamState {}
+    let payload: str = "{\"stopReason\":\"model_context_window_exceeded\"}"
+    let dispatch: BedrockDispatch = bedrock_handle_event(
+        mut state,
+        "messageStop",
+        payload,
+        0.0,
+        0.0,
+        |_event: ProviderEvent| -> bool { true },
+    )?
+    match dispatch {
+        BedrockDispatch.Error { message, retryable } => {
+            assert message == "Provider stopped with: model_context_window_exceeded"
+            assert !retryable
+        },
+        _ => assert false,
+    }
+    assert bedrock_map_stop_reason("max_tokens") == Option.Some(StopReason.Length)
 }

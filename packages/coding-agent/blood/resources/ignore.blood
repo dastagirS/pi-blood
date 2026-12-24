@@ -1,0 +1,230 @@
+namespace pi_agent_resources
+
+priv const MAX_IGNORE_RULES: u64 = 1_000
+priv const IGNORE_FILE_NAMES: [str; 3] = [".gitignore", ".ignore", ".fdignore"]
+
+@derive(Copy, Eq)
+priv enum GlobCase {
+    Exact,
+    AsciiInsensitive,
+}
+
+@derive(Copy)
+priv struct GlobStep {
+    matched: bool
+    pattern_next: u64 = 0
+    text_next: u64 = 0
+}
+
+priv struct IgnoreRule {
+    negated: bool
+    directory_only: bool
+    anchored: bool
+    segments: Vec<str>
+}
+
+priv fn parse_ignore_rule(line: str, prefix: str) -> Option<IgnoreRule> {
+    let trimmed: view str = line.trim_view()
+    if trimmed.len() == 0 || trimmed.starts_with("#") {
+        return .None
+    }
+    let negated = line.starts_with("!")
+    let pattern: view str = trim_ignore_spaces(if negated || line.starts_with("\\!") { line[1..] } else { line })
+    let directory_only = pattern.ends_with("/")
+    let start: u64 = if pattern.starts_with("/") { 1 } else { 0 }
+    let end = if directory_only { pattern.len() - 1 } else { pattern.len() }
+    if start >= end {
+        return .None
+    }
+    let full = "${prefix}${pattern[start..end]}"
+    let segments = full.split("/")
+    for segment in segments {
+        if segment.len() == 0 {
+            return .None
+        }
+    }
+    .Some(IgnoreRule { negated, directory_only, anchored: segments.len() > 1, segments })
+}
+
+priv fn trim_ignore_spaces(pattern: str) -> view str {
+    let end = pattern.len()
+    while end > 0 && pattern.byte(end - 1) == ' ' && !(end > 1 && pattern.byte(end - 2) == '\\') {
+        end -= 1
+    }
+    pattern[..end]
+}
+
+priv fn is_ignored(rules: Vec<IgnoreRule>, relative: str, is_directory: bool) -> bool {
+    if rules.len() == 0 {
+        return false
+    }
+    let segments = relative.split("/")
+    let ignored = false
+    for rule in rules {
+        if rule.negated != ignored || (rule.directory_only && !is_directory) {
+            continue
+        }
+        let matched = if rule.anchored {
+            match_segments(rule.segments, segments, .AsciiInsensitive)
+        } else {
+            match_segment(rule.segments[0], segments[segments.len() - 1], .AsciiInsensitive)
+        }
+        if matched {
+            ignored = !rule.negated
+        }
+    }
+    ignored
+}
+
+priv fn matches_path_glob(pattern: str, path: str) -> bool {
+    match_segments(pattern.split("/"), path.split("/"), .Exact)
+}
+
+priv fn match_segments(pattern: Vec<str>, path: Vec<str>, letter_case: GlobCase) -> bool {
+    let pattern_at: u64 = 0
+    let path_at: u64 = 0
+    let has_star = false
+    let star_pattern: u64 = 0
+    let star_path: u64 = 0
+    while path_at < path.len() {
+        if pattern_at < pattern.len() && pattern[pattern_at] == "**" {
+            if pattern_at + 1 == pattern.len() {
+                return true
+            }
+            has_star = true
+            pattern_at += 1
+            star_pattern = pattern_at
+            star_path = path_at
+            continue
+        }
+        if pattern_at < pattern.len() && match_segment(pattern[pattern_at], path[path_at], letter_case) {
+            pattern_at += 1
+            path_at += 1
+            continue
+        }
+        if !has_star {
+            return false
+        }
+        star_path += 1
+        path_at = star_path
+        pattern_at = star_pattern
+    }
+    pattern_at == pattern.len()
+}
+
+priv fn match_segment(pattern: str, text: str, letter_case: GlobCase) -> bool {
+    let pattern_at: u64 = 0
+    let text_at: u64 = 0
+    let has_star = false
+    let star_pattern: u64 = 0
+    let star_text: u64 = 0
+    while text_at < text.len() {
+        if pattern_at < pattern.len() && pattern.byte(pattern_at) == '*' {
+            has_star = true
+            pattern_at += 1
+            star_pattern = pattern_at
+            star_text = text_at
+            continue
+        }
+        if pattern_at < pattern.len() {
+            let step = match_glob_character(pattern, pattern_at, text, text_at, letter_case)
+            if step.matched {
+                pattern_at = step.pattern_next
+                text_at = step.text_next
+                continue
+            }
+        }
+        if !has_star {
+            return false
+        }
+        star_text += std.text.decode_char(text, star_text).len
+        text_at = star_text
+        pattern_at = star_pattern
+    }
+    while pattern_at < pattern.len() && pattern.byte(pattern_at) == '*' {
+        pattern_at += 1
+    }
+    pattern_at == pattern.len()
+}
+
+priv fn match_glob_character(
+    pattern: str,
+    pattern_start: u64,
+    text: str,
+    text_start: u64,
+    letter_case: GlobCase,
+) -> GlobStep {
+    let actual = std.text.decode_char(text, text_start)
+    let text_next = text_start + actual.len
+    let expected = std.text.decode_char(pattern, pattern_start)
+    let pattern_next = pattern_start + expected.len
+    if expected.c == '?' {
+        return GlobStep { matched: true, pattern_next, text_next }
+    }
+    if expected.c == '[' {
+        return match_glob_bracket(pattern, pattern_next, actual.c, text_next, letter_case)
+    }
+    if expected.c == '\\' && pattern_next < pattern.len() {
+        let literal = std.text.decode_char(pattern, pattern_next)
+        return GlobStep {
+            matched: glob_scalars_equal(literal.c, actual.c, letter_case),
+            pattern_next: pattern_next + literal.len,
+            text_next,
+        }
+    }
+    GlobStep { matched: glob_scalars_equal(expected.c, actual.c, letter_case), pattern_next, text_next }
+}
+
+priv fn match_glob_bracket(
+    pattern: str,
+    start: u64,
+    actual: u32,
+    text_next: u64,
+    letter_case: GlobCase,
+) -> GlobStep {
+    let at = start
+    let negated = at < pattern.len() && (pattern.byte(at) == '!' || pattern.byte(at) == '^')
+    if negated {
+        at += 1
+    }
+    let first = at
+    let found = false
+    while at < pattern.len() {
+        if pattern.byte(at) == ']' && at > first {
+            return GlobStep { matched: found != negated, pattern_next: at + 1, text_next }
+        }
+        if pattern.byte(at) == '\\' && at + 1 < pattern.len() {
+            at += 1
+        }
+        let low = std.text.decode_char(pattern, at)
+        at += low.len
+        let high = low.c
+        if at + 1 < pattern.len() && pattern.byte(at) == '-' && pattern.byte(at + 1) != ']' {
+            at += 1
+            if pattern.byte(at) == '\\' && at + 1 < pattern.len() {
+                at += 1
+            }
+            let bound = std.text.decode_char(pattern, at)
+            high = bound.c
+            at += bound.len
+        }
+        let folded = fold_ascii(actual, letter_case)
+        let raised: u32 = if folded >= 'a' && folded <= 'z' && letter_case == GlobCase.AsciiInsensitive {
+            folded - 32
+        } else {
+            folded
+        }
+        if (folded >= low.c && folded <= high) || (raised >= low.c && raised <= high) || actual == low.c {
+            found = true
+        }
+    }
+    GlobStep { matched: false }
+}
+
+priv fn glob_scalars_equal(left: u32, right: u32, letter_case: GlobCase) -> bool {
+    fold_ascii(left, letter_case) == fold_ascii(right, letter_case)
+}
+
+priv fn fold_ascii(scalar: u32, letter_case: GlobCase) -> u32 {
+    if letter_case == GlobCase.AsciiInsensitive && scalar >= 'A' && scalar <= 'Z' { scalar + 32 } else { scalar }
+}

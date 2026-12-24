@@ -1,0 +1,170 @@
+namespace pi_agent_login
+
+priv const LOCK_HOLD_NS: i64 = 300_000_000
+
+priv fn disk_modes(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${root}/agent/auth.json"
+    let entry = pi_provider.AuthEnvEntry { name: KEY_INPUT_ID, value: "sk-SECRET" }
+    if save_api_key_at(path, "openai", "api-key", [entry]).is_err() {
+        return "save failed"
+    }
+    if (std.sys.Fs.stat(path)?.mode & 0o777) != 0o600 {
+        return "auth.json is not private"
+    }
+    if (std.sys.Fs.stat("${path}.lock")?.mode & 0o777) != 0o600 {
+        return "the credential lock is not private"
+    }
+    if (std.sys.Fs.stat("${root}/agent")?.mode & 0o777) != 0o700 {
+        return "the agent folder is not private"
+    }
+    ""
+}
+
+priv fn disk_refreshes(root: str) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, TestSetupFailed } {
+    let path = "${root}/auth.json"
+    if !store_expired(path, "xai", []) {
+        return "setup failed"
+    }
+    let server = open_mock([mock_ok(token_body(TEST_ACCESS))])?
+    defer close_mock(move server)
+    let first = begin_renewal(test_options("xai", "", path), server.origin)?
+    defer { let _ = first.cancel() }
+    let second = begin_renewal(test_options("xai", "", path), server.origin)?
+    defer { let _ = second.cancel() }
+    let third = begin_renewal(test_options("xai", "", path), server.origin)?
+    defer { let _ = third.cancel() }
+    let _ = first.poll()
+    if second.poll() != LoginPhase.Working || second.stage != Stage.RefreshLock {
+        return "the second refresh did not wait"
+    }
+    let _ = third.poll()
+    if !third.cancel() {
+        return "a waiting refresh could not be cancelled"
+    }
+    if (std.sys.Fs.stat("${path}.xai.refresh.lock")?.mode & 0o777) != 0o600 {
+        return "the refresh lock is not private"
+    }
+    drive(mut first, mut server, 1)
+    drive(mut second, mut server, 2)
+    if first.phase != LoginPhase.Succeeded || second.phase != LoginPhase.Succeeded {
+        return "a refresh failed"
+    }
+    if server.requests.len() != 1 { "the token was refreshed twice" } else { "" }
+}
+
+test "credential files are private on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pi-login")?
+        let root = dir.path().clone()
+        let outcome = try disk_modes(root)
+        std.r#test.TempDir.close(move dir)?
+        assert !std.sys.Fs.exists(root)?
+        assert outcome == Result.Ok("")
+    }
+}
+
+test "only one refresh runs at a time and a waiting one can be cancelled" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        let dir = std.r#test.TempDir.with_prefix("pi-login")?
+        let root = dir.path().clone()
+        let problem = try {
+            disk_refreshes(root)?
+        } catch {
+            std.sys.IoError { .. } => "a file or socket call failed",
+            TestSetupFailed { .. } => "a refresh did not start",
+        }
+        std.r#test.TempDir.close(move dir)?
+        assert !std.sys.Fs.exists(root)?
+        assert problem == ""
+    }
+}
+
+priv fn log_out_while_locked(path: str, marker: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        std.sys.Fs.with_lock("${path}.lock", std.os.FlockMode.Exclusive, { =>
+            std.sys.write_text(marker, "locked")?
+            std.sys.Clock.sleep(std.time.Duration { ns: LOCK_HOLD_NS })
+            std.sys.write_text(path, "{}")?
+        })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn disk_logout_race(root: str) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, TestSetupFailed } {
+    let path = "${root}/auth.json"
+    let marker = "${root}/locked"
+    if !store_expired(path, "xai", []) {
+        return "setup failed"
+    }
+    let flow = begin_renewal(test_options("xai", "", path), "http://127.0.0.1:9")?
+    defer { let _ = flow.cancel() }
+    flow.secrets.refresh = TEST_REFRESH
+    let logged_out = false
+    scope {
+        let task = fork { log_out_while_locked(path, marker) }
+        for _ in 0..MOCK_ROUNDS_MAX {
+            if std.sys.Fs.exists(marker) ?? false {
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: MOCK_PAUSE_NS })
+        }
+        complete_flow(mut flow, pi_provider.Credential.oauth("xai", TEST_ACCESS, "rotated", NEVER_EXPIRES_MS, ""))
+        logged_out = std.tasks.Task.join_ok(move task)
+    }
+    settle(mut flow)
+    if !logged_out {
+        return "the logout could not run"
+    }
+    if stored_logins_at(path) != Result.Ok([]) {
+        return "the refresh undid the logout"
+    }
+    if flow.phase != LoginPhase.Failed || flow.error.kind != LoginErrorKind.Closed { "the refresh did not report the logout" } else { "" }
+}
+
+test "a refresh that waits for the credential lock cannot undo a logout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pi-login")?
+        let root = dir.path().clone()
+        let problem = try {
+            disk_logout_race(root)?
+        } catch {
+            std.sys.IoError { .. } => "a file or socket call failed",
+            TestSetupFailed { .. } => "a refresh did not start",
+        }
+        std.r#test.TempDir.close(move dir)?
+        assert !std.sys.Fs.exists(root)?
+        assert problem == ""
+    }
+}
+
+priv fn disk_device_id(root: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let dir = "${root}/nested/agent"
+    let first = device_id_in(dir).unwrap_or("")
+    if !is_uuid(first) {
+        return "no device id was made"
+    }
+    if (std.sys.Fs.stat("${dir}/device-id")?.mode & 0o777) != 0o600 || (std.sys.Fs.stat(dir)?.mode & 0o777) != 0o700 {
+        return "the device id is not private"
+    }
+    if device_id_in(dir) != Result.Ok(first) {
+        return "the device id changed"
+    }
+    std.sys.write_text("${dir}/device-id", "not a uuid")?
+    if !is_uuid(device_id_in(dir).unwrap_or("")) { "a damaged device id was kept" } else { "" }
+}
+
+test "the device id is stable and private" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pi-login")?
+        let root = dir.path().clone()
+        let outcome = try disk_device_id(root)
+        std.r#test.TempDir.close(move dir)?
+        assert outcome == Result.Ok("")
+    }
+}

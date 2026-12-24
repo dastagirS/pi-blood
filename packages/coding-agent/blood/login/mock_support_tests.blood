@@ -1,0 +1,209 @@
+namespace pi_agent_login
+
+priv const MOCK_ROUNDS_MAX: u64 = 4_000
+priv const MOCK_PAUSE_NS: i64 = 500_000
+priv const TEST_ACCESS: str = "access-SECRET-aaaa"
+priv const TEST_REFRESH: str = "refresh-SECRET-bbbb"
+priv const TEST_CODE: str = "code-SECRET-cccc"
+priv const TEST_DEVICE_CODE: str = "device-SECRET-dddd"
+priv const MEMORY_AUTH_PATH: str = "/agent/auth.json"
+
+bundle LoginTestHost = {
+    std.sys.MemFs,
+    std.sys.SystemEnv,
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Live,
+    http.LiteralLookup
+}
+
+priv struct MockServer {
+    listener: std.os.Fd,
+    peers: Vec<CallbackPeer>,
+    origin: str,
+    replies: Vec<str>,
+    requests: Vec<str>,
+}
+
+priv fn open_mock(replies: Vec<str>) -> MockServer needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    MockServer {
+        listener,
+        peers: Vec.new_linear<CallbackPeer>(),
+        origin: "http://127.0.0.1:${port}",
+        replies: replies.clone(),
+        requests: [],
+    }
+}
+
+priv fn close_mock(move server: MockServer) needs { std.sys.Net } {
+    let MockServer { listener, peers, .. } = move server
+    std.sys.Net.close_quiet(move listener)
+    Vec.drain_with<CallbackPeer>(move peers, { move peer => close_peer(move peer) })
+}
+
+priv fn mock_reply(status: str, headers: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\n${headers}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn mock_ok(body: str) -> str {
+    mock_reply("200 OK", "", body)
+}
+
+priv fn mock_bad(body: str) -> str {
+    mock_reply("400 Bad Request", "", body)
+}
+
+priv fn whole_request(peer: CallbackPeer, end: u64) -> Option<str> {
+    let bytes: [u8] = peer.received.view_of()
+    let head: http.RequestHead = http.parse_head(bytes, end) catch {
+        http.Rejected { .. } => return Option.Some("rejected"),
+    }
+    if bytes.len() < end + head.content_length {
+        return Option.None
+    }
+    Option.Some(std.bytes.to_str(bytes) ?? "")
+}
+
+priv fn pump_mock(mut server: MockServer) needs { std.sys.Net, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.accept_nonblocking(server.listener)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match move accepted {
+        Option.Some(fd) => server.peers.push_linear(CallbackPeer { fd, received: std.bytes.Bytes.new(), opened_ns: std.sys.Clock.now() }),
+        Option.None => (),
+    }
+    let peers = std.mem.replace<Vec<CallbackPeer>>(mut server.peers, Vec.new_linear<CallbackPeer>())
+    Vec.drain_with<CallbackPeer>(move peers, { move peer =>
+        match read_peer(mut peer) {
+            PeerRead.Ready { end } => match whole_request(peer, end) {
+                Option.Some(text) => {
+                    let index = server.requests.len()
+                    server.requests.push(text)
+                    if index < server.replies.len() {
+                        std.sys.Net.send(peer.fd, server.replies[index]) ?? ()
+                    }
+                    close_peer(move peer)
+                },
+                Option.None => server.peers.push_linear(move peer),
+            },
+            PeerRead.Idle => server.peers.push_linear(move peer),
+            PeerRead.Gone => close_peer(move peer),
+        }
+    })
+}
+
+priv fn drive(mut flow: LoginFlow, mut server: MockServer, request_count: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } {
+    for _ in 0..MOCK_ROUNDS_MAX {
+        let _ = flow.poll()
+        pump_mock(mut server)
+        let answered = server.requests.len() >= request_count && (flow.queued.is_some() || flow.stage == Stage.Browser)
+        if flow.is_finished() || answered {
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: MOCK_PAUSE_NS })
+    }
+}
+
+priv fn browser_get(mut flow: LoginFlow, target: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.BadUrl } {
+    let port = http.parse_url(flow.redirect_uri)?.port
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET ${target} HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let page = std.bytes.Bytes.new()
+    for _ in 0..MOCK_ROUNDS_MAX {
+        let _ = flow.poll()
+        let read: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut page, CALLBACK_READ_BYTES)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        if read == Option.Some(0) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: MOCK_PAUSE_NS })
+    }
+    page.to_str() ?? ""
+}
+
+priv fn callback_target(flow: LoginFlow, query: str) -> str {
+    let path = flow.callback.path
+    "${path}?${query}"
+}
+
+priv fn test_options(provider: str, method_id: str, path: str) -> LoginOptions {
+    LoginOptions {
+        provider: provider.clone(),
+        method_id: method_id.clone(),
+        auth_path: path.clone(),
+        device_id: "9C5B94B1-35AD-49BB-B118-8E8FC24ABF80",
+        google_client_id: "google-client",
+        google_client_secret: "google-secret",
+    }
+}
+
+priv fn stored_credential(path: str, provider: str) -> pi_provider.Credential needs { std.sys.Fs } {
+    let missing = pi_provider.Credential.api_key("missing", "")
+    match pi_provider.load_auth_credential_at(path, provider) {
+        Result.Ok(found) => match found {
+            Option.Some(credential) => credential.clone(),
+            Option.None => missing,
+        },
+        Result.Err(_) => missing,
+    }
+}
+
+priv fn store_expired(path: str, provider: str, move extra: Vec<pi_provider.AuthJsonField>) -> bool needs { std.sys.Fs } {
+    save_credential(path, pi_provider.Credential.OAuth {
+        provider: provider.clone(),
+        access: "old-access",
+        refresh: TEST_REFRESH,
+        expires: 1,
+        account: "",
+        extra,
+    }).is_ok()
+}
+
+priv fn has_secret(text: str) -> bool {
+    text.contains("SECRET")
+}
+
+priv fn token_body(access: str) -> str {
+    "{\"access_token\":\"${access}\",\"refresh_token\":\"${TEST_REFRESH}\",\"expires_in\":3600}"
+}
+
+priv fn test_jwt(payload: str) -> str {
+    "e30.${base64url(payload)}.c2ln"
+}
+
+priv struct TestSetupFailed {
+    message: str = "",
+}
+
+priv fn begin_login(options: LoginOptions, origin: str) -> LoginFlow
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { TestSetupFailed } {
+    match start_login_against(options, origin) {
+        Result.Ok(flow) => flow,
+        Result.Err(error) => fail TestSetupFailed { message: error.message.clone() },
+    }
+}
+
+priv fn begin_renewal(options: LoginOptions, origin: str) -> LoginFlow
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { TestSetupFailed } {
+    match start_refresh_against(options, origin) {
+        Result.Ok(flow) => flow,
+        Result.Err(error) => fail TestSetupFailed { message: error.message.clone() },
+    }
+}

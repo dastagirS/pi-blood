@@ -1,0 +1,238 @@
+namespace pi_agent_login
+
+priv const ANTHROPIC_TOKEN_URL: str = "https://platform.claude.com/v1/oauth/token"
+priv const CODEX_TOKEN_URL: str = "https://auth.openai.com/oauth/token"
+priv const CHATGPT_TOKEN_URL: str = "https://auth.openai.com/api/accounts/oauth/token"
+priv const OPENROUTER_KEY_URL: str = "https://openrouter.ai/api/v1/auth/keys"
+priv const XAI_TOKEN_URL: str = "https://auth.x.ai/oauth2/token"
+priv const META_KEY_URL: str = "https://api.meta.ai/muse-code/key"
+priv const CODEX_CLAIM: str = "https://api.openai.com/auth"
+priv const META_KEY_LIFETIME_MS: u64 = 86_400_000
+priv const NEVER_EXPIRES_MS: u64 = 9_007_199_254_740_991
+priv const XAI_LIFETIME_DEFAULT_S: f64 = 3_600.0
+priv const GOOGLE_LIFETIME_DEFAULT_S: f64 = 3_599.0
+priv const TOKEN_LIFETIME_MAX_S: f64 = 315_360_000.0
+priv const MILLIS_PER_SECOND: f64 = 1_000.0
+priv const JWT_PART_COUNT: u64 = 3
+
+priv fn exchange_spec(flow: LoginFlow, code: str, verifier: str, redirect_uri: str, now_ms: u64) -> HttpSpec {
+    match flow.account {
+        Account.Anthropic => json_spec(ANTHROPIC_TOKEN_URL, [
+            ("grant_type", "authorization_code"),
+            ("client_id", ANTHROPIC_CLIENT_ID),
+            ("code", code.clone()),
+            ("state", flow.secrets.state.clone()),
+            ("redirect_uri", redirect_uri.clone()),
+            ("code_verifier", verifier.clone()),
+        ]),
+        Account.OpenRouter => json_spec(OPENROUTER_KEY_URL, [
+            ("code", code.clone()),
+            ("code_verifier", verifier.clone()),
+            ("code_challenge_method", "S256"),
+        ]),
+        Account.Codex => form_spec(CODEX_TOKEN_URL, exchange_fields(CODEX_CLIENT_ID, code, verifier, redirect_uri)),
+        Account.Radius => form_spec("${flow.origin}/v1/oauth/token", exchange_fields(RADIUS_CLIENT_ID, code, verifier, redirect_uri)),
+        Account.OpenAi => {
+            let fields = exchange_fields(flow.client_id, code, verifier, redirect_uri)
+            fields.push(("resource", CHATGPT_RESOURCE))
+            form_spec(CHATGPT_TOKEN_URL, fields)
+        },
+        Account.GoogleUltra => {
+            let fields = exchange_fields(flow.client_id, code, verifier, redirect_uri)
+            fields.push(("client_secret", flow.client_secret.clone()))
+            google_token_spec(flow, fields, pkce_challenge(code), now_ms / 1_000)
+        },
+        Account.Copilot | Account.Kimi | Account.Meta | Account.Xai => HttpSpec {},
+    }
+}
+
+priv fn exchange_fields(client_id: str, code: str, verifier: str, redirect_uri: str) -> Vec<(str, str)> {
+    [
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id.clone()),
+        ("code", code.clone()),
+        ("code_verifier", verifier.clone()),
+        ("redirect_uri", redirect_uri.clone()),
+    ]
+}
+
+priv fn refresh_fields(client_id: str, refresh: str) -> Vec<(str, str)> {
+    [("grant_type", "refresh_token"), ("client_id", client_id.clone()), ("refresh_token", refresh.clone())]
+}
+
+priv fn meta_key_spec(identity: str) -> HttpSpec {
+    HttpSpec {
+        post: true,
+        url: META_KEY_URL,
+        content_type: JSON_TYPE,
+        body: "{}",
+        headers: [
+            pi_provider.AuthHeader { name: "Authorization", value: "Bearer ${identity}" },
+            pi_provider.AuthHeader { name: "x-api-version", value: "1.0.0" },
+        ],
+    }
+}
+
+priv fn expiry_skew_ms(account: Account) -> u64 {
+    match account {
+        Account.Anthropic | Account.Xai | Account.Copilot => 300_000,
+        Account.OpenAi => 180_000,
+        Account.Radius => 60_000,
+        Account.Codex | Account.GoogleUltra | Account.Kimi | Account.Meta | Account.OpenRouter => 0,
+    }
+}
+
+priv fn token_expiry_ms(account: Account, body: str, now_ms: u64) -> Option<u64> {
+    let fallback: Option<f64> = match account {
+        Account.Xai => Option.Some(XAI_LIFETIME_DEFAULT_S),
+        Account.GoogleUltra => Option.Some(GOOGLE_LIFETIME_DEFAULT_S),
+        _ => Option.None,
+    }
+    let lifetime = if json_raw(body, "expires_in").is_some() { positive_number(body, "expires_in") } else { fallback }
+    let .Some(seconds) = lifetime else {
+        return Option.None
+    }
+    let expiry = now_ms + (std.num.min<f64>(seconds, TOKEN_LIFETIME_MAX_S) * MILLIS_PER_SECOND).to_u64()
+    Option.Some(std.num.max<u64>(expiry.saturating_sub(expiry_skew_ms(account)), 1))
+}
+
+priv fn jwt_payload(token: str) -> str {
+    let parts = token.split(".")
+    if parts.len() != JWT_PART_COUNT {
+        return ""
+    }
+    try {
+        let bytes = std.enc.base64_decode_vec(parts[1].trim_matches("="), std.enc.Base64.UrlNoPad)?
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn extra_field(name: str, value_json: str) -> pi_provider.AuthJsonField {
+    pi_provider.AuthJsonField { name: name.clone(), value_json: value_json.clone() }
+}
+
+priv fn incomplete_error(account: Account) -> LoginError {
+    login_error(LoginErrorKind.BadResponse, "${account_label(account)} sent an incomplete sign-in response")
+}
+
+priv fn token_credential(flow: LoginFlow, body: str, now_ms: u64) -> Result<pi_provider.Credential, LoginError> {
+    let account = flow.account
+    if account == Account.OpenRouter {
+        let key = json_text_or_empty(body, "key")
+        if !is_secret(key) {
+            return Result.Err(incomplete_error(account))
+        }
+        return Result.Ok(pi_provider.Credential.oauth(flow.provider, key, "", NEVER_EXPIRES_MS, ""))
+    }
+    let access = json_text_or_empty(body, "access_token")
+    let rotated = json_text_or_empty(body, "refresh_token")
+    let keeps_refresh = account == Account.Xai || account == Account.GoogleUltra
+    let refresh = if rotated.is_empty() && keeps_refresh { flow.secrets.refresh.clone() } else { rotated }
+    let expiry = token_expiry_ms(account, body, now_ms)
+    if !is_secret(access) || !is_secret(refresh) || expiry.is_none() {
+        return Result.Err(incomplete_error(account))
+    }
+    let extra: Vec<pi_provider.AuthJsonField> = []
+    let owner = ""
+    match account {
+        Account.Codex => {
+            owner = json_text_or_empty(json_raw(jwt_payload(access), CODEX_CLAIM).unwrap_or(""), "chatgpt_account_id")
+            if !is_secret(owner) {
+                return Result.Err(login_error(LoginErrorKind.BadResponse, "OpenAI Codex sent a token without an account ID"))
+            }
+        },
+        Account.OpenAi => {
+            let scopes = std.text.split_whitespace(json_text_or_empty(body, "scope"))
+            if !scopes.contains(CHATGPT_DIRECT_SCOPE) {
+                return Result.Err(login_error(LoginErrorKind.Rejected, "ChatGPT did not grant access to the OpenAI API"))
+            }
+            if !flow.refreshing && json_text_or_empty(body, "id_token").trim().is_empty() {
+                return Result.Err(incomplete_error(account))
+            }
+            extra.push(extra_field("clientId", json_quote(flow.client_id)))
+            extra.push(extra_field("scopes", json_text_list(scopes)))
+        },
+        Account.Radius => {
+            if json_text(body, "scope") is .Some(scope) {
+                extra.push(extra_field("scope", json_quote(scope)))
+            }
+            extra.push(extra_field("gateway", json_quote(flow.origin)))
+        },
+        Account.GoogleUltra => {
+            if !flow.refreshing {
+                if google_grant_error(flow, body, now_ms) is .Some(error) {
+                    return Result.Err(error.clone())
+                }
+            }
+            let .Some(key) = dpop_private_jwk(flow.secrets.dpop_scalar) else {
+                return Result.Err(login_error(LoginErrorKind.Internal, "The sign-in key is not usable"))
+            }
+            extra.push(extra_field("dpopKey", key))
+            if flow.refreshing && !flow.secrets.dpop_nonce.is_empty() {
+                extra.push(extra_field("dpopNonce", json_quote(flow.secrets.dpop_nonce)))
+            }
+        },
+        Account.Anthropic | Account.Copilot | Account.Kimi | Account.Meta | Account.OpenRouter | Account.Xai => (),
+    }
+    Result.Ok(pi_provider.Credential.OAuth {
+        provider: flow.provider.clone(),
+        access,
+        refresh,
+        expires: expiry.unwrap_or(1),
+        account: owner,
+        extra,
+    })
+}
+
+priv fn handle_token_reply(mut flow: LoginFlow, reply: HttpReply) needs { std.sys.Clock, std.sys.Fs } {
+    if flow.refreshing && flow.account == Account.GoogleUltra && retry_google(mut flow, reply) {
+        return
+    }
+    if !is_success(reply.status) {
+        let code = json_oauth_error(reply.body)
+        let kimi_rejected = flow.account == Account.Kimi && (reply.status == 401 || reply.status == 403)
+        if flow.refreshing && (code == "invalid_grant" || code == "unauthorized_client" || kimi_rejected) {
+            fail_flow(mut flow, sign_in_again(flow.account))
+            return
+        }
+        if flow.refreshing && flow.account == Account.Kimi && (reply.status == 429 || reply.status >= 500) && retry_kimi(mut flow) {
+            return
+        }
+        let action = if flow.refreshing { "Renewing the ${account_label(flow.account)} sign-in" } else { "The ${account_label(flow.account)} sign-in" }
+        fail_flow(mut flow, rejected_error(action, reply.status, code))
+        return
+    }
+    if flow.refreshing && !reply.dpop_nonce.is_empty() && is_secret(reply.dpop_nonce) {
+        flow.secrets.dpop_nonce = reply.dpop_nonce.clone()
+    }
+    match token_credential(flow, reply.body, now_unix_ms()) {
+        Result.Ok(credential) => complete_flow(mut flow, credential),
+        Result.Err(error) => fail_flow(mut flow, error),
+    }
+}
+
+priv fn sign_in_again(account: Account) -> LoginError {
+    login_error(LoginErrorKind.SignInAgain, "Your ${account_label(account)} sign-in is no longer valid. Sign in again")
+}
+
+priv fn handle_meta_key(mut flow: LoginFlow, reply: HttpReply) needs { std.sys.Clock, std.sys.Fs } {
+    if reply.status == 401 || reply.status == 403 {
+        fail_flow(mut flow, sign_in_again(Account.Meta))
+        return
+    }
+    if !is_success(reply.status) {
+        fail_flow(mut flow, rejected_error("Requesting a Meta API key", reply.status, json_oauth_error(reply.body)))
+        return
+    }
+    let key = json_text_or_empty(reply.body, "api_key")
+    if !is_secret(key) {
+        let action = trusted_url(json_text_or_empty(reply.body, "action_url"), true)
+        let hint = if action.is_some() { "Meta did not issue an API key. Complete the setup on Meta's page, then sign in again" } else { "Meta did not issue an API key" }
+        fail_flow(mut flow, login_error(LoginErrorKind.Rejected, hint))
+        flow.url = action.unwrap_or("")
+        return
+    }
+    complete_flow(mut flow, pi_provider.Credential.oauth(flow.provider, key, flow.secrets.refresh, now_unix_ms() + META_KEY_LIFETIME_MS, ""))
+}

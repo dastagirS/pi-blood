@@ -1,0 +1,270 @@
+namespace pi_agent_login
+
+priv const COPILOT_DEFAULT_DOMAIN: str = "github.com"
+priv const COPILOT_INDIVIDUAL_URL: str = "https://api.individual.githubcopilot.com"
+priv const COPILOT_MODELS_MAX: u64 = 512
+priv const COPILOT_RETRIES_MAX: u64 = 2
+priv const COPILOT_RETRY_BASE_NS: u64 = 500_000_000
+priv const COPILOT_RETRY_BUDGET_NS: u64 = 5_000_000_000
+priv const COPILOT_REQUEST_TIMEOUT_MS: u64 = 5_000
+priv const COPILOT_RETRY_AFTER_MAX_S: u64 = 60
+
+priv struct CopilotLogin {
+    domain: str = COPILOT_DEFAULT_DOMAIN,
+    access: str = "",
+    expires_ms: u64 = 0,
+    models: Vec<str> = Vec.new<str>(),
+    classifiers: Vec<str> = Vec.new<str>(),
+    policies: Vec<str> = Vec.new<str>(),
+    policy_index: u64 = 0,
+}
+
+priv fn copilot_headers(token: str) -> Vec<pi_provider.AuthHeader> {
+    [
+        pi_provider.AuthHeader { name: "Authorization", value: "Bearer ${token}" },
+        pi_provider.AuthHeader { name: "Editor-Version", value: "vscode/1.107.0" },
+        pi_provider.AuthHeader { name: "Editor-Plugin-Version", value: "copilot-chat/0.35.0" },
+        pi_provider.AuthHeader { name: "Copilot-Integration-Id", value: "vscode-chat" },
+    ]
+}
+
+priv fn copilot_token_spec(flow: LoginFlow) -> HttpSpec {
+    HttpSpec { url: "https://api.${flow.copilot.domain}/copilot_internal/v2/token", headers: copilot_headers(flow.secrets.refresh) }
+}
+
+priv fn copilot_base_url(token: str, domain: str) -> str {
+    for part in token.split(";") {
+        if part.starts_with("proxy-ep=") {
+            let proxy = part[9..part.len()]
+            let host = if proxy.starts_with("proxy.") { "api.${proxy[6..proxy.len()]}" } else { proxy }
+            if is_host_name(host) {
+                return "https://${host}"
+            }
+        }
+    }
+    if domain == COPILOT_DEFAULT_DOMAIN { COPILOT_INDIVIDUAL_URL } else { "https://copilot-api.${domain}" }
+}
+
+priv fn copilot_models_spec(flow: LoginFlow) -> HttpSpec {
+    let headers = copilot_headers(flow.copilot.access)
+    headers.push(pi_provider.AuthHeader { name: "X-GitHub-Api-Version", value: "2026-06-01" })
+    HttpSpec {
+        url: "${copilot_base_url(flow.copilot.access, flow.copilot.domain)}/models",
+        headers,
+        timeout_ms: COPILOT_REQUEST_TIMEOUT_MS,
+    }
+}
+
+priv fn copilot_policy_spec(flow: LoginFlow, model: str) -> HttpSpec {
+    let headers = copilot_headers(flow.copilot.access)
+    headers.push(pi_provider.AuthHeader { name: "openai-intent", value: "chat-policy" })
+    headers.push(pi_provider.AuthHeader { name: "x-interaction-type", value: "chat-policy" })
+    let path = ""
+    std.url.encode_component(mut path, model)
+    HttpSpec {
+        post: true,
+        url: "${copilot_base_url(flow.copilot.access, flow.copilot.domain)}/models/${path}/policy",
+        content_type: JSON_TYPE,
+        body: "{\"state\":\"enabled\"}",
+        headers,
+        timeout_ms: COPILOT_REQUEST_TIMEOUT_MS,
+    }
+}
+
+priv fn handle_copilot_token(mut flow: LoginFlow, reply: HttpReply) needs { std.sys.Clock } {
+    if !is_success(reply.status) {
+        let dead = flow.refreshing && reply.status == 401
+        fail_flow(mut flow, if dead { sign_in_again(Account.Copilot) } else { rejected_error("Requesting a GitHub Copilot token", reply.status, json_oauth_error(reply.body)) })
+        return
+    }
+    let token = json_text_or_empty(reply.body, "token")
+    let expires = positive_number(reply.body, "expires_at")
+    if !is_secret(token) || expires.is_none() {
+        fail_flow(mut flow, incomplete_error(Account.Copilot))
+        return
+    }
+    flow.copilot.access = token
+    let expires_ms = (expires.unwrap_or(0.0) * MILLIS_PER_SECOND).to_u64()
+    flow.copilot.expires_ms = std.num.max<u64>(expires_ms.saturating_sub(expiry_skew_ms(Account.Copilot)), 1)
+    start_copilot_retries(mut flow)
+    let spec = copilot_models_spec(flow)
+    queue_request(mut flow, Stage.CopilotModels, move spec, "Loading the GitHub Copilot models")
+}
+
+priv fn start_copilot_retries(mut flow: LoginFlow) needs { std.sys.Clock } {
+    flow.retries = 0
+    flow.retry_until_ns = std.sys.Clock.now() + COPILOT_RETRY_BUDGET_NS
+}
+
+priv fn retry_delay_ns(flow: LoginFlow, reply: HttpReply, now_ms: u64) -> Option<u64> {
+    let value = reply.retry_after.trim()
+    if value.is_empty() {
+        return Option.Some(COPILOT_RETRY_BASE_NS * (flow.retries + 1))
+    }
+    if http_date_seconds(value) is .Some(seconds) {
+        return Option.Some((seconds * 1_000).saturating_sub(now_ms) * NANOS_PER_MILLI)
+    }
+    try {
+        Option.Some(seconds_ns(std.num.parse_f64(value)?, COPILOT_RETRY_AFTER_MAX_S))
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn retry_copilot(mut flow: LoginFlow, reply: HttpReply, move spec: HttpSpec) -> bool needs { std.sys.Clock } {
+    if reply.status != 429 || flow.refreshing || flow.retries >= COPILOT_RETRIES_MAX {
+        return false
+    }
+    let .Some(delay_ns) = retry_delay_ns(flow, reply, now_unix_ms()) else {
+        return false
+    }
+    let at_ns = std.sys.Clock.now() + delay_ns
+    if at_ns >= flow.retry_until_ns {
+        return false
+    }
+    flow.retries += 1
+    let stage = flow.stage
+    let message = flow.message.clone()
+    queue_request(mut flow, stage, move spec, message)
+    flow.not_before_ns = at_ns
+    true
+}
+
+priv fn json_items(body: str, name: str, count_max: u64) -> Option<Vec<str>> {
+    try {
+        let bytes: [u8] = body
+        let root = std.json.Cursor.new(bytes)
+        if !(root.kind()? is std.json.Kind.Object) {
+            return Option.None
+        }
+        let found: Option<std.json.Cursor> = root.opt_field(name)?
+        let .Some(list) = found else {
+            return Option.None
+        }
+        if !(list.kind()? is std.json.Kind.Array) {
+            return Option.None
+        }
+        let walk: std.json.Cursor = list
+        let items: Vec<str> = []
+        for _ in 0..count_max {
+            match walk.next_elem()? {
+                Option.Some(item) => items.push(std.bytes.to_str(item.raw()?)?),
+                Option.None => break,
+            }
+        }
+        Option.Some(items)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn read_copilot_models(mut flow: LoginFlow, body: str) -> bool {
+    let .Some(items) = json_items(body, "data", COPILOT_MODELS_MAX) else {
+        return false
+    }
+    let picked: Vec<str> = []
+    let enabled: Vec<str> = []
+    let classifiers: Vec<str> = []
+    let unconfigured: Vec<str> = []
+    let unconfigured_picked: Vec<str> = []
+    for item in items {
+        let id = json_text_or_empty(item, "id")
+        let capabilities = json_raw(item, "capabilities").unwrap_or("")
+        let supports = json_raw(capabilities, "supports").unwrap_or("")
+        if !is_secret(id) || json_raw(supports, "tool_calls") == Option.Some("false") {
+            continue
+        }
+        let picker = json_raw(item, "model_picker_enabled") == Option.Some("true")
+        let policy = json_text_or_empty(json_raw(item, "policy").unwrap_or(""), "state")
+        if policy == "unconfigured" && pi_provider.find_catalog_model("github-copilot", id).is_some() {
+            unconfigured.push(id.clone())
+            if picker {
+                unconfigured_picked.push(id.clone())
+            }
+        }
+        if policy == "enabled" {
+            enabled.push(id.clone())
+        }
+        if policy != "disabled" && json_text_or_empty(capabilities, "type") == "decisions" {
+            classifiers.push(id.clone())
+        }
+        if policy != "disabled" && picker {
+            picked.push(id)
+        }
+    }
+    let individual = copilot_base_url(flow.copilot.access, flow.copilot.domain) == COPILOT_INDIVIDUAL_URL
+    let fallback = individual && picked.is_empty()
+    flow.copilot.models = if fallback { enabled } else { picked }
+    flow.copilot.policies = if fallback { unconfigured } else { unconfigured_picked }
+    flow.copilot.classifiers = classifiers
+    true
+}
+
+priv fn handle_copilot_models(mut flow: LoginFlow, reply: HttpReply) needs { std.sys.Clock, std.sys.Fs } {
+    if retry_copilot(mut flow, reply, copilot_models_spec(flow)) {
+        return
+    }
+    if !is_success(reply.status) {
+        fail_flow(mut flow, rejected_error("Loading the GitHub Copilot models", reply.status, json_oauth_error(reply.body)))
+        return
+    }
+    if !read_copilot_models(mut flow, reply.body) {
+        fail_flow(mut flow, incomplete_error(Account.Copilot))
+        return
+    }
+    if flow.refreshing {
+        flow.copilot.policies = []
+    }
+    queue_copilot_policy(mut flow)
+}
+
+priv fn queue_copilot_policy(mut flow: LoginFlow) needs { std.sys.Clock, std.sys.Fs } {
+    if flow.copilot.policy_index >= flow.copilot.policies.len() {
+        complete_flow(mut flow, copilot_credential(flow))
+        return
+    }
+    start_copilot_retries(mut flow)
+    let spec = copilot_policy_spec(flow, flow.copilot.policies[flow.copilot.policy_index])
+    queue_request(mut flow, Stage.CopilotPolicy, move spec, "Enabling GitHub Copilot models")
+}
+
+priv fn next_copilot_policy(mut flow: LoginFlow, enabled: bool) needs { std.sys.Clock, std.sys.Fs } {
+    if enabled {
+        let model = flow.copilot.policies[flow.copilot.policy_index].clone()
+        if !flow.copilot.models.contains(model) {
+            flow.copilot.models.push(model)
+        }
+    }
+    flow.copilot.policy_index += 1
+    queue_copilot_policy(mut flow)
+}
+
+priv fn handle_copilot_policy(mut flow: LoginFlow, reply: HttpReply) needs { std.sys.Clock, std.sys.Fs } {
+    if retry_copilot(mut flow, reply, copilot_policy_spec(flow, flow.copilot.policies[flow.copilot.policy_index])) {
+        return
+    }
+    if reply.status == 429 {
+        complete_flow(mut flow, copilot_credential(flow))
+        return
+    }
+    next_copilot_policy(mut flow, is_success(reply.status))
+}
+
+priv fn copilot_credential(flow: LoginFlow) -> pi_provider.Credential {
+    let extra: Vec<pi_provider.AuthJsonField> = [
+        extra_field("availableModelIds", json_text_list(flow.copilot.models)),
+        extra_field("availableClassifierModelIds", json_text_list(flow.copilot.classifiers)),
+    ]
+    if flow.copilot.domain != COPILOT_DEFAULT_DOMAIN {
+        extra.push(extra_field("enterpriseUrl", json_quote(flow.copilot.domain)))
+    }
+    pi_provider.Credential.OAuth {
+        provider: flow.provider.clone(),
+        access: flow.copilot.access.clone(),
+        refresh: flow.secrets.refresh.clone(),
+        expires: flow.copilot.expires_ms,
+        account: "",
+        extra,
+    }
+}

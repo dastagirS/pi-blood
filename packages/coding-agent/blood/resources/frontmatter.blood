@@ -1,0 +1,774 @@
+namespace pi_agent_resources
+
+priv const MAX_FRONTMATTER_BYTES: u64 = 65_536
+priv const MAX_FRONTMATTER_FIELDS: u64 = 256
+priv const MAX_FLOW_DEPTH: u64 = 64
+priv const FRONTMATTER_FENCE: str = "---"
+
+priv struct FrontmatterError {
+    message: str
+}
+
+@derive(Eq)
+priv enum FieldValue {
+    Text { value: str },
+    Flag { value: bool },
+    Other,
+}
+
+priv struct FrontmatterField {
+    key: str
+    value: FieldValue
+}
+
+priv struct Frontmatter {
+    fields: Vec<FrontmatterField>
+    body: str
+}
+
+@derive(Copy)
+priv struct YamlCursor {
+    line: u64
+    column: u64
+}
+
+@derive(Copy)
+priv struct YamlKey {
+    start: u64
+    end: u64
+    value_column: u64
+    quoted: bool
+}
+
+priv fn parse_frontmatter(content: str) -> Frontmatter fails { FrontmatterError } {
+    let text = normalize_newlines(content)
+    let fields = Vec.new<FrontmatterField>()
+    if !text.starts_with(FRONTMATTER_FENCE) {
+        return Frontmatter { fields, body: text }
+    }
+    let end = text.find_from("\n---", FRONTMATTER_FENCE.len()) catch {
+        std.NotFound {} => {
+            return Frontmatter { fields, body: text }
+        }
+    }
+    let start = text.find("\n") ?? end
+    let yaml_start = std.num.min(std.num.max(start, FRONTMATTER_FENCE.len()) + 1, end)
+    if start != FRONTMATTER_FENCE.len() {
+        let suffix: view str = text[FRONTMATTER_FENCE.len()..std.num.min(start, end)]
+        if suffix.trim_view().len() > 0 {
+            fail FrontmatterError { message: "Unexpected text after the opening --- at line 1, column 4" }
+        }
+    }
+    if end - yaml_start > MAX_FRONTMATTER_BYTES {
+        fail FrontmatterError { message: "Frontmatter exceeds ${MAX_FRONTMATTER_BYTES} bytes at line 1, column 1" }
+    }
+    let yaml = text[yaml_start..end].clone()
+    let body = trim_unicode(text[end + 4..])
+    Frontmatter { fields: parse_yaml_fields(yaml)?, body }
+}
+
+priv fn frontmatter_text(frontmatter: Frontmatter, key: str) -> str {
+    for field in frontmatter.fields {
+        if field.key == key {
+            return match field.value {
+                .Text { value } => value.clone(),
+                .Flag { .. } => "",
+                .Other => "",
+            }
+        }
+    }
+    ""
+}
+
+priv fn is_frontmatter_enabled(frontmatter: Frontmatter, key: str) -> bool {
+    for field in frontmatter.fields {
+        if field.key == key {
+            return field.value is .Flag { value } && value
+        }
+    }
+    false
+}
+
+priv fn parse_yaml_fields(text: str) -> Vec<FrontmatterField> fails { FrontmatterError } {
+    let fields = Vec.new<FrontmatterField>()
+    let lines = text.split("\n")
+    let cursor = YamlCursor { line: next_content_line(lines, 0), column: 0 }
+    if cursor.line == lines.len() {
+        return fields
+    }
+    let base = indentation(lines[cursor.line])
+    if !has_mapping_root(lines, cursor.line, base)? {
+        return fields
+    }
+    while cursor.line < lines.len() {
+        let line: view str = lines[cursor.line]
+        let column = indentation(line)
+        if line.trim_view() == "..." {
+            break
+        }
+        if column != base {
+            fail yaml_error("All mapping items must start at the same column", cursor.line, column)
+        }
+        let .Some(key) = find_mapping_key(line, base) else {
+            fail yaml_error("Implicit map keys need to be followed by map values", cursor.line, column)
+        }
+        let name = if key.quoted {
+            cursor.column = key.start
+            parse_quoted_scalar(lines, mut cursor, base)?
+        } else {
+            line[key.start..key.end].clone()
+        }
+        for field in fields {
+            if field.key == name {
+                fail yaml_error("Map keys must be unique", cursor.line, column)
+            }
+        }
+        if fields.len() >= MAX_FRONTMATTER_FIELDS {
+            fail yaml_error("Frontmatter has more than ${MAX_FRONTMATTER_FIELDS} fields", cursor.line, column)
+        }
+        cursor.column = key.value_column
+        let value = parse_yaml_value(lines, mut cursor, base)?
+        fields.push(FrontmatterField { key: name, value })
+        cursor.line = next_content_line(lines, cursor.line)
+    }
+    fields
+}
+
+priv fn has_mapping_root(lines: Vec<str>, first: u64, base: u64) -> bool fails { FrontmatterError } {
+    let line: view str = lines[first]
+    if line.byte(base) == '\t' {
+        fail yaml_error("Tabs are not allowed as indentation", first, base)
+    }
+    if find_mapping_key(line, base) is .Some(_) {
+        return true
+    }
+    if is_sequence_item(line, base) {
+        return false
+    }
+    let lead = line.byte(base)
+    if lead == '{' || lead == '[' || lead == '?' {
+        fail yaml_error("Only block mappings are supported in frontmatter", first, base)
+    }
+    for i in first + 1..lines.len() {
+        let next: view str = lines[i]
+        if find_mapping_key(next, indentation(next)) is .Some(_) {
+            fail yaml_error("Implicit keys need to be on a single line", first, base)
+        }
+    }
+    false
+}
+
+priv fn yaml_error(message: str, line: u64, column: u64) -> FrontmatterError {
+    FrontmatterError { message: "${message} at line ${line + 1}, column ${column + 1}" }
+}
+
+priv fn indentation(line: str) -> u64 {
+    let at: u64 = 0
+    while at < line.len() && line.byte(at) == ' ' {
+        at += 1
+    }
+    at
+}
+
+priv fn skip_blanks(line: str, from: u64) -> u64 {
+    let at = from
+    while at < line.len() && is_blank_byte(line.byte(at)) {
+        at += 1
+    }
+    at
+}
+
+priv fn is_blank_byte(byte: u8) -> bool {
+    byte == ' ' || byte == '\t'
+}
+
+priv fn is_blank_or_end(line: str, at: u64) -> bool {
+    at >= line.len() || is_blank_byte(line.byte(at))
+}
+
+priv fn is_sequence_item(line: str, at: u64) -> bool {
+    at < line.len() && line.byte(at) == '-' && is_blank_or_end(line, at + 1)
+}
+
+priv fn next_content_line(lines: Vec<str>, from: u64) -> u64 {
+    let at = from
+    while at < lines.len() {
+        let start = skip_blanks(lines[at], 0)
+        if start < lines[at].len() && lines[at].byte(start) != '#' {
+            break
+        }
+        at += 1
+    }
+    at
+}
+
+priv fn find_mapping_key(line: str, from: u64) -> Option<YamlKey> {
+    if from >= line.len() {
+        return .None
+    }
+    let lead = line.byte(from)
+    if lead == '"' || lead == '\'' {
+        let end = from + 1
+        while end < line.len() && line.byte(end) != lead {
+            end += if lead == '"' && line.byte(end) == '\\' { 2 } else { 1 }
+        }
+        let colon = skip_blanks(line, end + 1)
+        if colon < line.len() && line.byte(colon) == ':' && is_blank_or_end(line, colon + 1) {
+            return .Some(YamlKey { start: from, end: end + 1, value_column: colon + 1, quoted: true })
+        }
+        return .None
+    }
+    if is_sequence_item(line, from) || lead == '[' || lead == '{' || (lead == '?' && is_blank_or_end(line, from + 1)) {
+        return .None
+    }
+    let .Some(colon) = find_value_colon(line, from) else { return .None }
+    let end = colon
+    while end > from && is_blank_byte(line.byte(end - 1)) {
+        end -= 1
+    }
+    .Some(YamlKey { start: from, end, value_column: colon + 1, quoted: false })
+}
+
+priv fn find_value_colon(line: str, from: u64) -> Option<u64> {
+    for i in from..comment_start(line, from) {
+        if line.byte(i) == ':' && is_blank_or_end(line, i + 1) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn comment_start(line: str, from: u64) -> u64 {
+    for i in from..line.len() {
+        if line.byte(i) == '#' && (i == 0 || is_blank_byte(line.byte(i - 1))) {
+            return i
+        }
+    }
+    line.len()
+}
+
+priv fn parse_yaml_value(
+    lines: Vec<str>,
+    mut cursor: YamlCursor,
+    base: u64,
+) -> FieldValue fails { FrontmatterError } {
+    let forced_text = false
+    skip_value_properties(lines, mut cursor, mut forced_text)
+    if comment_start(lines[cursor.line], cursor.column) == cursor.column {
+        cursor.line += 1
+        let next = next_content_line(lines, cursor.line)
+        if next == lines.len() {
+            return .Other
+        }
+        let column = indentation(lines[next])
+        if column == base && is_sequence_item(lines[next], column) {
+            skip_nested_block(lines, mut cursor, base, true)?
+            return .Other
+        }
+        if column <= base {
+            return .Other
+        }
+        if is_sequence_item(lines[next], column) || find_mapping_key(lines[next], column) is .Some(_) {
+            skip_nested_block(lines, mut cursor, base, false)?
+            return .Other
+        }
+        cursor.line = next
+        cursor.column = column
+        skip_value_properties(lines, mut cursor, mut forced_text)
+    }
+    let line: view str = lines[cursor.line]
+    let at = cursor.column
+    if at >= line.len() {
+        cursor.line += 1
+        return .Other
+    }
+    let lead = line.byte(at)
+    if lead == '|' || lead == '>' {
+        return .Text { value: parse_block_scalar(lines, mut cursor, base)? }
+    }
+    if lead == '"' || lead == '\'' {
+        let value = parse_quoted_scalar(lines, mut cursor, base)?
+        finish_value(lines, mut cursor)?
+        return .Text { value }
+    }
+    if lead == '[' || lead == '{' {
+        skip_flow_collection(lines, mut cursor, base)?
+        finish_value(lines, mut cursor)?
+        return .Other
+    }
+    if is_sequence_item(line, at) {
+        fail yaml_error("Unexpected block-seq-ind on same line with key", cursor.line, at)
+    }
+    if lead == '?' && is_blank_or_end(line, at + 1) {
+        fail yaml_error("Nested mappings are not allowed in compact mappings", cursor.line, at)
+    }
+    if lead == '*' {
+        fail yaml_error("Aliases are not supported in frontmatter", cursor.line, at)
+    }
+    if lead == '@' || lead == '`' || lead == '%' || lead == ',' || lead == ']' || lead == '}' || lead == '\t' {
+        fail yaml_error("Plain value cannot start with ${line[at..at + 1]}", cursor.line, at)
+    }
+    let value = parse_plain_scalar(lines, mut cursor, base)?
+    if forced_text { .Text { value } } else { resolve_plain_scalar(value) }
+}
+
+priv fn skip_value_properties(lines: Vec<str>, mut cursor: YamlCursor, mut forced_text: bool) {
+    let line: view str = lines[cursor.line]
+    let at = skip_blanks(line, cursor.column)
+    while at < line.len() && (line.byte(at) == '&' || line.byte(at) == '!') {
+        let start = at
+        while !is_blank_or_end(line, at) {
+            at += 1
+        }
+        if line.byte(start) == '!' {
+            forced_text = true
+        }
+        at = skip_blanks(line, at)
+    }
+    cursor.column = at
+}
+
+priv fn skip_nested_block(
+    lines: Vec<str>,
+    mut cursor: YamlCursor,
+    base: u64,
+    sequence_at_base: bool,
+) fails { FrontmatterError } {
+    let block_column = indentation(lines[next_content_line(lines, cursor.line)])
+    while cursor.line < lines.len() {
+        let line: view str = lines[cursor.line]
+        let column = indentation(line)
+        let is_content = next_content_line(lines, cursor.line) == cursor.line
+        if is_content && column <= base && !(sequence_at_base && column == base && is_sequence_item(line, column)) {
+            return
+        }
+        if is_content && column < block_column {
+            fail yaml_error("All mapping items must start at the same column", cursor.line, column)
+        }
+        cursor.line += 1
+    }
+}
+
+priv fn finish_value(lines: Vec<str>, mut cursor: YamlCursor) fails { FrontmatterError } {
+    let line: view str = lines[cursor.line]
+    let rest = skip_blanks(line, cursor.column)
+    if rest < line.len() && !(line.byte(rest) == '#' && rest > cursor.column) {
+        fail yaml_error("Unexpected text after value", cursor.line, rest)
+    }
+    cursor.line += 1
+}
+
+priv fn parse_plain_scalar(
+    lines: Vec<str>,
+    mut cursor: YamlCursor,
+    base: u64,
+) -> str fails { FrontmatterError } {
+    let value = ""
+    let blank_lines: u64 = 0
+    let from = cursor.column
+    while cursor.line < lines.len() {
+        let line: view str = lines[cursor.line]
+        let start = skip_blanks(line, from)
+        if value.len() > 0 {
+            if start == line.len() {
+                blank_lines += 1
+                cursor.line += 1
+                continue
+            }
+            if indentation(line) <= base || line.byte(start) == '#' {
+                break
+            }
+        }
+        if find_value_colon(line, start) is .Some(colon) {
+            fail yaml_error("Nested mappings are not allowed in compact mappings", cursor.line, colon)
+        }
+        let end = comment_start(line, start)
+        push_line_fold(mut value, blank_lines)
+        blank_lines = 0
+        value.push(line[start..end].trim_view())
+        cursor.line += 1
+        from = 0
+        if end < line.len() {
+            break
+        }
+    }
+    value
+}
+
+priv fn push_line_fold(mut value: str, blank_lines: u64) {
+    if value.len() == 0 {
+        return
+    }
+    if blank_lines == 0 {
+        value.push(" ")
+        return
+    }
+    for i in 0..blank_lines {
+        value.push("\n")
+    }
+}
+
+priv fn resolve_plain_scalar(value: str) -> FieldValue {
+    if value == "true" || value == "True" || value == "TRUE" {
+        return .Flag { value: true }
+    }
+    if value == "false" || value == "False" || value == "FALSE" {
+        return .Flag { value: false }
+    }
+    if value == "~" || value == "null" || value == "Null" || value == "NULL" || is_yaml_number(value) {
+        return .Other
+    }
+    .Text { value: value.clone() }
+}
+
+priv fn is_yaml_number(value: str) -> bool {
+    let start: u64 = if value.starts_with("+") || value.starts_with("-") { 1 } else { 0 }
+    let unsigned: view str = value[start..]
+    if unsigned == ".inf" || unsigned == ".Inf" || unsigned == ".INF" {
+        return true
+    }
+    if value == ".nan" || value == ".NaN" || value == ".NAN" {
+        return true
+    }
+    if value.starts_with("0x") || value.starts_with("0o") {
+        if value.len() == 2 {
+            return false
+        }
+        for i in 2..value.len() {
+            let byte = value.byte(i)
+            if !(if value.byte(1) == 'x' { std.text.is_ascii_hexdigit(byte) } else { byte >= '0' && byte <= '7' }) {
+                return false
+            }
+        }
+        return true
+    }
+    let digits: u64 = 0
+    let has_point = false
+    let at: u64 = 0
+    while at < unsigned.len() {
+        let byte = unsigned.byte(at)
+        if byte == '.' && !has_point {
+            has_point = true
+        } else if std.text.is_ascii_digit(byte) {
+            digits += 1
+        } else {
+            break
+        }
+        at += 1
+    }
+    if digits == 0 || at == unsigned.len() {
+        return digits > 0
+    }
+    if unsigned.byte(at) != 'e' && unsigned.byte(at) != 'E' {
+        return false
+    }
+    at += 1
+    if at < unsigned.len() && (unsigned.byte(at) == '+' || unsigned.byte(at) == '-') {
+        at += 1
+    }
+    let exponent_start = at
+    while at < unsigned.len() && std.text.is_ascii_digit(unsigned.byte(at)) {
+        at += 1
+    }
+    at > exponent_start && at == unsigned.len()
+}
+
+priv fn parse_quoted_scalar(
+    lines: Vec<str>,
+    mut cursor: YamlCursor,
+    base: u64,
+) -> str fails { FrontmatterError } {
+    let opening = cursor
+    let quote = lines[cursor.line].byte(cursor.column)
+    let value = std.bytes.Bytes.new()
+    let protected: u64 = 0
+    cursor.column += 1
+    while cursor.line < lines.len() {
+        let line: view str = lines[cursor.line]
+        let joins_next_line = true
+        while cursor.column < line.len() {
+            let byte = line.byte(cursor.column)
+            if byte == quote {
+                if quote == '\'' && cursor.column + 1 < line.len() && line.byte(cursor.column + 1) == quote {
+                    value.push_byte(quote)
+                    cursor.column += 2
+                    continue
+                }
+                cursor.column += 1
+                return std.text.from_utf8_lossy(value.view_of())
+            }
+            if byte == '\\' && quote == '"' {
+                if cursor.column + 1 == line.len() {
+                    joins_next_line = false
+                    protected = value.len()
+                    break
+                }
+                push_escape(line, mut cursor, mut value)?
+                protected = value.len()
+                continue
+            }
+            value.push_byte(byte)
+            cursor.column += 1
+        }
+        if joins_next_line {
+            let end = value.len()
+            while end > protected && is_blank_byte(value.view_of()[end - 1]) {
+                end -= 1
+            }
+            value.truncate(end)
+        }
+        let previous = cursor.line
+        cursor.line += 1
+        while cursor.line < lines.len() && skip_blanks(lines[cursor.line], 0) == lines[cursor.line].len() {
+            cursor.line += 1
+        }
+        if cursor.line == lines.len() || indentation(lines[cursor.line]) <= base {
+            break
+        }
+        let blank_lines = cursor.line - previous - 1
+        if blank_lines == 0 && joins_next_line {
+            value.push_byte(' ')
+        }
+        for i in 0..blank_lines {
+            value.push_byte('\n')
+        }
+        protected = value.len()
+        cursor.column = skip_blanks(lines[cursor.line], 0)
+    }
+    fail yaml_error("Missing closing quote", opening.line, opening.column)
+}
+
+priv fn push_escape(line: str, mut cursor: YamlCursor, mut value: std.bytes.Bytes) fails { FrontmatterError } {
+    let at = cursor.column
+    let code = line.byte(at + 1)
+    let digits: u64 = match code {
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        _ => 0,
+    }
+    cursor.column += 2
+    if digits > 0 {
+        let .Some(first) = read_hex(line, cursor.column, digits) else {
+            fail yaml_error("Invalid escape sequence", cursor.line, at)
+        }
+        cursor.column += digits
+        let scalar = first
+        if first >= 0xd800 && first <= 0xdbff && line[cursor.column..].starts_with("\\u") {
+            if read_hex(line, cursor.column + 2, 4) is .Some(second) && second >= 0xdc00 && second <= 0xdfff {
+                scalar = SUPPLEMENTARY_PLANE_START + ((first - 0xd800) << 10) + (second - 0xdc00)
+                cursor.column += 6
+            }
+        }
+        if scalar > 0x10ffff {
+            fail yaml_error("Invalid escape sequence", cursor.line, at)
+        }
+        push_scalar(mut value, scalar)
+        return
+    }
+    let scalar: u32 = match code {
+        '0' => 0x00,
+        'a' => 0x07,
+        'b' => 0x08,
+        't' => 0x09,
+        '\t' => 0x09,
+        'n' => 0x0a,
+        'v' => 0x0b,
+        'f' => 0x0c,
+        'r' => 0x0d,
+        'e' => 0x1b,
+        ' ' => 0x20,
+        '"' => 0x22,
+        '/' => 0x2f,
+        '\\' => 0x5c,
+        'N' => 0x85,
+        '_' => 0xa0,
+        'L' => 0x2028,
+        'P' => 0x2029,
+        _ => fail yaml_error("Invalid escape sequence", cursor.line, at),
+    }
+    push_scalar(mut value, scalar)
+}
+
+priv fn push_scalar(mut value: std.bytes.Bytes, scalar: u32) {
+    let is_surrogate = scalar >= 0xd800 && scalar <= 0xdfff
+    value.push_str(std.text.from_scalar(if is_surrogate { 0xfffd } else { scalar }))
+}
+
+priv fn read_hex(line: str, from: u64, digits: u64) -> Option<u32> {
+    if from + digits > line.len() {
+        return .None
+    }
+    let value: u32 = 0
+    for i in from..from + digits {
+        let byte = std.text.ascii_lower(line.byte(i))
+        if !std.text.is_ascii_hexdigit(byte) || value > 0x0fff_ffff {
+            return .None
+        }
+        value = value * 16 + (if byte >= 'a' { byte - 'a' + 10 } else { byte - '0' }).to_u32()
+    }
+    .Some(value)
+}
+
+priv fn skip_flow_collection(
+    lines: Vec<str>,
+    mut cursor: YamlCursor,
+    base: u64,
+) fails { FrontmatterError } {
+    let opening = cursor
+    let closers = Vec.new<u8>()
+    let starts_token = true
+    while cursor.line < lines.len() {
+        let line: view str = lines[cursor.line]
+        if cursor.column >= line.len() {
+            cursor.line = next_content_line(lines, cursor.line + 1)
+            if cursor.line == lines.len() {
+                break
+            }
+            cursor.column = skip_blanks(lines[cursor.line], 0)
+            let lead = lines[cursor.line].byte(cursor.column)
+            if indentation(lines[cursor.line]) <= base && !(closers.len() == 1 && lead == closers[0]) {
+                break
+            }
+            continue
+        }
+        let byte = line.byte(cursor.column)
+        if is_blank_byte(byte) {
+            cursor.column += 1
+            continue
+        }
+        if byte == '#' && cursor.column > 0 && is_blank_byte(line.byte(cursor.column - 1)) {
+            cursor.column = line.len()
+            continue
+        }
+        if starts_token && (byte == '"' || byte == '\'') {
+            parse_quoted_scalar(lines, mut cursor, base)?
+            starts_token = false
+            continue
+        }
+        cursor.column += 1
+        if byte == '[' || byte == '{' {
+            if closers.len() >= MAX_FLOW_DEPTH {
+                fail yaml_error("Flow collection is nested too deeply", cursor.line, cursor.column - 1)
+            }
+            closers.push(if byte == '[' { ']' } else { '}' })
+            starts_token = true
+        } else if byte == ']' || byte == '}' {
+            if closers[closers.len() - 1] != byte {
+                fail yaml_error("Mismatched flow collection end", cursor.line, cursor.column - 1)
+            }
+            closers.truncate(closers.len() - 1)
+            if closers.len() == 0 {
+                return
+            }
+            starts_token = false
+        } else {
+            starts_token = byte == ',' || (byte == ':' && is_blank_or_end(line, cursor.column))
+        }
+    }
+    fail yaml_error("Flow collection must be sufficiently indented and closed", opening.line, opening.column)
+}
+
+priv fn parse_block_scalar(
+    lines: Vec<str>,
+    mut cursor: YamlCursor,
+    base: u64,
+) -> str fails { FrontmatterError } {
+    let header: view str = lines[cursor.line]
+    let folded = header.byte(cursor.column) == '>'
+    let chomping: u8 = ' '
+    let explicit_indent: u64 = 0
+    let at = cursor.column + 1
+    while !is_blank_or_end(header, at) {
+        let byte = header.byte(at)
+        if (byte == '+' || byte == '-') && chomping == ' ' {
+            chomping = byte
+        } else if byte >= '1' && byte <= '9' && explicit_indent == 0 {
+            explicit_indent = (byte - '0').to_u64()
+        } else {
+            fail yaml_error("Block scalar header includes extra characters", cursor.line, at)
+        }
+        at += 1
+    }
+    cursor.column = at
+    finish_value(lines, mut cursor)?
+
+    let start = cursor.line
+    let end = start
+    while end < lines.len() {
+        let indent = indentation(lines[end])
+        if indent <= base && indent < lines[end].len() {
+            break
+        }
+        end += 1
+    }
+    cursor.line = end
+    let source_end = if end < lines.len() { end + 1 } else { end }
+    let content_end = end
+    while content_end > start && indentation(lines[content_end - 1]) == lines[content_end - 1].len() {
+        content_end -= 1
+    }
+    let value = ""
+    if content_end == start {
+        if chomping == '+' {
+            for i in start + 1..source_end {
+                value.push("\n")
+            }
+        }
+        return value
+    }
+    let first = start
+    while indentation(lines[first]) == lines[first].len() {
+        first += 1
+    }
+    let indent = if explicit_indent > 0 { base + explicit_indent } else { indentation(lines[first]) }
+    let separator = ""
+    let previous_is_deeper = false
+    for i in start..content_end {
+        let line: view str = lines[i]
+        let column = indentation(line)
+        let is_empty = column == line.len()
+        if !is_empty && column < indent {
+            fail yaml_error("Block scalar lines must not be less indented than their first line", i, column)
+        }
+        let content: view str = line[std.num.min(indent, line.len())..]
+        if i < first {
+            value.push(content)
+            value.push("\n")
+        } else if !folded {
+            value.push(separator)
+            value.push(content)
+            separator = "\n"
+        } else if column > indent || content.starts_with("\t") {
+            if separator == " " {
+                separator = "\n"
+            } else if !previous_is_deeper && separator == "\n" {
+                separator = "\n\n"
+            }
+            value.push(separator)
+            value.push(content)
+            separator = "\n"
+            previous_is_deeper = true
+        } else if is_empty {
+            if separator == "\n" {
+                value.push("\n")
+            } else {
+                separator = "\n"
+            }
+        } else {
+            value.push(separator)
+            value.push(content)
+            separator = " "
+            previous_is_deeper = false
+        }
+    }
+    if chomping == '+' {
+        for i in content_end..source_end {
+            value.push("\n")
+        }
+    }
+    if chomping != '-' && !value.ends_with("\n") {
+        value.push("\n")
+    }
+    value
+}

@@ -1,0 +1,439 @@
+namespace pi_coding_agent
+
+priv const LOGIN_TEST_ROOT: str = "/home/me"
+priv const LOGIN_TEST_KEY: str = "sk-SECRET-typed"
+priv const LOGIN_TEST_ROUNDS: u64 = 1_000
+priv const LOGIN_TEST_PAUSE_NS: i64 = 5_000_000
+priv const LOGIN_TEST_TOKENS: str = "{\"access_token\":\"access-SECRET\",\"refresh_token\":\"refresh-SECRET\",\"expires_in\":3600}"
+priv const LOGIN_TEST_DEVICE: str = "{\"device_code\":\"device-SECRET\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://login.example/device\",\"expires_in\":600,\"interval\":1}"
+
+bundle LoginFeatureHost = {
+    std.sys.MemFs,
+    std.sys.Env.Test,
+    std.sys.Clock.Live,
+    std.sys.Poll.Live,
+    std.sys.Stdio.Null,
+    std.sys.Tty.Live,
+    std.sys.Process.Test,
+    std.sys.Net.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    http.LiteralLookup,
+    http.TlsNone,
+    tui_native.NativePlatform.Unavailable
+}
+
+priv fn login_app(root: str) -> CodingApp needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", root)
+    std.sys.Env.Test.set(pi_provider.BLOOD_AGENT_DIR_ENV, "${root}/agent")
+    let config = pi_coding_core.AppConfig.default("${root}/ws")
+    config.session_id = "login"
+    let app = CodingApp.new(pi_tui.Terminal.memory(100, 40), config, 1)
+    app.ui.screen.start(1)
+    app
+}
+
+priv fn login_press(mut app: CodingApp, keys: Vec<str>) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    for key in keys {
+        let now_ms = pi_tui.runtime_now_ms()
+        let _ = app.ui.handle_input(key, now_ms)
+        app.consume_ui_events(now_ms)
+    }
+}
+
+priv fn login_drawn(mut app: CodingApp) -> str needs { std.sys.Clock } {
+    let _ = app.ui.screen.render_now(true, pi_tui.runtime_now_ms())
+    app.ui.screen.terminal.take_output()
+}
+
+priv fn login_wait_for(mut app: CodingApp, phase: pi_agent_login.LoginPhase) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    for _ in 0..LOGIN_TEST_ROUNDS {
+        app.poll_login(pi_tui.runtime_now_ms())
+        let reached = match app.login_feature.flow {
+            Option.Some(flow) => flow.phase == phase,
+            Option.None => return phase == pi_agent_login.LoginPhase.Succeeded,
+        }
+        if reached {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOGIN_TEST_PAUSE_NS })
+    }
+    false
+}
+
+priv fn login_stored(provider: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match pi_provider.load_auth_credential(provider) {
+        Result.Ok(stored) => match stored {
+            Option.Some(credential) => "${pi_provider.Credential.key_value(credential)}${pi_provider.Credential.access_value(credential)}",
+            Option.None => "none",
+        },
+        Result.Err(_) => "unreadable",
+    }
+}
+
+priv fn login_reply(status: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn login_request_is_whole(received: std.bytes.Bytes) -> bool {
+    let scan: u64 = 0
+    try {
+        let bytes: [u8] = received.view_of()
+        let end = http.scan_head(bytes, mut scan)?
+        bytes.len() >= end + http.parse_head(bytes, end)?.content_length
+    } catch {
+        std.NotFound {} => false,
+        http.Rejected { .. } => true,
+    }
+}
+
+priv fn login_serve(listener: std.os.Fd, replies: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let served: u64 = 0
+    for reply in replies {
+        for _ in 0..LOGIN_TEST_ROUNDS {
+            let answered = try {
+                let peer = std.sys.Net.accept_nonblocking(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                std.sys.Net.set_nonblocking(peer, false)?
+                let received = std.bytes.Bytes.new()
+                for _ in 0..LOGIN_TEST_ROUNDS {
+                    if login_request_is_whole(received) || std.sys.Net.recv_upto(peer, mut received, 4_096)? == 0 {
+                        break
+                    }
+                }
+                std.sys.Net.send(peer, reply)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if answered {
+                served += 1
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: LOGIN_TEST_PAUSE_NS })
+        }
+    }
+    served
+}
+
+priv fn login_gateway() -> std.os.Fd needs { std.sys.Net, std.sys.Env, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    std.sys.Env.Test.set("PI_RADIUS_GATEWAY", "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}")
+    listener
+}
+
+priv fn login_url(app: view CodingApp) -> str {
+    match app.login_feature.flow {
+        Option.Some(flow) => flow.url.clone(),
+        Option.None => "",
+    }
+}
+
+priv fn login_query(url: str, name: str) -> str {
+    try {
+        std.url.query_param(url[std.text.find(url, "?")? + 1..url.len()], name)?
+    } catch {
+        std.NotFound { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn use_radius(mut app: CodingApp) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if pi_provider.default_model_for_provider("radius") is .Some(model) {
+        app.config.provider.apply_model(model.clone())
+    }
+}
+
+priv fn expire_radius() -> bool needs { std.sys.Env, std.sys.Fs } {
+    pi_provider.set_auth_credential(pi_provider.Credential.oauth("radius", "old-access", "old-refresh", 1, "")).is_ok()
+}
+
+test "login stores a typed key privately and never draws it, and logout removes it" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        app.config.provider.apply_model(pi_provider.default_model_for_provider("openai") ?? pi_provider.faux_model())
+        app.submit_prompt("/login openai", 2)
+        assert login_drawn(mut app).contains("Use an API key")
+        login_press(mut app, ["\u{1b}[B", "\r"])
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Input
+        let drawn = ""
+        for index in 0..LOGIN_TEST_KEY.len() {
+            login_press(mut app, [LOGIN_TEST_KEY[index..index + 1].clone()])
+            drawn.push(login_drawn(mut app))
+        }
+        assert drawn.contains("***************")
+        login_press(mut app, ["\r"])
+        drawn.push(login_drawn(mut app))
+        assert drawn.contains("Saved the OpenAI login")
+        assert !drawn.contains("SECRET")
+        assert !drawn.contains("sk-S")
+        assert login_stored("openai") == LOGIN_TEST_KEY
+        assert app.config.provider.effective_api_key() == LOGIN_TEST_KEY
+        assert app.login_feature.values.is_empty()
+        app.submit_prompt("/logout", 3)
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Picker
+        login_press(mut app, ["\r"])
+        assert login_stored("openai") == "none"
+        assert app.config.provider.effective_api_key().is_empty()
+        app.submit_prompt("/logout openai", 4)
+        assert login_drawn(mut app).contains("no stored login")
+    }
+}
+
+priv fn login_key_on_disk(root: str) -> str needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { std.sys.IoError } {
+    let app = login_app(root)
+    app.submit_prompt("/login groq", 2)
+    login_press(mut app, [LOGIN_TEST_KEY, "\r"])
+    if login_stored("groq") != LOGIN_TEST_KEY {
+        return "the key was not stored"
+    }
+    if pi_provider.auth_path() != "${root}/agent/auth.json" {
+        return "the key went to another folder"
+    }
+    for path in [pi_provider.auth_path(), "${pi_provider.auth_path()}.lock"] {
+        if (std.sys.Fs.stat(path)?.mode & 0o777) != 0o600 {
+            return "${path} is not private"
+        }
+    }
+    if login_drawn(mut app).contains("SECRET") { "the key was drawn" } else { "" }
+}
+
+test "login writes a typed key to disk with mode 0600" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Stdio.Null,
+        std.sys.Tty.Live,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.tasks.PoolTasks,
+        http.LiteralLookup,
+        http.TlsNone,
+        tui_native.NativePlatform.Unavailable
+    } {
+        let dir = std.r#test.TempDir.with_prefix("pi-login-app")?
+        let root = dir.path().clone()
+        let outcome = try login_key_on_disk(root)
+        std.r#test.TempDir.close(move dir)?
+        assert !std.sys.Fs.exists(root)?
+        assert outcome == Result.Ok("")
+    }
+}
+
+test "login hides google ai ultra and escape closes the pickers without storing anything" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        app.submit_prompt("/login google-ai-ultra", 2)
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None
+        app.submit_prompt("/login", 3)
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Picker
+        assert !login_drawn(mut app).contains("Ultra")
+        login_press(mut app, ["\u{1b}"])
+        app.submit_prompt("/login groq", 4)
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Input
+        login_press(mut app, ["s", "\u{1b}"])
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None
+        assert !std.sys.Fs.exists(pi_provider.auth_path())?
+    }
+}
+
+test "browser login shows the page, refuses a wrong code, finishes from the callback and stays out of the write log" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        let listener = login_gateway()?
+        defer std.sys.Net.close_quiet(move listener)
+        use_radius(mut app)
+        app.ui.screen.terminal.configure_write_log("${LOGIN_TEST_ROOT}/write.log")
+        let served: u64 = 0
+        let waited = false
+        let finished = false
+        let drawn = ""
+        let url = ""
+        let opened: Option<str> = Option.None
+        let refused = false
+        scope {
+            let server = fork { login_serve(listener, [login_reply("200 OK", "{\"authorizationEndpoint\":\"https://radius.example/authorize\"}"), login_reply("200 OK", LOGIN_TEST_TOKENS)]) }
+            app.submit_prompt("/login radius", 2)
+            login_press(mut app, ["\r"])
+            waited = login_wait_for(mut app, pi_agent_login.LoginPhase.WaitingForBrowser)
+            url = login_url(app)
+            opened = app.ui.screen.take_pending_open_url()
+            drawn = login_drawn(mut app)
+            app.answer_login_request(LOGIN_CODE_REQUEST, Option.Some("http://127.0.0.1/?code=x&state=wrong"), 3)
+            refused = login_drawn(mut app).contains("another sign-in")
+            let redirect = login_query(url, "redirect_uri")
+            let sent = try {
+                let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(http.parse_url(redirect)?.port), Option.None)?
+                defer std.sys.Net.close_quiet(move peer)
+                std.sys.Net.send(peer, "GET /oauth/callback?code=code-SECRET&state=${login_query(url, "state")} HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                finished = login_wait_for(mut app, pi_agent_login.LoginPhase.Succeeded)
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                http.BadUrl { .. } => false,
+            }
+            waited = waited && sent
+            app.stop_login()
+            served = std.tasks.Task.join_ok(move server)
+        }
+        assert waited
+        assert url.starts_with("https://radius.example/authorize?")
+        assert opened == Option.Some(url)
+        assert drawn.contains("https://radius.example/authorize")
+        assert refused
+        assert finished
+        assert served == 2
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None
+        assert login_stored("radius") == "access-SECRET"
+        assert app.config.provider.effective_api_key() == "access-SECRET"
+        assert app.ui.screen.terminal.write_log_path == "${LOGIN_TEST_ROOT}/write.log"
+        let _ = app.flush_write_log()
+        let log = std.sys.Fs.read_text("${LOGIN_TEST_ROOT}/write.log") ?? ""
+        assert !log.contains("radius.example")
+        assert !log.contains("SECRET")
+    }
+}
+
+test "device login shows the address and code, waits while pending and finishes" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        let listener = login_gateway()?
+        defer std.sys.Net.close_quiet(move listener)
+        let drawn = ""
+        let waited = false
+        let finished = false
+        scope {
+            let server = fork { login_serve(listener, [login_reply("200 OK", LOGIN_TEST_DEVICE), login_reply("400 Bad Request", "{\"error\":\"authorization_pending\"}"), login_reply("200 OK", LOGIN_TEST_TOKENS)]) }
+            app.submit_prompt("/login radius", 2)
+            login_press(mut app, ["\u{1b}[B", "\r"])
+            waited = login_wait_for(mut app, pi_agent_login.LoginPhase.WaitingForDevice)
+            drawn = login_drawn(mut app)
+            finished = login_wait_for(mut app, pi_agent_login.LoginPhase.Succeeded)
+            app.stop_login()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+        assert waited
+        assert drawn.contains("ABCD-1234")
+        assert drawn.contains("https://login.example/device")
+        assert !drawn.contains("SECRET")
+        assert finished
+        assert login_stored("radius") == "access-SECRET"
+    }
+}
+
+test "escape, a new login and stop each cancel a waiting sign-in and free its port" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        for way in 0..3 {
+            app.submit_prompt("/login openrouter", 2)
+            login_press(mut app, ["\r"])
+            assert app.login_feature.flow.is_some()
+            let port = http.parse_url(login_query(login_url(app), "callback_url"))?.port
+            if way == 0 {
+                login_press(mut app, ["\u{1b}"])
+            } else if way == 1 {
+                let _ = app.run_login_command("login", "groq", 3)
+            } else {
+                app.stop_login()
+            }
+            assert app.login_feature.flow.is_none()
+            let reached = try {
+                let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+                std.sys.Net.close_quiet(move peer)
+                true
+            } catch { std.sys.IoError { .. } => false }
+            assert !reached
+            login_press(mut app, ["\u{1b}"])
+        }
+        assert !std.sys.Fs.exists(pi_provider.auth_path())?
+    }
+}
+
+test "an expired sign-in is renewed before a request and the request uses the new token" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        let listener = login_gateway()?
+        defer std.sys.Net.close_quiet(move listener)
+        assert expire_radius()
+        use_radius(mut app)
+        assert app.config.provider.effective_api_key().is_empty()
+        app.begin_busy("Thinking", 2)
+        scope {
+            let server = fork { login_serve(listener, [login_reply("200 OK", LOGIN_TEST_TOKENS)]) }
+            app.refresh_login_before_request()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+        assert app.config.provider.config_error == ""
+        assert app.config.provider.effective_api_key() == "access-SECRET"
+        assert app.login_feature.renewal.is_none()
+        assert app.activity == "Thinking"
+    }
+}
+
+test "a rejected renewal blocks the request with a clear message until the next login" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        let listener = login_gateway()?
+        defer std.sys.Net.close_quiet(move listener)
+        assert expire_radius()
+        use_radius(mut app)
+        scope {
+            let server = fork { login_serve(listener, [login_reply("400 Bad Request", "{\"error\":\"invalid_grant\"}")]) }
+            app.refresh_login_before_request()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+        assert app.config.provider.config_error.contains("/login radius")
+        assert app.config.provider.config_error.contains("Nothing was sent")
+        assert pi_agent_login.save_api_key("radius", "api-key", [pi_provider.AuthEnvEntry { name: pi_agent_login.KEY_INPUT_ID, value: LOGIN_TEST_KEY }]).is_ok()
+        app.refresh_login_before_request()
+        assert app.config.provider.config_error == ""
+        assert app.config.provider.effective_api_key() == LOGIN_TEST_KEY
+    }
+}
+
+test "escape stops the wait for a renewal and stop still saves the renewed token" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        let listener = login_gateway()?
+        defer std.sys.Net.close_quiet(move listener)
+        assert expire_radius()
+        use_radius(mut app)
+        app.begin_busy("Thinking", 2)
+        let _ = app.stdin_buffer.feed("\u{1b}", pi_tui.runtime_now_ms())
+        let started_ms = pi_tui.runtime_now_ms()
+        app.refresh_login_before_request()
+        assert app.abort_requested
+        assert pi_tui.runtime_now_ms() - started_ms < 5_000
+        assert app.config.provider.config_error.contains("Nothing was sent")
+        assert app.login_feature.renewal.is_some()
+        scope {
+            let server = fork { login_serve(listener, [login_reply("200 OK", LOGIN_TEST_TOKENS)]) }
+            app.stop_login()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+        assert app.login_feature.renewal.is_none()
+        assert login_stored("radius") == "access-SECRET"
+    }
+}
+
+test "a long sign-in address and its input both fit on a small screen" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        app.ui.screen.terminal.resize(80, 24)
+        app.submit_prompt("/login anthropic", 2)
+        login_press(mut app, ["\u{1b}[B", "\r"])
+        let url = login_url(app)
+        let drawn = login_drawn(mut app)
+        app.stop_login()
+        assert url.len() > 300
+        assert drawn.contains(url[url.len() - 20..url.len()])
+        assert drawn.contains("aste the code or final address here")
+        assert drawn.contains("Esc cancels")
+    }
+}

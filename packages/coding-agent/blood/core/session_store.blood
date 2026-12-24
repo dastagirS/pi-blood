@@ -1,0 +1,474 @@
+namespace pi_coding_core
+
+priv const BINARY_SUFFIX: str = ".pi-session"
+priv const JSONL_SUFFIX: str = ".pi-session.jsonl"
+
+pub struct SessionSummary {
+    pub id: str = ""
+    pub title: str = ""
+    pub updated_at_ms: u64 = 0
+    pub message_count: u64 = 0
+    pub model_id: str = ""
+    pub format: SessionFormat = SessionFormat.Binary
+}
+
+pub struct SessionStore {
+    pub directory: str = ""
+    pub format: SessionFormat = SessionFormat.Binary
+}
+
+priv struct SessionFile {
+    id: str
+    path: str
+    format: SessionFormat
+}
+
+pub fn SessionStore.new(directory: str) -> SessionStore {
+    SessionStore { directory: directory.clone() }
+}
+
+pub fn SessionStore.with_format(directory: str, format: SessionFormat) -> SessionStore {
+    SessionStore { directory: directory.clone(), format }
+}
+
+priv fn session_path(directory: str, id: str, format: SessionFormat) -> str {
+    let suffix = match format {
+        SessionFormat.Binary => BINARY_SUFFIX,
+        SessionFormat.Jsonl => JSONL_SUFFIX,
+    }
+    std.path.join(directory, "${id}${suffix}")
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } if kind is std.sys.IoKind.NotFound => return false,
+        std.sys.IoError { kind, .. } => fail io_failure(path, kind),
+    }
+    stat.kind is std.sys.FileKind.File
+}
+
+priv fn store_locate(store: view SessionStore, id: str) -> Option<SessionFile> needs { std.sys.Fs } fails { SessionError } {
+    let .Some(valid_id) = sanitize_session_id(id) else {
+        fail SessionError.InvalidId
+    }
+    let binary_path = session_path(store.directory, valid_id, SessionFormat.Binary)
+    if is_regular_file(binary_path)? {
+        return .Some(SessionFile { id: valid_id, path: binary_path, format: SessionFormat.Binary })
+    }
+    let jsonl_path = session_path(store.directory, valid_id, SessionFormat.Jsonl)
+    if is_regular_file(jsonl_path)? {
+        return .Some(SessionFile { id: valid_id, path: jsonl_path, format: SessionFormat.Jsonl })
+    }
+    .None
+}
+
+pub fn SessionStore.exists(store: view SessionStore, id: str) -> bool needs { std.sys.Fs } fails { SessionError } {
+    store_locate(store, id)?.is_some()
+}
+
+pub fn SessionStore.open_reader(store: view SessionStore, id: str) -> SessionReader needs { std.sys.Fs } fails { SessionError } {
+    let .Some(file) = store_locate(store, id)? else {
+        fail SessionError.NotFound
+    }
+    open_session_file(file.path, file.format)?
+}
+
+priv fn open_session_file(path: str, format: SessionFormat) -> SessionReader needs { std.sys.Fs } fails { SessionError } {
+    let reader = reader_open(path, format, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    errdefer SessionReader.close(move reader)
+    reader_start(mut reader)?
+    reader
+}
+
+pub fn SessionStore.open_writer(store: view SessionStore, id: str) -> SessionWriter needs { std.sys.Fs } fails { SessionError } {
+    let .Some(file) = store_locate(store, id)? else {
+        fail SessionError.NotFound
+    }
+    writer_open(file.path, file.format)?
+}
+
+priv fn store_prepare(store: view SessionStore) needs { std.sys.Fs } fails { SessionError } {
+    try {
+        if store.directory.len() > 0 && !std.sys.Fs.exists(store.directory)? {
+            let parent = std.path.parent(store.directory) ?? ""
+            if parent.len() > 0 {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+            std.sys.Fs.create_dir_mode(store.directory, SESSION_DIRECTORY_MODE)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } if kind is std.sys.IoKind.Exists => (),
+        std.sys.IoError { kind, .. } => fail io_failure(store.directory, kind),
+    }
+}
+
+priv fn store_create(store: view SessionStore, id: str, format: SessionFormat) -> SessionWriter needs { std.sys.Fs } fails { SessionError } {
+    if store_locate(store, id)?.is_some() {
+        fail SessionError.AlreadyExists
+    }
+    store_prepare(store)?
+    let chosen = format
+    if format is SessionFormat.Binary {
+        let blocked: bool = std.sys.Fs.exists(session_path(store.directory, id, SessionFormat.Binary)) catch {
+            std.sys.IoError { .. } => true,
+        }
+        if blocked {
+            chosen = SessionFormat.Jsonl
+        }
+    }
+    let path = session_path(store.directory, id, chosen)
+    let first: Result<SessionWriter, SessionError> = try { Result.Ok(writer_create(path, chosen)?) } catch { error => Result.Err(error) }
+    match move first {
+        Result.Ok(writer) => writer,
+        Result.Err(error) => {
+            if chosen is SessionFormat.Jsonl {
+                fail error
+            }
+            writer_create(session_path(store.directory, id, SessionFormat.Jsonl), SessionFormat.Jsonl)?
+        },
+    }
+}
+
+pub fn SessionStore.save(store: view SessionStore, session: view AgentSession) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = store.try_save(session)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn SessionStore.try_save(store: view SessionStore, session: view AgentSession) -> u64 needs { std.sys.Fs } fails { SessionError } {
+    let writer = store.open_or_create_writer(session)?
+    defer SessionWriter.close(move writer)
+    writer.save(session)?
+}
+
+pub fn SessionStore.open_or_create_writer(store: view SessionStore, session: view AgentSession) -> SessionWriter needs { std.sys.Fs } fails { SessionError } {
+    if store_locate(store, session.id)? is .Some(file) {
+        return writer_open(file.path, file.format)?
+    }
+    store_create(store, session.id, store.format)?
+}
+
+pub fn SessionStore.add_image(
+    store: view SessionStore,
+    session: view AgentSession,
+    mime_type: str,
+    bytes: [u8],
+    now_ms: u64,
+) -> ImageRef needs { std.sys.Fs } fails { SessionError } {
+    let writer = store.open_or_create_writer(session)?
+    defer SessionWriter.close(move writer)
+    if writer.staged_for.len() > 0 {
+        let _ = writer.save(session)?
+    }
+    writer.add_image(mime_type, bytes, now_ms)?
+}
+
+pub fn SessionStore.read_image(store: view SessionStore, id: str, blob_id: u64) -> Vec<u8> needs { std.sys.Fs } fails { SessionError } {
+    let reader = store.open_reader(id)?
+    defer SessionReader.close(move reader)
+    reader.read_image(blob_id)?
+}
+
+pub fn SessionStore.load(store: view SessionStore, id: str) -> Option<AgentSession> needs { std.sys.Fs } {
+    try {
+        Option.Some(store.try_load(id)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+pub fn SessionStore.try_load(store: view SessionStore, id: str) -> AgentSession needs { std.sys.Fs } fails { SessionError } {
+    let reader = store.open_reader(id)?
+    defer SessionReader.close(move reader)
+    let session = reader.session()?
+    session.id = id.clone()
+    session
+}
+
+pub fn SessionStore.tail(store: view SessionStore, id: str, count: u64) -> Vec<SessionEntry> needs { std.sys.Fs } fails { SessionError } {
+    let reader = store.open_reader(id)?
+    defer SessionReader.close(move reader)
+    reader.tail(count)?
+}
+
+pub fn SessionStore.list(store: view SessionStore) -> Vec<SessionSummary> needs { std.sys.Fs } {
+    let summaries = Vec.new<SessionSummary>()
+    let entries = std.sys.Fs.list(store.directory) catch {
+        std.sys.IoError { .. } => return summaries,
+    }
+    for entry in entries {
+        let .Some(file) = session_file_from_name(store.directory, entry.name) else {
+            continue
+        }
+        let summary: Option<SessionSummary> = try { Option.Some(read_summary(file)?) } catch { _ => Option.None }
+        if summary is .Some(value) {
+            summaries.push(value.clone())
+        }
+    }
+    summaries.sort_by { a, b =>
+        if a.updated_at_ms > b.updated_at_ms {
+            std.Ordering.Less
+        } else if a.updated_at_ms < b.updated_at_ms {
+            std.Ordering.Greater
+        } else {
+            std.text.cmp(a.id, b.id)
+        }
+    }
+    summaries
+}
+
+priv fn session_file_from_name(directory: str, name: str) -> Option<SessionFile> {
+    let format = if name.ends_with(JSONL_SUFFIX) {
+        SessionFormat.Jsonl
+    } else if name.ends_with(BINARY_SUFFIX) {
+        SessionFormat.Binary
+    } else {
+        return .None
+    }
+    let suffix_length = match format {
+        SessionFormat.Binary => BINARY_SUFFIX.len(),
+        SessionFormat.Jsonl => JSONL_SUFFIX.len(),
+    }
+    let .Some(id) = sanitize_session_id(name[0..name.len() - suffix_length].clone()) else {
+        return .None
+    }
+    .Some(SessionFile { id, path: std.path.join(directory, name), format })
+}
+
+priv fn read_summary(file: view SessionFile) -> SessionSummary needs { std.sys.Fs } fails { SessionError } {
+    let reader = open_session_file(file.path, file.format)?
+    defer SessionReader.close(move reader)
+    SessionSummary {
+        id: file.id.clone(),
+        title: reader_title(mut reader)?,
+        updated_at_ms: reader.updated_at_ms,
+        message_count: reader.state.messages,
+        model_id: reader_model(mut reader)?.id,
+        format: file.format,
+    }
+}
+
+pub fn SessionStore.delete(store: view SessionStore, id: str) -> bool needs { std.sys.Fs } {
+    try {
+        store.try_delete(id)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn SessionStore.try_delete(store: view SessionStore, id: str) needs { std.sys.Fs } fails { SessionError } {
+    let writer = store.open_writer(id)?
+    defer SessionWriter.close(move writer)
+    std.sys.Fs.remove(writer.reader.path) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(writer.reader.path, kind),
+    }
+}
+
+pub fn SessionStore.move_leaf(store: view SessionStore, id: str, target: u64, now_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    let writer = store.open_writer(id)?
+    defer SessionWriter.close(move writer)
+    writer.move_leaf(target, now_ms)?
+}
+
+priv fn convert_body(kind: u16, from: SessionFormat, to: SessionFormat, bytes: [u8]) -> std.bytes.Bytes fails { std.Malformed, std.json.Bad } {
+    if from == to {
+        let same = std.bytes.Bytes.with_capacity(bytes.len)
+        same.push_bytes(bytes)
+        return same
+    }
+    if kind == KIND_META {
+        encode_meta(to, decode_meta(from, bytes)?)
+    } else if kind == KIND_MESSAGE {
+        encode_message(to, decode_message(from, bytes)?)
+    } else if kind == KIND_MODEL {
+        encode_model(to, decode_model(from, bytes)?)
+    } else if kind == KIND_COMPACTION {
+        encode_compaction(to, decode_compaction(from, bytes)?)
+    } else if kind == KIND_USAGE {
+        encode_usage(to, decode_usage(from, bytes)?)
+    } else {
+        encode_text(to, decode_text(from, bytes)?)
+    }
+}
+
+priv struct SessionCopy {
+    id: str
+    report: SessionCopyReport = SessionCopyReport {}
+    dropped: Map<u64, u64> = Map.new()
+}
+
+priv fn SessionCopy.resolve(copy: view SessionCopy, id: u64) -> u64 {
+    copy.dropped.lookup(id) ?? id
+}
+
+priv fn copy_image(mut copy: SessionCopy, mut source: SessionReader, mut target: SessionWriter, blob_id: u64) needs { std.sys.Fs } fails { SessionError } {
+    let .Some(index) = source.blob_ids.lookup(blob_id) else {
+        copy.report.skipped += 1
+        return
+    }
+    if source.format == target.reader.format {
+        writer_copy_blob(mut target, mut source, index)?
+        copy.report.images += 1
+        return
+    }
+    let bytes = source.read_image(blob_id) catch {
+        SessionError.Damaged { .. } => {
+            copy.report.skipped += 1
+            return
+        },
+        _ => ?,
+    }
+    writer_image(mut target, source.blobs[index].meta, blob_id, bytes, source.blobs[index].frame.at_ms)?
+    copy.report.images += 1
+}
+
+priv fn copy_frame(mut copy: SessionCopy, mut source: SessionReader, mut target: SessionWriter, frame: FrameRef) needs { std.sys.Fs } fails { SessionError } {
+    let parent = copy.resolve(frame.parent)
+    let body: Option<std.bytes.Bytes> = if frame.kind == KIND_UNKNOWN || frame.kind >= KIND_NAMES.len() {
+        .None
+    } else {
+        copied_body(copy, mut source, target.reader.format, frame, parent)?
+    }
+    let .Some(bytes) = body else {
+        copy.report.skipped += 1
+        if frame.flags & FLAG_NODE != 0 {
+            copy.dropped.insert(frame.id, parent)
+        }
+        return
+    }
+    let head = FrameHead { kind: frame.kind, flags: frame.flags, id: frame.id, parent, at_ms: frame.at_ms }
+    writer_push(mut target, move head, copy.resolve(frame.leaf), frame.messages, bytes)?
+    copy.report.entries += 1
+}
+
+priv fn copied_body(
+    copy: view SessionCopy,
+    mut source: SessionReader,
+    format: SessionFormat,
+    frame: FrameRef,
+    parent: u64,
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { SessionError } {
+    if frame.kind == KIND_LEAF {
+        return .Some(encode_text(format, session_id_hex(parent)))
+    }
+    try {
+        reader_body(mut source, frame)?
+        if frame.kind == KIND_META {
+            let meta = decode_meta(source.format, source.body.view_of())?
+            meta.id = copy.id.clone()
+            Option.Some(encode_meta(format, meta))
+        } else {
+            Option.Some(convert_body(frame.kind, source.format, format, source.body.view_of())?)
+        }
+    } catch {
+        SessionError.Damaged { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+        std.json.Bad { .. } => Option.None,
+        _ => ?,
+    }
+}
+
+priv fn copy_all(mut source: SessionReader, mut target: SessionWriter, id: str) -> SessionCopyReport needs { std.sys.Fs } fails { SessionError } {
+    reader_index(mut source)?
+    let copy = SessionCopy { id: id.clone() }
+    for index in 0..source.frames.len() {
+        let frame = source.frames[index]
+        if frame.kind == KIND_BLOB {
+            copy_image(mut copy, mut source, mut target, frame.id)?
+        } else {
+            copy_frame(mut copy, mut source, mut target, frame)?
+        }
+    }
+    writer_publish(mut target)?
+    copy.report
+}
+
+priv fn copy_path(mut source: SessionReader, mut target: SessionWriter, id: str, leaf: u64, now_ms: u64) -> SessionCopyReport needs { std.sys.Fs } fails { SessionError } {
+    let path = reader_path(mut source, leaf)?
+    let format = target.reader.format
+    let meta = reader_meta(mut source)?
+    meta.title = reader_title(mut source)?
+    meta.forked_from = meta.id.clone()
+    meta.id = id.clone()
+    meta.created_at_ms = now_ms
+    writer_note(mut target, KIND_META, now_ms, encode_meta(format, meta))?
+    writer_note(mut target, KIND_MODEL, now_ms, encode_model(format, reader_model(mut source)?))?
+    let level = reader_text(mut source, source.state.thinking_at)?
+    if level.len() > 0 {
+        writer_note(mut target, KIND_THINKING, now_ms, encode_text(format, level))?
+    }
+    let copy = SessionCopy { id: id.clone() }
+    let members = Set.new<u64>()
+    let images = Set.new<u64>()
+    members.insert(0)
+    for index in path {
+        let frame = source.frames[index]
+        members.insert(frame.id)
+        if frame.flags & FLAG_IMAGES != 0 {
+            if reader_entry_body(mut source, frame)? is SessionEntryBody.Message(message) {
+                for image in message.images {
+                    if images.insert(image.blob_id) {
+                        copy_image(mut copy, mut source, mut target, image.blob_id)?
+                    }
+                }
+            }
+        }
+        copy_frame(mut copy, mut source, mut target, frame)?
+    }
+    let usage: Option<FrameRef> = .None
+    for frame in source.frames {
+        if frame.kind == KIND_USAGE && members.contains(frame.parent) {
+            usage = .Some(frame)
+        }
+    }
+    if usage is .Some(frame) {
+        let latest = frame
+        latest.at_ms = now_ms
+        latest.leaf = leaf
+        latest.parent = leaf
+        latest.messages = target.reader.state.messages
+        copy_frame(mut copy, mut source, mut target, latest)?
+    }
+    writer_publish(mut target)?
+    copy.report
+}
+
+pub fn SessionStore.fork(store: view SessionStore, id: str, entry_id: u64, new_id: str, now_ms: u64) -> SessionCopyReport needs { std.sys.Fs } fails { SessionError } {
+    let source = store.open_reader(id)?
+    defer SessionReader.close(move source)
+    let target = store_create(store, new_id, source.format)?
+    defer SessionWriter.close(move target)
+    copy_path(mut source, mut target, new_id, entry_id, now_ms)?
+}
+
+pub fn SessionStore.clone_session(store: view SessionStore, id: str, new_id: str, now_ms: u64) -> SessionCopyReport needs { std.sys.Fs } fails { SessionError } {
+    let source = store.open_reader(id)?
+    defer SessionReader.close(move source)
+    let target = store_create(store, new_id, source.format)?
+    defer SessionWriter.close(move target)
+    let leaf = source.leaf()
+    copy_path(mut source, mut target, new_id, leaf, now_ms)?
+}
+
+pub fn SessionStore.export_jsonl(store: view SessionStore, id: str, path: str) -> SessionCopyReport needs { std.sys.Fs } fails { SessionError } {
+    let source = store.open_reader(id)?
+    defer SessionReader.close(move source)
+    if path_is_taken(path)? {
+        fail SessionError.AlreadyExists
+    }
+    let target = writer_create(path, SessionFormat.Jsonl)?
+    defer SessionWriter.close(move target)
+    copy_all(mut source, mut target, id)?
+}
+
+pub fn SessionStore.import_jsonl(store: view SessionStore, path: str, new_id: str) -> SessionCopyReport needs { std.sys.Fs } fails { SessionError } {
+    let source = open_session_file(path, SessionFormat.Jsonl)?
+    defer SessionReader.close(move source)
+    let target = store_create(store, new_id, store.format)?
+    defer SessionWriter.close(move target)
+    copy_all(mut source, mut target, new_id)?
+}

@@ -61,15 +61,8 @@ pub fn openai_responses_stream(
     let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
     let max_attempts: u64 = max_retries_capped + 1u64
 
-    let payload_result: Result<str, std.json.Bad> = try {
-        Result.Ok { value: openai_responses_encode_request(config.model.id, request, max_output_tokens, temperature)? }
-    } catch {
-        error => Result.Err { error },
-    }
-    let payload: str = match payload_result {
-        Result.Ok { value } => value,
-        Result.Err { error } => {
-            let _ = error
+    let payload: str = openai_responses_encode_request(config.model.id, request, max_output_tokens, temperature, config.model.supports_images) catch {
+        std.json.Bad { .. } => {
             let message: str = "Failed to encode OpenAI Responses request JSON"
             let _ = on_event(ProviderEvent.Error {
                 message: message.clone(),
@@ -87,14 +80,8 @@ pub fn openai_responses_stream(
         },
     }
 
-    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
-        Result.Ok { value: openai_responses_build_request(endpoint, api_key, azure, payload, request.timeout_ms)? }
-    } catch {
-        error => Result.Err { error },
-    }
-    let base_request: http.ClientRequest = match built_request {
-        Result.Ok { value } => value,
-        Result.Err { error } => {
+    let base_request: http.ClientRequest = openai_responses_build_request(config, request.messages, endpoint, api_key, azure, move payload, request.timeout_ms) catch {
+        error => {
             let _ = error
             let message: str = "Invalid OpenAI Responses request headers"
             let _ = on_event(ProviderEvent.Error {
@@ -132,6 +119,7 @@ pub fn openai_responses_stream(
         )
         let emitted: bool = outcome.emitted
         let result: ProviderStreamResult = outcome.result
+        result.error_message = without_request_secrets(base_request, result.error_message)
         result.attempts = attempt
         let failed: bool = match result.status {
             ProviderStatus.Failed => true,
@@ -293,7 +281,11 @@ priv fn openai_responses_write_function_call(mut w: std.json.Writer, call: view 
     w.end_object()
 }
 
-priv fn openai_responses_write_input_message(mut w: std.json.Writer, message: view ProviderMessage) {
+priv fn openai_responses_write_input_message(
+    mut w: std.json.Writer,
+    message: view ProviderMessage,
+    accepts_images: bool,
+) {
     match message.role {
         ProviderRole.System => {
             w.begin_object()
@@ -301,18 +293,7 @@ priv fn openai_responses_write_input_message(mut w: std.json.Writer, message: vi
             w.field_str("content", message.content)
             w.end_object()
         },
-        ProviderRole.User => {
-            w.begin_object()
-            w.field_str("role", "user")
-            w.key("content")
-            w.begin_array()
-            w.begin_object()
-            w.field_str("type", "input_text")
-            w.field_str("text", message.content)
-            w.end_object()
-            w.end_array()
-            w.end_object()
-        },
+        ProviderRole.User => image_write_responses_user(mut w, message, accepts_images),
         ProviderRole.Assistant => {
             if !message.content.is_empty() {
                 w.begin_object()
@@ -335,13 +316,7 @@ priv fn openai_responses_write_input_message(mut w: std.json.Writer, message: vi
                 openai_responses_write_function_call(mut w, call)
             }
         },
-        ProviderRole.Tool => {
-            w.begin_object()
-            w.field_str("type", "function_call_output")
-            w.field_str("call_id", message.tool_call_id)
-            w.field_str("output", message.content)
-            w.end_object()
-        },
+        ProviderRole.Tool => image_write_responses_tool_output(mut w, message, accepts_images),
     }
 }
 
@@ -350,10 +325,11 @@ priv fn openai_responses_encode_request(
     request: view ProviderRequest,
     max_output_tokens: Option<u64>,
     temperature: Option<f64>,
+    accepts_images: bool,
 ) -> str fails { std.json.Bad } {
     let trimmed_model: str = configured_model_id.trim()
     let model_id: str = if trimmed_model.is_empty() { DEFAULT_OPENAI_MODEL_ID.clone() } else { trimmed_model }
-    let w: std.json.Writer = std.json.Writer.new()
+    let w: std.json.Writer = request_json_writer(request)
     w.begin_object()
     w.field_str("model", model_id)
     w.field_bool("stream", true)
@@ -364,7 +340,7 @@ priv fn openai_responses_encode_request(
     w.key("input")
     w.begin_array()
     for message in request.messages {
-        openai_responses_write_input_message(mut w, message)
+        openai_responses_write_input_message(mut w, message, accepts_images)
     }
     w.end_array()
     match max_output_tokens {
@@ -388,10 +364,12 @@ priv fn openai_responses_encode_request(
 }
 
 priv fn openai_responses_build_request(
+    config: view ProviderConfig,
+    messages: view Vec<ProviderMessage>,
     endpoint: str,
     api_key: str,
     azure: bool,
-    payload: str,
+    move payload: str,
     timeout_ms: u64,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
     let effective_timeout: u64 = openai_responses_effective_timeout_ms(timeout_ms)
@@ -406,16 +384,14 @@ priv fn openai_responses_build_request(
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
     let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
     let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
-    let request: http.ClientRequest = request.with_json_body(payload)
+    let request: http.ClientRequest = request_with_json_payload(move request, move payload)
+    let request: http.ClientRequest = request_with_copilot_headers(move request, config, messages)?
     let request: http.ClientRequest = if azure && !api_key.is_empty() {
         request.with_header("api-key", api_key)?
     } else {
         request
     }
-    if !api_key.is_empty() {
-        return request.with_bearer(api_key)?
-    }
-    request
+    request_with_bearer_auth(move request, config, api_key)?
 }
 
 priv fn openai_responses_stream_config() -> http.StreamConfig {
@@ -1780,9 +1756,8 @@ priv fn openai_responses_run_attempt(
     on_event: ProviderEvent -> bool,
 ) -> OpenAiResponsesAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let stream_config: http.StreamConfig = openai_responses_stream_config()
-    let request_copy: http.ClientRequest = base_request.clone()
     let opened: Result<http.HttpStream, http.ClientError> = try {
-        Result.Ok { value: openai_responses_open_stream(request_copy, cancel, stream_config)? }
+        Result.Ok { value: openai_responses_open_stream(base_request, cancel, stream_config)? }
     } catch {
         error => Result.Err { error },
     }

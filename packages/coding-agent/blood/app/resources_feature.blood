@@ -1,0 +1,349 @@
+namespace pi_coding_agent
+
+priv const TRUST_REQUEST_ID: str = "resources:trust"
+priv const SKILL_REQUEST_ID: str = "resources:skill"
+priv const SKILL_COMMAND_NAME: str = "skill:"
+priv const TRUST_ANSWER: str = "trust"
+priv const TRUST_SESSION_ANSWER: str = "session"
+priv const TRUST_DENY_ANSWER: str = "deny"
+priv const MAX_SHOWN_DIAGNOSTICS: u64 = 5
+priv const SHARED_AGENT_DIR: str = ".pi/agent"
+priv const OUTSIDE_SKILL_NOTE: str = "\n\nThe skill folder is outside the workspace. The read and list tools cannot open files in it; use run_command with an absolute path if you need one."
+
+priv struct ResourceFolders {
+    own: Option<str>
+    shared: str
+    home: str
+}
+
+pub struct ResourcesFeature {
+    pub project_trusted: bool = false,
+    pub loaded: pi_agent_resources.Resources = pi_agent_resources.Resources {},
+    pub prompt_sections: str = "",
+    pub session_trust: Option<bool> = Option.None,
+    pub trust_question_pending: bool = false,
+    pub reported: Vec<pi_agent_resources.ResourceDiagnostic> = Vec.new<pi_agent_resources.ResourceDiagnostic>(),
+}
+
+pub fn resources_commands() -> Vec<pi_coding_ui.UiCommand> {
+    [
+        pi_coding_ui.UiCommand { name: "skills", description: "Choose a skill to use" },
+        pi_coding_ui.UiCommand { name: "reload", description: "Reload skills, prompt templates, themes and context files" },
+        pi_coding_ui.UiCommand { name: "trust", description: "Show or change trust for this project" },
+    ]
+}
+
+priv fn resource_folders() -> ResourceFolders needs { std.sys.Env, std.sys.Fs } {
+    let own = pi_provider.auth_dir()
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 {
+        return ResourceFolders { own: .Some(own), shared: "", home }
+    }
+    let shared = std.path.join(home, SHARED_AGENT_DIR)
+    let is_shared = is_inside(std.path.normalize(own), std.path.normalize(shared))
+        || is_inside(resolved_path(own), resolved_path(shared))
+    ResourceFolders { own: if is_shared { .None } else { .Some(own) }, shared, home }
+}
+
+priv fn is_inside(path: str, directory: str) -> bool {
+    path == directory || std.path.is_under_in(std.path.host_flavor(), path, directory)
+}
+
+priv fn resolved_path(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => std.path.normalize(path),
+    }
+}
+
+priv fn saved_project_trust(
+    agent_dir: str,
+    workspace: str,
+) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } fails { pi_agent_resources.ResourceDiagnostic } {
+    if pi_agent_resources.read_trust_decision(agent_dir, workspace)? is .Some(entry) {
+        .Some(entry.trusted)
+    } else {
+        .None
+    }
+}
+
+pub fn CodingApp.load_app_resources(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let folders = resource_folders()
+    let workspace = resolved_path(app.config.workspace_root)
+    let trust_problem: Option<pi_agent_resources.ResourceDiagnostic> = .None
+    let decision = app.resources_feature.session_trust
+    if decision is .None && folders.own is .Some(own) {
+        decision = saved_project_trust(own, workspace) catch {
+            diagnostic => {
+                trust_problem = .Some(diagnostic)
+                .Some(false)
+            }
+        }
+    }
+    let trusted = decision == .Some(true)
+    app.resources_feature.project_trusted = trusted
+    app.resources_feature.trust_question_pending = decision is .None
+        && pi_agent_resources.trust_requiring_resources(workspace, folders.home).len() > 0
+    let loaded = pi_agent_resources.load_resources(pi_agent_resources.ResourceOptions {
+        cwd: workspace.clone(),
+        agent_dir: folders.own ?? "",
+        home_dir: folders.home,
+        shared_user_dir: folders.shared,
+        project_trusted: trusted,
+    })
+    if trust_problem is .Some(problem) {
+        loaded.diagnostics.push(problem.clone())
+    }
+    let commands = ui_commands()
+    add_resource_commands(mut loaded, mut commands)
+    app.resources_feature.prompt_sections = pi_agent_resources.build_prompt_sections(loaded, .Some(.Command), workspace)
+    app.resources_feature.loaded = loaded
+    app.ui.set_slash_commands(commands)
+    app.report_resource_diagnostics()
+}
+
+priv fn add_resource_commands(mut loaded: pi_agent_resources.Resources, mut commands: Vec<pi_coding_ui.UiCommand>) {
+    let taken = Set.new<str>()
+    taken.insert("exit")
+    for command in commands {
+        taken.insert(command.name.clone())
+    }
+    for skill in loaded.skills {
+        let name = "${SKILL_COMMAND_NAME}${skill.name}"
+        taken.insert(name.clone())
+        commands.push(pi_coding_ui.UiCommand {
+            name,
+            description: skill.description.clone(),
+            argument_hint: "[request]",
+        })
+    }
+    for template in loaded.prompt_templates {
+        if taken.contains(template.name) {
+            loaded.diagnostics.push(pi_agent_resources.ResourceDiagnostic {
+                severity: .Collision,
+                kind: .PromptTemplate,
+                message: "/${template.name} is already a command, so this template cannot be used. Rename the file",
+                path: template.path.clone(),
+            })
+            continue
+        }
+        commands.push(pi_coding_ui.UiCommand {
+            name: template.name.clone(),
+            description: template.description.clone(),
+            argument_hint: if template.argument_hint is .Some(hint) { hint.clone() } else { "" },
+        })
+    }
+}
+
+priv fn CodingApp.report_resource_diagnostics(mut app: CodingApp) {
+    let fresh = Vec.new<pi_agent_resources.ResourceDiagnostic>()
+    for diagnostic in app.resources_feature.loaded.diagnostics {
+        if !app.resources_feature.reported.contains(diagnostic) {
+            fresh.push(diagnostic.clone())
+        }
+    }
+    if fresh.len() == 0 {
+        return
+    }
+    app.ui.add_system_message(resource_diagnostics_text(fresh))
+    app.resources_feature.reported.append_move(move fresh)
+}
+
+priv fn resource_diagnostics_text(diagnostics: Vec<pi_agent_resources.ResourceDiagnostic>) -> str {
+    let text = "**Resource problems**\n"
+    let shown = std.num.min(diagnostics.len(), MAX_SHOWN_DIAGNOSTICS)
+    for i in 0..shown {
+        let diagnostic: view pi_agent_resources.ResourceDiagnostic = diagnostics[i]
+        text.push("\n- ${diagnostic.message}: `${diagnostic.path}`")
+        if diagnostic.winner_path.len() > 0 {
+            text.push(" (using `${diagnostic.winner_path}`)")
+        }
+    }
+    if diagnostics.len() > shown {
+        text.push("\n- ${diagnostics.len() - shown} more")
+    }
+    text
+}
+
+priv fn CodingApp.ask_pending_trust(mut app: CodingApp) needs { std.sys.Fs } {
+    if app.resources_feature.trust_question_pending
+        && !app.busy
+        && app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None {
+        app.show_trust_picker("Load .pi and .agents resources from ${resolved_path(app.config.workspace_root)}?")
+    }
+}
+
+priv fn CodingApp.show_trust_picker(mut app: CodingApp, title: str) {
+    app.ui.show_picker(pi_coding_ui.UiPicker {
+        id: TRUST_REQUEST_ID,
+        title: title.clone(),
+        options: [
+            pi_coding_ui.UiPickerOption { value: TRUST_ANSWER, label: "Trust", description: "Load them now and next time" },
+            pi_coding_ui.UiPickerOption {
+                value: TRUST_SESSION_ANSWER,
+                label: "Trust for this session",
+                description: "Load them until the app closes",
+            },
+            pi_coding_ui.UiPickerOption { value: TRUST_DENY_ANSWER, label: "Do not trust", description: "Keep them off" },
+        ],
+    })
+}
+
+priv fn CodingApp.apply_trust_answer(mut app: CodingApp, answer: str, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let trusted = answer != TRUST_DENY_ANSWER
+    app.resources_feature.session_trust = .Some(trusted)
+    if answer != TRUST_SESSION_ANSWER {
+        if resource_folders().own is .Some(own) {
+            let update = pi_agent_resources.TrustUpdate {
+                path: resolved_path(app.config.workspace_root),
+                decision: .Some(trusted),
+            }
+            let saved = try pi_agent_resources.save_trust_decisions(own, [update])
+            if saved is .Err(diagnostic) {
+                app.ui.add_error_message("Trust was not saved and applies to this session only: ${diagnostic.message} (${diagnostic.path})")
+            } else {
+                app.resources_feature.session_trust = .None
+            }
+        } else {
+            app.ui.add_error_message("Trust was not saved and applies to this session only: ${pi_provider.BLOOD_AGENT_DIR_ENV} points into ~/.pi/agent, which this app only reads")
+        }
+    }
+    app.load_app_resources()
+    app.ui.flash(if trusted { "Project trusted" } else { "Project not trusted" }, now_ms)
+}
+
+pub fn CodingApp.start_resources(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let _ = now_ms
+    app.load_app_resources()
+    app.ask_pending_trust()
+}
+
+pub fn CodingApp.poll_resources(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let _ = now_ms
+    app.ask_pending_trust()
+}
+
+pub fn CodingApp.stop_resources(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+}
+
+pub fn CodingApp.run_resources_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    match name {
+        "reload" => {
+            app.resources_feature.reported.clear()
+            app.load_app_resources()
+            app.ask_pending_trust()
+            let loaded: view pi_agent_resources.Resources = app.resources_feature.loaded
+            app.ui.flash(
+                "Reloaded ${loaded.skills.len()} skills, ${loaded.prompt_templates.len()} templates, ${loaded.themes.len()} themes, ${loaded.context_files.len()} context files",
+                now_ms,
+            )
+            true
+        },
+        "trust" => {
+            app.show_trust_picker(if app.resources_feature.project_trusted {
+                "Project trust: trusted"
+            } else {
+                "Project trust: not trusted"
+            })
+            true
+        },
+        "skills" => {
+            app.show_skill_picker()
+            true
+        },
+        _ => app.run_loaded_command(name, argument, now_ms),
+    }
+}
+
+priv fn CodingApp.show_skill_picker(mut app: CodingApp) {
+    let options = Vec.new<pi_coding_ui.UiPickerOption>()
+    for skill in app.resources_feature.loaded.skills {
+        options.push(pi_coding_ui.UiPickerOption { value: skill.name.clone(), description: skill.description.clone() })
+    }
+    if options.len() == 0 {
+        app.ui.add_system_message("No skills found. Add one as `skills/<name>/SKILL.md` in the agent folder.")
+        return
+    }
+    app.ui.show_picker(pi_coding_ui.UiPicker { id: SKILL_REQUEST_ID, title: "Skills", options })
+}
+
+priv fn CodingApp.run_loaded_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let typed = if argument.len() > 0 { "/${name} ${argument}" } else { "/${name}" }
+    let is_skill = name.starts_with(SKILL_COMMAND_NAME)
+    let expansion = if is_skill {
+        app.expand_loaded_skill(name, argument)
+    } else {
+        pi_agent_resources.expand_prompt_template(typed, app.resources_feature.loaded.prompt_templates)
+    }
+    match expansion {
+        .NotCommand => {
+            if is_skill {
+                app.ui.add_error_message("No skill named ${name[SKILL_COMMAND_NAME.len()..]}. Type /skills to see them.")
+            }
+            is_skill
+        },
+        .Failed { diagnostic } => {
+            app.ui.add_error_message("/${name} failed: ${diagnostic.message} (${diagnostic.path})")
+            true
+        },
+        .Expanded { text } => {
+            if text.trim().len() == 0 {
+                app.ui.add_error_message("/${name} is empty, so nothing was sent")
+                return true
+            }
+            if app.session.messages.len() == 0 && app.session.title == pi_coding_core.DEFAULT_SESSION_TITLE {
+                app.session.title = pi_coding_core.generate_session_title(typed)
+            }
+            app.record_user_prompt(text, now_ms)
+            app.run_agent_turn(now_ms)
+            true
+        },
+    }
+}
+
+priv fn CodingApp.expand_loaded_skill(app: view CodingApp, name: str, argument: str) -> pi_agent_resources.CommandExpansion needs { std.sys.Fs } {
+    let expansion = pi_agent_resources.expand_skill_command("/${name}", app.resources_feature.loaded.skills)
+    let .Expanded { text } = expansion else { return expansion }
+    let prompt = text.clone()
+    let workspace = resolved_path(app.config.workspace_root)
+    for skill in app.resources_feature.loaded.skills {
+        if name[SKILL_COMMAND_NAME.len()..] == skill.name && !is_inside(resolved_path(skill.base_dir), workspace) {
+            prompt.push(OUTSIDE_SKILL_NOTE)
+            break
+        }
+    }
+    if argument.len() > 0 {
+        prompt.push("\n\n${argument}")
+    }
+    .Expanded { text: prompt }
+}
+
+pub fn CodingApp.answer_resources_request(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if request_id == TRUST_REQUEST_ID {
+        let was_pending = app.resources_feature.trust_question_pending
+        app.resources_feature.trust_question_pending = false
+        if answer is .Some(value) {
+            app.apply_trust_answer(value, now_ms)
+        } else if was_pending {
+            app.ui.flash("Project resources stay off. Type /trust to change this", now_ms)
+        }
+        return
+    }
+    if request_id == SKILL_REQUEST_ID && answer is .Some(name) {
+        app.ui.set_editor_text("/${SKILL_COMMAND_NAME}${name} ")
+    }
+}
+
+pub fn CodingApp.effective_system_prompt(app: view CodingApp) -> str {
+    let prompt = if app.resources_feature.loaded.system_prompt is .Some(custom) {
+        custom.clone()
+    } else if app.session.system_prompt.trim_view().len() == 0 {
+        pi_coding_core.default_system_prompt(app.session.workspace_root)
+    } else {
+        app.session.system_prompt.clone()
+    }
+    if app.resources_feature.prompt_sections.len() > 0 {
+        prompt.push("\n\n")
+        prompt.push(app.resources_feature.prompt_sections)
+    }
+    prompt
+}

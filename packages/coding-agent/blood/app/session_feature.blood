@@ -1,0 +1,546 @@
+namespace pi_coding_agent
+
+priv const TREE_REQUEST: str = "session:tree"
+priv const FORK_REQUEST: str = "session:fork"
+priv const IMPORT_REQUEST: str = "session:import"
+priv const BRANCH_CHOICE: str = "branch:"
+priv const BACK_CHOICE: str = "back:"
+priv const EXPORT_SUFFIX: str = ".jsonl"
+priv const WRITER_LOST: str = "The session file is no longer held open"
+priv const PICKER_OPTIONS_MAX: u64 = 100
+priv const BRANCH_OPTIONS_MAX: u64 = 50
+priv const LABEL_BYTES_MAX: u64 = 120
+
+pub struct SessionFeature {
+    pub save_error: str = ""
+    priv writer: u64 = 0
+    priv writer_session_id: str = ""
+    priv read_only_id: str = ""
+    priv read_only_leaf: u64 = 0
+}
+
+priv struct OpenedSession {
+    session: pi_coding_core.AgentSession
+    writer: u64
+    read_only_reason: str
+}
+
+pub fn session_commands() -> Vec<pi_coding_ui.UiCommand> {
+    [
+        pi_coding_ui.UiCommand { name: "tree", description: "Switch branch or go back to an earlier prompt" },
+        pi_coding_ui.UiCommand { name: "fork", description: "Start a new session from an earlier prompt" },
+        pi_coding_ui.UiCommand { name: "clone", description: "Continue in a copy of this session" },
+        pi_coding_ui.UiCommand { name: "export", description: "Save this session as a JSONL file", argument_hint: "[path]" },
+        pi_coding_ui.UiCommand { name: "import", description: "Open a JSONL file as a new session", argument_hint: "<path>" },
+    ]
+}
+
+pub fn CodingApp.start_session(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let _ = now_ms
+}
+
+pub fn CodingApp.poll_session(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let _ = now_ms
+}
+
+pub fn CodingApp.stop_session(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    app.release_session()
+}
+
+pub fn CodingApp.run_session_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    match name {
+        "tree" => app.show_tree(now_ms),
+        "fork" => app.show_fork(now_ms),
+        "clone" => app.clone_open_session(now_ms),
+        "export" => app.export_session(argument.trim()),
+        "import" => {
+            let path = argument.trim()
+            if path.len() > 0 {
+                app.import_session(path, now_ms)
+            } else {
+                app.ui.show_input(pi_coding_ui.UiInputRequest {
+                    id: IMPORT_REQUEST.clone(),
+                    title: "Import session",
+                    placeholder: "Path to a JSONL session file",
+                })
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn CodingApp.answer_session_request(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let .Some(value) = answer else {
+        app.ui.focus_editor()
+        return
+    }
+    if request_id == TREE_REQUEST {
+        app.move_in_tree(value, now_ms)
+    } else if request_id == FORK_REQUEST {
+        app.fork_from(value, now_ms)
+    } else if request_id == IMPORT_REQUEST {
+        let path = value.trim()
+        if path.len() > 0 {
+            app.import_session(path, now_ms)
+        }
+    } else {
+        app.ui.flash("Unknown request ${request_id}", now_ms)
+    }
+}
+
+pub fn CodingApp.add_session_image(mut app: CodingApp, mime_type: str, bytes: [u8], now_ms: u64) -> Result<pi_coding_core.ImageRef, str> needs { std.sys.Fs } {
+    if app.hold_session() is .Some(reason) {
+        return Result.Err(reason.clone())
+    }
+    let stored = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<pi_coding_core.ImageRef, pi_coding_core.SessionError>>(app.session_feature.writer) { mut writer =>
+        try {
+            let _ = writer.save(app.session)?
+            Result.Ok(writer.add_image(mime_type, bytes, now_ms)?)
+        } catch {
+            error => Result.Err(error),
+        }
+    }
+    match stored {
+        Option.Some(Result.Ok(image)) => Result.Ok(image.clone()),
+        Option.Some(Result.Err(error)) => Result.Err(error.message()),
+        Option.None => Result.Err(WRITER_LOST.clone()),
+    }
+}
+
+pub fn CodingApp.read_session_image(mut app: CodingApp, blob_id: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if !app.holds_session(app.session.id) {
+        return try { Result.Ok(app.store.read_image(app.session.id, blob_id)?) } catch { error => Result.Err(error.message()) }
+    }
+    let loaded = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<Vec<u8>, str>>(app.session_feature.writer) { mut writer =>
+        try { Result.Ok(writer.read_image(blob_id)?) } catch { error => Result.Err(error.message()) }
+    }
+    match move loaded {
+        Option.Some(result) => result,
+        Option.None => Result.Err(WRITER_LOST.clone()),
+    }
+}
+
+pub fn CodingApp.holds_session(app: view CodingApp, id: str) -> bool {
+    app.session_feature.writer != 0 && app.session_feature.writer_session_id == id
+}
+
+pub fn CodingApp.release_session(mut app: CodingApp) needs { std.sys.Fs } {
+    close_writer(app.session_feature.writer)
+    app.session_feature.writer = 0
+    app.session_feature.writer_session_id = ""
+}
+
+priv fn close_writer(handle: u64) needs { std.sys.Fs } {
+    if handle == 0 {
+        return
+    }
+    match move std.hot.try_box_take<pi_coding_core.SessionWriter>(handle) {
+        Option.Some(writer) => pi_coding_core.SessionWriter.close(move writer),
+        Option.None => (),
+    }
+}
+
+priv fn keep_writer(move writer: pi_coding_core.SessionWriter) -> u64 needs { std.sys.Fs } {
+    match move std.hot.try_box_new<pi_coding_core.SessionWriter>(move writer) {
+        Result.Ok(handle) => handle,
+        Result.Err(back) => {
+            pi_coding_core.SessionWriter.close(move back)
+            0
+        },
+    }
+}
+
+priv fn CodingApp.hold_session(mut app: CodingApp) -> Option<str> needs { std.sys.Fs } {
+    if app.holds_session(app.session.id) {
+        return Option.None
+    }
+    app.release_session()
+    let opened: Result<u64, str> = try {
+        Result.Ok(keep_writer(app.store.open_or_create_writer(app.session)?))
+    } catch {
+        error => Result.Err(error.message()),
+    }
+    match opened {
+        Result.Ok(handle) => {
+            if handle == 0 {
+                return Option.Some(WRITER_LOST.clone())
+            }
+            app.session_feature.writer = handle
+            app.session_feature.writer_session_id = app.session.id.clone()
+            app.session_feature.read_only_id = ""
+            Option.None
+        },
+        Result.Err(reason) => Option.Some(reason.clone()),
+    }
+}
+
+pub fn CodingApp.save_open_session(mut app: CodingApp) -> Result<(), str> needs { std.sys.Fs } {
+    if app.session_feature.read_only_id == app.session.id && app.session_feature.read_only_leaf == app.session.leaf() {
+        return Result.Ok(())
+    }
+    if app.hold_session() is .Some(reason) {
+        return Result.Err(reason.clone())
+    }
+    let failure = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Option<str>>(app.session_feature.writer) { mut writer =>
+        try {
+            let _ = writer.save(app.session)?
+            Option.None
+        } catch {
+            pi_coding_core.SessionError.NotFound => Option.Some("its file was moved or deleted"),
+            error => Option.Some(error.message()),
+        }
+    }
+    match failure {
+        Option.Some(Option.None) => Result.Ok(()),
+        Option.Some(Option.Some(reason)) => {
+            app.release_session()
+            Result.Err(reason.clone())
+        },
+        Option.None => {
+            app.release_session()
+            Result.Err(WRITER_LOST.clone())
+        },
+    }
+}
+
+priv fn open_session(store: view pi_coding_core.SessionStore, id: str) -> OpenedSession needs { std.sys.Fs } fails { pi_coding_core.SessionError } {
+    let refused: Result<OpenedSession, str> = try {
+        Result.Ok(open_for_writing(store, id)?)
+    } catch {
+        pi_coding_core.SessionError.NotFound => fail pi_coding_core.SessionError.NotFound,
+        error => Result.Err(error.message()),
+    }
+    match move refused {
+        Result.Ok(opened) => opened,
+        Result.Err(reason) => OpenedSession { session: store.try_load(id)?, writer: 0, read_only_reason: reason },
+    }
+}
+
+priv fn open_for_writing(store: view pi_coding_core.SessionStore, id: str) -> OpenedSession needs { std.sys.Fs } fails { pi_coding_core.SessionError } {
+    let writer = store.open_writer(id)?
+    errdefer pi_coding_core.SessionWriter.close(move writer)
+    let session = writer.session()?
+    session.id = id.clone()
+    let handle = keep_writer(move writer)
+    OpenedSession { session, writer: handle, read_only_reason: if handle == 0 { WRITER_LOST } else { "" } }
+}
+
+pub fn CodingApp.switch_session(mut app: CodingApp, id: str, now_ms: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if app.session.messages.len() > 0 {
+        app.persist_session()
+    }
+    let lost = app.unsaved_reason()
+    if !app.replace_session(id, now_ms) {
+        return false
+    }
+    app.warn_unsaved(lost)
+    true
+}
+
+pub fn CodingApp.unsaved_reason(app: view CodingApp) -> str {
+    if app.session_save_failed { app.session_feature.save_error.clone() } else { "" }
+}
+
+pub fn CodingApp.warn_unsaved(mut app: CodingApp, reason: str) {
+    if reason.len() > 0 {
+        app.ui.add_error_message("The last changes to the previous session were not saved: ${reason}")
+    }
+}
+
+priv fn CodingApp.replace_session(mut app: CodingApp, id: str, now_ms: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let opened: Result<OpenedSession, str> = try { Result.Ok(open_session(app.store, id)?) } catch { error => Result.Err(error.message()) }
+    match move opened {
+        Result.Ok(value) => {
+            app.release_session()
+            let OpenedSession { session, writer, read_only_reason } = value
+            app.session_feature = SessionFeature { writer, writer_session_id: if writer == 0 { "" } else { id.clone() } }
+            app.session_save_failed = false
+            app.show_session(session, now_ms)
+            if writer == 0 {
+                app.session_feature.read_only_id = id.clone()
+                app.session_feature.read_only_leaf = app.session.leaf()
+                app.ui.add_error_message("Read only: ${read_only_reason}. New messages here will not be saved. Use /clone to continue in a copy.")
+            }
+            true
+        },
+        Result.Err(reason) => {
+            app.ui.flash("Could not open the session: ${reason}", now_ms)
+            false
+        },
+    }
+}
+
+priv fn CodingApp.show_session(mut app: CodingApp, move session: pi_coding_core.AgentSession, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    app.session = session
+    app.config.provider.apply_model(app.session.model.clone())
+    app.session.model = app.config.provider.model.clone()
+    app.stream_error_message = ""
+    app.ui.update_model_label(app_model_label(app.config))
+    app.rebuild_transcript(now_ms)
+    app.refresh_chrome()
+    app.ui.close_overlay()
+    app.ui.focus_editor()
+}
+
+priv fn option_label(text: str) -> str {
+    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), LABEL_BYTES_MAX))
+    let head: view str = text[0..end]
+    let label = ""
+    for c in head.chars() {
+        if c <= 0x20 || (c >= 0x7F && c < 0xA0) {
+            if label.len() > 0 && !label.ends_with(" ") {
+                label.push(" ")
+            }
+        } else {
+            std.text.push_char(mut label, c)
+        }
+    }
+    if label.len() == 0 { "(no text)" } else { label }
+}
+
+priv fn prompt_options(session: view pi_coding_core.AgentSession, limit: u64, prefix: str, description: str) -> Vec<pi_coding_ui.UiPickerOption> {
+    let options = Vec.new<pi_coding_ui.UiPickerOption>()
+    let index = session.messages.len()
+    while index > 0 && options.len() < limit {
+        index -= 1
+        let message: view pi_coding_core.ConversationMessage = session.messages[index]
+        if message.role is .User {
+            options.push(pi_coding_ui.UiPickerOption {
+                value: "${prefix}${pi_coding_core.session_id_hex(message.id)}",
+                label: option_label(message.content),
+                description: "${description} · message ${index + 1}",
+            })
+        }
+    }
+    options
+}
+
+priv fn branch_options(branches: Vec<pi_coding_core.SessionBranch>, current: u64) -> Vec<pi_coding_ui.UiPickerOption> {
+    let options = Vec.new<pi_coding_ui.UiPickerOption>()
+    for branch in branches {
+        let place = if branch.leaf == current { "current branch" } else { "branch" }
+        options.push(pi_coding_ui.UiPickerOption {
+            value: "${BRANCH_CHOICE}${pi_coding_core.session_id_hex(branch.leaf)}",
+            label: option_label(if branch.prompt.len() > 0 { branch.prompt } else { branch.reply }),
+            description: "${place} · ${branch.messages} messages · ${option_label(branch.reply)}",
+        })
+    }
+    options
+}
+
+priv fn CodingApp.tree_options(mut app: CodingApp) -> Result<Vec<pi_coding_ui.UiPickerOption>, str> needs { std.sys.Fs } {
+    let found = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<Vec<pi_coding_core.SessionBranch>, str>>(app.session_feature.writer) { mut writer =>
+        try { Result.Ok(writer.branches(BRANCH_OPTIONS_MAX)?) } catch { error => Result.Err(error.message()) }
+    }
+    match found {
+        Option.Some(Result.Ok(branches)) => {
+            let options = branch_options(branches, app.session.leaf())
+            let prompts = prompt_options(app.session, PICKER_OPTIONS_MAX - options.len(), BACK_CHOICE, "go back to before this prompt")
+            options.append_move(move prompts)
+            Result.Ok(options)
+        },
+        Option.Some(Result.Err(reason)) => Result.Err(reason.clone()),
+        Option.None => Result.Err(WRITER_LOST.clone()),
+    }
+}
+
+priv fn CodingApp.can_move_in_tree(mut app: CodingApp) -> bool needs { std.sys.Fs } {
+    app.persist_session()
+    let .Some(reason) = app.hold_session() else {
+        return true
+    }
+    app.ui.add_error_message("Cannot change the branch of this session: ${reason}. Use /clone to continue in a copy.")
+    false
+}
+
+priv fn CodingApp.show_tree(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs } {
+    if !app.can_move_in_tree() {
+        return
+    }
+    match app.tree_options() {
+        Result.Ok(options) => {
+            if options.len() == 0 {
+                app.ui.flash("This session has no messages yet", now_ms)
+            } else {
+                app.ui.show_picker(pi_coding_ui.UiPicker { id: TREE_REQUEST.clone(), title: "Session tree, newest first", options: options.clone() })
+            }
+        },
+        Result.Err(reason) => app.ui.add_error_message("Could not read the session tree: ${reason}"),
+    }
+}
+
+priv fn CodingApp.prompt_position(app: view CodingApp, id: u64) -> Option<(u64, str)> {
+    let .Some(parent) = app.session.parent_of(id) else {
+        return Option.None
+    }
+    for message in app.session.messages {
+        if message.id == id {
+            return Option.Some((parent, message.content.clone()))
+        }
+    }
+    Option.None
+}
+
+priv fn CodingApp.move_in_tree(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let goes_back = choice.starts_with(BACK_CHOICE)
+    let prefix = if goes_back { BACK_CHOICE } else { BRANCH_CHOICE }
+    let selected: Option<u64> = if choice.starts_with(prefix) { pi_coding_core.session_id_from_hex(choice[prefix.len()..]) } else { Option.None }
+    let .Some(id) = selected else {
+        app.ui.flash("Unknown branch", now_ms)
+        return
+    }
+    let target = id
+    let prompt = ""
+    if goes_back {
+        let .Some(position) = app.prompt_position(id) else {
+            app.ui.flash("That prompt is no longer in the session", now_ms)
+            return
+        }
+        target = position.0
+        prompt = position.1.clone()
+    } else if id == app.session.leaf() {
+        app.ui.focus_editor()
+        app.ui.flash("Already on this branch", now_ms)
+        return
+    }
+    if !app.can_move_in_tree() {
+        return
+    }
+    let moved = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<pi_coding_core.AgentSession, str>>(app.session_feature.writer) { mut writer =>
+        try {
+            writer.move_leaf(target, now_ms)?
+            Result.Ok(writer.session()?)
+        } catch {
+            error => Result.Err(error.message()),
+        }
+    }
+    match move moved {
+        Option.Some(Result.Ok(session)) => {
+            session.id = app.session.id.clone()
+            app.show_session(session, now_ms)
+            if goes_back {
+                app.ui.set_editor_text(prompt)
+            }
+            app.ui.flash(if goes_back { "Went back to before this prompt" } else { "Switched branch" }, now_ms)
+        },
+        Option.Some(Result.Err(reason)) => app.ui.add_error_message("Could not change the branch: ${reason}"),
+        Option.None => app.ui.add_error_message("Could not change the branch: ${WRITER_LOST}"),
+    }
+}
+
+priv fn CodingApp.show_fork(mut app: CodingApp, now_ms: u64) {
+    let options = prompt_options(app.session, PICKER_OPTIONS_MAX, "", "new session from before this prompt")
+    if options.len() == 0 {
+        app.ui.flash("This session has no messages yet", now_ms)
+        return
+    }
+    app.ui.show_picker(pi_coding_ui.UiPicker { id: FORK_REQUEST.clone(), title: "Fork from a prompt, newest first", options })
+}
+
+priv fn CodingApp.fork_from(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let position: Option<(u64, str)> = if pi_coding_core.session_id_from_hex(choice) is .Some(id) { app.prompt_position(id) } else { Option.None }
+    let .Some(found) = position else {
+        app.ui.flash("That prompt is no longer in the session", now_ms)
+        return
+    }
+    app.persist_session()
+    let new_id = unique_session_id(app.store, now_ms + 1)
+    let failure: Option<str> = try {
+        let _ = app.store.fork(app.session.id, found.0, new_id, now_ms)?
+        Option.None
+    } catch {
+        error => Option.Some(error.message()),
+    }
+    if failure is .Some(reason) {
+        app.ui.add_error_message("Could not fork the session: ${reason}")
+        return
+    }
+    if app.switch_session(new_id, now_ms) {
+        app.ui.set_editor_text(found.1)
+        app.ui.flash("Forked into a new session", now_ms)
+    }
+}
+
+priv fn CodingApp.clone_open_session(mut app: CodingApp, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if app.session.messages.len() == 0 {
+        app.ui.flash("This session has no messages yet", now_ms)
+        return
+    }
+    app.persist_session()
+    let saved_leaf = if app.session_feature.read_only_id == app.session.id { app.session_feature.read_only_leaf } else { app.session.leaf() }
+    let has_unsaved = saved_leaf != app.session.leaf()
+    let new_id = unique_session_id(app.store, now_ms + 1)
+    let failure: Option<str> = try {
+        let _ = app.store.fork(app.session.id, saved_leaf, new_id, now_ms)?
+        Option.None
+    } catch {
+        error => Option.Some(error.message()),
+    }
+    if failure is .Some(reason) {
+        app.ui.add_error_message("Could not clone the session: ${reason}")
+        return
+    }
+    let messages = if has_unsaved { app.session.messages.clone() } else { Vec.new<pi_coding_core.ConversationMessage>() }
+    let compactions = if has_unsaved { app.session.compactions.clone() } else { Vec.new<pi_coding_core.SessionCompaction>() }
+    if !app.replace_session(new_id, now_ms) {
+        return
+    }
+    if has_unsaved {
+        app.session.messages = messages
+        app.session.compactions = compactions
+        app.rebuild_transcript(now_ms)
+        app.persist_session()
+    }
+    app.ui.flash("Now working in a copy of the session", now_ms)
+}
+
+priv fn CodingApp.resolve_path(app: view CodingApp, path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("~/") {
+        if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+            return std.path.join(home, path[2..].clone())
+        }
+    }
+    std.path.join(app.config.workspace_root, path)
+}
+
+priv fn CodingApp.export_session(mut app: CodingApp, requested: str) needs { std.sys.Env, std.sys.Fs } {
+    app.persist_session()
+    let path = app.resolve_path(if requested.len() > 0 { requested.clone() } else { "${app.session.id}${EXPORT_SUFFIX}" })
+    let exported: Result<pi_coding_core.SessionCopyReport, str> = try {
+        Result.Ok(app.store.export_jsonl(app.session.id, path)?)
+    } catch {
+        pi_coding_core.SessionError.AlreadyExists => Result.Err("a file with this name already exists"),
+        pi_coding_core.SessionError.NotFound => Result.Err("the folder does not exist, or the session was never saved"),
+        error => Result.Err(error.message()),
+    }
+    match exported {
+        Result.Ok(report) => {
+            app.ui.add_system_message("Exported the session to `${path}`${skipped_note(report.skipped)}")
+        },
+        Result.Err(reason) => app.ui.add_error_message("Could not export to `${path}`: ${reason}"),
+    }
+}
+
+priv fn skipped_note(skipped: u64) -> str {
+    if skipped == 0 { "." } else { ". ${skipped} damaged or unknown entries were left out." }
+}
+
+priv fn CodingApp.import_session(mut app: CodingApp, requested: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = app.resolve_path(requested)
+    let new_id = unique_session_id(app.store, now_ms + 1)
+    let imported: Result<pi_coding_core.SessionCopyReport, str> = try {
+        Result.Ok(app.store.import_jsonl(path, new_id)?)
+    } catch {
+        pi_coding_core.SessionError.NotFound => Result.Err("there is no such file"),
+        error => Result.Err(error.message()),
+    }
+    match imported {
+        Result.Ok(report) => {
+            if app.switch_session(new_id, now_ms) {
+                app.ui.add_system_message("Imported `${path}` as a new session${skipped_note(report.skipped)}")
+            }
+        },
+        Result.Err(reason) => app.ui.add_error_message("Could not import `${path}`: ${reason}"),
+    }
+}

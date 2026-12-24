@@ -1,0 +1,87 @@
+namespace pi_agent_compaction
+
+priv const FALLBACK_CONTEXT_WINDOW: u64 = 128_000
+priv const BRANCH_SUMMARY_PREAMBLE: str = "The user explored a different conversation branch before returning here.\nSummary of that exploration:\n\n"
+
+@derive(Eq)
+pub enum BranchInstructions {
+    Default,
+    Focus { text: str },
+    Replace { text: str },
+}
+
+pub struct BranchPlan {
+    pub first_index: u64 = 0
+    pub estimated_tokens: u64 = 0
+    pub files: FileLists = FileLists {}
+}
+
+pub fn prepare_branch_summary(
+    messages: [pi_provider.ProviderMessage],
+    context_window: u64,
+    reserve_tokens: u64,
+) -> Option<BranchPlan> {
+    let window = if context_window == 0 { FALLBACK_CONTEXT_WINDOW } else { context_window }
+    let budget = window - std.num.min<u64>(reserve_tokens, window / 2)
+    let first_index = messages.len()
+    let estimated_tokens: u64 = 0
+    let index = messages.len()
+    while index > 0 {
+        index -= 1
+        if messages[index].role is .System | .Tool {
+            continue
+        }
+        let message_tokens = estimate_message_tokens(messages[index])
+        if estimated_tokens + message_tokens > budget {
+            let has_room_for_summary = estimated_tokens < budget - budget / 10
+            if has_room_for_summary && message_tokens <= reserve_tokens && summary_body(messages[index].content).is_some() {
+                first_index = index
+                estimated_tokens += message_tokens
+            }
+            break
+        }
+        first_index = index
+        estimated_tokens += message_tokens
+    }
+    if first_index == messages.len() {
+        return .None
+    }
+    .Some(BranchPlan { first_index, estimated_tokens, files: collect_files(messages) })
+}
+
+pub fn build_branch_summary_request(
+    config: view pi_provider.ProviderConfig,
+    messages: [pi_provider.ProviderMessage],
+    plan: view BranchPlan,
+    instructions: BranchInstructions,
+) -> pi_provider.ProviderRequest {
+    let prompt = std.text.Builder.new()
+    prompt.push_str("<conversation>\n")
+    let conversation_start = prompt.len()
+    for message in messages[plan.first_index..] {
+        if !(message.role is .Tool) {
+            push_conversation_message(mut prompt, message, conversation_start)
+        }
+    }
+    prompt.push_str("\n</conversation>\n\n")
+    match instructions {
+        BranchInstructions.Default => prompt.push_str(BRANCH_SUMMARY_PROMPT),
+        BranchInstructions.Focus { text } => {
+            prompt.push_str(BRANCH_SUMMARY_PROMPT)
+            push_focus(mut prompt, text)
+        },
+        BranchInstructions.Replace { text } => {
+            prompt.push_str(if text.trim_view().is_empty() { BRANCH_SUMMARY_PROMPT } else { text })
+        },
+    }
+    summary_request(config, prompt.finish())
+}
+
+pub fn finish_branch_summary(plan: view BranchPlan, text: str) -> str fails { SummaryError } {
+    if text.trim_view().is_empty() {
+        fail SummaryError.Empty
+    }
+    let summary = "${BRANCH_SUMMARY_PREAMBLE}${text}"
+    push_file_lists(mut summary, plan.files)
+    summary
+}

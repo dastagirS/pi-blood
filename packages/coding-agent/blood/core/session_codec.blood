@@ -1,40 +1,74 @@
 namespace pi_coding_core
 
-priv const MAX_SESSION_BYTES: u64 = 16_777_216
-priv const MAX_SESSION_MESSAGES: u64 = 10_000
-priv const MAX_TOOL_CALLS_PER_MESSAGE: u64 = 512
-priv const SESSION_FILE_SUFFIX: str = ".json"
+priv const MESSAGE_IS_ERROR: u8 = 1
+priv const MESSAGE_HAS_RESULT: u8 = 2
+priv const MESSAGE_OUTPUT_IS_CONTENT: u8 = 4
+priv const MESSAGE_ERROR_IS_CONTENT: u8 = 8
+priv const MESSAGE_RESULT_IS_ERROR: u8 = 16
+priv const MESSAGE_HAS_EXIT_CODE: u8 = 32
+priv const ID_HEX_DIGITS: u64 = 16
 
-@derive(Copy)
-priv enum JsonField {
-    Missing
-    Present { cursor: std.json.Cursor }
+priv struct BodyReader { at: u64 = 0 }
+
+priv fn BodyReader.advance(mut r: BodyReader, bytes: [u8], count: u64) -> u64 fails { std.Malformed } {
+    let from = r.at
+    if count > bytes.len - from {
+        fail std.Malformed { at: from }
+    }
+    r.at = from + count
+    from
 }
 
-@derive(Copy)
-priv enum JsonNext {
-    End
-    Item { cursor: std.json.Cursor }
+priv fn BodyReader.u8(mut r: BodyReader, bytes: [u8]) -> u8 fails { std.Malformed } {
+    let from = r.advance(bytes, 1)?
+    bytes[from]
 }
 
-priv fn read_field(c: std.json.Cursor, key: str) -> JsonField fails { std.json.Bad } {
-    let field = c.get_field(key) catch {
-        std.json.Bad { at, field, expected, found } => fail std.json.Bad { at, field, expected, found },
-    }
-    match field {
-        Option.Some(cursor) => JsonField.Present { cursor },
-        Option.None => JsonField.Missing,
-    }
+priv fn BodyReader.u32(mut r: BodyReader, bytes: [u8]) -> u32 fails { std.Malformed } {
+    let from = r.advance(bytes, 4)?
+    std.bytes.load_u32_le(bytes, from)
 }
 
-priv fn next_array_item(mut cursor: std.json.Cursor) -> JsonNext fails { std.json.Bad } {
-    let next = cursor.next_elem() catch {
-        std.json.Bad { at, field, expected, found } => fail std.json.Bad { at, field, expected, found },
+priv fn BodyReader.u64(mut r: BodyReader, bytes: [u8]) -> u64 fails { std.Malformed } {
+    let from = r.advance(bytes, 8)?
+    std.bytes.load_u64_le(bytes, from)
+}
+
+priv fn BodyReader.f64(mut r: BodyReader, bytes: [u8]) -> f64 fails { std.Malformed } {
+    std.f64.from_bits(r.u64(bytes)?)
+}
+
+priv fn BodyReader.text(mut r: BodyReader, bytes: [u8]) -> str fails { std.Malformed } {
+    let length = r.u32(bytes)?.to_u64()
+    let from = r.advance(bytes, length)?
+    std.bytes.to_str(bytes[from..from + length])?
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+priv fn hex_to_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.len == 0 || bytes.len > ID_HEX_DIGITS {
+        return .None
     }
-    match next {
-        Option.Some(item) => JsonNext.Item { cursor: item },
-        Option.None => JsonNext.End,
+    let value: u64 = 0
+    for index in 0..bytes.len {
+        let .Some(nibble) = std.enc.hex_nibble(bytes[index]) else {
+            return .None
+        }
+        value = (value << 4) | nibble.to_u64()
     }
+    .Some(value)
+}
+
+priv fn json_id(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    hex_to_u64(c.field(key)?.as_str_raw()?) ?? 0
 }
 
 priv fn role_name(role: pi_provider.ProviderRole) -> str {
@@ -47,77 +81,139 @@ priv fn role_name(role: pi_provider.ProviderRole) -> str {
 }
 
 priv fn role_from_name(name: str) -> pi_provider.ProviderRole {
-    let normalized = std.text.lower(std.text.trim(name))
-    if normalized == "system" {
-        pi_provider.ProviderRole.System
-    } else if normalized == "assistant" {
-        pi_provider.ProviderRole.Assistant
-    } else if normalized == "tool" {
-        pi_provider.ProviderRole.Tool
-    } else {
-        pi_provider.ProviderRole.User
+    match name {
+        "system" => pi_provider.ProviderRole.System,
+        "assistant" => pi_provider.ProviderRole.Assistant,
+        "tool" => pi_provider.ProviderRole.Tool,
+        _ => pi_provider.ProviderRole.User,
     }
 }
 
-priv fn message_output_text(message: view ConversationMessage) -> str {
+priv fn role_code(role: pi_provider.ProviderRole) -> u8 {
+    match role {
+        pi_provider.ProviderRole.System => 0,
+        pi_provider.ProviderRole.User => 1,
+        pi_provider.ProviderRole.Assistant => 2,
+        pi_provider.ProviderRole.Tool => 3,
+    }
+}
+
+priv fn role_from_code(code: u8) -> pi_provider.ProviderRole {
+    match code {
+        0 => pi_provider.ProviderRole.System,
+        2 => pi_provider.ProviderRole.Assistant,
+        3 => pi_provider.ProviderRole.Tool,
+        _ => pi_provider.ProviderRole.User,
+    }
+}
+
+priv fn message_flags(message: view ConversationMessage) -> u8 {
+    let flags: u8 = if message.is_error { MESSAGE_IS_ERROR } else { 0 }
+    if message.error.len() > 0 && message.error == message.content {
+        flags |= MESSAGE_ERROR_IS_CONTENT
+    }
     if message.tool_result is .Some(result) {
-        if result.output.len() > 0 {
-            result.output.clone()
-        } else {
-            message.content.clone()
+        flags |= MESSAGE_HAS_RESULT
+        if result.output == message.content {
+            flags |= MESSAGE_OUTPUT_IS_CONTENT
         }
-    } else {
-        message.content.clone()
+        if result.is_error {
+            flags |= MESSAGE_RESULT_IS_ERROR
+        }
+        if result.exit_code.is_some() {
+            flags |= MESSAGE_HAS_EXIT_CODE
+        }
+    }
+    flags
+}
+
+priv fn push_message(mut out: std.bytes.Bytes, message: view ConversationMessage) {
+    let flags = message_flags(message)
+    out.push_byte(role_code(message.role))
+    out.push_byte(flags)
+    push_text(mut out, message.content)
+    push_text(mut out, message.thinking)
+    push_text(mut out, message.tool_call_id)
+    push_text(mut out, message.tool_name)
+    if flags & MESSAGE_ERROR_IS_CONTENT == 0 {
+        push_text(mut out, message.error)
+    }
+    out.push_u32_le(message.tool_calls.len().to_u32())
+    for call in message.tool_calls {
+        push_text(mut out, call.id)
+        push_text(mut out, call.name)
+        push_text(mut out, call.arguments_json)
+    }
+    out.push_u32_le(message.images.len().to_u32())
+    for image in message.images {
+        out.push_u64_le(image.blob_id)
+        out.push_u64_le(image.byte_length)
+        out.push_u32_le(image.width)
+        out.push_u32_le(image.height)
+        push_text(mut out, image.mime_type)
+    }
+    if message.tool_result is .Some(result) {
+        push_text(mut out, result.call_id)
+        push_text(mut out, result.name)
+        push_text(mut out, result.title)
+        push_text(mut out, result.diff)
+        if flags & MESSAGE_OUTPUT_IS_CONTENT == 0 {
+            push_text(mut out, result.output)
+        }
+        out.push_u64_le(result.duration_ms)
+        if result.exit_code is .Some(code) {
+            out.push_u32_le(code.to_u32())
+        }
     }
 }
 
-priv fn message_error_text(message: view ConversationMessage) -> str {
-    if message.error.len() > 0 {
-        message.error.clone()
-    } else if message.is_error {
-        message.content.clone()
-    } else {
-        ""
+priv fn take_message(bytes: [u8]) -> ConversationMessage fails { std.Malformed } {
+    let r = BodyReader {}
+    let role = role_from_code(r.u8(bytes)?)
+    let flags = r.u8(bytes)?
+    let message = ConversationMessage {
+        role,
+        is_error: flags & MESSAGE_IS_ERROR != 0,
+        content: r.text(bytes)?,
+        thinking: r.text(bytes)?,
+        tool_call_id: r.text(bytes)?,
+        tool_name: r.text(bytes)?,
     }
-}
-
-priv fn write_model(mut w: std.json.Writer, model: view pi_provider.ModelSpec) {
-    w.begin_object()
-    w.field_str("id", model.id)
-    w.field_str("name", model.name)
-    w.field_str("provider", model.provider)
-    w.field_u64("context_window", model.context_window)
-    w.field_u64("max_output_tokens", model.max_output_tokens)
-    w.field_f64("input_cost_per_million", model.input_cost_per_million)
-    w.field_f64("output_cost_per_million", model.output_cost_per_million)
-    w.field_bool("supports_tools", model.supports_tools)
-    w.field_bool("supports_reasoning", model.supports_reasoning)
-    w.end_object()
-}
-
-priv fn write_tool_call(mut w: std.json.Writer, call: view pi_provider.ProviderToolCall) {
-    w.begin_object()
-    w.field_str("id", call.id)
-    w.field_str("name", call.name)
-    w.field_str("arguments_json", call.arguments_json)
-    w.end_object()
-}
-
-priv fn write_tool_result(mut w: std.json.Writer, result: view pi_agent_tools.ToolResult) {
-    w.begin_object()
-    w.field_str("call_id", result.call_id)
-    w.field_str("name", result.name)
-    w.field_str("title", result.title)
-    w.field_str("output", result.output)
-    w.field_str("diff", result.diff)
-    w.field_bool("is_error", result.is_error)
-    w.key("exit_code")
-    match result.exit_code {
-        Option.Some(code) => w.i64(code.to_i64()),
-        Option.None => w.null(),
+    message.error = if flags & MESSAGE_ERROR_IS_CONTENT != 0 { message.content.clone() } else { r.text(bytes)? }
+    let call_count = r.u32(bytes)?
+    for _ in 0..call_count {
+        message.tool_calls.push(pi_provider.ProviderToolCall {
+            id: r.text(bytes)?,
+            name: r.text(bytes)?,
+            arguments_json: r.text(bytes)?,
+        })
     }
-    w.field_u64("duration_ms", result.duration_ms)
-    w.end_object()
+    let image_count = r.u32(bytes)?
+    for _ in 0..image_count {
+        message.images.push(ImageRef {
+            blob_id: r.u64(bytes)?,
+            byte_length: r.u64(bytes)?,
+            width: r.u32(bytes)?,
+            height: r.u32(bytes)?,
+            mime_type: r.text(bytes)?,
+        })
+    }
+    if flags & MESSAGE_HAS_RESULT != 0 {
+        let result = pi_agent_tools.ToolResult {
+            call_id: r.text(bytes)?,
+            name: r.text(bytes)?,
+            title: r.text(bytes)?,
+            diff: r.text(bytes)?,
+            is_error: flags & MESSAGE_RESULT_IS_ERROR != 0,
+        }
+        result.output = if flags & MESSAGE_OUTPUT_IS_CONTENT != 0 { message.content.clone() } else { r.text(bytes)? }
+        result.duration_ms = r.u64(bytes)?
+        if flags & MESSAGE_HAS_EXIT_CODE != 0 {
+            result.exit_code = .Some(r.u32(bytes)?.to_i32())
+        }
+        message.tool_result = .Some(result)
+    }
+    message
 }
 
 priv fn write_message(mut w: std.json.Writer, message: view ConversationMessage) {
@@ -128,289 +224,372 @@ priv fn write_message(mut w: std.json.Writer, message: view ConversationMessage)
     w.field_str("tool_call_id", message.tool_call_id)
     w.field_str("tool_name", message.tool_name)
     w.field_bool("is_error", message.is_error)
-    w.field_str("error", message_error_text(message))
-    w.field_str("output", message_output_text(message))
+    w.field_str("error", message.error)
     w.key("tool_calls")
     w.begin_array()
     for call in message.tool_calls {
-        write_tool_call(mut w, call)
+        w.begin_object()
+        w.field_str("id", call.id)
+        w.field_str("name", call.name)
+        w.field_str("arguments_json", call.arguments_json)
+        w.end_object()
     }
     w.end_array()
-    w.key("tool_result")
-    match message.tool_result {
-        Option.Some(result) => write_tool_result(mut w, result),
-        Option.None => w.null(),
-    }
-    w.end_object()
-}
-
-priv fn encode_session(session: view AgentSession) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_u64("version", SESSION_FORMAT_VERSION)
-    w.field_str("id", session.id)
-    w.field_str("title", session.title)
-    w.field_str("workspace", session.workspace_root)
-    w.key("model")
-    write_model(mut w, session.model)
-    w.field_str("system_prompt", session.system_prompt)
-    w.key("messages")
+    w.key("images")
     w.begin_array()
-    for message in session.messages {
-        write_message(mut w, message)
+    for image in message.images {
+        w.begin_object()
+        w.field_str("blob", session_id_hex(image.blob_id))
+        w.field_str("mime_type", image.mime_type)
+        w.field_u64("width", image.width.to_u64())
+        w.field_u64("height", image.height.to_u64())
+        w.field_u64("byte_length", image.byte_length)
+        w.end_object()
     }
     w.end_array()
-    w.field_u64("created_at_ms", session.created_at_ms)
-    w.field_u64("updated_at_ms", session.updated_at_ms)
-    w.field_u64("total_input_tokens", session.total_input_tokens)
-    w.field_u64("total_output_tokens", session.total_output_tokens)
-    w.field_f64("total_cost_usd", session.total_cost_usd)
-    w.end_object()
-    w.finish()
-}
-
-priv fn decode_model(c: std.json.Cursor) -> pi_provider.ModelSpec fails { std.json.Bad } {
-    pi_provider.ModelSpec {
-        id: c.str_or("id", "faux-coding-model")?,
-        name: c.str_or("name", "Faux Coding Model")?,
-        provider: c.str_or("provider", "faux")?,
-        context_window: c.u64_or("context_window", 128_000)?,
-        max_output_tokens: c.u64_or("max_output_tokens", 16_384)?,
-        input_cost_per_million: c.f64_or("input_cost_per_million", 0.0)?,
-        output_cost_per_million: c.f64_or("output_cost_per_million", 0.0)?,
-        supports_tools: c.bool_or("supports_tools", true)?,
-        supports_reasoning: c.bool_or("supports_reasoning", true)?,
-    }
-}
-
-priv fn decode_tool_call(c: std.json.Cursor) -> pi_provider.ProviderToolCall fails { std.json.Bad } {
-    let arguments_json = match read_field(c, "arguments_json")? {
-        JsonField.Present { cursor } => cursor.as_str()?,
-        JsonField.Missing => match read_field(c, "arguments")? {
-            JsonField.Present { cursor } => cursor.as_str()?,
-            JsonField.Missing => "{}",
-        },
-    }
-    pi_provider.ProviderToolCall {
-        id: c.str_or("id", "")?,
-        name: c.str_or("name", "")?,
-        arguments_json: arguments_json,
-    }
-}
-
-priv fn decode_tool_calls(root: std.json.Cursor) -> Vec<pi_provider.ProviderToolCall> fails { std.json.Bad } {
-    let calls = Vec.new<pi_provider.ProviderToolCall>()
-    let cursor = root
-    let count: u64 = 0
-    while count < MAX_TOOL_CALLS_PER_MESSAGE {
-        match next_array_item(mut cursor)? {
-            JsonNext.End => return calls,
-            JsonNext.Item { cursor: item } => {
-                calls.push(decode_tool_call(item)?)
-                count += 1
-            },
+    if message.tool_result is .Some(result) {
+        w.key("tool_result")
+        w.begin_object()
+        w.field_str("call_id", result.call_id)
+        w.field_str("name", result.name)
+        w.field_str("title", result.title)
+        if result.output != message.content {
+            w.field_str("output", result.output)
         }
+        w.field_str("diff", result.diff)
+        w.field_bool("is_error", result.is_error)
+        if result.exit_code is .Some(code) {
+            w.field_i64("exit_code", code.to_i64())
+        }
+        w.field_u64("duration_ms", result.duration_ms)
+        w.end_object()
     }
-    calls
+    w.end_object()
 }
 
-priv fn decode_tool_result(c: std.json.Cursor) -> pi_agent_tools.ToolResult fails { std.json.Bad } {
-    let exit_code: Option<i32> = match read_field(c, "exit_code")? {
-        JsonField.Present { cursor } => match cursor.kind()? {
-            std.json.Kind.Null => Option.None,
-            _ => Option.Some(cursor.as_i64()?.to_i32()),
-        },
-        JsonField.Missing => Option.None,
-    }
+priv fn read_tool_result(c: std.json.Cursor, content: str) -> pi_agent_tools.ToolResult fails { std.json.Bad } {
+    let exit_code: Option<i32> = if c.opt_i64("exit_code")? is .Some(code) { .Some(code.to_i32()) } else { .None }
     pi_agent_tools.ToolResult {
         call_id: c.str_or("call_id", "")?,
         name: c.str_or("name", "")?,
         title: c.str_or("title", "")?,
-        output: c.str_or("output", "")?,
+        output: c.str_or("output", content)?,
         diff: c.str_or("diff", "")?,
         is_error: c.bool_or("is_error", false)?,
-        exit_code: exit_code,
+        exit_code,
         duration_ms: c.u64_or("duration_ms", 0)?,
     }
 }
 
-priv fn decode_message(c: std.json.Cursor) -> ConversationMessage fails { std.json.Bad } {
-    let content = match read_field(c, "content")? {
-        JsonField.Present { cursor } => cursor.as_str()?,
-        JsonField.Missing => match read_field(c, "output")? {
-            JsonField.Present { cursor } => cursor.as_str()?,
-            JsonField.Missing => "",
-        },
-    }
-    let is_error = c.bool_or("is_error", false)?
-    let error = c.str_or("error", "")?
-    if is_error && error.len() == 0 {
-        error = content.clone()
-    }
-    let tool_calls = match read_field(c, "tool_calls")? {
-        JsonField.Present { cursor } => decode_tool_calls(cursor)?,
-        JsonField.Missing => Vec.new<pi_provider.ProviderToolCall>(),
-    }
-    let tool_result: Option<pi_agent_tools.ToolResult> = match read_field(c, "tool_result")? {
-        JsonField.Present { cursor } => match cursor.kind()? {
-            std.json.Kind.Null => Option.None,
-            _ => Option.Some(decode_tool_result(cursor)?),
-        },
-        JsonField.Missing => Option.None,
-    }
-    ConversationMessage {
+priv fn read_message(c: std.json.Cursor) -> ConversationMessage fails { std.json.Bad } {
+    let message = ConversationMessage {
         role: role_from_name(c.str_or("role", "user")?),
-        content: content,
+        content: c.str_or("content", "")?,
         thinking: c.str_or("thinking", "")?,
         tool_call_id: c.str_or("tool_call_id", "")?,
         tool_name: c.str_or("tool_name", "")?,
-        tool_calls: tool_calls,
-        is_error: is_error,
-        tool_result: tool_result,
-        error: error,
+        is_error: c.bool_or("is_error", false)?,
+        error: c.str_or("error", "")?,
+    }
+    let calls = c.field("tool_calls")?
+    while calls.next_elem()? is .Some(call) {
+        message.tool_calls.push(pi_provider.ProviderToolCall {
+            id: call.str_or("id", "")?,
+            name: call.str_or("name", "")?,
+            arguments_json: call.str_or("arguments_json", "{}")?,
+        })
+    }
+    let images = c.field("images")?
+    while images.next_elem()? is .Some(image) {
+        message.images.push(ImageRef {
+            blob_id: json_id(image, "blob")?,
+            mime_type: image.str_or("mime_type", "")?,
+            width: image.u64_or("width", 0)?.to_u32(),
+            height: image.u64_or("height", 0)?.to_u32(),
+            byte_length: image.u64_or("byte_length", 0)?,
+        })
+    }
+    if c.opt_field("tool_result")? is .Some(result) {
+        message.tool_result = .Some(read_tool_result(result, message.content)?)
+    }
+    message
+}
+
+priv fn encode_message(format: SessionFormat, message: view ConversationMessage) -> std.bytes.Bytes {
+    match format {
+        SessionFormat.Binary => {
+            let out = std.bytes.Bytes.with_capacity(message.content.len() + message.thinking.len() + 256)
+            push_message(mut out, message)
+            out
+        },
+        SessionFormat.Jsonl => {
+            let w = std.json.Writer.with_capacity(message.content.len() + message.thinking.len() + 512)
+            write_message(mut w, message)
+            w.finish_bytes()
+        },
     }
 }
 
-priv fn decode_messages(root: std.json.Cursor) -> Vec<ConversationMessage> fails { std.json.Bad } {
-    let messages = Vec.new<ConversationMessage>()
-    let cursor = root
-    let count: u64 = 0
-    while count < MAX_SESSION_MESSAGES {
-        match next_array_item(mut cursor)? {
-            JsonNext.End => return messages,
-            JsonNext.Item { cursor: item } => {
-                messages.push(decode_message(item)?)
-                count += 1
-            },
-        }
+priv fn decode_message(format: SessionFormat, bytes: [u8]) -> ConversationMessage fails { std.Malformed, std.json.Bad } {
+    match format {
+        SessionFormat.Binary => take_message(bytes)?,
+        SessionFormat.Jsonl => read_message(std.json.Cursor.new(bytes))?,
     }
-    messages
 }
 
-priv fn decode_session_fields(text: str, requested_id: str) -> Option<AgentSession> fails { std.json.Bad } {
-    let c = std.json.Cursor.new(text)
-    match c.kind()? {
-        std.json.Kind.Object => (),
-        _ => return Option.None,
+priv fn encode_meta(format: SessionFormat, meta: view SessionMeta) -> std.bytes.Bytes {
+    match format {
+        SessionFormat.Binary => {
+            let out = std.bytes.Bytes.with_capacity(meta.system_prompt.len() + 256)
+            out.push_u64_le(meta.created_at_ms)
+            push_text(mut out, meta.id)
+            push_text(mut out, meta.title)
+            push_text(mut out, meta.workspace_root)
+            push_text(mut out, meta.system_prompt)
+            push_text(mut out, meta.forked_from)
+            out
+        },
+        SessionFormat.Jsonl => {
+            let w = std.json.Writer.with_capacity(meta.system_prompt.len() + 256)
+            w.begin_object()
+            w.field_str("id", meta.id)
+            w.field_str("title", meta.title)
+            w.field_str("workspace", meta.workspace_root)
+            w.field_str("system_prompt", meta.system_prompt)
+            w.field_str("forked_from", meta.forked_from)
+            w.field_u64("created_at_ms", meta.created_at_ms)
+            w.end_object()
+            w.finish_bytes()
+        },
     }
-    let version = c.u64_or("version", 0)?
-    if version != SESSION_FORMAT_VERSION {
-        return Option.None
-    }
-    let id = match read_field(c, "id")? {
-        JsonField.Present { cursor } => {
-            let raw = cursor.as_str()?
-            match sanitize_session_id(raw) {
-                Option.Some(valid) => valid,
-                Option.None => requested_id.clone(),
+}
+
+priv fn decode_meta(format: SessionFormat, bytes: [u8]) -> SessionMeta fails { std.Malformed, std.json.Bad } {
+    match format {
+        SessionFormat.Binary => {
+            let r = BodyReader {}
+            SessionMeta {
+                created_at_ms: r.u64(bytes)?,
+                id: r.text(bytes)?,
+                title: r.text(bytes)?,
+                workspace_root: r.text(bytes)?,
+                system_prompt: r.text(bytes)?,
+                forked_from: r.text(bytes)?,
             }
         },
-        JsonField.Missing => requested_id.clone(),
-    }
-    let title = c.str_or("title", DEFAULT_SESSION_TITLE)?
-    let workspace = match read_field(c, "workspace")? {
-        JsonField.Present { cursor } => cursor.as_str()?,
-        JsonField.Missing => match read_field(c, "workspace_root")? {
-            JsonField.Present { cursor } => cursor.as_str()?,
-            JsonField.Missing => ".",
+        SessionFormat.Jsonl => {
+            let c = std.json.Cursor.new(bytes)
+            SessionMeta {
+                id: c.str_or("id", "")?,
+                title: c.str_or("title", "")?,
+                workspace_root: c.str_or("workspace", ".")?,
+                system_prompt: c.str_or("system_prompt", "")?,
+                forked_from: c.str_or("forked_from", "")?,
+                created_at_ms: c.u64_or("created_at_ms", 0)?,
+            }
         },
     }
-    let model = match read_field(c, "model")? {
-        JsonField.Present { cursor } => match cursor.kind()? {
-            std.json.Kind.Null => pi_provider.default_model(),
-            _ => decode_model(cursor)?,
+}
+
+priv fn encode_model(format: SessionFormat, model: view pi_provider.ModelSpec) -> std.bytes.Bytes {
+    match format {
+        SessionFormat.Binary => {
+            let out = std.bytes.Bytes.with_capacity(256)
+            push_text(mut out, model.id)
+            push_text(mut out, model.name)
+            push_text(mut out, model.provider)
+            push_text(mut out, pi_provider.provider_api_name(model.api))
+            push_text(mut out, model.base_url)
+            out.push_u64_le(model.context_window)
+            out.push_u64_le(model.max_output_tokens)
+            out.push_u64_le(finite_or_zero(model.input_cost_per_million).to_bits())
+            out.push_u64_le(finite_or_zero(model.output_cost_per_million).to_bits())
+            out.push_byte(if model.supports_tools { 1 } else { 0 })
+            out.push_byte(if model.supports_reasoning { 1 } else { 0 })
+            out.push_byte(if model.supports_images { 1 } else { 0 })
+            out
         },
-        JsonField.Missing => pi_provider.default_model(),
+        SessionFormat.Jsonl => {
+            let w = std.json.Writer.with_capacity(512)
+            w.begin_object()
+            w.field_str("id", model.id)
+            w.field_str("name", model.name)
+            w.field_str("provider", model.provider)
+            w.field_str("api", pi_provider.provider_api_name(model.api))
+            w.field_str("base_url", model.base_url)
+            w.field_u64("context_window", model.context_window)
+            w.field_u64("max_output_tokens", model.max_output_tokens)
+            w.field_f64("input_cost_per_million", finite_or_zero(model.input_cost_per_million))
+            w.field_f64("output_cost_per_million", finite_or_zero(model.output_cost_per_million))
+            w.field_bool("supports_tools", model.supports_tools)
+            w.field_bool("supports_reasoning", model.supports_reasoning)
+            w.field_bool("supports_images", model.supports_images)
+            w.end_object()
+            w.finish_bytes()
+        },
     }
-    let system_prompt = c.str_or("system_prompt", "")?
-    let messages = match read_field(c, "messages")? {
-        JsonField.Present { cursor } => decode_messages(cursor)?,
-        JsonField.Missing => Vec.new<ConversationMessage>(),
-    }
-    let created_at_ms = c.u64_or("created_at_ms", 0)?
-    let updated_at_ms = c.u64_or("updated_at_ms", 0)?
-    let total_input_tokens = c.u64_or("total_input_tokens", 0)?
-    let total_output_tokens = c.u64_or("total_output_tokens", 0)?
-    let total_cost_usd = c.f64_or("total_cost_usd", 0.0)?
-    Option.Some(AgentSession {
-        id: id,
-        title: title,
-        workspace_root: workspace,
-        model: model,
-        system_prompt: system_prompt,
-        messages: messages,
-        created_at_ms: created_at_ms,
-        updated_at_ms: updated_at_ms,
-        total_input_tokens: total_input_tokens,
-        total_output_tokens: total_output_tokens,
-        total_cost_usd: total_cost_usd,
-    })
 }
 
-priv fn decode_session(text: str, requested_id: str) -> Option<AgentSession> {
-    let result: Option<AgentSession> = try {
-        decode_session_fields(text, requested_id)?
-    } catch {
-        std.json.Bad { .. } => Option.None,
+priv fn decode_model(format: SessionFormat, bytes: [u8]) -> pi_provider.ModelSpec fails { std.Malformed, std.json.Bad } {
+    match format {
+        SessionFormat.Binary => {
+            let r = BodyReader {}
+            pi_provider.ModelSpec {
+                id: r.text(bytes)?,
+                name: r.text(bytes)?,
+                provider: r.text(bytes)?,
+                api: pi_provider.provider_api_from_name(r.text(bytes)?),
+                base_url: r.text(bytes)?,
+                context_window: r.u64(bytes)?,
+                max_output_tokens: r.u64(bytes)?,
+                input_cost_per_million: r.f64(bytes)?,
+                output_cost_per_million: r.f64(bytes)?,
+                supports_tools: r.u8(bytes)? != 0,
+                supports_reasoning: r.u8(bytes)? != 0,
+                supports_images: r.u8(bytes)? != 0,
+            }
+        },
+        SessionFormat.Jsonl => {
+            let c = std.json.Cursor.new(bytes)
+            pi_provider.ModelSpec {
+                id: c.str_or("id", "")?,
+                name: c.str_or("name", "")?,
+                provider: c.str_or("provider", "")?,
+                api: pi_provider.provider_api_from_name(c.str_or("api", "")?),
+                base_url: c.str_or("base_url", "")?,
+                context_window: c.u64_or("context_window", 0)?,
+                max_output_tokens: c.u64_or("max_output_tokens", 0)?,
+                input_cost_per_million: c.f64_or("input_cost_per_million", 0.0)?,
+                output_cost_per_million: c.f64_or("output_cost_per_million", 0.0)?,
+                supports_tools: c.bool_or("supports_tools", true)?,
+                supports_reasoning: c.bool_or("supports_reasoning", true)?,
+                supports_images: c.bool_or("supports_images", false)?,
+            }
+        },
     }
-    result
 }
 
-priv fn session_file_path(directory: str, id: str) -> str {
-    std.path.join(directory, "${id}${SESSION_FILE_SUFFIX}")
+priv fn encode_compaction(format: SessionFormat, compaction: view SessionCompaction) -> std.bytes.Bytes {
+    match format {
+        SessionFormat.Binary => {
+            let out = std.bytes.Bytes.with_capacity(compaction.summary.len() + 32)
+            out.push_u64_le(compaction.first_kept_id)
+            out.push_u64_le(compaction.tokens_before)
+            push_text(mut out, compaction.summary)
+            out
+        },
+        SessionFormat.Jsonl => {
+            let w = std.json.Writer.with_capacity(compaction.summary.len() + 128)
+            w.begin_object()
+            w.field_str("summary", compaction.summary)
+            w.field_str("first_kept_id", session_id_hex(compaction.first_kept_id))
+            w.field_u64("tokens_before", compaction.tokens_before)
+            w.end_object()
+            w.finish_bytes()
+        },
+    }
 }
 
-priv fn session_id_from_file_name(name: str) -> Option<str> {
-    if !name.ends_with(SESSION_FILE_SUFFIX) || name.len() <= SESSION_FILE_SUFFIX.len() {
-        return Option.None
+priv fn decode_compaction(format: SessionFormat, bytes: [u8]) -> SessionCompaction fails { std.Malformed, std.json.Bad } {
+    match format {
+        SessionFormat.Binary => {
+            let r = BodyReader {}
+            SessionCompaction {
+                first_kept_id: r.u64(bytes)?,
+                tokens_before: r.u64(bytes)?,
+                summary: r.text(bytes)?,
+            }
+        },
+        SessionFormat.Jsonl => {
+            let c = std.json.Cursor.new(bytes)
+            SessionCompaction {
+                summary: c.str_or("summary", "")?,
+                first_kept_id: json_id(c, "first_kept_id")?,
+                tokens_before: c.u64_or("tokens_before", 0)?,
+            }
+        },
     }
-    let stem = name[0..name.len() - SESSION_FILE_SUFFIX.len()].clone()
-    sanitize_session_id(stem)
 }
 
-priv fn ensure_session_directory(directory: str) -> bool needs { std.sys.Fs } {
-    if directory.len() == 0 {
-        return true
+priv fn encode_usage(format: SessionFormat, usage: SessionUsage) -> std.bytes.Bytes {
+    match format {
+        SessionFormat.Binary => {
+            let out = std.bytes.Bytes.with_capacity(24)
+            out.push_u64_le(usage.input_tokens)
+            out.push_u64_le(usage.output_tokens)
+            out.push_u64_le(usage.cost_usd.to_bits())
+            out
+        },
+        SessionFormat.Jsonl => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("input_tokens", usage.input_tokens)
+            w.field_u64("output_tokens", usage.output_tokens)
+            w.field_f64("cost_usd", usage.cost_usd)
+            w.end_object()
+            w.finish_bytes()
+        },
     }
-    let made: bool = try {
-        std.sys.Fs.make_dir_all(directory)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    made
 }
 
-priv fn read_session_text(path: str) -> Option<str> needs { std.sys.Fs } {
-    let result: Option<str> = try {
-        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SESSION_BYTES)?
-        Option.Some(bytes.to_str()?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-        std.Malformed { .. } => Option.None,
+priv fn decode_usage(format: SessionFormat, bytes: [u8]) -> SessionUsage fails { std.Malformed, std.json.Bad } {
+    match format {
+        SessionFormat.Binary => {
+            let r = BodyReader {}
+            SessionUsage { input_tokens: r.u64(bytes)?, output_tokens: r.u64(bytes)?, cost_usd: r.f64(bytes)? }
+        },
+        SessionFormat.Jsonl => {
+            let c = std.json.Cursor.new(bytes)
+            SessionUsage {
+                input_tokens: c.u64_or("input_tokens", 0)?,
+                output_tokens: c.u64_or("output_tokens", 0)?,
+                cost_usd: c.f64_or("cost_usd", 0.0)?,
+            }
+        },
     }
-    result
 }
 
-priv fn write_session_text(path: str, content: str) -> bool needs { std.sys.Fs } {
-    if content.len() > MAX_SESSION_BYTES {
-        return false
+priv fn encode_text(format: SessionFormat, text: str) -> std.bytes.Bytes {
+    match format {
+        SessionFormat.Binary => {
+            let out = std.bytes.Bytes.with_capacity(text.len() + 4)
+            push_text(mut out, text)
+            out
+        },
+        SessionFormat.Jsonl => {
+            let w = std.json.Writer.new()
+            w.str(text)
+            w.finish_bytes()
+        },
     }
-    let bytes = std.bytes.of_str(content)
-    let atomic: bool = try {
-        std.sys.Fs.write_atomic(path, bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+}
+
+priv fn decode_text(format: SessionFormat, bytes: [u8]) -> str fails { std.Malformed, std.json.Bad } {
+    match format {
+        SessionFormat.Binary => {
+            let r = BodyReader {}
+            r.text(bytes)?
+        },
+        SessionFormat.Jsonl => std.json.Cursor.new(bytes).as_str()?,
     }
-    if atomic {
-        return true
-    }
-    let direct: bool = try {
-        std.sys.Fs.write(path, bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    direct
+}
+
+priv fn hash_id(parent: u64, body: view std.bytes.Bytes) -> u64 {
+    let seed = std.bytes.Bytes.with_capacity(body.len() + 8)
+    seed.push_u64_le(parent)
+    seed.push_bytes(body.view_of())
+    nonzero_id(std.hash.blake3(seed.view_of()))
+}
+
+priv fn nonzero_id(hash: [u8; 32]) -> u64 {
+    let id = std.bytes.load_u64_le(hash, 0)
+    if id == 0 { 1 } else { id }
+}
+
+priv fn message_id(parent: u64, message: view ConversationMessage) -> u64 {
+    hash_id(parent, encode_message(SessionFormat.Binary, message))
+}
+
+priv fn compaction_id(parent: u64, compaction: view SessionCompaction) -> u64 {
+    hash_id(parent, encode_compaction(SessionFormat.Binary, compaction))
 }

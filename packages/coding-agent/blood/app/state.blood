@@ -3,6 +3,7 @@ namespace pi_coding_agent
 pub const APP_TITLE: str = "Pi Coding Agent"
 pub const APP_HEADER_SUBTITLE: str = "Native Blood TUI · Multi-provider agent"
 pub const MAX_TOOL_ROUNDS: u64 = 16
+pub const LIVE_COMMAND_OUTPUT_BYTES: u64 = 4_096
 pub const MAX_FILE_ENTRIES: u64 = 512
 pub const MAX_FILE_SCAN_DEPTH: u64 = 5
 pub const MAX_UI_EVENTS_PER_PASS: u64 = 128
@@ -22,6 +23,7 @@ pub struct CodingApp {
     pub raw: pi_tui.ProcessRawState = pi_tui.ProcessRawState {},
     pub exit_requested: bool = false,
     pub exit_code: u8 = 0,
+    pub signal_fd: Option<i32> = Option.None,
     pub busy: bool = false,
     pub abort_requested: bool = false,
     pub activity: str = "Ready",
@@ -39,6 +41,12 @@ pub struct CodingApp {
     pub stream_error_message: str = "",
     pub show_thinking: bool = true,
     pub discovered_models: Vec<pi_provider.ModelSpec> = Vec.new<pi_provider.ModelSpec>(),
+    pub session_feature: SessionFeature = SessionFeature {},
+    pub compaction_feature: CompactionFeature = CompactionFeature {},
+    pub resources_feature: ResourcesFeature = ResourcesFeature {},
+    pub login_feature: LoginFeature = LoginFeature {},
+    pub mcp_feature: McpFeature = McpFeature {},
+    pub images_feature: ImagesFeature = ImagesFeature {},
 }
 
 priv struct ScanDir {
@@ -52,7 +60,7 @@ pub fn CodingApp.new(
     move config: pi_coding_core.AppConfig,
     now_ms: u64,
 ) -> CodingApp needs { std.sys.Fs, std.sys.Env } {
-    let store = pi_coding_core.SessionStore.new(config.session_dir)
+    let store = pi_coding_core.SessionStore.with_format(config.session_dir, config.session_format)
     let session_id = if config.session_id.len() > 0 {
         config.session_id.clone()
     } else {
@@ -149,6 +157,9 @@ pub fn ui_commands() -> Vec<pi_coding_ui.UiCommand> {
             argument_hint: item.argument_hint.clone(),
         })
         index += 1
+    }
+    for command in feature_commands() {
+        out.push(command.clone())
     }
     out
 }
@@ -379,8 +390,22 @@ pub fn CodingApp.update_model(mut app: CodingApp, move model: pi_provider.ModelS
 }
 
 pub fn CodingApp.persist_session(mut app: CodingApp) needs { std.sys.Fs } {
-    let saved = app.store.save(app.session)
-    app.session_save_failed = !saved
+    match app.save_open_session() {
+        Result.Ok(_) => {
+            if app.session_save_failed {
+                app.ui.add_system_message("The session is being saved again.")
+            }
+            app.session_save_failed = false
+            app.session_feature.save_error = ""
+        },
+        Result.Err(reason) => {
+            app.session_save_failed = true
+            if app.session_feature.save_error != reason {
+                app.ui.add_error_message("Session not saved: ${reason}")
+                app.session_feature.save_error = reason.clone()
+            }
+        },
+    }
 }
 
 pub fn CodingApp.mark_dirty_and_save(mut app: CodingApp) needs { std.sys.Fs, std.sys.Clock } {
@@ -393,9 +418,11 @@ pub fn unique_session_id(store: view pi_coding_core.SessionStore, seed: u64) -> 
     let attempt: u64 = 0
     while attempt < 100 {
         let candidate = if attempt == 0u64 { base.clone() } else { "${base}-${attempt}" }
-        match store.load(candidate) {
-            Option.None => return candidate,
-            Option.Some(_) => (),
+        let taken = store.exists(candidate) catch {
+            _ => true,
+        }
+        if !taken {
+            return candidate
         }
         attempt += 1
     }
@@ -406,6 +433,10 @@ pub fn CodingApp.reset_to_new_session(mut app: CodingApp, now_ms: u64, save_prev
     if save_previous {
         app.persist_session()
     }
+    let lost = app.unsaved_reason()
+    app.release_session()
+    app.session_feature = SessionFeature {}
+    app.session_save_failed = false
     let session_id = unique_session_id(app.store, now_ms + 1)
     let session = pi_coding_core.AgentSession.new(
         session_id,
@@ -421,6 +452,7 @@ pub fn CodingApp.reset_to_new_session(mut app: CodingApp, now_ms: u64, save_prev
     app.stream_error_message = ""
     app.ui.clear_transcript()
     app.add_welcome()
+    app.warn_unsaved(lost)
     app.ui.update_model_label(app_model_label(app.config))
     app.refresh_chrome()
     app.ui.focus_editor()
@@ -433,18 +465,18 @@ pub fn CodingApp.clear_conversation(mut app: CodingApp, now_ms: u64) needs { std
 }
 
 pub fn CodingApp.rebuild_transcript(mut app: CodingApp, now_ms: u64) {
-    let _ = now_ms
     app.ui.clear_transcript()
     app.ui.add_system_message("Session `${app.session.id}` — ${app.session.title}")
-    let index: u64 = 0
-    let last_assistant = ""
-    let last_user = ""
-    while index < app.session.messages.len() {
-        let message = app.session.messages[index].clone()
+    let messages = std.mem.replace(mut app.session.messages, Vec.new<pi_coding_core.ConversationMessage>())
+    let last_assistant: Option<u64> = Option.None
+    let last_user: Option<u64> = Option.None
+    for index in 0..messages.len() {
+        let message: view pi_coding_core.ConversationMessage = messages[index]
         match message.role {
             pi_provider.ProviderRole.User => {
                 app.ui.add_user_message(message.content)
-                last_user = message.content.clone()
+                app.show_message_images(message.images)
+                last_user = Option.Some(index)
             },
             pi_provider.ProviderRole.Assistant => {
                 app.ui.begin_assistant_message(now_ms)
@@ -453,64 +485,44 @@ pub fn CodingApp.rebuild_transcript(mut app: CodingApp, now_ms: u64) {
                 }
                 if message.content.len() > 0 {
                     app.ui.append_assistant_text(message.content)
-                    last_assistant = message.content.clone()
+                    last_assistant = Option.Some(index)
                 }
                 app.ui.finish_assistant_message(now_ms)
                 if message.is_error && message.error.len() > 0 {
                     app.ui.add_error_message(message.error)
                 }
-                let call_index: u64 = 0
-                while call_index < message.tool_calls.len() {
-                    let call = message.tool_calls[call_index].clone()
+                for call in message.tool_calls {
                     app.ui.add_tool_card(call.id, call.name, "Tool call", call.arguments_json)
-                    call_index += 1
                 }
             },
             pi_provider.ProviderRole.Tool => {
-                let result_title = match message.tool_result.clone() {
-                    Option.Some(result) => result.title.clone(),
-                    Option.None => message.tool_name.clone(),
-                }
-                let diff = match message.tool_result.clone() {
-                    Option.Some(result) => result.diff.clone(),
-                    Option.None => "",
-                }
                 let status = if message.is_error { "failed" } else { "done" }
-                app.ui.update_tool_card(
-                    message.tool_call_id,
-                    result_title,
-                    message.content,
-                    diff,
-                    message.is_error,
-                    status,
-                )
+                if message.tool_result is .Some(result) {
+                    app.ui.update_tool_card(message.tool_call_id, result.title, message.content, result.diff, message.is_error, status)
+                } else {
+                    app.ui.update_tool_card(message.tool_call_id, message.tool_name, message.content, "", message.is_error, status)
+                }
+                app.show_message_images(message.images)
             },
             pi_provider.ProviderRole.System => {
                 app.ui.add_system_message(message.content)
             },
         }
-        index += 1
     }
-    app.last_assistant_text = last_assistant
-    app.last_user_prompt = last_user
+    app.last_assistant_text = if last_assistant is .Some(index) { messages[index].content.clone() } else { "" }
+    app.last_user_prompt = if last_user is .Some(index) { messages[index].content.clone() } else { "" }
+    app.session.messages = messages
 }
 
 pub fn CodingApp.load_session_by_id(mut app: CodingApp, id: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    match app.store.load(id) {
-        Option.None => {
-            app.ui.flash("Session not found", now_ms)
-        },
-        Option.Some(loaded) => {
-            app.session = loaded
-            app.config.provider.apply_model(app.session.model.clone())
-            app.session.model = app.config.provider.model.clone()
-            app.ui.update_model_label(app_model_label(app.config))
-            app.rebuild_transcript(now_ms)
-            app.refresh_chrome()
-            app.ui.close_overlay()
-            app.ui.focus_editor()
-            app.ui.flash("Loaded ${app.session.title}", now_ms)
-        },
+    if app.holds_session(id) {
+        app.ui.close_overlay()
+        app.ui.focus_editor()
+        app.ui.flash("This session is already open", now_ms)
+        return
+    }
+    if app.switch_session(id, now_ms) {
+        app.ui.flash("Loaded ${app.session.title}", now_ms)
     }
 }
 

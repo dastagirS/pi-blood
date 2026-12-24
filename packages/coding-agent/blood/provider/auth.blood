@@ -2,9 +2,10 @@ namespace pi_provider
 
 pub const BLOOD_AUTH_FILE_NAME: str = "auth.json"
 pub const BLOOD_CONFIG_DIR_NAME: str = ".pi-coding-agent"
-pub const BLOOD_AGENT_DIR_ENV: str = "PI_CODING_AGENT_DIR"
+pub const BLOOD_AGENT_DIR_ENV: str = "PI_BLOOD_AGENT_DIR"
 pub const OAUTH_REFRESH_SKEW_MS: u64 = 300_000u64
 
+priv const PI_CONFIG_DIR_NAME: str = ".pi"
 priv const AUTH_MAX_FILE_BYTES: u64 = 1_048_576u64
 priv const AUTH_MAX_REFRESH_PAYLOAD_BYTES: u64 = 1_048_576u64
 priv const AUTH_MAX_CREDENTIALS: u64 = 512u64
@@ -13,6 +14,7 @@ priv const AUTH_MAX_ENV_ENTRIES: u64 = 64u64
 priv const AUTH_MAX_EXTRA_FIELDS: u64 = 64u64
 priv const AUTH_FILE_MODE: u32 = 0o600
 priv const AUTH_DIR_MODE: u32 = 0o700
+priv const AUTH_SHARED_MODE_BITS: u16 = 0o077
 
 @derive(Eq, Copy)
 pub enum CredentialKind {
@@ -299,18 +301,21 @@ pub fn ResolvedAuth.header_value(auth: view ResolvedAuth, name: str) -> Option<s
 
 /// Resolve the Blood agent config directory from the environment.
 pub fn auth_dir() -> str needs { std.sys.Env } {
-    let configured = match std.sys.Env.var_non_empty(BLOOD_AGENT_DIR_ENV) {
-        Option.Some(value) => value.trim(),
-        Option.None => "",
-    }
+    let configured = auth_env_value(BLOOD_AGENT_DIR_ENV)
     if !configured.is_empty() {
-        return auth_expand_home(configured)
+        let chosen = std.path.normalize_in(std.path.host_flavor(), auth_expand_home(configured))
+        if auth_pi_folder_start(auth_absolute(chosen)).is_none() {
+            return chosen
+        }
     }
     let home = auth_home_dir()
-    if !home.is_empty() {
-        return std.path.join(home, BLOOD_CONFIG_DIR_NAME)
+    let base = if home.is_empty() { "." } else { home }
+    let absolute = auth_absolute(base)
+    let parent = match auth_pi_folder_start(absolute) {
+        Option.Some(start) => absolute[0..start].clone(),
+        Option.None => base,
     }
-    std.path.join(".", BLOOD_CONFIG_DIR_NAME)
+    std.path.normalize_in(std.path.host_flavor(), std.path.join(parent, BLOOD_CONFIG_DIR_NAME))
 }
 
 /// Resolve the default auth.json path from the environment.
@@ -339,16 +344,7 @@ pub fn save_auth(record: view AuthRecord) -> Result<(), AuthError> needs { std.s
 
 /// Replace an explicit auth file with the given credential record.
 pub fn save_auth_at(path: str, record: view AuthRecord) -> Result<(), AuthError> needs { std.sys.Fs } {
-    match auth_ensure_parent_dir(path) {
-        Result.Err { error } => return Result.Err { error },
-        Result.Ok { value: _ } => (),
-    }
-    let lock_path = auth_lock_path(path)
-    std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive, { =>
-        auth_save_unlocked(path, record)
-    }) catch {
-        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
-    }
+    auth_with_lock(path, { => auth_save_unlocked(path, record) })
 }
 
 /// Store a credential in the default auth file.
@@ -358,16 +354,13 @@ pub fn set_auth_credential(credential: Credential) -> Result<(), AuthError> need
 
 /// Store a credential in an explicit auth file using a locked read-modify-write.
 pub fn set_auth_credential_at(path: str, credential: Credential) -> Result<(), AuthError> needs { std.sys.Fs } {
-    match auth_ensure_parent_dir(path) {
-        Result.Err { error } => return Result.Err { error },
-        Result.Ok { value: _ } => (),
-    }
-    let lock_path = auth_lock_path(path)
-    std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive, { =>
-        auth_set_locked(path, credential)
-    }) catch {
-        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
-    }
+    auth_with_lock(path, { => auth_set_locked(path, credential) })
+}
+
+/// Replace a renewed OAuth credential only while the stored one still holds `expected_refresh`.
+/// Answers false, without writing, when it was removed or replaced in the meantime.
+pub fn replace_auth_credential_at(path: str, expected_refresh: str, credential: Credential) -> Result<bool, AuthError> needs { std.sys.Fs } {
+    auth_with_lock(path, { => auth_replace_locked(path, expected_refresh, credential) })
 }
 
 /// Delete the stored credential for a provider from the default auth file.
@@ -377,16 +370,7 @@ pub fn delete_auth_credential(provider: str) -> Result<bool, AuthError> needs { 
 
 /// Delete a provider credential from an explicit auth file with a locked write.
 pub fn delete_auth_credential_at(path: str, provider: str) -> Result<bool, AuthError> needs { std.sys.Fs } {
-    match auth_ensure_parent_dir(path) {
-        Result.Err { error } => return Result.Err { error },
-        Result.Ok { value: _ } => (),
-    }
-    let lock_path = auth_lock_path(path)
-    std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive, { =>
-        auth_delete_locked(path, provider)
-    }) catch {
-        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
-    }
+    auth_with_lock(path, { => auth_delete_locked(path, provider) })
 }
 
 /// Read a single provider credential from the default auth file.
@@ -648,6 +632,26 @@ pub fn oauth_parse_refresh_response(
     auth_refresh_response_credential(previous, trimmed, now_ms)
 }
 
+priv fn auth_absolute(path: str) -> str needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    std.path.normalize_in(flavor, std.path.join_in(flavor, auth_env_value("PWD"), path))
+}
+
+priv fn auth_pi_folder_start(path: str) -> Option<u64> {
+    let windows = std.path.host_flavor() is .Windows
+    let start: u64 = 0
+    for index in 0..=path.len() {
+        let ends = index == path.len() || path.byte(index) == '/' || (windows && path.byte(index) == '\\')
+        if ends {
+            if std.text.eq_ignore_ascii_case(path[start..index], PI_CONFIG_DIR_NAME) {
+                return Option.Some(start)
+            }
+            start = index + 1
+        }
+    }
+    Option.None
+}
+
 priv fn auth_home_dir() -> str needs { std.sys.Env } {
     match std.sys.Env.var_non_empty("HOME") {
         Option.Some(value) => {
@@ -776,8 +780,38 @@ priv fn auth_io_error(kind: std.sys.IoKind) -> AuthError {
     AuthError.Io { message: kind.message() }
 }
 
-priv fn auth_lock_path(path: str) -> str {
-    "${path}.lock"
+priv fn auth_open_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${path}.lock"), std.sys.OpenHow.ReadWriteCreateNoFollow, AUTH_FILE_MODE)?
+    let failure: Option<std.sys.IoError> = try {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if !(stat.kind is std.sys.FileKind.File) {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        }
+        if (stat.mode & AUTH_SHARED_MODE_BITS) != 0 {
+            std.sys.set_file_mode(fd, AUTH_FILE_MODE)?
+        }
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        Option.None
+    } catch {
+        error => Option.Some(error),
+    }
+    if failure is .Some(error) {
+        std.sys.Fs.close_quiet(move fd)
+        fail error.clone()
+    }
+    fd
+}
+
+priv fn auth_with_lock<T>(path: str, change: () -> Result<T, AuthError> from { change }) -> Result<T, AuthError> needs { std.sys.Fs } {
+    match auth_ensure_parent_dir(path) {
+        Result.Err { error } => return Result.Err { error },
+        Result.Ok { value: _ } => (),
+    }
+    let fd = auth_open_lock(path) catch {
+        std.sys.IoError { kind, .. } => return Result.Err { error: auth_io_error(kind) },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    change()
 }
 
 priv fn auth_ensure_parent_dir(path: str) -> Result<(), AuthError> needs { std.sys.Fs } {
@@ -864,6 +898,26 @@ priv fn auth_set_locked(path: str, credential: Credential) -> Result<(), AuthErr
     let mut_record = record
     AuthRecord.set(mut mut_record, credential)
     auth_save_unlocked(path, mut_record)
+}
+
+priv fn auth_replace_locked(path: str, expected_refresh: str, credential: Credential) -> Result<bool, AuthError> needs { std.sys.Fs } {
+    let record = match load_auth_at(path) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let unchanged = match AuthRecord.get(record, Credential.provider(credential)) {
+        Option.Some(stored) => Credential.is_oauth(stored) && Credential.refresh_value(stored) == expected_refresh,
+        Option.None => false,
+    }
+    if !unchanged {
+        return Result.Ok { value: false }
+    }
+    let changed = record
+    AuthRecord.set(mut changed, credential)
+    match auth_save_unlocked(path, changed) {
+        Result.Ok { value: _ } => Result.Ok { value: true },
+        Result.Err { error } => Result.Err { error },
+    }
 }
 
 priv fn auth_delete_locked(path: str, provider: str) -> Result<bool, AuthError> needs { std.sys.Fs } {
@@ -1699,14 +1753,6 @@ priv fn auth_resolve_bedrock(stored: Option<Credential>) -> Option<ResolvedAuth>
     let profile = auth_env_or_stored(stored, "AWS_PROFILE")
     let env = auth_stored_env_entries(stored)
     if !profile.is_empty() {
-        let env_has_profile = false
-        match auth_env_entry_value(env, "AWS_PROFILE") {
-            Option.Some { value: _ } => env_has_profile = true,
-            Option.None => (),
-        }
-        if !env_has_profile {
-            env.push(AuthEnvEntry { name: "AWS_PROFILE", value: profile })
-        }
         return Option.Some {
             value: ResolvedAuth {
                 provider: "amazon-bedrock",
@@ -1821,7 +1867,8 @@ priv fn auth_resolve_vertex(stored: Option<Credential>) -> Option<ResolvedAuth> 
     let exists = std.sys.Fs.exists(exists_path) catch {
         std.sys.IoError { .. } => false,
     }
-    if !exists {
+    let has_token = !auth_env_value("GOOGLE_ACCESS_TOKEN").is_empty() || !auth_env_value("GOOGLE_OAUTH_ACCESS_TOKEN").is_empty()
+    if !exists && !has_token {
         return Option.None
     }
     let project = auth_env_or_stored(stored, "GOOGLE_CLOUD_PROJECT")

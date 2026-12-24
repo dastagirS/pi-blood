@@ -1,0 +1,253 @@
+namespace pi_agent_login
+
+test "browser login exchanges the code with the PKCE verifier and stores a private credential" {
+    provide { LoginTestHost } {
+        let server = open_mock([mock_ok(token_body(TEST_ACCESS))])?
+        defer close_mock(move server)
+        let flow = begin_login(test_options("anthropic", "browser", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        assert flow.phase == LoginPhase.WaitingForBrowser
+        let query = flow.url[std.text.find(flow.url, "?")? + 1..flow.url.len()]
+        assert flow.url.starts_with("https://claude.ai/oauth/authorize?")
+        assert std.url.query_param(query, "client_id")? == ANTHROPIC_CLIENT_ID
+        assert std.url.query_param(query, "code_challenge")? == pkce_challenge(flow.secrets.verifier)
+        assert std.url.query_param(query, "code_challenge_method")? == "S256"
+        assert std.url.query_param(query, "redirect_uri")? == flow.redirect_uri
+        let verifier = flow.secrets.verifier.clone()
+        let page = browser_get(mut flow, callback_target(flow, "code=${TEST_CODE}&state=${flow.secrets.state}"))?
+        assert page.starts_with("HTTP/1.1 200 OK")
+        assert !has_secret(page)
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Succeeded
+        assert server.requests.len() == 1
+        assert server.requests[0].starts_with("POST /v1/oauth/token ")
+        assert server.requests[0].contains("\"code_verifier\":\"${verifier}\"")
+        assert server.requests[0].contains(TEST_CODE)
+        let saved = stored_credential(MEMORY_AUTH_PATH, "anthropic")
+        assert pi_provider.Credential.access_value(saved) == TEST_ACCESS
+        assert pi_provider.Credential.refresh_value(saved) == TEST_REFRESH
+        assert pi_provider.Credential.expires_at(saved) > now_unix_ms()
+        assert flow.secrets.verifier.is_empty()
+        assert flow.handle == 0
+    }
+}
+
+test "a callback with the wrong state is refused and the login keeps waiting" {
+    provide { LoginTestHost } {
+        let server = open_mock([mock_ok("{}")])?
+        defer close_mock(move server)
+        let flow = begin_login(test_options("openai-codex", "browser", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        let page = browser_get(mut flow, callback_target(flow, "code=${TEST_CODE}&state=other"))?
+        assert page.starts_with("HTTP/1.1 400")
+        assert !has_secret(page)
+        assert flow.phase == LoginPhase.WaitingForBrowser
+        let forged = browser_get(mut flow, callback_target(flow, "error=access_denied&state=other"))?
+        assert forged.starts_with("HTTP/1.1 400")
+        assert flow.phase == LoginPhase.WaitingForBrowser
+        assert browser_get(mut flow, "/elsewhere?code=${TEST_CODE}")?.starts_with("HTTP/1.1 404")
+        let refused = flow.submit_code("${TEST_CODE}#other")
+        assert (refused ?? fail std.NotFound {}).kind == LoginErrorKind.StateMismatch
+        assert flow.phase == LoginPhase.WaitingForBrowser
+        assert server.requests.is_empty()
+        assert !std.sys.Fs.exists(MEMORY_AUTH_PATH)?
+    }
+}
+
+test "a denied browser login fails without echoing the provider's text" {
+    provide { LoginTestHost } {
+        let flow = begin_login(test_options("anthropic", "browser", MEMORY_AUTH_PATH), "http://127.0.0.1:9")?
+        defer { let _ = flow.cancel() }
+        let page = browser_get(mut flow, callback_target(flow, "error=access_denied&error_description=${TEST_CODE}&state=${flow.secrets.state}"))?
+        assert !has_secret(page)
+        assert flow.phase == LoginPhase.Failed
+        assert flow.error.kind == LoginErrorKind.Denied
+        assert flow.error.message.ends_with("access_denied")
+        assert !has_secret(flow.error.message)
+    }
+}
+
+test "pasted codes and addresses finish the login" {
+    provide { LoginTestHost } {
+        for shape in 0..3 {
+            let server = open_mock([mock_ok(token_body(TEST_ACCESS))])?
+            defer close_mock(move server)
+            let flow = begin_login(test_options("anthropic", "copy-code", MEMORY_AUTH_PATH), server.origin)?
+            defer { let _ = flow.cancel() }
+            assert flow.phase == LoginPhase.WaitingForCode
+            assert flow.submit_code("  ").is_some()
+            let state = flow.secrets.state.clone()
+            let pasted = if shape == 0 { TEST_CODE } else if shape == 1 { "${TEST_CODE}#${state}" } else { "https://platform.claude.com/oauth/code/callback?code=${TEST_CODE}&state=${state}" }
+            assert flow.submit_code(pasted).is_none()
+            drive(mut flow, mut server, 1)
+            assert flow.phase == LoginPhase.Succeeded
+            assert server.requests[0].contains("\"code\":\"${TEST_CODE}\"")
+            assert pi_provider.Credential.access_value(stored_credential(MEMORY_AUTH_PATH, "anthropic")) == TEST_ACCESS
+        }
+    }
+}
+
+test "strict providers only accept a full address with the right state" {
+    provide { LoginTestHost } {
+        let flow = begin_login(test_options("openai", "browser", MEMORY_AUTH_PATH), "http://127.0.0.1:9")?
+        defer { let _ = flow.cancel() }
+        assert (flow.submit_code(TEST_CODE) ?? fail std.NotFound {}).kind == LoginErrorKind.InvalidInput
+        assert (flow.submit_code("https://evil.example/auth/callback?code=x&client_id=y&state=${flow.secrets.state}") ?? fail std.NotFound {}).kind == LoginErrorKind.InvalidInput
+        let wrong = flow.submit_code("${flow.redirect_uri}?code=${TEST_CODE}&client_id=y&state=other") ?? fail std.NotFound {}
+        assert wrong.kind == LoginErrorKind.StateMismatch
+        assert !has_secret(wrong.message)
+        assert flow.phase == LoginPhase.WaitingForBrowser
+    }
+}
+
+test "chatgpt, codex, openrouter, radius and google browser logins store their fields" {
+    provide { LoginTestHost } {
+        let codex_access = test_jwt("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-1\"}}")
+        let chatgpt = "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"id_token\":\"i\",\"expires_in\":3600,\"scope\":\"openid ${CHATGPT_DIRECT_SCOPE}\"}"
+        for provider in ["openai", "openai-codex", "openrouter", "radius", "google-ai-ultra"] {
+            let server = open_mock([])?
+            defer close_mock(move server)
+            let radius = provider == "radius"
+            if radius {
+                server.replies.push(mock_ok("{\"authorizationEndpoint\":\"https://radius.pi.dev/authorize\"}"))
+            }
+            let flow = begin_login(test_options(provider, "browser", MEMORY_AUTH_PATH), server.origin)?
+            defer { let _ = flow.cancel() }
+            if radius {
+                drive(mut flow, mut server, 1)
+                assert flow.url.starts_with("https://radius.pi.dev/authorize?")
+            }
+            assert flow.phase == LoginPhase.WaitingForBrowser
+            if provider == "openai" {
+                server.replies.push(mock_ok(chatgpt))
+            } else if provider == "openai-codex" {
+                server.replies.push(mock_ok(token_body(codex_access)))
+            } else if provider == "openrouter" {
+                server.replies.push(mock_ok("{\"key\":\"or-key\"}"))
+            } else if radius {
+                server.replies.push(mock_ok(token_body(TEST_ACCESS)))
+            } else {
+                let claims = test_jwt("{\"iss\":\"https://accounts.google.com\",\"aud\":\"google-client\",\"exp\":9999999999,\"nonce\":\"${flow.secrets.nonce}\"}")
+                server.replies.push(mock_ok("{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_in\":3600,\"scope\":\"${GOOGLE_SCOPE}\",\"id_token\":\"${claims}\"}"))
+            }
+            let page = browser_get(mut flow, callback_target(flow, "code=${TEST_CODE}&client_id=issued-client&state=${flow.secrets.state}"))?
+            assert page.starts_with("HTTP/1.1 200 OK")
+            drive(mut flow, mut server, server.replies.len())
+            assert flow.error.message == ""
+            assert flow.phase == LoginPhase.Succeeded
+        }
+        assert pi_provider.Credential.extra_string(stored_credential(MEMORY_AUTH_PATH, "openai"), "clientId") == Option.Some("issued-client")
+        assert pi_provider.Credential.account_value(stored_credential(MEMORY_AUTH_PATH, "openai-codex")) == "acct-1"
+        assert pi_provider.Credential.access_value(stored_credential(MEMORY_AUTH_PATH, "openrouter")) == "or-key"
+        assert pi_provider.Credential.extra_string(stored_credential(MEMORY_AUTH_PATH, "radius"), "gateway").is_some()
+        assert json_text_or_empty(pi_provider.Credential.extra_raw(stored_credential(MEMORY_AUTH_PATH, "google-ai-ultra"), "dpopKey") ?? "", "crv") == "P-256"
+    }
+}
+
+test "the callback server only listens on loopback and stops on cancel" {
+    provide { LoginTestHost } {
+        let flow = begin_login(test_options("anthropic", "browser", MEMORY_AUTH_PATH), "http://127.0.0.1:9")?
+        defer { let _ = flow.cancel() }
+        let port = http.parse_url(flow.redirect_uri)?.port
+        for address in std.sys.Net.local_addrs()? {
+            if address.text() != "127.0.0.1" {
+                let reached = try {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(address, port), Option.Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+                    std.sys.Net.close_quiet(move fd)
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                assert !reached
+            }
+        }
+        assert flow.cancel()
+        assert flow.phase == LoginPhase.Cancelled
+        assert flow.poll() == LoginPhase.Cancelled
+        assert !flow.cancel()
+        let reached = try {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+            std.sys.Net.close_quiet(move fd)
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert !reached
+    }
+}
+
+test "a browser login and a silent token server both time out" {
+    provide { LoginTestHost } {
+        let waiting = begin_login(test_options("anthropic", "browser", MEMORY_AUTH_PATH), "http://127.0.0.1:9")?
+        defer { let _ = waiting.cancel() }
+        waiting.deadline_ns = std.sys.Clock.now()
+        assert waiting.poll() == LoginPhase.Failed
+        assert waiting.error.kind == LoginErrorKind.TimedOut
+        let server = open_mock([])?
+        defer close_mock(move server)
+        let silent = begin_login(test_options("anthropic", "copy-code", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = silent.cancel() }
+        assert silent.submit_code(TEST_CODE).is_none()
+        match silent.queued {
+            Option.Some(spec) => assert spec.timeout_ms == HTTP_TIMEOUT_MS,
+            Option.None => assert false,
+        }
+        match move std.mem.replace<Option<HttpSpec>>(mut silent.queued, Option.None) {
+            Option.Some(spec) => {
+                spec.timeout_ms = 60
+                silent.queued = Option.Some(spec)
+            },
+            Option.None => assert false,
+        }
+        let longest: u64 = 0
+        for _ in 0..MOCK_ROUNDS_MAX {
+            if silent.is_finished() {
+                break
+            }
+            let start = std.sys.Clock.now()
+            let _ = silent.poll()
+            longest = std.num.max<u64>(longest, std.sys.Clock.now() - start)
+        }
+        assert silent.phase == LoginPhase.Failed
+        assert silent.error.kind == LoginErrorKind.TimedOut
+        assert longest < 100_000_000
+    }
+}
+
+test "a taken callback port falls back only where the provider allows it" {
+    provide { LoginTestHost } {
+        let taken = open_mock([])?
+        defer close_mock(move taken)
+        let port = http.parse_url(taken.origin)?.port
+        let flow = begin_login(test_options("anthropic", "copy-code", MEMORY_AUTH_PATH), taken.origin)?
+        defer { let _ = flow.cancel() }
+        match move std.hot.try_box_take<FlowIo>(flow.handle) {
+            Option.Some(io) => {
+                let any = bind_callback(mut io, BrowserPlan { port, rule: PortRule.PreferredOrAny }, false)
+                let fixed = bind_callback(mut io, BrowserPlan { port, rule: PortRule.Fixed }, false)
+                restore_io(mut flow, move io)
+                assert any.is_some() && any != Option.Some(port)
+                assert fixed.is_none()
+            },
+            Option.None => assert false,
+        }
+    }
+}
+
+test "radius sign-in pages must use https unless the gateway is local" {
+    provide { LoginTestHost } {
+        for address in ["http://radius.pi.dev/authorize", "http://evil.example/authorize", "javascript:alert(1)"] {
+            let server = open_mock([mock_ok("{\"authorizationEndpoint\":\"${address}\"}")])?
+            defer close_mock(move server)
+            let flow = begin_login(test_options("radius", "browser", MEMORY_AUTH_PATH), server.origin)?
+            defer { let _ = flow.cancel() }
+            drive(mut flow, mut server, 1)
+            assert flow.phase == LoginPhase.Failed
+            assert flow.url.is_empty()
+        }
+        let server = open_mock([mock_ok("{\"authorizationEndpoint\":\"http://127.0.0.1:8080/authorize\"}")])?
+        defer close_mock(move server)
+        let local = begin_login(test_options("radius", "browser", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = local.cancel() }
+        local.origin = "http://127.0.0.1:8080"
+        drive(mut local, mut server, 1)
+        assert local.phase == LoginPhase.WaitingForBrowser
+        assert local.url.starts_with("http://127.0.0.1:8080/authorize?")
+    }
+}

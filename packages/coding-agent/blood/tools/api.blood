@@ -9,6 +9,30 @@ pub struct ToolResult {
     pub is_error: bool = false
     pub exit_code: Option<i32> = .None
     pub duration_ms: u64 = 0
+    pub image: Option<ToolImage> = .None
+}
+
+pub struct ToolImage {
+    pub mime_type: str = ""
+    pub bytes: Vec<u8> = Vec.new<u8>()
+}
+
+pub const IMAGE_FILE_BYTES_MAX: u64 = 3_932_160
+
+pub fn image_mime_type(bytes: [u8]) -> Option<str> {
+    if std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n") {
+        return Option.Some("image/png")
+    }
+    if std.bytes.starts_with(bytes, b"\xff\xd8\xff") {
+        return Option.Some("image/jpeg")
+    }
+    if std.bytes.starts_with(bytes, b"GIF87a") || std.bytes.starts_with(bytes, b"GIF89a") {
+        return Option.Some("image/gif")
+    }
+    if bytes.len >= 12 && std.bytes.starts_with(bytes, b"RIFF") && std.bytes.starts_with(bytes[8..], b"WEBP") {
+        return Option.Some("image/webp")
+    }
+    Option.None
 }
 
 pub struct ApprovalRequest {
@@ -24,7 +48,7 @@ pub enum ToolInvocation {
     Read { path: str, offset: u64, limit: u64 },
     Write { path: str, content: str },
     Edit { path: str, old_text: str, new_text: str },
-    RunCommand { command: str },
+    RunCommand { command: str, timeout_ms: Option<u64> },
 }
 
 pub enum ToolPrepareResult {
@@ -43,7 +67,9 @@ priv const MAX_OUTPUT_BYTES: u64 = 65_536
 priv const MAX_READ_LINES: u64 = 2_000
 priv const MAX_FILE_BYTES: u64 = 4_194_304
 priv const MAX_COMMAND_OUTPUT_BYTES: u64 = 65_536
-priv const COMMAND_TIMEOUT_NS: u64 = 10_000_000_000
+priv const COMMAND_POLL_WAIT_MS: u64 = 16
+priv const MILLIS_PER_SECOND: u64 = 1_000
+priv const MAX_COMMAND_TIMEOUT_SECONDS: u64 = 86_400
 priv const NANOS_PER_MILLI: u64 = 1_000_000
 priv const NOTICE_RESERVE_BYTES: u64 = 256
 
@@ -56,7 +82,7 @@ pub fn tool_specs() -> Vec<pi_provider.ProviderToolSpec> {
     })
     specs.push(pi_provider.ProviderToolSpec {
         name: "read",
-        description: "Read a UTF-8 text file inside the workspace with 1-indexed line offset and limit. Output is bounded to 2000 lines and 64KB.",
+        description: "Read a UTF-8 text file or an image (PNG, JPEG, GIF, WebP) inside the workspace. Text takes a 1-indexed line offset and limit and is bounded to 2000 lines and 64KB.",
         parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path relative to the workspace root."},"offset":{"type":"integer","minimum":1,"description":"1-indexed line number to start reading from."},"limit":{"type":"integer","minimum":1,"description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}"#,
     })
     specs.push(pi_provider.ProviderToolSpec {
@@ -71,8 +97,8 @@ pub fn tool_specs() -> Vec<pi_provider.ProviderToolSpec> {
     })
     specs.push(pi_provider.ProviderToolSpec {
         name: "run_command",
-        description: "Run a shell command inside the workspace root with a 10 second timeout and bounded output.",
-        parameters_json: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run with sh -c or cmd /C."}},"required":["command"],"additionalProperties":false}"#,
+        description: "Run a shell command in the workspace root. Returns the last 64KB of combined stdout and stderr. There is no time limit unless timeout is set.",
+        parameters_json: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run with bash -c or cmd /C."},"timeout":{"type":"integer","minimum":1,"maximum":86400,"description":"Time limit in seconds. The command is killed when it is reached."}},"required":["command"],"additionalProperties":false}"#,
     })
     specs
 }
@@ -124,7 +150,8 @@ pub fn execute_tool(
     invocation: ToolInvocation,
     workspace_root: str,
     approved: bool,
-) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    on_output: str -> bool,
+) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let started_ns = std.sys.Clock.now()
     let context = ToolContext {
         call_id: call_id.clone(),
@@ -144,8 +171,8 @@ pub fn execute_tool(
         } else {
             approval_denied(context, "edit")
         },
-        ToolInvocation.RunCommand { command } => if approved {
-            execute_run_command(context, command)
+        ToolInvocation.RunCommand { command, timeout_ms } => if approved {
+            execute_run_command(context, command, timeout_ms, on_output)
         } else {
             approval_denied(context, "run_command")
         },
@@ -320,6 +347,20 @@ priv fn prepare_run_command(c: std.json.Cursor, call_id: str, tool_name: str) ->
     if command.trim().len() == 0 {
         return prepare_invalid(call_id, tool_name, "argument 'command' must not be empty")
     }
+    let timeout_value: Result<Option<u64>, str> = field_u64(c, "timeout")
+    let timeout_seconds = match timeout_value {
+        .Ok(v) => v,
+        .Err(message) => { return prepare_invalid(call_id, tool_name, message) },
+    }
+    let timeout_ms: Option<u64> = match timeout_seconds {
+        .Some(seconds) => {
+            if seconds == 0 || seconds > MAX_COMMAND_TIMEOUT_SECONDS {
+                return prepare_invalid(call_id, tool_name, "argument 'timeout' must be between 1 and ${MAX_COMMAND_TIMEOUT_SECONDS} seconds")
+            }
+            Option.Some(seconds * MILLIS_PER_SECOND)
+        },
+        .None => Option.None,
+    }
     let approval = ApprovalRequest {
         call_id: call_id.clone(),
         tool_name: tool_name.clone(),
@@ -328,7 +369,7 @@ priv fn prepare_run_command(c: std.json.Cursor, call_id: str, tool_name: str) ->
         destructive: true,
     }
     ToolPrepareResult.Ready {
-        invocation: ToolInvocation.RunCommand { command: command },
+        invocation: ToolInvocation.RunCommand { command, timeout_ms },
         approval: Option.Some(approval),
     }
 }
@@ -458,6 +499,18 @@ priv fn execute_read(
     let bytes = std.sys.Fs.read(confined) catch {
         std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to read ${requested_path}: ${kind.message()}") },
     }
+    if image_mime_type(bytes) is .Some(mime_type) {
+        if bytes.len() > IMAGE_FILE_BYTES_MAX {
+            return tool_error(ctx, title, "Image is too large to read: ${requested_path} is ${bytes.len()} bytes and the limit is ${IMAGE_FILE_BYTES_MAX}")
+        }
+        return ToolResult {
+            call_id: ctx.call_id.clone(),
+            name: ctx.name.clone(),
+            title,
+            output: "Image file ${requested_path} (${mime_type}, ${bytes.len()} bytes)",
+            image: Option.Some(ToolImage { mime_type: mime_type.clone(), bytes }),
+        }
+    }
     let text = std.text.from_utf8_lossy(bytes.view_of())
     let lines = std.text.split(text, "\n")
     let total = lines.len()
@@ -520,8 +573,10 @@ priv fn execute_write(ctx: ToolContext, requested_path: str, content: str) -> To
         .Ok(v) => v,
         .Err(message) => { return tool_error(ctx, title, message) },
     }
-    std.sys.Fs.make_dir_all(parent_path) catch {
-        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to create parent directory for ${requested_path}: ${kind.message()}") },
+    if parent_path.len() > 0 {
+        std.sys.Fs.make_dir_all(parent_path) catch {
+            std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to create parent directory for ${requested_path}: ${kind.message()}") },
+        }
     }
     std.sys.write_text(confined, content) catch {
         std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to write ${requested_path}: ${kind.message()}") },
@@ -666,68 +721,58 @@ priv fn build_edit_diff(
     diff
 }
 
-priv fn execute_run_command(ctx: ToolContext, command: str) -> ToolResult needs { std.sys.Process } {
+priv fn execute_run_command(
+    ctx: ToolContext,
+    command: str,
+    timeout_ms: Option<u64>,
+    on_output: str -> bool,
+) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let title = "Run command"
-    if command.trim().len() == 0 {
-        return tool_error(ctx, title, "command must not be empty")
+    let request = pi_agent_command.CommandRequest {
+        command: command.clone(),
+        cwd: ctx.workspace_root.clone(),
+        timeout_ms,
+        output_bytes_max: MAX_COMMAND_OUTPUT_BYTES,
     }
-    let cmd: std.sys.Command = if std.os.windows() {
-        let shell = std.sys.command("cmd.exe")
-        std.sys.arg(mut shell, "/C")
-        std.sys.arg(mut shell, command)
-        shell
-    } else {
-        let shell = std.sys.command("/bin/sh")
-        std.sys.arg(mut shell, "-c")
-        std.sys.arg(mut shell, command)
-        shell
+    let running = pi_agent_command.RunningCommand.start(request) catch {
+        error => { return tool_error(ctx, title, "Failed to run command: ${error.message()}") },
     }
-    std.sys.in_dir(mut cmd, ctx.workspace_root)
-    std.sys.timeout(mut cmd, COMMAND_TIMEOUT_NS)
-    let output: std.sys.Output = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { kind, .. } => { return tool_error(ctx, title, "Failed to run command: ${kind.message()}") },
+    while running.state() is .Running {
+        let update = running.poll(COMMAND_POLL_WAIT_MS)
+        if !on_output(update.text) {
+            running.cancel()
+        }
     }
-    let exit_code: Option<i32> = match output.status {
-        std.sys.Exit.Code { code } => Option.Some(code.to_i32()),
+    let outcome = pi_agent_command.RunningCommand.finish(move running)
+    let exit_code: Option<i32> = match outcome.state {
+        .Exited { code } => Option.Some(code.to_i32()),
         _ => Option.None,
     }
-    let failed = match output.status {
-        std.sys.Exit.Code { code } => code != 0,
-        _ => true,
+    let notice = match outcome.state {
+        .Running | .Exited { .. } => "",
+        .Signaled { number } => "[command killed by signal ${number}]",
+        .EndedWithoutStatus => "[command terminated abnormally]",
+        .TimedOut => "[command timed out after ${outcome.duration_ms / MILLIS_PER_SECOND} seconds]",
+        .Cancelled => "[command cancelled by user]",
+        .Failed { kind } => "[command output failed: ${kind.message()}]",
     }
-    let timed_out = output.timed_out
-    let combined = ""
-    combined.push(output.stdout)
-    if output.stderr.len() > 0 {
-        if combined.len() > 0 {
-            combined.push("\n")
-        }
-        combined.push(output.stderr)
+    let output = ""
+    if outcome.output.dropped_bytes > 0 {
+        output.push("[output truncated: first ${outcome.output.dropped_bytes} bytes omitted]\n")
     }
-    if timed_out {
-        if combined.len() > 0 {
-            combined.push("\n")
+    output.push(outcome.output.text)
+    if notice.len() > 0 {
+        if output.len() > 0 && !output.ends_with("\n") {
+            output.push("\n")
         }
-        combined.push("[command timed out]")
-    } else if failed && exit_code is .None {
-        if combined.len() > 0 {
-            combined.push("\n")
-        }
-        combined.push("[command terminated abnormally]")
-    }
-    let final_output = if combined.len() > MAX_COMMAND_OUTPUT_BYTES {
-        let suffix = "\n[output truncated]"
-        let cut = std.text.floor_char_boundary(combined, MAX_COMMAND_OUTPUT_BYTES - suffix.len())
-        "${combined[0..cut]}${suffix}"
-    } else {
-        combined
+        output.push(notice)
     }
     ToolResult {
         call_id: ctx.call_id.clone(),
         name: ctx.name.clone(),
-        title: title.clone(),
-        output: final_output,
-        is_error: failed || timed_out,
-        exit_code: exit_code,
+        title,
+        output,
+        is_error: exit_code != Option.Some(0),
+        exit_code,
     }
 }

@@ -1,0 +1,363 @@
+namespace pi_coding_agent
+
+priv const SESSION_IMAGE_TEXT: str = "PNG image bytes for a session test"
+
+priv layer SessionTestHost = {
+    std.sys.MemFs,
+    std.sys.Env.Test,
+    std.sys.Clock.Live,
+    std.sys.Stdio.Null,
+    std.sys.Tty.Live,
+    std.sys.Poll.Test,
+    std.sys.Process.Test,
+    std.sys.Net.Live,
+    std.sys.Random.Fixed,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    std.sys.Dns.Memory,
+    http.DnsLookup,
+    http.tls.Live,
+    tui_native.NativePlatform.Unavailable,
+}
+
+priv fn session_app(directory: str, id: str, now_ms: u64) -> CodingApp needs { std.sys.Fs, std.sys.Env } {
+    let config = pi_coding_core.AppConfig.default("/ws")
+    config.session_dir = directory.clone()
+    config.session_id = id.clone()
+    CodingApp.new(pi_tui.Terminal.memory(160, 60), config, now_ms)
+}
+
+priv fn record_session_turn(mut app: CodingApp, prompt: str, reply: str) needs { std.sys.Fs } {
+    app.session.record_user_message(prompt, 10)
+    let _ = app.session.record_assistant_result(pi_provider.ProviderStreamResult { text: reply.clone() }, 11)
+    app.persist_session()
+}
+
+priv fn drawn_session(mut app: CodingApp) -> str {
+    app.ui.screen.start(1)
+    let _ = app.ui.advance(1)
+    let _ = app.ui.screen.terminal.take_output()
+    let _ = app.ui.screen.render_now(true, 2)
+    app.ui.screen.terminal.take_output()
+}
+
+priv fn count_in_session_screen(text: str, needle: str) -> u64 {
+    std.text.split(text, needle).len() - 1
+}
+
+priv fn session_is_free(store: view pi_coding_core.SessionStore, id: str) -> bool needs { std.sys.Fs } {
+    try {
+        let writer = store.open_writer(id)?
+        pi_coding_core.SessionWriter.close(move writer)
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn pick_session_option(mut app: CodingApp, downs: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    for _ in 0..downs {
+        let _ = app.ui.handle_input("\u{1b}[B", 20)
+    }
+    let _ = app.ui.handle_input("\r", 21)
+    match app.ui.take_event() {
+        Option.Some(pi_coding_ui.UiEvent.PickerSelected { picker_id, value }) => app.answer_session_request(picker_id, Option.Some(value.clone()), 22),
+        _ => app.ui.add_error_message("nothing was picked"),
+    }
+}
+
+test "a second app is refused with a clear message and can still read" {
+    provide { SessionTestHost } {
+        let first = session_app("/s", "shared", 1)
+        record_session_turn(mut first, "hello from the first app", "first reply")
+        assert !session_is_free(first.store, "shared")
+        let second = session_app("/s", "other", 2)
+        second.load_session_by_id("shared", 30)
+        assert second.session.messages.len() == 2
+        assert !second.holds_session("shared")
+        let screen = drawn_session(mut second)
+        assert screen.contains("hello from the first app")
+        assert screen.contains("Read only: The session is open in another app")
+        record_session_turn(mut second, "refused prompt", "refused reply")
+        assert second.session_save_failed
+        assert second.store.try_load("shared")?.messages.len() == 2
+        assert second.add_session_image("image/png", std.bytes.of_str(SESSION_IMAGE_TEXT), 31).is_err()
+        assert second.run_session_command("tree", "", 32)
+        assert second.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None
+        assert second.run_session_command("clone", "", 33)
+        assert second.session.id != "shared"
+        assert second.store.try_load(second.session.id)?.messages.len() == 4
+        assert !second.session_save_failed
+        record_session_turn(mut first, "still writing", "yes")
+        assert !first.session_save_failed
+        second.stop_session()
+        first.stop_session()
+    }
+}
+
+test "a read only session becomes writable when the other app closes it" {
+    provide { SessionTestHost } {
+        let first = session_app("/s", "shared", 1)
+        record_session_turn(mut first, "one", "two")
+        let second = session_app("/s", "other", 2)
+        second.load_session_by_id("shared", 30)
+        first.stop_session()
+        record_session_turn(mut second, "three", "four")
+        assert !second.session_save_failed
+        assert second.holds_session("shared")
+        second.stop_session()
+        assert second.store.try_load("shared")?.messages.len() == 4
+    }
+}
+
+test "a save error is shown once with its reason" {
+    provide { SessionTestHost } {
+        std.sys.write_text("/blocked", "a file where the folder should be")?
+        let app = session_app("/blocked", "lost", 1)
+        for index in 0..3u64 {
+            record_session_turn(mut app, "prompt ${index}", "reply ${index}")
+        }
+        assert app.session_save_failed
+        assert app.session_feature.save_error.len() > 0
+        assert count_in_session_screen(drawn_session(mut app), "Session not saved:") == 1
+        std.sys.Fs.remove("/blocked")?
+        app.persist_session()
+        assert !app.session_save_failed
+        assert count_in_session_screen(drawn_session(mut app), "The session is being saved again.") == 1
+        app.stop_session()
+        assert app.store.try_load("lost")?.messages.len() == 6
+    }
+}
+
+test "tree goes back to a prompt and switches between branches" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "tree", 1)
+        record_session_turn(mut app, "first question", "first answer")
+        record_session_turn(mut app, "second question", "second answer")
+        let old_leaf = app.session.leaf()
+        assert app.run_session_command("tree", "", 20)
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Picker
+        pick_session_option(mut app, 1)
+        assert app.session.messages.len() == 2
+        assert app.session.id == "tree"
+        assert !drawn_session(mut app).contains("second answer")
+        record_session_turn(mut app, "other question", "other answer")
+        assert app.session.messages.len() == 4
+        let new_leaf = app.session.leaf()
+        assert app.run_session_command("tree", "", 23)
+        pick_session_option(mut app, 1)
+        assert app.session.leaf() == old_leaf
+        assert app.last_assistant_text == "second answer"
+        assert drawn_session(mut app).contains("second answer")
+        assert app.store.try_load("tree")?.leaf() == old_leaf
+        app.answer_session_request(TREE_REQUEST, Option.Some("${BRANCH_CHOICE}${pi_coding_core.session_id_hex(new_leaf)}"), 24)
+        assert app.last_assistant_text == "other answer"
+        app.answer_session_request(TREE_REQUEST, Option.Some("branch:nonsense"), 25)
+        app.answer_session_request(TREE_REQUEST, Option.None, 26)
+        assert app.session.leaf() == new_leaf
+        app.stop_session()
+        assert session_is_free(app.store, "tree")
+    }
+}
+
+test "tree can go back to the very start" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "root", 1)
+        record_session_turn(mut app, "only question", "only answer")
+        assert app.run_session_command("tree", "", 20)
+        pick_session_option(mut app, 1)
+        assert app.session.messages.len() == 0
+        record_session_turn(mut app, "new start", "ok")
+        app.stop_session()
+        assert app.store.try_load("root")?.messages[0].content == "new start"
+    }
+}
+
+test "fork starts a new session before the chosen prompt" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "source", 1)
+        record_session_turn(mut app, "first question", "first answer")
+        record_session_turn(mut app, "second question", "second answer")
+        assert app.run_session_command("fork", "", 20)
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Picker
+        pick_session_option(mut app, 0)
+        let forked = app.session.id.clone()
+        assert forked != "source"
+        assert app.session.messages.len() == 2
+        assert app.last_assistant_text == "first answer"
+        assert drawn_session(mut app).contains("second question")
+        assert session_is_free(app.store, "source")
+        assert !session_is_free(app.store, forked)
+        assert app.store.try_load("source")?.messages.len() == 4
+        record_session_turn(mut app, "changed question", "changed answer")
+        app.stop_session()
+        assert session_is_free(app.store, forked)
+        assert app.store.try_load(forked)?.messages.len() == 4
+    }
+}
+
+test "clone continues in a copy and releases the original" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "original", 1)
+        assert app.run_session_command("clone", "", 19)
+        assert app.session.id == "original"
+        record_session_turn(mut app, "question", "answer")
+        assert app.run_session_command("clone", "", 20)
+        let copy = app.session.id.clone()
+        assert copy != "original"
+        assert app.session.messages.len() == 2
+        assert session_is_free(app.store, "original")
+        assert !session_is_free(app.store, copy)
+        record_session_turn(mut app, "more", "done")
+        app.stop_session()
+        assert session_is_free(app.store, copy)
+        assert app.store.try_load("original")?.messages.len() == 2
+        assert app.store.try_load(copy)?.messages.len() == 4
+    }
+}
+
+test "export and import move a session through a JSONL file" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all("/ws")?
+        let app = session_app("/s", "travel", 1)
+        record_session_turn(mut app, "question", "answer")
+        let bytes = std.bytes.of_str(SESSION_IMAGE_TEXT)
+        let .Ok(image) = app.add_session_image("image/png", bytes, 12) else {
+            assert false
+            return
+        }
+        app.session.record_user_message_with_images("look", [image.clone()], 13)
+        app.persist_session()
+        assert app.run_session_command("export", "", 20)
+        assert std.sys.Fs.exists("/ws/travel.jsonl")?
+        assert app.run_session_command("export", "copy.jsonl", 21)
+        assert std.sys.Fs.exists("/ws/copy.jsonl")?
+        let before = std.sys.Fs.read("/ws/copy.jsonl")?
+        assert app.run_session_command("export", "copy.jsonl", 22)
+        assert std.sys.Fs.read("/ws/copy.jsonl")? == before
+        assert app.run_session_command("export", "missing/copy.jsonl", 23)
+        let screen = drawn_session(mut app)
+        assert screen.contains("already exists")
+        assert screen.contains("the folder does not exist")
+
+        assert app.run_session_command("import", "nothing.jsonl", 24)
+        assert app.session.id == "travel"
+        assert app.run_session_command("import", "", 25)
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Input
+        app.answer_session_request(IMPORT_REQUEST, Option.Some("copy.jsonl"), 26)
+        let imported = app.session.id.clone()
+        assert imported != "travel"
+        assert app.session.messages.len() == 3
+        assert app.read_session_image(image.blob_id).ok() == Option.Some(bytes.clone())
+        assert session_is_free(app.store, "travel")
+        assert !session_is_free(app.store, imported)
+        app.stop_session()
+        assert session_is_free(app.store, imported)
+    }
+}
+
+test "the writer is released on switch and new" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "one", 1)
+        record_session_turn(mut app, "in one", "ok")
+        app.reset_to_new_session(40, true)
+        let second = app.session.id.clone()
+        assert session_is_free(app.store, "one")
+        assert !session_is_free(app.store, second)
+        app.load_session_by_id("one", 41)
+        assert session_is_free(app.store, second)
+        assert !session_is_free(app.store, "one")
+        app.load_session_by_id("one", 42)
+        app.load_session_by_id("absent", 43)
+        assert app.session.id == "one"
+        assert !session_is_free(app.store, "one")
+        app.clear_conversation(44)
+        assert session_is_free(app.store, "one")
+        let third = app.session.id.clone()
+        app.stop_features()
+        assert session_is_free(app.store, third)
+        app.stop_session()
+    }
+}
+
+test "switching away reports changes that could not be saved" {
+    provide { SessionTestHost } {
+        let first = session_app("/s", "shared", 1)
+        record_session_turn(mut first, "one", "two")
+        let second = session_app("/s", "other", 2)
+        second.load_session_by_id("shared", 30)
+        record_session_turn(mut second, "three", "four")
+        second.reset_to_new_session(40, true)
+        assert drawn_session(mut second).contains("previous session were not saved")
+        assert !second.session_save_failed
+        second.stop_session()
+        first.stop_session()
+    }
+}
+
+test "pickers stay bounded and strip control characters" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "long", 1)
+        for index in 0..3000u64 {
+            app.session.record_user_message("prompt ${index}", 10)
+        }
+        app.persist_session()
+        let options = prompt_options(app.session, PICKER_OPTIONS_MAX, "", "x")
+        assert options.len() == PICKER_OPTIONS_MAX
+        assert options[0].label == "prompt 2999"
+        assert app.run_session_command("tree", "", 20)
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Picker
+        assert drawn_session(mut app).contains("(1/${PICKER_OPTIONS_MAX})")
+        assert option_label("a\u{1b}[31mred\n\nb") == "a [31mred b"
+        assert option_label(" \n ") == "(no text)"
+        assert option_label(std.text.repeat("é", 200)).len() == LABEL_BYTES_MAX
+        app.stop_session()
+    }
+}
+
+priv fn image_session_open_bytes(mut app: CodingApp, id: str, image_bytes: u64) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let writer_app = session_app(app.store.directory, id, 1)
+    for index in 0..8u8 {
+        let bytes = Vec.filled(image_bytes, index)
+        match writer_app.add_session_image("image/png", bytes, 5) {
+            Result.Ok(image) => writer_app.session.record_user_message_with_images("image ${index}", [image.clone()], 6),
+            Result.Err(_) => return std.u64.MAX,
+        }
+        writer_app.persist_session()
+    }
+    writer_app.release_session()
+    let before = std.perf.heap_bytes()
+    app.load_session_by_id(id, 7)
+    let used = std.perf.heap_bytes() - before
+    if app.session.messages.len() == 8 && app.holds_session(id) { used } else { std.u64.MAX }
+}
+
+priv fn check_open_skips_images() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("pi-app-images")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let app = session_app(temp.path(), "start", 1)
+    let _ = image_session_open_bytes(mut app, "warm", 1_000)
+    let small = image_session_open_bytes(mut app, "small", 100_000)
+    let large = image_session_open_bytes(mut app, "large", 2_000_000)
+    app.release_session()
+    large < small + 100_000
+}
+
+test "opening a session does not read its image bytes" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Clock.Live } {
+        assert check_open_skips_images()?
+    }
+}
+
+test "rebuilding the transcript does not copy the messages" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "big", 1)
+        app.rebuild_transcript(2)
+        let result = pi_agent_tools.ToolResult { call_id: "c", name: "read", title: "Read", output: std.text.repeat("x", 4_000_000), diff: "" }
+        app.session.record_tool_result(pi_provider.ProviderToolCall { id: "c", name: "read" }, result, 3)
+        let before = std.perf.heap_bytes()
+        app.rebuild_transcript(4)
+        assert std.perf.heap_bytes() - before < 1_000_000
+        assert app.session.messages.len() == 1
+    }
+}

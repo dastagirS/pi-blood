@@ -1,0 +1,488 @@
+namespace pi_coding_core
+
+priv const SESSION_FILE_MODE: u32 = 0o600
+priv const SESSION_DIRECTORY_MODE: u32 = 0o700
+priv const PENDING_BYTES_MAX: u64 = 1_048_576
+priv const COPY_CHUNK_BYTES: u64 = 1_048_576
+priv const STAGED_SUFFIX: str = ".partial"
+
+pub linear struct SessionWriter {
+    priv reader: SessionReader
+    priv staged_for: str
+    priv pending: std.bytes.Bytes
+    priv torn: bool
+    priv broken: bool
+    priv written: u64
+}
+
+@derive(Copy)
+priv struct SessionNode {
+    id: u64
+    parent: u64
+    index: u64
+    is_compaction: bool
+}
+
+priv fn session_nodes(session: view AgentSession) -> Vec<SessionNode> {
+    let nodes = Vec.with_capacity<SessionNode>(session.messages.len() + session.compactions.len())
+    let parent: u64 = 0
+    let next_compaction: u64 = 0
+    for index in 0..=session.messages.len() {
+        while next_compaction < session.compactions.len() && session.compactions[next_compaction].message_count <= index {
+            let compaction: view SessionCompaction = session.compactions[next_compaction]
+            let id = if compaction.id == 0 { compaction_id(parent, compaction) } else { compaction.id }
+            nodes.push(SessionNode { id, parent, index: next_compaction, is_compaction: true })
+            parent = id
+            next_compaction += 1
+        }
+        if index < session.messages.len() {
+            let message: view ConversationMessage = session.messages[index]
+            let id = if message.id == 0 { message_id(parent, message) } else { message.id }
+            nodes.push(SessionNode { id, parent, index, is_compaction: false })
+            parent = id
+        }
+    }
+    nodes
+}
+
+priv fn session_leaf(session: view AgentSession) -> u64 {
+    let message_count = session.messages.len()
+    let compaction_count = session.compactions.len()
+    let last_id: u64 = if compaction_count > 0 && session.compactions[compaction_count - 1].message_count >= message_count {
+        session.compactions[compaction_count - 1].id
+    } else if message_count > 0 {
+        session.messages[message_count - 1].id
+    } else {
+        return 0
+    }
+    if last_id != 0 {
+        return last_id
+    }
+    let nodes = session_nodes(session)
+    nodes[nodes.len() - 1].id
+}
+
+priv fn writer_lock(reader: view SessionReader) needs { std.sys.Fs } fails { SessionError } {
+    std.sys.Fs.lock(reader.fd, std.os.FlockMode.ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind, .. } => fail if kind is std.sys.IoKind.WouldBlock { SessionError.Busy } else { io_failure(reader.path, kind) },
+    }
+}
+
+priv fn writer_same_file(reader: view SessionReader) needs { std.sys.Fs } fails { SessionError } {
+    let same: bool = try {
+        std.sys.Fs.stat_fd(reader.fd)?.file_id() == std.sys.Fs.stat(reader.path)?.file_id()
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_failure(reader.path, kind),
+    }
+    if !same {
+        fail SessionError.Busy
+    }
+}
+
+priv fn writer_open(path: str, format: SessionFormat) -> SessionWriter needs { std.sys.Fs } fails { SessionError } {
+    let reader = reader_open(path, format, std.sys.OpenHow.ReadWriteNoFollow)?
+    errdefer SessionReader.close(move reader)
+    writer_lock(reader)?
+    writer_same_file(reader)?
+    reader_start(mut reader)?
+    let torn = reader.end < reader.size
+    SessionWriter {
+        reader: move reader,
+        staged_for: "",
+        pending: std.bytes.Bytes.new(),
+        torn,
+        broken: false,
+        written: 0,
+    }
+}
+
+priv fn writer_create(path: str, format: SessionFormat) -> SessionWriter needs { std.sys.Fs } fails { SessionError } {
+    let (process, seed) = std.sys.Fs.temp_seed(path)
+    let staged = "${path}.${process}-${seed}${STAGED_SUFFIX}"
+    let reader = reader_open(staged, format, std.sys.OpenHow.ReadWriteCreateNew)?
+    errdefer discard_staged(move reader)
+    writer_lock(reader)?
+    reader.end = 0
+    let pending = encode_header(format)
+    SessionWriter {
+        reader: move reader,
+        staged_for: path.clone(),
+        pending,
+        torn: false,
+        broken: false,
+        written: 0,
+    }
+}
+
+priv fn discard_staged(move reader: SessionReader) needs { std.sys.Fs } {
+    let path = reader.path.clone()
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    SessionReader.close(move reader)
+}
+
+pub fn SessionWriter.close(move w: SessionWriter) needs { std.sys.Fs } {
+    let SessionWriter { reader, staged_for, .. } = move w
+    if staged_for.len() > 0 {
+        discard_staged(move reader)
+    } else {
+        SessionReader.close(move reader)
+    }
+}
+
+pub fn SessionWriter.sync(mut w: SessionWriter) needs { std.sys.Fs } fails { SessionError } {
+    writer_flush(mut w)?
+    std.sys.Fs.sync(w.reader.fd, std.os.SyncMode.Ordered) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(w.reader.path, kind),
+    }
+}
+
+priv fn path_is_taken(path: str) -> bool needs { std.sys.Fs } fails { SessionError } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind is std.sys.IoKind.NotFound => false,
+        std.sys.IoError { kind, .. } => fail io_failure(path, kind),
+    }
+}
+
+priv fn writer_publish(mut w: SessionWriter) needs { std.sys.Fs } fails { SessionError } {
+    writer_flush(mut w)?
+    if w.staged_for.len() == 0 {
+        return
+    }
+    let target = w.staged_for.clone()
+    let linked: bool = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(w.reader.path), std.path.OsPath.from_str(target))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind is std.sys.IoKind.Exists => fail SessionError.AlreadyExists,
+        std.sys.IoError { .. } => false,
+    }
+    if !linked && path_is_taken(target)? {
+        fail SessionError.AlreadyExists
+    }
+    try {
+        if linked {
+            std.sys.Fs.remove(w.reader.path)?
+        } else {
+            std.sys.Fs.rename(w.reader.path, target)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_failure(target, kind),
+    }
+    w.reader.path = target
+    w.staged_for = ""
+}
+
+priv fn writer_write(mut w: SessionWriter, bytes: [u8]) needs { std.sys.Fs } fails { SessionError } {
+    if w.broken {
+        fail SessionError.Damaged { at: w.reader.end }
+    }
+    w.broken = true
+    try {
+        if w.torn {
+            std.sys.Fs.truncate(w.reader.fd, w.reader.end)?
+            w.reader.window.clear()
+            w.torn = false
+        }
+        let _ = std.sys.Fs.write_at(w.reader.fd, w.reader.end, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_failure(w.reader.path, kind),
+    }
+    w.broken = false
+    w.written += bytes.len
+    w.reader.end += bytes.len
+    w.reader.size = w.reader.end
+}
+
+priv fn writer_flush(mut w: SessionWriter) needs { std.sys.Fs } fails { SessionError } {
+    if w.pending.len() == 0 {
+        return
+    }
+    let pending = std.mem.replace(mut w.pending, std.bytes.Bytes.new())
+    writer_write(mut w, pending.view_of())?
+    pending.clear()
+    w.pending = pending
+}
+
+priv fn writer_index(mut w: SessionWriter) needs { std.sys.Fs } fails { SessionError } {
+    writer_flush(mut w)?
+    if w.reader.scanned == 0 {
+        w.reader.scanned = header_length(w.reader.format)
+    }
+    w.reader.window.clear()
+    reader_index(mut w.reader)?
+}
+
+priv fn writer_begin(mut w: SessionWriter, mut head: FrameHead, leaf: u64, messages: u64) fails { SessionError } {
+    let limit = body_limit(w.reader.format, head.kind)
+    if head.body_length > limit {
+        fail SessionError.TooLarge { size: head.body_length, limit }
+    }
+    let offset = w.reader.end + w.pending.len()
+    head.state = advance_state(w.reader.state, head.kind, offset)
+    head.state.leaf = leaf
+    head.state.messages = messages
+    let before = w.pending.len()
+    encode_head(mut w.pending, w.reader.format, offset, head)
+    head.head_length = w.pending.len() - before
+    w.reader.state = head.state
+    w.reader.updated_at_ms = head.at_ms
+}
+
+priv fn writer_push(
+    mut w: SessionWriter,
+    move head: FrameHead,
+    leaf: u64,
+    messages: u64,
+    body: view std.bytes.Bytes,
+) needs { std.sys.Fs } fails { SessionError } {
+    head.body_length = body.len()
+    head.body_sum = std.hash.crc32c(body.view_of())
+    writer_begin(mut w, mut head, leaf, messages)?
+    w.pending.push_bytes(body.view_of())
+    encode_trailer(mut w.pending, w.reader.format, frame_length(w.reader.format, head))
+    if w.pending.len() >= PENDING_BYTES_MAX {
+        writer_flush(mut w)?
+    }
+}
+
+priv fn writer_note(mut w: SessionWriter, kind: u16, at_ms: u64, body: view std.bytes.Bytes) needs { std.sys.Fs } fails { SessionError } {
+    let state = w.reader.state
+    let head = FrameHead { kind, id: hash_id(state.leaf, body), parent: state.leaf, at_ms }
+    writer_push(mut w, move head, state.leaf, state.messages, body)?
+}
+
+priv fn writer_leaf(mut w: SessionWriter, target: u64, messages: u64, at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    let body = encode_text(w.reader.format, session_id_hex(target))
+    let head = FrameHead { kind: KIND_LEAF, id: hash_id(target, body), parent: target, at_ms }
+    writer_push(mut w, move head, target, messages, body)?
+}
+
+priv fn writer_message(mut w: SessionWriter, message: view ConversationMessage, id: u64, at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    if message.images.len() > 0 {
+        writer_index(mut w)?
+        for image in message.images {
+            if !w.reader.blob_ids.contains(image.blob_id) {
+                fail SessionError.NotInSession { id: image.blob_id }
+            }
+        }
+    }
+    let flags = FLAG_NODE
+        | (if message.images.len() > 0 { FLAG_IMAGES } else { 0 })
+        | (role_code(message.role).to_u16() << FLAG_ROLE_SHIFT)
+    let head = FrameHead { kind: KIND_MESSAGE, flags, id, parent: w.reader.state.leaf, at_ms }
+    let messages = w.reader.state.messages + 1
+    writer_push(mut w, move head, id, messages, encode_message(w.reader.format, message))?
+}
+
+priv fn writer_select(mut w: SessionWriter, nodes: view Vec<SessionNode>, at_ms: u64) -> u64 needs { std.sys.Fs } fails { SessionError } {
+    let leaf = w.reader.state.leaf
+    let at = nodes.len()
+    if leaf != 0 {
+        while at > 0 {
+            if nodes[at - 1].id == leaf {
+                return at
+            }
+            at -= 1
+        }
+    }
+    writer_index(mut w)?
+    at = nodes.len()
+    while at > 0 && !w.reader.nodes.contains(nodes[at - 1].id) {
+        at -= 1
+    }
+    let target: u64 = if at > 0 { nodes[at - 1].id } else { 0 }
+    if reader_known_ancestor(w.reader, leaf) != target {
+        writer_move_leaf(mut w, target, at_ms)?
+    }
+    at
+}
+
+priv fn writer_move_leaf(mut w: SessionWriter, target: u64, at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    writer_index(mut w)?
+    let messages: u64 = if target == 0 {
+        0
+    } else if w.reader.nodes.lookup(target) is .Some(index) {
+        w.reader.frames[index].messages
+    } else {
+        fail SessionError.NotInSession { id: target }
+    }
+    writer_leaf(mut w, target, messages, at_ms)?
+}
+
+pub fn SessionWriter.move_leaf(mut w: SessionWriter, target: u64, now_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    if target != w.reader.state.leaf {
+        writer_move_leaf(mut w, target, now_ms)?
+        writer_flush(mut w)?
+    }
+}
+
+priv fn writer_meta(mut w: SessionWriter, session: view AgentSession) needs { std.sys.Fs } fails { SessionError } {
+    let format = w.reader.format
+    let at_ms = session.updated_at_ms
+    let is_new = w.reader.state.meta_at == 0
+    let stored = if is_new { SessionMeta {} } else { reader_meta(mut w.reader)? }
+    let wanted = SessionMeta {
+        id: session.id.clone(),
+        title: session.title.clone(),
+        workspace_root: session.workspace_root.clone(),
+        system_prompt: session.system_prompt.clone(),
+        forked_from: stored.forked_from.clone(),
+        created_at_ms: session.created_at_ms,
+    }
+    let stored_title = if is_new { "" } else { reader_title(mut w.reader)? }
+    let stored_model = if is_new { pi_provider.default_model() } else { reader_model(mut w.reader)? }
+    let stored_level = if is_new { "" } else { reader_text(mut w.reader, w.reader.state.thinking_at)? }
+    stored.title = wanted.title.clone()
+    if is_new || stored != wanted {
+        writer_note(mut w, KIND_META, at_ms, encode_meta(format, wanted))?
+    } else if stored_title != session.title {
+        writer_note(mut w, KIND_TITLE, at_ms, encode_text(format, session.title))?
+    }
+    if is_new || stored_model != session.model {
+        writer_note(mut w, KIND_MODEL, at_ms, encode_model(format, session.model))?
+    }
+    if stored_level != session.thinking_level {
+        writer_note(mut w, KIND_THINKING, at_ms, encode_text(format, session.thinking_level))?
+    }
+}
+
+pub fn SessionWriter.save(mut w: SessionWriter, session: view AgentSession) -> u64 needs { std.sys.Fs } fails { SessionError } {
+    writer_same_file(w.reader)?
+    let before = w.written
+    let at_ms = session.updated_at_ms
+    let stored_usage = if w.reader.state.usage_at == 0 { SessionUsage {} } else { reader_usage(mut w.reader)? }
+    writer_meta(mut w, session)?
+    let nodes = session_nodes(session)
+    let first = writer_select(mut w, nodes, at_ms)?
+    for position in first..nodes.len() {
+        let node = nodes[position]
+        if node.is_compaction {
+            let body = encode_compaction(w.reader.format, session.compactions[node.index])
+            let head = FrameHead { kind: KIND_COMPACTION, flags: FLAG_NODE, id: node.id, parent: w.reader.state.leaf, at_ms }
+            let messages = w.reader.state.messages
+            writer_push(mut w, move head, node.id, messages, body)?
+        } else {
+            writer_message(mut w, session.messages[node.index], node.id, at_ms)?
+        }
+    }
+    let usage = SessionUsage {
+        input_tokens: session.total_input_tokens,
+        output_tokens: session.total_output_tokens,
+        cost_usd: finite_or_zero(session.total_cost_usd),
+    }
+    if usage != stored_usage {
+        writer_note(mut w, KIND_USAGE, at_ms, encode_usage(w.reader.format, usage))?
+    }
+    writer_publish(mut w)?
+    w.written - before
+}
+
+pub fn SessionWriter.session(mut w: SessionWriter) -> AgentSession needs { std.sys.Fs } fails { SessionError } {
+    writer_index(mut w)?
+    w.reader.session()?
+}
+
+pub fn SessionWriter.branches(mut w: SessionWriter, limit: u64) -> Vec<SessionBranch> needs { std.sys.Fs } fails { SessionError } {
+    writer_index(mut w)?
+    w.reader.branches(limit)?
+}
+
+pub fn SessionWriter.read_image(mut w: SessionWriter, blob_id: u64) -> Vec<u8> needs { std.sys.Fs } fails { SessionError } {
+    writer_index(mut w)?
+    w.reader.read_image(blob_id)?
+}
+
+priv fn is_mime_type(text: str) -> bool {
+    if text.len() == 0 || text.len() > MIME_BYTES_MAX {
+        return false
+    }
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if byte <= ' ' || byte > '~' || byte == '"' || byte == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn SessionWriter.add_image(mut w: SessionWriter, mime_type: str, bytes: [u8], now_ms: u64) -> ImageRef needs { std.sys.Fs } fails { SessionError } {
+    if !is_mime_type(mime_type) {
+        fail SessionError.InvalidMimeType
+    }
+    if bytes.len > MAX_IMAGE_BYTES {
+        fail SessionError.TooLarge { size: bytes.len, limit: MAX_IMAGE_BYTES }
+    }
+    let size = image_size(bytes)
+    let hash = std.hash.blake3(bytes)
+    let blob_id = nonzero_id(hash)
+    writer_index(mut w)?
+    if w.reader.blob_ids.lookup(blob_id) is .Some(index) {
+        if !std.bytes.eq(w.reader.blobs[index].meta.hash, hash) {
+            fail SessionError.ImageConflict { blob_id }
+        }
+    } else {
+        let meta = BlobMeta { mime_type: mime_type.clone(), width: size.width, height: size.height, byte_length: bytes.len, hash }
+        writer_image(mut w, meta, blob_id, bytes, now_ms)?
+    }
+    ImageRef { blob_id, mime_type: mime_type.clone(), width: size.width, height: size.height, byte_length: bytes.len }
+}
+
+priv fn writer_image(mut w: SessionWriter, meta: view BlobMeta, blob_id: u64, bytes: [u8], at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    match w.reader.format {
+        SessionFormat.Binary => writer_blob(mut w, meta, blob_id, bytes, at_ms)?,
+        SessionFormat.Jsonl => {
+            let body = std.bytes.Bytes.zeroed(blob_body_length(SessionFormat.Jsonl, bytes.len))
+            let last = body.len() - 1
+            body.set(0, '"')
+            body.set(last, '"')
+            let _ = std.enc.base64_encode_into(bytes, std.enc.Base64.Standard, mut body.slice_mut(1, last))
+            writer_blob(mut w, meta, blob_id, body.view_of(), at_ms)?
+        },
+    }
+}
+
+priv fn writer_blob_head(meta: view BlobMeta, blob_id: u64, parent: u64, body_length: u64, body_sum: u32, at_ms: u64) -> FrameHead {
+    FrameHead { kind: KIND_BLOB, id: blob_id, parent, at_ms, body_length, body_sum, blob: meta.to_owned() }
+}
+
+priv fn writer_blob(mut w: SessionWriter, meta: view BlobMeta, blob_id: u64, body: [u8], at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    let state = w.reader.state
+    let head = writer_blob_head(meta, blob_id, state.leaf, body.len, std.hash.crc32c(body), at_ms)
+    writer_begin(mut w, mut head, state.leaf, state.messages)?
+    writer_flush(mut w)?
+    writer_write(mut w, body)?
+    encode_trailer(mut w.pending, w.reader.format, frame_length(w.reader.format, head))
+    writer_flush(mut w)?
+}
+
+priv fn writer_copy_blob(mut w: SessionWriter, mut source: SessionReader, index: u64) needs { std.sys.Fs } fails { SessionError } {
+    let state = w.reader.state
+    let frame = source.blobs[index].frame
+    let head = writer_blob_head(source.blobs[index].meta, frame.id, state.leaf, frame.body_length, frame.body_sum, frame.at_ms)
+    writer_begin(mut w, mut head, state.leaf, state.messages)?
+    writer_flush(mut w)?
+    let from = frame.offset + frame.head_length
+    let done: u64 = 0
+    while done < frame.body_length {
+        let count = std.num.min(COPY_CHUNK_BYTES, frame.body_length - done)
+        source.body.clear()
+        let got = std.sys.Fs.read_at(source.fd, from + done, count, mut source.body) catch {
+            std.sys.IoError { kind, .. } => fail io_failure(source.path, kind),
+        }
+        if got != count {
+            fail SessionError.Damaged { at: from + done }
+        }
+        writer_write(mut w, source.body.view_of())?
+        done += count
+    }
+    encode_trailer(mut w.pending, w.reader.format, frame_length(w.reader.format, head))
+    writer_flush(mut w)?
+}

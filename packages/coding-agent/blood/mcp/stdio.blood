@@ -1,0 +1,148 @@
+namespace pi_agent_mcp
+
+priv const MAX_OUTGOING_BYTES: u64 = 33_554_432
+priv const MAX_IO_STEPS: u64 = 64
+priv const MAX_STDERR_BYTES: u64 = 8_192
+priv const STDERR_SHOWN_BYTES: u64 = 2_000
+priv const STDIN_CLOSE_GRACE_NS: u64 = 500_000_000
+priv const TERMINATE_GRACE_NS: u64 = 2_000_000_000
+
+@derive(Copy, Eq)
+priv enum ClosePhase { Open, StdinClosed, Terminating, Finished }
+
+priv struct StdioLink {
+    children: Vec<std.sys.IoChild>
+    lines: LineReader = LineReader {}
+    outgoing: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    stderr_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    ended: bool = false
+    close_phase: ClosePhase = ClosePhase.Open
+    close_deadline_ns: u64 = 0
+}
+
+priv fn child_environment(extra: Vec<McpPair>) -> Vec<str> needs { std.sys.Env } fails { std.Malformed } {
+    let environment = std.sys.Env.snapshot()
+    for pair in extra { environment = environment.set(pair.name, pair.value)? }
+    let out: Vec<str> = []
+    for entry in environment.entries_bytes() {
+        let line = std.bytes.Bytes.new()
+        line.push_bytes(entry.key)
+        line.push_byte('=')
+        line.push_bytes(entry.value)
+        if std.bytes.is_valid_utf8(line) { out.push(line.into_str_lossy()) }
+    }
+    out
+}
+
+priv fn stdio_open(command: str, args: Vec<str>, env: Vec<McpPair>, cwd: str) -> StdioLink needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let request = std.sys.command(command)
+    for argument in args { std.sys.arg(mut request, argument) }
+    std.sys.in_dir(mut request, cwd)
+    request.env = .Some(child_environment(env)?)
+    request.timeout_ns = 0
+    let child = std.sys.spawn_io(request, std.sys.SpawnOptions.piped())?
+    let children: Vec<std.sys.IoChild> = Vec.new_linear()
+    children.push_linear(move child)
+    StdioLink { children }
+}
+
+priv fn stdio_send(mut link: StdioLink, message: [u8]) -> bool {
+    if link.ended || link.outgoing.len() - link.sent + message.len() >= MAX_OUTGOING_BYTES { return false }
+    link.outgoing.push_bytes(message)
+    link.outgoing.push_byte('\n')
+    true
+}
+
+priv fn stdio_flush(mut link: StdioLink) -> bool {
+    let progressed = false
+    for _step in 0..MAX_IO_STEPS {
+        if link.sent >= link.outgoing.len() { break }
+        let written = try {
+            link.children[0].write_some(link.outgoing.view_range(link.sent, link.outgoing.len()))?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) {
+                    link.sent = link.outgoing.len()
+                }
+                0
+            },
+        }
+        if written == 0 { break }
+        link.sent += written
+        progressed = true
+    }
+    if link.sent >= link.outgoing.len() {
+        link.outgoing.clear()
+        link.sent = 0
+    }
+    progressed
+}
+
+priv fn stdio_drain_stderr(mut link: StdioLink) -> bool {
+    let progressed = false
+    for _step in 0..MAX_IO_STEPS {
+        let count = link.children[0].read_stderr_within(mut link.stderr_tail, 0) ?? 0
+        if count == 0 { break }
+        progressed = true
+        if link.stderr_tail.len() > MAX_STDERR_BYTES {
+            link.stderr_tail.consume(link.stderr_tail.len() - MAX_STDERR_BYTES)
+        }
+    }
+    progressed
+}
+
+priv fn stdio_read(mut link: StdioLink) -> bool {
+    let progressed = false
+    for _step in 0..MAX_IO_STEPS {
+        if link.ended || link.lines.pending.len() > MAX_MESSAGE_BYTES { break }
+        let count = try {
+            link.children[0].read_stdout_within(mut link.lines.pending, 0)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut || kind is .WouldBlock || kind.is_interrupted() { break }
+                0
+            },
+        }
+        progressed = true
+        if count == 0 { link.ended = true }
+    }
+    progressed
+}
+
+priv fn stdio_error_tail(link: StdioLink) -> str {
+    let text = std.text.from_utf8_lossy(link.stderr_tail).trim()
+    if text.len() <= STDERR_SHOWN_BYTES { return text }
+    let start = text.floor_char_boundary(text.len() - STDERR_SHOWN_BYTES)
+    text[start..].clone()
+}
+
+priv fn stdio_close_step(mut link: StdioLink, now_ns: u64) -> bool needs { std.sys.Process } {
+    if link.close_phase is .Finished { return true }
+    if link.close_phase is .Open {
+        link.children[0].close_stdin()
+        link.close_phase = ClosePhase.StdinClosed
+        link.close_deadline_ns = now_ns + STDIN_CLOSE_GRACE_NS
+    }
+    let _ = stdio_read(mut link)
+    link.lines.pending.clear()
+    let _ = stdio_drain_stderr(mut link)
+    let exited = try { link.children[0].try_wait()? is .Some(_) } catch { std.sys.IoError { .. } => true }
+    if exited {
+        link.close_phase = ClosePhase.Finished
+    } else if now_ns >= link.close_deadline_ns {
+        if link.close_phase is .StdinClosed {
+            std.sys.Process.kill(link.children[0].pid().to_u64(), std.os.SIGTERM) ?? ()
+            link.close_phase = ClosePhase.Terminating
+            link.close_deadline_ns = now_ns + TERMINATE_GRACE_NS
+        } else {
+            link.close_phase = ClosePhase.Finished
+        }
+    }
+    link.close_phase is .Finished
+}
+
+priv fn stdio_release(move link: StdioLink) needs { std.sys.Process } {
+    let StdioLink { children, .. } = move link
+    Vec.drain_with(move children) { move child => std.sys.IoChild.abort(move child) }
+}

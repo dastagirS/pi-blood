@@ -1,0 +1,297 @@
+namespace pi_agent_command
+
+pub const DEFAULT_OUTPUT_BYTES_MAX: u64 = 51_200
+pub const OUTPUT_BYTES_LIMIT: u64 = 16_777_216
+pub const TIMEOUT_MS_LIMIT: u64 = 2_147_483_647
+pub const POLL_WAIT_MS_LIMIT: u64 = 1_000
+
+const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000
+const INHERITED_OUTPUT_GRACE_NS: u64 = 100_000_000
+const READS_PER_POLL_MAX: u64 = 64
+
+pub struct CommandRequest {
+    pub command: str
+    pub cwd: str
+    pub timeout_ms: Option<u64> = .None
+    pub output_bytes_max: u64 = DEFAULT_OUTPUT_BYTES_MAX
+}
+
+@derive(Eq)
+pub enum CommandStartError {
+    EmptyCommand
+    CommandContainsNul
+    InvalidTimeout { timeout_ms: u64 }
+    InvalidOutputLimit { output_bytes_max: u64 }
+    InvalidWorkingDirectory { cwd: str, kind: std.sys.IoKind }
+    SpawnFailed { kind: std.sys.IoKind }
+}
+
+@derive(Copy, Eq)
+pub enum CommandState {
+    Running
+    Exited { code: u8 }
+    Signaled { number: u8 }
+    EndedWithoutStatus
+    TimedOut
+    Cancelled
+    Failed { kind: std.sys.IoKind }
+}
+
+pub struct CommandPoll {
+    pub text: str = ""
+    pub state: CommandState = .Running
+}
+
+pub struct CommandOutcome {
+    pub state: CommandState = .Running
+    pub output: CommandOutput = CommandOutput {}
+    pub duration_ms: u64 = 0
+}
+
+pub linear struct RunningCommand {
+    priv child: Option<std.sys.IoChild>
+    priv state: CommandState
+    priv output: OutputTail
+    priv unread_text: str
+    priv chunk: std.bytes.Bytes
+    priv output_open: bool
+    priv exit: Option<std.sys.Exit>
+    priv started_ns: u64
+    priv deadline_ns: Option<u64>
+    priv active_ns: u64
+    priv ended_ns: u64
+}
+
+@derive(Copy, Eq)
+priv enum ReadStep {
+    Received
+    Quiet
+    Closed
+    Failed { kind: std.sys.IoKind }
+}
+
+pub fn CommandStartError.message(error: CommandStartError) -> str {
+    match error {
+        .EmptyCommand => "command must not be empty",
+        .CommandContainsNul => "command must not contain a NUL byte",
+        .InvalidTimeout { timeout_ms } => "timeout must be between 1 and $TIMEOUT_MS_LIMIT ms, got $timeout_ms",
+        .InvalidOutputLimit { output_bytes_max } => "output limit must be between 1 and $OUTPUT_BYTES_LIMIT bytes, got $output_bytes_max",
+        .InvalidWorkingDirectory { cwd, kind } => "cannot use working directory $cwd: ${kind.message()}",
+        .SpawnFailed { kind } => "cannot start shell: ${kind.message()}",
+    }
+}
+
+pub fn RunningCommand.start(request: CommandRequest) -> RunningCommand needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { CommandStartError } {
+    if request.command.trim().len() == 0 { fail CommandStartError.EmptyCommand }
+    if request.command.contains("\0") { fail CommandStartError.CommandContainsNul }
+    if request.timeout_ms is .Some(timeout_ms) && (timeout_ms == 0 || timeout_ms > TIMEOUT_MS_LIMIT) {
+        fail CommandStartError.InvalidTimeout { timeout_ms }
+    }
+    if request.output_bytes_max == 0 || request.output_bytes_max > OUTPUT_BYTES_LIMIT {
+        fail CommandStartError.InvalidOutputLimit { output_bytes_max: request.output_bytes_max }
+    }
+    let directory = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(request.cwd)) catch {
+        std.sys.IoError { kind, .. } => fail CommandStartError.InvalidWorkingDirectory { cwd: request.cwd.clone(), kind },
+    }
+    if !(directory.kind is .Dir) {
+        fail CommandStartError.InvalidWorkingDirectory { cwd: request.cwd.clone(), kind: .NotDir }
+    }
+    let shell = shell_command(request.command)
+    std.sys.in_dir(mut shell, request.cwd)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: !std.os.windows(),
+    }
+    let child = std.sys.spawn_io(shell, options) catch {
+        std.sys.IoError { kind, .. } => fail CommandStartError.SpawnFailed { kind },
+    }
+    let started_ns = std.sys.Clock.now()
+    let deadline_ns: Option<u64> = match request.timeout_ms {
+        .Some(timeout_ms) => .Some(started_ns + timeout_ms * NANOSECONDS_PER_MILLISECOND),
+        .None => .None,
+    }
+    RunningCommand {
+        child: .Some(move child),
+        state: .Running,
+        output: output_tail_new(request.output_bytes_max),
+        unread_text: "",
+        chunk: std.bytes.Bytes.new(),
+        output_open: true,
+        exit: .None,
+        started_ns,
+        deadline_ns,
+        active_ns: started_ns,
+        ended_ns: started_ns,
+    }
+}
+
+pub fn RunningCommand.state(running: RunningCommand) -> CommandState { running.state }
+
+pub fn RunningCommand.output(running: RunningCommand) -> CommandOutput { output_snapshot(running.output) }
+
+pub fn RunningCommand.poll(mut running: RunningCommand, wait_ms: u64) -> CommandPoll needs { std.sys.Process, std.sys.Clock } {
+    let taken = running.child.take()
+    match move taken {
+        .Some(child) => {
+            let state = pump(mut running, mut child, std.num.min(wait_ms, POLL_WAIT_MS_LIMIT) * NANOSECONDS_PER_MILLISECOND)
+            settle(mut running, move child, state)
+        },
+        .None => {},
+    }
+    CommandPoll { text: std.mem.replace(mut running.unread_text, ""), state: running.state }
+}
+
+pub fn RunningCommand.cancel(mut running: RunningCommand) needs { std.sys.Process, std.sys.Clock } {
+    let taken = running.child.take()
+    match move taken {
+        .Some(child) => {
+            drain_ready(mut running, mut child)
+            settle(mut running, move child, .Cancelled)
+        },
+        .None => {},
+    }
+}
+
+pub fn RunningCommand.finish(move running: RunningCommand) -> CommandOutcome needs { std.sys.Process, std.sys.Clock } {
+    let ended = move running
+    ended.cancel()
+    let outcome = CommandOutcome {
+        state: ended.state,
+        output: output_snapshot(ended.output),
+        duration_ms: (ended.ended_ns - ended.started_ns) / NANOSECONDS_PER_MILLISECOND,
+    }
+    let RunningCommand { child, .. } = move ended
+    match move child {
+        .Some(leftover) => std.sys.IoChild.abort(move leftover),
+        .None => {},
+    }
+    outcome
+}
+
+priv fn shell_command(command: str) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } {
+    if std.os.windows() { return std.sys.shell_command(command) }
+    let has_system_bash = std.sys.Fs.exists("/bin/bash") ?? false
+    let program = if has_system_bash { "/bin/bash" } else { std.sys.which("bash", .BinaryOnly) ?? "/bin/sh" }
+    let shell = std.sys.command(program)
+    std.sys.arg(mut shell, "-c")
+    std.sys.arg(mut shell, command)
+    shell
+}
+
+priv fn state_of_exit(exit: std.sys.Exit) -> CommandState {
+    match exit {
+        .Code { code } => .Exited { code },
+        .Signal { number } => .Signaled { number },
+        .Unknown => .EndedWithoutStatus,
+    }
+}
+
+priv fn settle(mut running: RunningCommand, move child: std.sys.IoChild, state: CommandState) needs { std.sys.Process, std.sys.Clock } {
+    running.state = state
+    match state {
+        .Running => {
+            let vacated = std.mem.replace(mut running.child, .Some(move child))
+            match move vacated {
+                .Some(stale) => std.sys.IoChild.abort(move stale),
+                .None => {},
+            }
+            return
+        },
+        .TimedOut | .Cancelled | .Failed { .. } => std.sys.IoChild.abort(move child),
+        .Exited { .. } | .Signaled { .. } | .EndedWithoutStatus => release_exited(move child),
+    }
+    running.unread_text.push(output_flush(mut running.output))
+    running.ended_ns = std.sys.Clock.now()
+}
+
+priv fn release_exited(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let released = std.sys.IoChild.detach(move child)
+    match move released {
+        .Ok(_) => {},
+        .Err(failure) => {
+            let std.sys.IoDetachError { child: attached, error: _ } = move failure
+            std.sys.IoChild.abort(move attached)
+        },
+    }
+}
+
+priv fn read_step(mut running: RunningCommand, mut child: std.sys.IoChild, wait_ns: u64) -> ReadStep needs { std.sys.Clock } {
+    running.chunk.clear()
+    let count_bytes = child.read_stdout_within(mut running.chunk, wait_ns) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut | .WouldBlock || kind.is_interrupted() { return .Quiet }
+            return .Failed { kind }
+        },
+    }
+    if count_bytes == 0 {
+        running.output_open = false
+        return .Closed
+    }
+    running.unread_text.push(output_append(mut running.output, running.chunk.view_of()))
+    running.active_ns = std.sys.Clock.now()
+    .Received
+}
+
+priv fn drain_ready(mut running: RunningCommand, mut child: std.sys.IoChild) needs { std.sys.Clock } {
+    for _ in 0..READS_PER_POLL_MAX {
+        if !running.output_open || !(read_step(mut running, mut child, 0) is .Received) { break }
+    }
+}
+
+priv fn note_exit(mut running: RunningCommand, exit: Option<std.sys.Exit>) needs { std.sys.Clock } {
+    if exit is .Some(_) && running.exit is .None {
+        running.exit = exit
+        running.active_ns = std.sys.Clock.now()
+    }
+}
+
+priv fn expire(mut running: RunningCommand, mut child: std.sys.IoChild) -> CommandState needs { std.sys.Clock } {
+    drain_ready(mut running, mut child)
+    let exit = child.try_wait() catch { std.sys.IoError { kind, .. } => return .Failed { kind } }
+    note_exit(mut running, exit)
+    match running.exit {
+        .Some(exit) if !running.output_open => state_of_exit(exit),
+        _ => .TimedOut,
+    }
+}
+
+priv fn pump(mut running: RunningCommand, mut child: std.sys.IoChild, wait_ns: u64) -> CommandState needs { std.sys.Clock } {
+    let poll_end_ns = std.sys.Clock.now() + wait_ns
+    let received = false
+    for _ in 0..READS_PER_POLL_MAX {
+        let now_ns = std.sys.Clock.now()
+        if running.deadline_ns is .Some(deadline_ns) && now_ns >= deadline_ns {
+            return expire(mut running, mut child)
+        }
+        let wake_ns = std.num.min(poll_end_ns, running.deadline_ns ?? std.u64.MAX)
+        if running.exit is .Some(exit) {
+            let grace_end_ns = running.active_ns + INHERITED_OUTPUT_GRACE_NS
+            if !running.output_open { return state_of_exit(exit) }
+            wake_ns = std.num.min(wake_ns, grace_end_ns)
+        }
+        let step_wait_ns = if received || wake_ns <= now_ns { 0 } else { wake_ns - now_ns }
+        if running.output_open {
+            match read_step(mut running, mut child, step_wait_ns) {
+                .Received => { received = true; continue },
+                .Closed => continue,
+                .Failed { kind } => return .Failed { kind },
+                .Quiet => {},
+            }
+            let exit = child.try_wait() catch { std.sys.IoError { kind, .. } => return .Failed { kind } }
+            note_exit(mut running, exit)
+        } else {
+            let exit = child.wait_within(step_wait_ns) catch { std.sys.IoError { kind, .. } => return .Failed { kind } }
+            note_exit(mut running, exit)
+        }
+        let checked_ns = std.sys.Clock.now()
+        if running.exit is .Some(exit) && (!running.output_open || checked_ns >= running.active_ns + INHERITED_OUTPUT_GRACE_NS) {
+            return state_of_exit(exit)
+        }
+        if received || checked_ns >= poll_end_ns { return .Running }
+    }
+    .Running
+}

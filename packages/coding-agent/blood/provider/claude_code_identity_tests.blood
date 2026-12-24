@@ -1,0 +1,217 @@
+namespace pi_provider
+
+priv struct ClaudeWire {
+    sent: LoginWire = LoginWire {},
+    result: ProviderStreamResult = ProviderStreamResult {},
+    delta_names: Vec<str> = Vec.new<str>(),
+}
+
+priv fn claude_wire_tool(name: str) -> ProviderToolSpec {
+    ProviderToolSpec { name: name.clone(), description: "d", parameters_json: "{\"type\":\"object\"}" }
+}
+
+priv fn claude_wire_request() -> ProviderRequest {
+    ProviderRequest {
+        messages: [
+            ProviderMessage { content: "Look" },
+            ProviderMessage {
+                role: ProviderRole.Assistant,
+                tool_calls: [
+                    ProviderToolCall { id: "c1", name: "read", arguments_json: "{}" },
+                    ProviderToolCall { id: "c2", name: "mcp__files__read", arguments_json: "{}" },
+                ],
+            },
+            ProviderMessage { role: ProviderRole.Tool, content: "one", tool_call_id: "c1", tool_name: "read" },
+            ProviderMessage { role: ProviderRole.Tool, content: "two", tool_call_id: "c2", tool_name: "mcp__files__read" },
+        ],
+        tools: [claude_wire_tool("list"), claude_wire_tool("read"), claude_wire_tool("run_command"), claude_wire_tool("mcp__files__read"), claude_wire_tool("mcp__Docs__WebSearch")],
+        system_prompt: "Be brief.",
+        max_output_tokens: Option.Some(512u64),
+        max_retries: 0u64,
+        timeout_ms: 5_000u64,
+    }
+}
+
+priv fn claude_wire_reply(names: Vec<str>) -> str {
+    let events: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n"
+    for index in 0u64..names.len() {
+        events.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":${index},\"content_block\":{\"type\":\"tool_use\",\"id\":\"t${index}\",\"name\":\"${names[index]}\",\"input\":{}}}\n\n")
+        events.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":${index},\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"n\\\":${index}}\"}}\n\n")
+        events.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":${index}}\n\n")
+    }
+    events.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${events.len()}\r\nConnection: close\r\n\r\n${events}"
+}
+
+priv fn claude_wire_config(provider: str, key: str) -> ProviderConfig {
+    ProviderConfig {
+        kind: ProviderKind.OpenAiCompatible,
+        provider_id: provider.clone(),
+        api: ProviderApi.AnthropicMessages,
+        model: login_wire_model(provider, "claude-sonnet-5", ProviderApi.AnthropicMessages),
+        base_url: "https://api.anthropic.com",
+        api_key: key.clone(),
+    }
+}
+
+priv fn claude_wire_send(config: ProviderConfig, request: ProviderRequest, reply: str) -> ClaudeWire
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let origin: str = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    scope {
+        let server = fork { login_wire_echo(listener, reply) }
+        let delta_names: Vec<str> = []
+        let result: ProviderStreamResult = anthropic_stream_at(config, "http://${origin}/v1/messages", request, Option.None, { event =>
+            if event is ProviderEvent.ToolCallDelta { name, .. } {
+                if !name.is_empty() && !delta_names.contains(name) {
+                    delta_names.push(name.clone())
+                }
+            }
+            true
+        })
+        let received: str = std.tasks.Task.join_ok(move server).replace(origin, "HOST")
+        let end: u64 = received.find("\r\n\r\n") ?? received.len()
+        ClaudeWire {
+            sent: LoginWire { head: received[0u64..end].clone(), body: received[end..received.len()].clone() },
+            result,
+            delta_names,
+        }
+    }
+}
+
+priv fn claude_wire_names(calls: Vec<ProviderToolCall>) -> Vec<str> {
+    [call.name.clone() for call in calls]
+}
+
+test "a claude sign-in token sends the claude code headers and system block to anthropic" {
+    provide { LoginWireHost } {
+        let wire: ClaudeWire = claude_wire_send(claude_wire_config("anthropic", LOGIN_WIRE_TOKEN), claude_wire_request(), claude_wire_reply([]))?
+        assert login_wire_header(wire.sent, "authorization") == Option.Some("Bearer ${LOGIN_WIRE_TOKEN}")
+        assert login_wire_header(wire.sent, "x-api-key").is_none()
+        assert login_wire_header(wire.sent, "x-app") == Option.Some("cli")
+        assert login_wire_header(wire.sent, "anthropic-beta") == Option.Some("claude-code-20250219,oauth-2025-04-20")
+        assert wire.sent.body.contains(r#""system":[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude.","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral"}}],"messages""#)
+        assert login_wire_store(Credential.oauth("anthropic", LOGIN_WIRE_TOKEN, "r", LOGIN_WIRE_NEVER_MS, ""))
+        let stored: ProviderConfig = ProviderConfig {}
+        stored.apply_model(login_wire_model("anthropic", "claude-sonnet-5", ProviderApi.AnthropicMessages))
+        let from_login: ClaudeWire = claude_wire_send(stored, claude_wire_request(), claude_wire_reply([]))?
+        assert from_login.sent.head == wire.sent.head
+        let bare: ProviderRequest = claude_wire_request()
+        bare.system_prompt = ""
+        let short: ClaudeWire = claude_wire_send(claude_wire_config("anthropic", LOGIN_WIRE_TOKEN), bare, claude_wire_reply([]))?
+        assert short.sent.body.contains(r#""system":[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude.","cache_control":{"type":"ephemeral"}}],"messages""#)
+    }
+}
+
+test "a claude sign-in token sends known tools under claude code names and leaves the others" {
+    provide { LoginWireHost } {
+        let wire: ClaudeWire = claude_wire_send(claude_wire_config("anthropic", LOGIN_WIRE_TOKEN), claude_wire_request(), claude_wire_reply([]))?
+        for name in ["list", "Read", "run_command", "mcp__files__read", "mcp__Docs__WebSearch"] {
+            assert wire.sent.body.contains("{\"name\":\"${name}\",\"description\"")
+        }
+        assert wire.sent.body.contains(r#""id":"c1","name":"Read""#)
+        assert wire.sent.body.contains(r#""id":"c2","name":"mcp__files__read""#)
+        assert !wire.sent.body.contains(r#""name":"read""#)
+    }
+}
+
+test "several tool calls in one reply reach the app under its own names" {
+    provide { LoginWireHost } {
+        let own: Vec<str> = ["read", "mcp__files__read", "run_command", "mcp__Docs__WebSearch", "read"]
+        let wire: ClaudeWire = claude_wire_send(claude_wire_config("anthropic", LOGIN_WIRE_TOKEN), claude_wire_request(), claude_wire_reply(["Read", "mcp__files__read", "run_command", "mcp__docs__websearch", "Read"]))?
+        assert wire.result.status == ProviderStatus.Ok
+        assert claude_wire_names(wire.result.tool_calls) == own
+        assert wire.result.tool_calls[4].arguments_json == "{\"n\":4}"
+        assert wire.delta_names == ["read", "mcp__files__read", "run_command", "mcp__Docs__WebSearch"]
+    }
+}
+
+test "a reply name that is exactly one of the app's tools is never changed to a similar one" {
+    provide { LoginWireHost } {
+        let request: ProviderRequest = claude_wire_request()
+        request.tools = [claude_wire_tool("mcp__a__get"), claude_wire_tool("mcp__a__Get")]
+        let wire: ClaudeWire = claude_wire_send(claude_wire_config("anthropic", LOGIN_WIRE_TOKEN), request, claude_wire_reply(["mcp__a__Get", "mcp__a__get", "Unknown"]))?
+        assert claude_wire_names(wire.result.tool_calls) == ["mcp__a__Get", "mcp__a__get", "Unknown"]
+    }
+}
+
+test "an anthropic api key request keeps its exact bytes and names" {
+    provide { LoginWireHost } {
+        let request: ProviderRequest = ProviderRequest { messages: [ProviderMessage { content: "Look" }], tools: [claude_wire_tool("read")], system_prompt: "Be brief.", max_output_tokens: Option.Some(512u64), max_retries: 0u64, timeout_ms: 5_000u64 }
+        let wire: ClaudeWire = claude_wire_send(claude_wire_config("anthropic", "dummy-key"), request, claude_wire_reply(["Read"]))?
+        assert "${wire.sent.head}${wire.sent.body}" == "POST /v1/messages HTTP/1.1\r\nHost: HOST\r\nUser-Agent: blood\r\nConnection: close\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nanthropic-version: 2023-06-01\r\nx-api-key: dummy-key\r\nContent-Length: 232\r\n\r\n{\"model\":\"claude-sonnet-5\",\"max_tokens\":512,\"stream\":true,\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"Look\"}],\"tools\":[{\"name\":\"read\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"auto\"}}"
+        assert claude_wire_names(wire.result.tool_calls) == ["Read"]
+    }
+}
+
+test "a claude token elsewhere never carries the claude code identity" {
+    provide { LoginWireHost } {
+        let copilot: ClaudeWire = claude_wire_send(claude_wire_config("github-copilot", LOGIN_WIRE_TOKEN), claude_wire_request(), claude_wire_reply([]))?
+        let header: ProviderConfig = claude_wire_config("anthropic", LOGIN_WIRE_TOKEN)
+        header.auth_headers = [AuthHeader { name: "Authorization", value: "Bearer ${LOGIN_WIRE_TOKEN}" }]
+        let ambient: ClaudeWire = claude_wire_send(header, claude_wire_request(), claude_wire_reply([]))?
+        for wire in [copilot, ambient] {
+            assert login_wire_header(wire.sent, "authorization") == Option.Some("Bearer ${LOGIN_WIRE_TOKEN}")
+            assert login_wire_header(wire.sent, "x-app").is_none()
+            assert login_wire_header(wire.sent, "anthropic-beta").is_none()
+            assert !wire.sent.body.contains("Claude Code")
+            assert wire.sent.body.contains(r#""name":"read""#)
+        }
+    }
+}
+
+test "a claude token is refused for any address other than anthropic's own" {
+    provide { LoginWireHost } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        std.sys.Net.set_nonblocking(listener, true)?
+        let local: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        for provider in ["anthropic", "opencode"] {
+            let config: ProviderConfig = claude_wire_config(provider, LOGIN_WIRE_TOKEN)
+            config.base_url = local.clone()
+            let result: ProviderStreamResult = stream_provider(config, claude_wire_request(), Option.None, { _ => true })
+            assert result.status == ProviderStatus.Failed
+            assert result.error_message.contains("Nothing was sent")
+            assert !result.error_message.contains("SECRET")
+        }
+        std.sys.Env.Test.set("ANTHROPIC_AUTH_TOKEN", LOGIN_WIRE_TOKEN)
+        std.sys.Env.Test.set("ANTHROPIC_BASE_URL", local)
+        let ambient: ProviderConfig = ProviderConfig {}
+        ambient.apply_model(login_wire_model("anthropic", "claude-sonnet-5", ProviderApi.AnthropicMessages))
+        let refused: ProviderStreamResult = stream_provider(ambient, ProviderRequest { max_retries: 0u64, timeout_ms: 300u64, ..claude_wire_request() }, Option.None, { _ => true })
+        assert refused.error_message.contains("Nothing was sent")
+        let reached: bool = try {
+            let peer: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?
+            std.sys.Net.close_quiet(move peer)
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !reached
+        assert discovery_build_request("anthropic", ProviderApi.AnthropicMessages, "${local}/v1/models", LOGIN_WIRE_TOKEN).is_err()
+    }
+}
+
+test "the http package cannot replace its user agent, so the app adds no second one" {
+    provide { LoginWireHost } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let request: http.ClientRequest = http.ClientRequest.get("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/").with_header("User-Agent", "probe/1")?
+        let received: str = ""
+        scope {
+            let server = fork { login_wire_echo(listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") }
+            let opened = try { http.HttpStream.open(request, anthropic_stream_config())? }
+            match move opened {
+                Result.Ok(stream) => http.HttpStream.close(move stream),
+                Result.Err(_) => (),
+            }
+            received = std.tasks.Task.join_ok(move server)
+        }
+        assert std.text.lower(received).split("user-agent:").len() == 3u64
+        let wire: ClaudeWire = claude_wire_send(claude_wire_config("anthropic", LOGIN_WIRE_TOKEN), claude_wire_request(), claude_wire_reply([]))?
+        assert std.text.lower(wire.sent.head).split("user-agent:").len() == 2u64
+        assert login_wire_header(wire.sent, "user-agent") == Option.Some("blood")
+    }
+}

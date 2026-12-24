@@ -1,0 +1,388 @@
+namespace pi_agent_resources
+
+priv const HOME: str = "/home/me"
+priv const AGENT: str = "/home/me/.pi/agent"
+priv const PROJECT: str = "/home/me/work/app"
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_directory(path))?
+    std.sys.write_text(path, text)?
+}
+
+priv fn put_skill(path: str, name: str, description: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(path, "---\nname: ${name}\ndescription: ${description}\n---\n\nUse ${name}.\n")?
+}
+
+priv fn test_options(trusted: bool) -> ResourceOptions {
+    ResourceOptions { cwd: PROJECT, agent_dir: AGENT, home_dir: HOME, project_trusted: trusted }
+}
+
+priv fn skill_names(skills: Vec<Skill>) -> str {
+    let names = [skill.name.clone() for skill in skills]
+    std.text.join(names, ",")
+}
+
+priv fn context_text(files: Vec<ContextFile>) -> str {
+    let contents = [file.content.clone() for file in files]
+    std.text.join(contents, ",")
+}
+
+priv fn has_message(diagnostics: Vec<ResourceDiagnostic>, text: str) -> bool {
+    for diagnostic in diagnostics {
+        if diagnostic.message.contains(text) {
+            return true
+        }
+    }
+    false
+}
+
+test "context files load agent folder first, then root to cwd, one per folder" {
+    provide { std.sys.MemFs } {
+        put("${AGENT}/AGENTS.md", "global")?
+        put("/home/AGENTS.md", "outer")?
+        put("/home/me/work/CLAUDE.md", "claude")?
+        put("${PROJECT}/CLAUDE.md", "loses")?
+        put("${PROJECT}/AGENTS.md", "loses too")?
+        put("${PROJECT}/AGENTS.override.md", "\u{feff}override")?
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        let files = load_context_files(test_options(false), mut diagnostics)
+        assert context_text(files) == "global,outer,claude,override"
+        assert files[3].path == "${PROJECT}/AGENTS.override.md"
+        assert diagnostics.len() == 0
+    }
+}
+
+test "context candidates that are folders are skipped and linked files load once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("${PROJECT}/AGENTS.md")?
+        put("${PROJECT}/CLAUDE.md", "claude")?
+        put("${AGENT}/AGENTS.md", "global")?
+        std.sys.Fs.symlink("${AGENT}/AGENTS.md", "/home/me/AGENTS.md")?
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        assert context_text(load_context_files(test_options(false), mut diagnostics)) == "global,claude"
+        let disabled = ResourceOptions { discover_context_files: false, ..test_options(false) }
+        assert load_context_files(disabled, mut diagnostics).len() == 0
+    }
+}
+
+test "a nested worktree hides the main repository copy of its context file" {
+    provide { std.sys.MemFs } {
+        let main = "/repo/main"
+        let worktree = "/repo/main/worktrees/feat"
+        put("${main}/.git/HEAD", "ref: refs/heads/main\n")?
+        put("${main}/.git/worktrees/feat/HEAD", "ref: refs/heads/feat\n")?
+        put("${main}/.git/worktrees/feat/commondir", "../..")?
+        put("${worktree}/.git", "gitdir: ${main}/.git/worktrees/feat\n")?
+        put("/repo/AGENTS.md", "outer")?
+        put("${main}/AGENTS.md", "main")?
+        std.sys.Fs.make_dir_all("${worktree}/src")?
+        let options = ResourceOptions { cwd: "${worktree}/src", agent_dir: AGENT }
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        assert context_text(load_context_files(options, mut diagnostics)) == "outer,main"
+        put("${worktree}/AGENTS.md", "worktree")?
+        assert context_text(load_context_files(options, mut diagnostics)) == "outer,worktree"
+        put("${worktree}/AGENTS.override.md", "other name")?
+        assert context_text(load_context_files(options, mut diagnostics)) == "outer,main,other name"
+    }
+}
+
+test "an oversized context file is reported and the next candidate loads" {
+    provide { std.sys.MemFs } {
+        put("${PROJECT}/AGENTS.md", std.text.repeat("x", MAX_RESOURCE_FILE_BYTES + 1))?
+        put("${PROJECT}/CLAUDE.md", "claude")?
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        assert context_text(load_context_files(test_options(false), mut diagnostics)) == "claude"
+        assert has_message(diagnostics, "at most")
+    }
+}
+
+test "skills are found in every location and project skills win collisions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/me/work/.git")?
+        put_skill("${PROJECT}/.pi/skills/shared/SKILL.md", "shared", "Project copy")?
+        put_skill("${PROJECT}/.agents/skills/nested/SKILL.md", "nested", "Agents")?
+        put_skill("/home/me/work/.agents/skills/repo/SKILL.md", "repo", "Repository root")?
+        put_skill("/home/.agents/skills/outside/SKILL.md", "outside", "Above the repository")?
+        put_skill("${AGENT}/skills/shared/SKILL.md", "shared", "User copy")?
+        put_skill("${AGENT}/skills/single.md", "single", "Root file")?
+        put_skill("${AGENT}/skills/group/deep/SKILL.md", "deep", "Nested")?
+        put_skill("${AGENT}/skills/group/extra.md", "extra", "Not a root file")?
+        put_skill("${HOME}/.agents/skills/global/SKILL.md", "global", "User agents")?
+        put_skill("${HOME}/.agents/skills/rootfile.md", "rootfile", "Ignored in agents root")?
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        let skills = load_skills(test_options(true), mut diagnostics)
+        assert skill_names(skills) == "shared,nested,repo,deep,single,global"
+        assert skills[0].description == "Project copy"
+        assert skills[0].origin == ResourceOrigin.Project
+        assert skills[3].origin == ResourceOrigin.User
+        assert diagnostics.len() == 1
+        assert diagnostics[0].severity == DiagnosticSeverity.Collision
+        assert diagnostics[0].winner_path == "${PROJECT}/.pi/skills/shared/SKILL.md"
+        assert diagnostics[0].path == "${AGENT}/skills/shared/SKILL.md"
+    }
+}
+
+test "skill discovery honours ignore files, dot folders, node_modules and root SKILL.md" {
+    provide { std.sys.MemFs } {
+        let root = "${AGENT}/skills"
+        put("${root}/.gitignore", "# comment\nskipped/\n*.tmp.md\n!kept.tmp.md\n")?
+        put_skill("${root}/skipped/SKILL.md", "skipped", "x")?
+        put_skill("${root}/one.tmp.md", "one", "x")?
+        put_skill("${root}/kept.tmp.md", "kept", "x")?
+        put_skill("${root}/.hidden/SKILL.md", "hidden", "x")?
+        put_skill("${root}/node_modules/dep/SKILL.md", "dep", "x")?
+        put_skill("${root}/top/SKILL.md", "top", "x")?
+        put_skill("${root}/top/child/SKILL.md", "child", "x")?
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        assert skill_names(load_skills(test_options(false), mut diagnostics)) == "kept,top"
+    }
+}
+
+test "a skill folder that links to its parent is walked once" {
+    provide { std.sys.MemFs } {
+        put_skill("${AGENT}/skills/group/a/SKILL.md", "a", "x")?
+        std.sys.Fs.symlink("${AGENT}/skills/group", "${AGENT}/skills/group/loop")?
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        assert skill_names(load_skills(test_options(false), mut diagnostics)) == "a"
+        assert diagnostics.len() == 0
+    }
+}
+
+priv fn linked_skills(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_skill("${root}/elsewhere/linked/SKILL.md", "linked", "Behind a link")?
+    std.sys.Fs.make_dir_all("${root}/shared/skills")?
+    std.sys.Fs.symlink("${root}/elsewhere/linked", "${root}/shared/skills/linked")?
+    std.sys.Fs.symlink("${root}/missing", "${root}/shared/skills/dangling")?
+    let options = ResourceOptions { cwd: "${root}/work", agent_dir: "${root}/own", shared_user_dir: "${root}/shared" }
+    let diagnostics = Vec.new<ResourceDiagnostic>()
+    "${skill_names(load_skills(options, mut diagnostics))} ${diagnostics.len()}"
+}
+
+test "linked skill folders are followed for reading" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("pi-resources-")?
+        let found = try linked_skills(folder.path())
+        folder.close()?
+        assert found? == "linked 0"
+    }
+}
+
+test "malformed and incomplete skills are reported" {
+    provide { std.sys.MemFs } {
+        let root = "${AGENT}/skills"
+        put("${root}/bad/SKILL.md", "---\nname: bad\ndescription: [unclosed bracket\n---\nBody")?
+        put("${root}/empty/SKILL.md", "No frontmatter")?
+        put("${root}/notes.md", "No frontmatter, not a skill")?
+        put("${root}/broken.md", "---\nfoo: [bar\n---\nBody")?
+        put_skill("${root}/odd/SKILL.md", "Bad--Name-", "Loads with warnings")?
+        put("${root}/unnamed/SKILL.md", "---\ndescription: Named by folder\ndisable-model-invocation: true\n---\nBody")?
+        put_skill("${root}/long/SKILL.md", std.text.repeat("n", 65), std.text.repeat("d", 1025))?
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        let skills = load_skills(test_options(false), mut diagnostics)
+        assert skills.len() == 3
+        assert skills[1].name == "Bad--Name-"
+        assert skills[2].name == "unnamed"
+        assert skills[2].disable_model_invocation
+        assert !skills[1].disable_model_invocation
+        for text in [
+            "at line 2, column", "description is required", "invalid characters", "start or end with a hyphen",
+            "consecutive hyphens", "name exceeds 64 characters (65)", "description exceeds 1024 characters (1025)",
+        ] {
+            assert has_message(diagnostics, text)
+        }
+        assert diagnostics.len() == 7
+    }
+}
+
+test "settings paths, patterns and explicit paths select skills" {
+    provide { std.sys.MemFs } {
+        put_skill("/shared/skills/first/SKILL.md", "first", "Settings")?
+        put_skill("${AGENT}/skills/drop/SKILL.md", "drop", "x")?
+        put_skill("${AGENT}/skills/keep/SKILL.md", "keep", "x")?
+        put_skill("${AGENT}/skills/force/SKILL.md", "force", "x")?
+        put_skill("${PROJECT}/local/SKILL.md", "local", "Explicit")?
+        let user = ResourcePaths { skills: ["/shared/skills", "!drop", "!force", "+skills/force"] }
+        let explicit = ResourcePaths { skills: ["local", "~/missing"] }
+        let options = ResourceOptions { user_settings: user, explicit_paths: explicit, ..test_options(false) }
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        let skills = load_skills(options, mut diagnostics)
+        assert skill_names(skills) == "first,force,keep,local"
+        assert skills[3].origin == ResourceOrigin.Explicit
+        assert diagnostics.len() == 1
+        assert diagnostics[0].path == "${HOME}/missing"
+        let explicit_only = ResourceOptions { discover_skills: false, ..options }
+        assert skill_names(load_skills(explicit_only, mut diagnostics)) == "local"
+    }
+}
+
+test "the skills section escapes text and leaves out hidden skills" {
+    let visible = Skill {
+        name: "a", description: "<b> & \"c\"", path: "/s/a/SKILL.md", base_dir: "/s/a", origin: .User,
+    }
+    let hidden = Skill {
+        name: "h", description: "x", path: "/s/h/SKILL.md", base_dir: "/s/h", origin: .User, disable_model_invocation: true,
+    }
+    let section = format_skills_section([visible, hidden.clone()], .Read)
+    assert section == "The following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n  <skill>\n    <name>a</name>\n    <description>&lt;b&gt; &amp; &quot;c&quot;</description>\n    <location>/s/a/SKILL.md</location>\n  </skill>\n</available_skills>"
+    assert format_skills_section([hidden], .Bash) == ""
+}
+
+test "skills offered by command never name a file to read" {
+    let skill = Skill { name: "a", description: "d", path: "/s/a/SKILL.md", base_dir: "/s/a", origin: .User }
+    let section = format_skills_section([skill], .Command)
+    assert section.contains("/skill:<name>")
+    assert section.ends_with("<available_skills>\n  <skill>\n    <name>a</name>\n    <description>d</description>\n  </skill>\n</available_skills>")
+    assert !section.contains("/s/a") && !section.contains("SKILL.md")
+}
+
+test "a skill command reads the file and appends its arguments" {
+    provide { std.sys.MemFs } {
+        put_skill("${AGENT}/skills/pdf/SKILL.md", "pdf", "x")?
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        let skills = load_skills(test_options(false), mut diagnostics)
+        let path = "${AGENT}/skills/pdf"
+        let block = "<skill name=\"pdf\" location=\"${path}/SKILL.md\">\nReferences are relative to ${path}.\n\nUse pdf.\n</skill>"
+        assert expand_skill_command("/skill:pdf", skills) is .Expanded { text } && text == block
+        assert expand_skill_command("/skill:pdf  a.pdf ", skills) is .Expanded { text } && text == "${block}\n\na.pdf"
+        assert expand_skill_command("/skill:other", skills) is .NotCommand
+        assert expand_skill_command("hello", skills) is .NotCommand
+        std.sys.Fs.remove("${path}/SKILL.md")?
+        assert expand_skill_command("/skill:pdf", skills) is .Failed { diagnostic } && diagnostic.path == "${path}/SKILL.md"
+    }
+}
+
+test "prompt templates load direct children with project precedence" {
+    provide { std.sys.MemFs } {
+        put("${PROJECT}/.pi/prompts/review.md", "---\ndescription: Project review\nargument-hint: \"[focus]\"\n---\nReview $$1")?
+        put("${AGENT}/prompts/review.md", "User review")?
+        put("${AGENT}/prompts/plain.md", "\n\n${std.text.repeat("p", 61)}\nmore")?
+        put("${AGENT}/prompts/bad.md", "---\ndescription: [oops\n---\nBody")?
+        put("${AGENT}/prompts/nested/deep.md", "Deep")?
+        put("${AGENT}/prompts/note.txt", "Text")?
+        let diagnostics = Vec.new<ResourceDiagnostic>()
+        let templates = load_prompt_templates(test_options(true), mut diagnostics)
+        assert templates.len() == 2
+        assert templates[0].name == "review" && templates[0].content == "Review $$1"
+        assert templates[0].argument_hint == .Some("[focus]")
+        assert templates[1].name == "plain" && templates[1].argument_hint is .None
+        assert templates[1].description == "${std.text.repeat("p", 60)}..."
+        assert has_message(diagnostics, "at line 1, column")
+        assert has_message(diagnostics, "name \"/review\" collision")
+        assert diagnostics.len() == 2
+        let configured = ResourceOptions {
+            user_settings: ResourcePaths { prompts: ["prompts/nested"] }, ..test_options(false)
+        }
+        assert load_prompt_templates(configured, mut diagnostics)[0].name == "deep"
+    }
+}
+
+test "command arguments follow pi quoting" {
+    let cases: Vec<(str, str)> = [
+        ("a  b\tc\n", "a|b|c"),
+        ("\"first arg\" 'second one'", "first arg|second one"),
+        ("a '' c", "a||c"),
+        ("why doesn't it", "why|doesn't|it"),
+        ("'tis the", "'tis|the"),
+        ("say \"hello world", "say|\"hello|world"),
+        ("\"quoted \\\"text\\\"\"", "quoted \"text\""),
+        ("\"C:\\dir\" x", "C:\\dir|x"),
+        ("\"abc\\\"", "\"abc\\\""),
+        ("\"a\"b c", "ab|c"),
+        ("\"line1\nline2\" z", "line1\nline2|z"),
+        ("a\u{3000}b", "a|b"),
+    ]
+    for entry in cases {
+        assert std.text.join(parse_command_arguments(entry.0), "|") == entry.1
+    }
+    assert parse_command_arguments("  ").len() == 0
+}
+
+test "template placeholders match pi substitution" {
+    let three: Vec<str> = ["a", "b", "c"]
+    let cases: Vec<(str, str)> = [
+        ("$$1 $$2 $$9.", "a b ."),
+        ("$$0|$$10", "|"),
+        ("$$@ = $$ARGUMENTS", "a b c = a b c"),
+        ("$${1:-x} $${9:-two words}", "a two words"),
+        ("$${@:-x} $${ARGUMENTS:-x}", "a b c a b c"),
+        ("$${@:2}", "b c"),
+        ("$${@:0}", "a b c"),
+        ("$${@:2:1}|$${@:9}|$${@:1:0}", "b||"),
+        ("prefix$${@:2}suffix", "prefixb csuffix"),
+        ("$${@:2:99999999999999999999}", "b c"),
+        ("$$A $$arguments $$ $${1} $${ARGUMENTS:2} $${@:x}", "$$A $$arguments $$ $${1} $${ARGUMENTS:2} $${@:x}"),
+        ("\\$$1 $$1.5", "\\a a.5"),
+        ("$${9:-$$1}", "$$1"),
+        ("$${1:-unclosed", "$${1:-unclosed"),
+    ]
+    for entry in cases {
+        assert substitute_arguments(entry.0, three)? == entry.1
+    }
+    assert substitute_arguments("$$@", ["$$1", "$$ARGUMENTS"])? == "$$1 $$ARGUMENTS"
+    assert substitute_arguments("$${1:-d} $${@:-all}", ["", ""])? == "d  "
+    assert substitute_arguments("$${@:-none}", [])? == "none"
+}
+
+test "template expansion is bounded" {
+    let large = std.text.repeat("x", 1_048_576)
+    let failed = (try substitute_arguments("$$1$$1$$1$$1$$1", [large])).is_err()
+    assert failed
+}
+
+test "template commands expand by name" {
+    let template = PromptTemplate {
+        name: "review", description: "x", content: "Focus: $${1:-all}. $$2", path: "/p/review.md", origin: .User,
+    }
+    let templates: Vec<PromptTemplate> = [template]
+    assert expand_prompt_template("/review \"\" src", templates) is .Expanded { text } && text == "Focus: all. src"
+    assert expand_prompt_template("/review\nx y", templates) is .Expanded { text } && text == "Focus: x. y"
+    assert expand_prompt_template("/reviews", templates) is .NotCommand
+    assert expand_prompt_template("review", templates) is .NotCommand
+}
+
+test "untrusted projects load only context files" {
+    provide { std.sys.MemFs } {
+        put("${PROJECT}/AGENTS.md", "project context")?
+        put_skill("${PROJECT}/.pi/skills/p/SKILL.md", "p", "x")?
+        put_skill("${PROJECT}/.agents/skills/q/SKILL.md", "q", "x")?
+        put("${PROJECT}/.pi/prompts/r.md", "R")?
+        put("${PROJECT}/.pi/themes/mine.json", BUILTIN_DARK_THEME_JSON.replace("\"name\": \"dark\"", "\"name\": \"mine\""))?
+        put("${PROJECT}/.pi/SYSTEM.md", "project system")?
+        put("${PROJECT}/.pi/APPEND_SYSTEM.md", "project append")?
+        put("${AGENT}/SYSTEM.md", "user system")?
+        let settings = ResourcePaths { skills: ["skills"], prompts: ["prompts"], themes: ["themes"] }
+        let untrusted = load_resources(ResourceOptions { project_settings: settings.clone(), ..test_options(false) })
+        assert context_text(untrusted.context_files) == "project context"
+        assert untrusted.skills.len() == 0
+        assert untrusted.prompt_templates.len() == 0
+        assert untrusted.themes.len() == 2
+        assert untrusted.system_prompt == .Some("user system")
+        assert untrusted.append_system_prompt is .None
+        assert untrusted.diagnostics.len() == 0
+
+        let trusted = load_resources(ResourceOptions { project_settings: settings, ..test_options(true) })
+        assert skill_names(trusted.skills) == "p,q"
+        assert trusted.prompt_templates.len() == 1
+        assert trusted.themes.len() == 3 && trusted.themes[0].name == "mine"
+        assert trusted.system_prompt == .Some("project system")
+        assert trusted.append_system_prompt == .Some("project append")
+        assert trusted.diagnostics.len() == 0
+    }
+}
+
+test "the system prompt keeps pi section order and text" {
+    let skill = Skill { name: "s", description: "d", path: "/s/SKILL.md", base_dir: "/s", origin: .User }
+    let resources = Resources {
+        context_files: [ContextFile { path: "/p/AGENTS.md", content: "Rules." }],
+        skills: [skill.clone()],
+        prompt_templates: [],
+        themes: [],
+        system_prompt: .None,
+        append_system_prompt: .Some("More."),
+        diagnostics: [],
+    }
+    let start = "Base.\n\n<addendum>\nMore.\n</addendum>\n\n<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path=\"/p/AGENTS.md\">\nRules.\n</project_instructions>\n</project_context>\n\n"
+    let skills = "<skills>\n${format_skills_section([skill], .Bash)}\n</skills>\n\n"
+    assert build_system_prompt("Base.", resources, .Some(.Bash), "/p") == "${start}${skills}<cwd>\n/p\n</cwd>"
+    assert build_system_prompt("Base.", resources, .None, "C:\\p") == "${start}<cwd>\nC:/p\n</cwd>"
+}

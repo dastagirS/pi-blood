@@ -1,0 +1,174 @@
+namespace pi_agent_login
+
+test "refresh stores rotated tokens and skips a fresh credential" {
+    provide { LoginTestHost } {
+        assert store_expired(MEMORY_AUTH_PATH, "anthropic", [])
+        assert needs_refresh_at(MEMORY_AUTH_PATH, "anthropic") == Result.Ok(true)
+        let server = open_mock([mock_ok("{\"access_token\":\"${TEST_ACCESS}\",\"refresh_token\":\"rotated\",\"expires_in\":3600}")])?
+        defer close_mock(move server)
+        let flow = begin_renewal(test_options("anthropic", "", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Succeeded
+        assert server.requests[0].contains("\"refresh_token\":\"${TEST_REFRESH}\"")
+        assert pi_provider.Credential.refresh_value(stored_credential(MEMORY_AUTH_PATH, "anthropic")) == "rotated"
+        assert needs_refresh_at(MEMORY_AUTH_PATH, "anthropic") == Result.Ok(false)
+        let again = begin_renewal(test_options("anthropic", "", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = again.cancel() }
+        drive(mut again, mut server, 2)
+        assert again.phase == LoginPhase.Succeeded
+        assert server.requests.len() == 1
+    }
+}
+
+test "every other provider refreshes against its token endpoint" {
+    provide { LoginTestHost } {
+        let codex = test_jwt("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-3\"}}")
+        for provider in ["openai", "openai-codex", "kimi-coding", "meta", "radius", "xai", "github-copilot"] {
+            let extra: Vec<pi_provider.AuthJsonField> = if provider == "openai" { [extra_field("clientId", "\"issued\"")] } else { [] }
+            assert store_expired(MEMORY_AUTH_PATH, provider, move extra)
+            let reply = if provider == "openai" {
+                "{\"access_token\":\"${TEST_ACCESS}\",\"refresh_token\":\"r\",\"expires_in\":3600,\"scope\":\"${CHATGPT_DIRECT_SCOPE}\"}"
+            } else if provider == "openai-codex" {
+                token_body(codex)
+            } else if provider == "meta" {
+                "{\"api_key\":\"${TEST_ACCESS}\"}"
+            } else if provider == "xai" {
+                "{\"access_token\":\"${TEST_ACCESS}\"}"
+            } else if provider == "github-copilot" {
+                "{\"token\":\"${TEST_ACCESS}\",\"expires_at\":9999999999}"
+            } else {
+                token_body(TEST_ACCESS)
+            }
+            let server = open_mock([mock_ok(reply), mock_ok("{\"data\":[]}")])?
+            defer close_mock(move server)
+            let flow = begin_renewal(test_options(provider, "", MEMORY_AUTH_PATH), server.origin)?
+            defer { let _ = flow.cancel() }
+            drive(mut flow, mut server, if provider == "github-copilot" { 2 } else { 1 })
+            assert flow.error.message == ""
+            assert flow.phase == LoginPhase.Succeeded
+            assert pi_provider.Credential.access_value(stored_credential(MEMORY_AUTH_PATH, provider)) == if provider == "openai-codex" { codex } else { TEST_ACCESS }
+        }
+    }
+}
+
+test "google refresh signs a DPoP proof and retries with the server nonce" {
+    provide { LoginTestHost } {
+        let scalar = new_dpop_scalar() ?? fail std.NotFound {}
+        let private_key = dpop_private_jwk(scalar) ?? fail std.NotFound {}
+        assert store_expired(MEMORY_AUTH_PATH, "google-ai-ultra", [extra_field("dpopKey", private_key)])
+        let server = open_mock([
+            mock_reply("400 Bad Request", "DPoP-Nonce: nonce-1\r\n", "{\"error\":\"use_dpop_nonce\"}"),
+            mock_reply("400 Bad Request", "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n", "{\"error\":\"invalid_dpop_proof\"}"),
+            mock_ok("{\"access_token\":\"${TEST_ACCESS}\",\"expires_in\":3600}"),
+        ])?
+        defer close_mock(move server)
+        let flow = begin_renewal(test_options("google-ai-ultra", "", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        drive(mut flow, mut server, 4)
+        assert flow.error.message == ""
+        assert flow.phase == LoginPhase.Succeeded
+        assert server.requests.len() == 3
+        let request = server.requests[2].clone()
+        let from = std.text.find_fold_from(request, "dpop: ", 0)? + 6
+        let proof = request[from..std.text.find_from(request, "\r\n", from)?].clone()
+        let parts = proof.split(".")
+        assert parts.len() == 3
+        let payload = jwt_payload(proof)
+        assert json_text(payload, "nonce") == Option.Some("nonce-1")
+        assert json_text(payload, "htu") == Option.Some(GOOGLE_TOKEN_URL)
+        assert json_number(payload, "iat") == Option.Some(784_111_777.0)
+        let signature = std.enc.base64_decode_vec(parts[2], std.enc.Base64.UrlNoPad)?
+        assert signature.len() == 64
+        assert std.sys.Fs.read_text(MEMORY_AUTH_PATH)?.contains("\"dpopNonce\":\"nonce-1\"")
+    }
+}
+
+priv fn push_test_integer(mut out: Vec<u8>, value: [u8]) {
+    let start: u64 = 0
+    while start < value.len() - 1 && value[start] == 0 {
+        start += 1
+    }
+    let sign: u64 = if value[start] >= 128 { 1 } else { 0 }
+    out.push(DER_INTEGER_TAG)
+    out.push((value.len() - start + sign).to_u8())
+    if sign == 1 {
+        out.push(0)
+    }
+    out.push_bytes(value[start..value.len()])
+}
+
+priv fn der_signature(raw: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_test_integer(mut body, raw[0..32])
+    push_test_integer(mut body, raw[32..64])
+    let out: Vec<u8> = [DER_SEQUENCE_TAG, body.len().to_u8()]
+    out.push_bytes(body)
+    out
+}
+
+test "a DPoP signature verifies under its public key after conversion from DER" {
+    provide { LoginTestHost } {
+        for _ in 0..32 {
+            let encoded = new_dpop_scalar() ?? fail std.NotFound {}
+            let scalar = dpop_scalar(encoded) ?? fail std.NotFound {}
+            let digest: [u8; 32] = std.crypto.sha256(encoded)
+            let der = tls.ecdsa_p256_sign(scalar, digest)
+            let raw = raw_signature(der) ?? fail std.NotFound {}
+            let point: [u8; 65] = [0; 65]
+            tls.p256_public_into(scalar, mut point)
+            tls.ecdsa_verify(tls.Curve.P256, point, digest, der)?
+            assert raw.len() == 64
+            assert der_signature(raw.view_of()) == der
+        }
+    }
+}
+
+test "a rejected refresh asks for a new sign-in and keeps the old credential" {
+    provide { LoginTestHost } {
+        assert store_expired(MEMORY_AUTH_PATH, "radius", [])
+        let server = open_mock([mock_bad("{\"error\":\"invalid_grant\",\"error_description\":\"${TEST_REFRESH}\"}")])?
+        defer close_mock(move server)
+        let flow = begin_renewal(test_options("radius", "", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Failed
+        assert flow.error.kind == LoginErrorKind.SignInAgain
+        assert !has_secret(flow.error.message)
+        assert pi_provider.Credential.refresh_value(stored_credential(MEMORY_AUTH_PATH, "radius")) == TEST_REFRESH
+    }
+}
+
+test "a logout during a refresh is not undone, and a sent refresh cannot be cancelled" {
+    provide { LoginTestHost } {
+        assert store_expired(MEMORY_AUTH_PATH, "xai", [])
+        let server = open_mock([mock_ok(token_body(TEST_ACCESS))])?
+        defer close_mock(move server)
+        let flow = begin_renewal(test_options("xai", "", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        let _ = flow.poll()
+        assert !flow.cancel()
+        assert logout_at(MEMORY_AUTH_PATH, "xai") == Result.Ok(true)
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Failed
+        assert flow.error.kind == LoginErrorKind.Closed
+        assert stored_logins_at(MEMORY_AUTH_PATH) == Result.Ok([])
+    }
+}
+
+test "kimi refresh waits and retries after a server error" {
+    provide { LoginTestHost } {
+        assert store_expired(MEMORY_AUTH_PATH, "kimi-coding", [])
+        let server = open_mock([mock_reply("503 Service Unavailable", "", "{}"), mock_ok(token_body(TEST_ACCESS))])?
+        defer close_mock(move server)
+        let flow = begin_renewal(test_options("kimi-coding", "", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Working
+        assert flow.not_before_ns > std.sys.Clock.now()
+        flow.not_before_ns = 0
+        drive(mut flow, mut server, 3)
+        assert flow.phase == LoginPhase.Succeeded
+        assert server.requests.len() == 2
+    }
+}

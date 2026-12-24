@@ -1,0 +1,679 @@
+namespace pi_agent_mcp
+
+priv const MAX_EXCHANGES: u64 = 64
+priv const MAX_HEAD_BYTES: u64 = 65_536
+priv const MAX_ERROR_BODY_BYTES: u64 = 8_192
+priv const MAX_ERROR_TEXT_BYTES: u64 = 500
+priv const MAX_INTERIM_REPLIES: u64 = 8
+priv const READ_CHUNK_BYTES: u64 = 65_536
+priv const MAX_STREAM_RETRIES: u64 = 5
+priv const RECONNECT_INITIAL_NS: u64 = 1_000_000_000
+priv const RECONNECT_MAX_NS: u64 = 30_000_000_000
+priv const NANOS_PER_MILLI: u64 = 1_000_000
+priv const HEAD_TIMEOUT_NS: u64 = 30_000_000_000
+priv const SESSION_CLOSE_NS: u64 = 1_000_000_000
+priv const TLS_HANDSHAKE_MS: u64 = 30_000
+
+@derive(Copy, Eq)
+priv enum ExchangePurpose { Request { id: u64 }, Notification, Initialized, Stream, CloseSession }
+
+@derive(Copy, Eq)
+priv enum ExchangeStage { Waiting, Connecting, Handshaking, Sending, ReadingHead, ReadingJson, ReadingEvents, ReadingError, Finished }
+
+priv struct LinkFailure {
+    message: str
+    status: u64 = 0
+    code: i64 = 0
+    transient: bool = false
+    session_expired: bool = false
+}
+
+priv enum LinkEvent {
+    Message { text: std.bytes.Bytes },
+    RequestFailed { id: u64, failure: LinkFailure },
+    Ready,
+    NotReady { failure: LinkFailure },
+    Problem { text: str },
+}
+
+priv struct EventStream {
+    lines: LineReader = LineReader {}
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    has_data: bool = false
+    is_message: bool = true
+    last_id: str = ""
+    retry_ns: u64 = 0
+    received: bool = false
+    has_backlog: bool = false
+}
+
+priv struct HttpExchange {
+    purpose: ExchangePurpose
+    stage: ExchangeStage = ExchangeStage.Waiting
+    payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    sockets: Vec<std.os.Fd>
+    streams: Vec<http.TlsStream>
+    outgoing: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    interim_count: u64 = 0
+    status: u64 = 0
+    framing: http.BodyFraming = http.BodyFraming.Empty
+    chunks: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    remaining: u64 = 0
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    events: EventStream = EventStream {}
+    answered: bool = false
+    reopening: bool = false
+    attempts: u64 = 0
+    start_at_ns: u64 = 0
+    opened_at_ns: u64 = 0
+    address_index: u64 = 0
+}
+
+priv struct HttpLink {
+    url: http.Url
+    header_lines: str
+    has_user_agent: bool = false
+    bearer: str = ""
+    addresses: Vec<str> = []
+    session: str = ""
+    protocol_version: str = ""
+    exchanges: Vec<HttpExchange>
+    closing: bool = false
+    close_deadline_ns: u64 = 0
+}
+
+priv fn is_reserved_header(name: str) -> bool {
+    for reserved in ["accept", "content-type", "content-length", "transfer-encoding", "host", "connection", "mcp-session-id", "mcp-protocol-version", "last-event-id"] {
+        if std.text.eq_ignore_ascii_case(name, reserved) { return true }
+    }
+    false
+}
+
+priv fn http_link_open(url: str, headers: Vec<McpPair>, bearer: str) -> HttpLink fails { http.BadUrl, http.InvalidHeader } {
+    let lines = ""
+    let has_user_agent = false
+    for header in headers {
+        http.validate_header_name(header.name)?
+        http.validate_header_value(header.name, header.value)?
+        if is_reserved_header(header.name) { continue }
+        if !bearer.is_empty() && std.text.eq_ignore_ascii_case(header.name, "authorization") { continue }
+        if std.text.eq_ignore_ascii_case(header.name, "user-agent") { has_user_agent = true }
+        lines.push("${header.name}: ${header.value}\r\n")
+    }
+    http.validate_header_value("Authorization", bearer)?
+    HttpLink {
+        url: http.parse_url(url)?,
+        header_lines: lines,
+        has_user_agent,
+        bearer: bearer.clone(),
+        exchanges: Vec.new_linear(),
+    }
+}
+
+priv fn link_failure(message: str) -> LinkFailure { LinkFailure { message: message.clone() } }
+
+priv fn network_failure(message: str) -> LinkFailure { LinkFailure { message: message.clone(), transient: true } }
+
+priv fn is_transient_status(status: u64) -> bool {
+    status == 408 || status == 429 || (status >= 500 && status != 501)
+}
+
+priv fn http_link_send(mut link: HttpLink, purpose: ExchangePurpose, payload: [u8]) -> bool {
+    if link.exchanges.len_linear() >= MAX_EXCHANGES { return false }
+    let body = std.bytes.Bytes.with_capacity(payload.len())
+    body.push_bytes(payload)
+    link.exchanges.push_linear(HttpExchange {
+        purpose,
+        payload: body,
+        sockets: Vec.new_linear(),
+        streams: Vec.new_linear(),
+    })
+    true
+}
+
+priv fn exchange_disconnect(mut exchange: HttpExchange) needs { std.sys.Net, http.Tls } {
+    let sockets = std.mem.replace(mut exchange.sockets, Vec.new_linear())
+    Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
+    let streams = std.mem.replace(mut exchange.streams, Vec.new_linear())
+    Vec.drain_with(move streams) { move stream => http.Tls.close(move stream) }
+}
+
+priv fn exchange_release(move exchange: HttpExchange) needs { std.sys.Net, http.Tls } {
+    exchange_disconnect(mut exchange)
+    let HttpExchange { sockets, streams, .. } = move exchange
+    Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
+    Vec.drain_with(move streams) { move stream => http.Tls.close(move stream) }
+}
+
+priv fn http_link_drop_request(mut link: HttpLink, id: u64) needs { std.sys.Net, http.Tls } {
+    for i in 0..link.exchanges.len_linear() {
+        if link.exchanges[i].purpose == ExchangePurpose.Request(id) {
+            link.exchanges[i].stage = ExchangeStage.Finished
+            exchange_disconnect(mut link.exchanges[i])
+        }
+    }
+}
+
+priv fn request_head(link: HttpLink, exchange: HttpExchange) -> str fails { http.BadUrl } {
+    let is_get = exchange.reopening || exchange.purpose is .Stream
+    let headers = link.header_lines.clone()
+    if is_get {
+        headers.push("Accept: text/event-stream\r\n")
+        if !exchange.events.last_id.is_empty() { headers.push("Last-Event-ID: ${exchange.events.last_id}\r\n") }
+    } else {
+        headers.push("Accept: application/json, text/event-stream\r\n")
+        if !(exchange.purpose is .CloseSession) { headers.push("Content-Type: application/json\r\n") }
+    }
+    if !link.session.is_empty() { headers.push("Mcp-Session-Id: ${link.session}\r\n") }
+    if !link.protocol_version.is_empty() { headers.push("MCP-Protocol-Version: ${link.protocol_version}\r\n") }
+    if !link.bearer.is_empty() { headers.push("Authorization: Bearer ${link.bearer}\r\n") }
+    let method = if is_get { http.Method.Get } else if exchange.purpose is .CloseSession { http.Method.Delete } else { http.Method.Post }
+    let length: u64 = if is_get { 0 } else { exchange.payload.len() }
+    let head = http.format_request_head(method, link.url, "*/*", headers, length, false)?
+    if link.has_user_agent { head.replace("\r\nUser-Agent: blood\r\n", "\r\n") } else { head }
+}
+
+priv fn exchange_prepare(link: HttpLink, mut exchange: HttpExchange, now_ns: u64) fails { LinkFailure } {
+    let head = request_head(link, exchange) catch {
+        http.BadUrl { .. } => fail link_failure("invalid MCP server URL or headers"),
+    }
+    exchange.outgoing.clear()
+    exchange.outgoing.push_str(head)
+    if !exchange.reopening { exchange.outgoing.push_bytes(exchange.payload) }
+    exchange.sent = 0
+    exchange.incoming.clear()
+    exchange.body.clear()
+    exchange.interim_count = 0
+    exchange.address_index = 0
+    exchange.opened_at_ns = now_ns
+}
+
+priv fn exchange_dial(mut link: HttpLink, mut exchange: HttpExchange, reason: str) needs { std.sys.Net } fails { LinkFailure } {
+    let problem = reason.clone()
+    while exchange.address_index < link.addresses.len() {
+        let address = link.addresses[exchange.address_index].clone()
+        exchange.address_index += 1
+        let ip = std.sys.IpAddr.parse(address) catch { std.Malformed { .. } => continue }
+        let started = std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(ip, link.url.port)) catch {
+            std.sys.IoError { kind, .. } => {
+                problem = kind.message()
+                continue
+            },
+        }
+        match move started {
+            std.os.TcpConnectStart.Connected { fd } => exchange.sockets.push_linear(move fd),
+            std.os.TcpConnectStart.InProgress { fd } => exchange.sockets.push_linear(move fd),
+        }
+        exchange.stage = ExchangeStage.Connecting
+        return
+    }
+    link.addresses.clear()
+    fail network_failure("could not connect to ${link.url.host}: $problem")
+}
+
+priv fn exchange_connect(mut link: HttpLink, mut exchange: HttpExchange, now_ns: u64) needs { std.sys.Net, http.HostLookup } fails { LinkFailure } {
+    exchange_prepare(link, mut exchange, now_ns)?
+    if link.addresses.is_empty() {
+        link.addresses = http.HostLookup.resolve(link.url.host) catch {
+            _ => fail network_failure("could not resolve ${link.url.host}"),
+        }
+    }
+    exchange_dial(mut link, mut exchange, "no usable address")?
+}
+
+priv fn socket_writable(socket: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut ready, .Some(0))? > 0
+}
+
+priv fn exchange_finish_connect(mut link: HttpLink, mut exchange: HttpExchange) -> bool needs { std.sys.Net, std.sys.Poll, http.Tls } fails { LinkFailure } {
+    try {
+        if !socket_writable(exchange.sockets[0])? { return false }
+        std.sys.Net.connect_finish(exchange.sockets[0])?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            exchange_disconnect(mut exchange)
+            exchange_dial(mut link, mut exchange, kind.message())?
+            return true
+        },
+    }
+    if !(link.url.scheme is http.Scheme.Https) {
+        exchange.stage = ExchangeStage.Sending
+        return true
+    }
+    let socket = exchange.sockets.pop_linear() catch { std.NotFound { .. } => fail link_failure("connection lost") }
+    let raw = std.os.into_raw(move socket)
+    let stream = http.Tls.connect_start(raw.to_u64(), http.TlsConnectConfig {
+        server_name: link.url.host.clone(),
+        alpn_h2: false,
+        timeout_ms: TLS_HANDSHAKE_MS,
+    }) catch {
+        error => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail link_failure("TLS setup failed: ${tls_problem(error)}")
+        },
+    }
+    exchange.streams.push_linear(move stream)
+    exchange.stage = ExchangeStage.Handshaking
+    true
+}
+
+priv fn tls_problem(error: http.ClientError) -> str {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Tls { detail, .. } => detail.clone(),
+            http.RequestError.Transport { detail } => detail.clone(),
+            http.RequestError.Timeout { .. } => "timed out",
+            http.RequestError.Cancelled => "cancelled",
+            _ => "connection error",
+        },
+        http.ClientError.Response { .. } => "connection error",
+    }
+}
+
+@derive(Copy)
+priv enum ReadStep { Data, Blocked, Ended }
+
+priv fn socket_send(sockets: [std.os.Fd], data: std.bytes.Bytes, from_index: u64) -> u64 needs { std.sys.Net } fails { LinkFailure } {
+    try {
+        std.sys.Net.send_from(sockets[0], data, from_index)?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { fail network_failure("send failed: ${kind.message()}") },
+    }
+}
+
+priv fn tls_send(streams: [http.TlsStream], data: [u8]) -> Option<u64> needs { http.Tls } fails { LinkFailure } {
+    try {
+        http.Tls.write_some_within(streams[0], data, .Some(0))?
+    } catch {
+        error => fail network_failure("send failed: ${tls_problem(error)}"),
+    }
+}
+
+priv fn socket_receive(sockets: [std.os.Fd], mut into: std.bytes.Bytes) -> ReadStep needs { std.sys.Net } fails { LinkFailure } {
+    try {
+        if std.sys.Net.recv_upto(sockets[0], mut into, READ_CHUNK_BYTES)? == 0 { ReadStep.Ended } else { ReadStep.Data }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { ReadStep.Blocked } else { fail network_failure("receive failed: ${kind.message()}") },
+    }
+}
+
+priv fn tls_receive(streams: [http.TlsStream], mut into: std.bytes.Bytes) -> ReadStep needs { http.Tls } fails { LinkFailure } {
+    let received = try {
+        http.Tls.read_within(streams[0], READ_CHUNK_BYTES, .Some(0))?
+    } catch {
+        error => fail network_failure("receive failed: ${tls_problem(error)}"),
+    }
+    let .Some(data) = received else { return ReadStep.Blocked }
+    if data.is_empty() { return ReadStep.Ended }
+    into.push_bytes(data)
+    ReadStep.Data
+}
+
+priv fn tls_established(streams: [http.TlsStream]) -> bool needs { http.Tls } fails { LinkFailure } {
+    try {
+        http.Tls.handshake_within(streams[0], .Some(0))? is .Some(_)
+    } catch {
+        error => fail link_failure("TLS handshake failed: ${tls_problem(error)}"),
+    }
+}
+
+priv fn exchange_write(mut exchange: HttpExchange) -> bool needs { std.sys.Net, http.Tls } fails { LinkFailure } {
+    let secure = exchange.streams.len_linear() > 0
+    let progressed = false
+    for _step in 0..MAX_IO_STEPS {
+        if exchange.sent >= exchange.outgoing.len() {
+            if secure && tls_send(exchange.streams.view_linear(), b"")? is .None { return progressed }
+            exchange.outgoing.clear()
+            exchange.sent = 0
+            exchange.stage = ExchangeStage.ReadingHead
+            return true
+        }
+        let count: u64 = if secure {
+            tls_send(exchange.streams.view_linear(), exchange.outgoing.view_range(exchange.sent, exchange.outgoing.len()))? ?? 0
+        } else {
+            socket_send(exchange.sockets.view_linear(), exchange.outgoing, exchange.sent)?
+        }
+        if count == 0 { return progressed }
+        exchange.sent += count
+        progressed = true
+    }
+    progressed
+}
+
+priv fn exchange_read(mut exchange: HttpExchange) -> ReadStep needs { std.sys.Net, http.Tls } fails { LinkFailure } {
+    if exchange.streams.len_linear() > 0 { return tls_receive(exchange.streams.view_linear(), mut exchange.incoming)? }
+    socket_receive(exchange.sockets.view_linear(), mut exchange.incoming)?
+}
+
+priv fn header_value(headers: str, name: str) -> str {
+    for line in headers.lines() {
+        let colon = line.find(":") catch { std.NotFound { .. } => continue }
+        if std.text.eq_ignore_ascii_case(line[0..colon].trim(), name) { return line[colon + 1..].trim() }
+    }
+    ""
+}
+
+priv fn exchange_take_head(mut link: HttpLink, mut exchange: HttpExchange) -> bool fails { LinkFailure } {
+    let end = std.bytes.find(exchange.incoming, 0, exchange.incoming.len(), b"\r\n\r\n")
+    if end == exchange.incoming.len() {
+        if end > MAX_HEAD_BYTES { fail link_failure("MCP HTTP response headers are too large") }
+        return false
+    }
+    let head = http.parse_reply_head(exchange.incoming.view_range(0, end + 4), false) catch {
+        http.BadReply { .. } => fail link_failure("MCP server sent an invalid HTTP response"),
+    }
+    exchange.incoming.consume(end + 4)
+    let status = head.status.to_u64()
+    if status < 200 {
+        exchange.interim_count += 1
+        if exchange.interim_count > MAX_INTERIM_REPLIES { fail link_failure("MCP server sent too many interim responses") }
+        return true
+    }
+    exchange.status = status
+    exchange.chunks = http.ChunkedDecoder.new()
+    exchange.remaining = 0
+    if head.framing is .Sized { len } { exchange.remaining = len }
+    exchange.framing = head.framing
+    if status >= 300 {
+        exchange.stage = ExchangeStage.ReadingError
+        return true
+    }
+    let session = header_value(head.headers, "mcp-session-id")
+    if !session.is_empty() {
+        http.validate_header_value("Mcp-Session-Id", session) catch {
+            _ => fail link_failure("MCP server sent an invalid session id"),
+        }
+        link.session = session
+    }
+    match exchange.purpose {
+        ExchangePurpose.Notification | ExchangePurpose.Initialized | ExchangePurpose.CloseSession => {
+            exchange.stage = ExchangeStage.Finished
+            return true
+        },
+        _ => {},
+    }
+    let content_type = std.text.ascii_lower_str(header_value(head.headers, "content-type"))
+    let media = content_type.split(";")[0].trim()
+    if media == "text/event-stream" {
+        exchange.events.lines = LineReader {}
+        exchange.events.data.clear()
+        exchange.events.has_data = false
+        exchange.events.has_backlog = false
+        exchange.stage = ExchangeStage.ReadingEvents
+    } else if exchange.purpose is .Request { .. } && !exchange.reopening && media == "application/json" {
+        exchange.stage = ExchangeStage.ReadingJson
+    } else if status == 202 || status == 204 {
+        fail link_failure("MCP server accepted the request without a response")
+    } else {
+        fail link_failure("unsupported MCP response content type: ${if media.is_empty() { "missing" } else { media }}")
+    }
+    true
+}
+
+priv fn decode_body(mut exchange: HttpExchange, mut out: std.bytes.Bytes, limit: u64) fails { LinkFailure } {
+    if exchange.framing is .Chunked {
+        let used = exchange.chunks.feed_bounded(exchange.incoming, mut out, limit) catch {
+            http.BadReply { .. } => fail link_failure("MCP server sent an invalid chunked response"),
+            http.BodyTooLarge { .. } => fail link_failure("MCP HTTP message exceeds $MAX_MESSAGE_BYTES bytes"),
+        }
+        exchange.incoming.consume(used)
+        return
+    }
+    let count = if exchange.framing is .Sized { .. } { std.num.min(exchange.remaining, exchange.incoming.len()) } else { exchange.incoming.len() }
+    if out.len() + count > limit { fail link_failure("MCP HTTP message exceeds $MAX_MESSAGE_BYTES bytes") }
+    out.push_bytes(exchange.incoming.view_range(0, count))
+    exchange.incoming.consume(count)
+    if exchange.framing is .Sized { .. } { exchange.remaining -= count }
+}
+
+priv fn body_complete(exchange: HttpExchange) -> bool {
+    match exchange.framing {
+        http.BodyFraming.Empty => true,
+        http.BodyFraming.Chunked => exchange.chunks.is_done(),
+        http.BodyFraming.Sized { .. } => exchange.remaining == 0,
+        http.BodyFraming.UntilClose => false,
+    }
+}
+
+priv fn event_stream_line(mut stream: EventStream, line: str) -> Option<std.bytes.Bytes> fails { LinkFailure } {
+    if line.is_empty() {
+        let complete = stream.has_data && stream.is_message
+        stream.has_data = false
+        stream.is_message = true
+        let data = std.mem.replace(mut stream.data, std.bytes.Bytes.new())
+        if !complete || std.bytes.trim_ascii(data).len() == 0 { return .None }
+        stream.received = true
+        return .Some(data)
+    }
+    let colon = line.find(":") ?? line.len()
+    let raw_value: view str = if colon < line.len() { line[colon + 1..] } else { "" }
+    let value: view str = if raw_value.starts_with(" ") { raw_value[1..] } else { raw_value }
+    let field: view str = line[0..colon]
+    if field == "data" {
+        if stream.data.len() + value.len() + 1 > MAX_MESSAGE_BYTES { fail link_failure("MCP SSE event exceeds $MAX_MESSAGE_BYTES bytes") }
+        if stream.has_data { stream.data.push_byte('\n') }
+        stream.data.push_str(value)
+        stream.has_data = true
+    } else if field == "event" {
+        stream.is_message = value.is_empty() || value == "message"
+    } else if field == "id" {
+        let valid = try { http.validate_header_value("Last-Event-ID", value)?; true } catch { http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken => false }
+        if valid { stream.last_id = value.to_owned() }
+    } else if field == "retry" {
+        let delay_ms = std.num.parse_u64(value) ?? 0
+        stream.retry_ns = std.num.min(delay_ms, RECONNECT_MAX_NS / NANOS_PER_MILLI) * NANOS_PER_MILLI
+    }
+    .None
+}
+
+priv fn read_events(mut exchange: HttpExchange, mut out: Vec<LinkEvent>) -> bool fails { LinkFailure } {
+    for _step in 0..MAX_LINES_PER_PUMP {
+        match line_reader_next(mut exchange.events.lines) {
+            LineStep.NeedMore => { return false },
+            LineStep.Oversized => fail link_failure("MCP SSE event exceeds $MAX_MESSAGE_BYTES bytes"),
+            LineStep.Line { text } => {
+                if event_stream_line(mut exchange.events, std.text.from_utf8_lossy(text))? is .Some(message) {
+                    if exchange.purpose is .Request { id } && is_response_to(message, id) {
+                        exchange.answered = true
+                        exchange.stage = ExchangeStage.Finished
+                    }
+                    out.push(LinkEvent.Message { text: message })
+                    if exchange.answered { return false }
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn read_json_body(mut exchange: HttpExchange, mut out: Vec<LinkEvent>) fails { LinkFailure } {
+    if exchange.body.len() > MAX_MESSAGE_BYTES { fail link_failure("MCP HTTP message exceeds $MAX_MESSAGE_BYTES bytes") }
+    let id: u64 = if exchange.purpose is .Request { id } { id } else { 0 }
+    try {
+        let document = json_document(exchange.body)?
+        if document.kind()? is .Array {
+            while document.next_elem()? is .Some(item) {
+                if out.len() >= MAX_LINES_PER_PUMP { fail link_failure("MCP server sent too many messages in one response") }
+                push_message(mut exchange, id, item.raw()?, mut out)
+            }
+        } else {
+            push_message(mut exchange, id, exchange.body.clone(), mut out)
+        }
+    } catch {
+        std.json.Bad { .. } => fail link_failure("MCP server sent invalid JSON"),
+        _ => ?,
+    }
+    if !exchange.answered { fail link_failure("MCP server did not answer the request") }
+    exchange.stage = ExchangeStage.Finished
+}
+
+priv fn push_message(mut exchange: HttpExchange, id: u64, raw: [u8], mut out: Vec<LinkEvent>) {
+    let text = std.bytes.Bytes.with_capacity(raw.len())
+    text.push_bytes(raw)
+    if is_response_to(text, id) { exchange.answered = true }
+    out.push(LinkEvent.Message { text })
+}
+
+priv fn status_failure(link: HttpLink, exchange: HttpExchange) -> LinkFailure {
+    let status = exchange.status
+    if status == 401 { return LinkFailure { message: "MCP server requires authentication", status } }
+    if status == 404 && !link.session.is_empty() {
+        return LinkFailure { message: "MCP session expired", status, session_expired: true }
+    }
+    let text = std.text.from_utf8_lossy(exchange.body).trim()
+    let kept = text.floor_char_boundary(std.num.min(text.len(), MAX_ERROR_TEXT_BYTES))
+    let detail = if kept == 0 { "" } else { ": ${text[0..kept]}" }
+    LinkFailure { message: "MCP HTTP request failed with status $status$detail", status, transient: is_transient_status(status) }
+}
+
+priv fn waits_for_head(exchange: HttpExchange) -> bool {
+    match exchange.stage {
+        ExchangeStage.Connecting | ExchangeStage.Handshaking | ExchangeStage.Sending | ExchangeStage.ReadingHead | ExchangeStage.ReadingError => true,
+        _ => false,
+    }
+}
+
+priv fn exchange_advance(mut link: HttpLink, mut exchange: HttpExchange, now_ns: u64, mut out: Vec<LinkEvent>) -> bool needs { std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup } fails { LinkFailure } {
+    if !(exchange.purpose is .Request { .. }) && waits_for_head(exchange) && now_ns >= exchange.opened_at_ns + HEAD_TIMEOUT_NS {
+        fail network_failure("no response within ${HEAD_TIMEOUT_NS / NANOS_PER_MILLI}ms")
+    }
+    match exchange.stage {
+        ExchangeStage.Finished => false,
+        ExchangeStage.Waiting => {
+            if now_ns < exchange.start_at_ns { return false }
+            exchange_connect(mut link, mut exchange, now_ns)?
+            true
+        },
+        ExchangeStage.Connecting => exchange_finish_connect(mut link, mut exchange)?,
+        ExchangeStage.Handshaking => {
+            if !tls_established(exchange.streams.view_linear())? { return false }
+            exchange.stage = ExchangeStage.Sending
+            true
+        },
+        ExchangeStage.Sending => exchange_write(mut exchange)?,
+        _ => exchange_receive(mut link, mut exchange, mut out)?,
+    }
+}
+
+priv fn exchange_receive(mut link: HttpLink, mut exchange: HttpExchange, mut out: Vec<LinkEvent>) -> bool needs { std.sys.Net, http.Tls } fails { LinkFailure } {
+    if exchange.stage is .ReadingEvents && exchange.events.has_backlog {
+        exchange.events.has_backlog = read_events(mut exchange, mut out)?
+        return true
+    }
+    let read = exchange_read(mut exchange)?
+    let ended = read is .Ended
+    let progressed = !(read is .Blocked)
+    for _step in 0..MAX_INTERIM_REPLIES + 1 {
+        if !(exchange.stage is .ReadingHead) || !exchange_take_head(mut link, mut exchange)? { break }
+    }
+    if exchange.stage is .ReadingHead {
+        if ended { fail network_failure("connection closed before a response") }
+        return progressed
+    }
+    if exchange.stage is .Finished { return true }
+    if exchange.stage is .ReadingEvents {
+        let buffered = std.mem.replace(mut exchange.events.lines.pending, std.bytes.Bytes.new())
+        decode_body(mut exchange, mut buffered, std.u64.MAX)?
+        exchange.events.lines.pending = buffered
+        exchange.events.has_backlog = read_events(mut exchange, mut out)?
+        if exchange.events.has_backlog || exchange.stage is .Finished { return true }
+        if ended || body_complete(exchange) {
+            exchange.events.lines.pending.push_str("\n\n")
+            let _ = read_events(mut exchange, mut out)?
+            if exchange.stage is .Finished { return true }
+            fail network_failure("stream ended without a response")
+        }
+        return progressed
+    }
+    let body = std.mem.replace(mut exchange.body, std.bytes.Bytes.new())
+    let decoded: Result<(), LinkFailure> = try { decode_body(mut exchange, mut body, MAX_MESSAGE_BYTES + READ_CHUNK_BYTES)?; Result.Ok(()) } catch { error => Result.Err(error) }
+    exchange.body = body
+    if exchange.stage is .ReadingError {
+        if ended || decoded is .Err(_) || body_complete(exchange) || exchange.body.len() > MAX_ERROR_BODY_BYTES { fail status_failure(link, exchange) }
+        return progressed
+    }
+    if decoded is .Err(error) { fail error.clone() }
+    if body_complete(exchange) || (ended && exchange.framing is .UntilClose) {
+        read_json_body(mut exchange, mut out)?
+        return true
+    }
+    if ended { fail network_failure("connection closed before the response was complete") }
+    progressed
+}
+
+priv fn exchange_failed(mut link: HttpLink, mut exchange: HttpExchange, failure: LinkFailure, now_ns: u64, mut out: Vec<LinkEvent>) needs { std.sys.Net, http.Tls } {
+    exchange_disconnect(mut exchange)
+    let streaming = exchange.stage is .ReadingEvents || exchange.reopening || (exchange.purpose is .Stream && exchange.attempts > 0)
+    let resumable = exchange.purpose is .Stream || (exchange.purpose is .Request { .. } && !exchange.events.last_id.is_empty())
+    if exchange.events.received { exchange.attempts = 0 }
+    if streaming && resumable && failure.transient && exchange.attempts < MAX_STREAM_RETRIES {
+        let backoff = std.num.min(RECONNECT_INITIAL_NS << exchange.attempts, RECONNECT_MAX_NS)
+        exchange.start_at_ns = now_ns + (if exchange.events.retry_ns > 0 { exchange.events.retry_ns } else { backoff })
+        exchange.attempts += 1
+        exchange.events.received = false
+        exchange.reopening = true
+        exchange.stage = ExchangeStage.Waiting
+        return
+    }
+    exchange.stage = ExchangeStage.Finished
+    match exchange.purpose {
+        ExchangePurpose.Request { id } => out.push(LinkEvent.RequestFailed { id, failure: failure.clone() }),
+        ExchangePurpose.Initialized => out.push(LinkEvent.NotReady { failure: failure.clone() }),
+        ExchangePurpose.Stream => if exchange.status != 405 { out.push(LinkEvent.Problem { text: "server event stream: ${failure.message}" }) },
+        ExchangePurpose.Notification | ExchangePurpose.CloseSession => {},
+    }
+}
+
+priv fn http_link_pump(mut link: HttpLink, now_ns: u64, mut out: Vec<LinkEvent>) -> bool needs { std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup } {
+    let progressed = false
+    let running = std.mem.replace(mut link.exchanges, Vec.new_linear())
+    for _index in 0..running.len_linear() {
+        let exchange = running.pop_linear() catch { std.NotFound { .. } => break }
+        for _step in 0..MAX_IO_STEPS {
+            if out.len() >= MAX_LINES_PER_PUMP { break }
+            let moved = try {
+                exchange_advance(mut link, mut exchange, now_ns, mut out)?
+            } catch {
+                failure => {
+                    exchange_failed(mut link, mut exchange, failure, now_ns, mut out)
+                    true
+                },
+            }
+            if !moved { break }
+            progressed = true
+        }
+        if exchange.stage is .Finished {
+            if exchange.purpose is .Initialized && exchange.status >= 200 && exchange.status < 300 { out.push(LinkEvent.Ready) }
+            exchange_release(move exchange)
+        } else {
+            link.exchanges.push_linear(move exchange)
+        }
+    }
+    Vec.drain_with(move running) { move exchange => exchange_release(move exchange) }
+    progressed
+}
+
+priv fn http_link_close_step(mut link: HttpLink, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup } {
+    if !link.closing {
+        link.closing = true
+        link.close_deadline_ns = now_ns + SESSION_CLOSE_NS
+        let dropped = std.mem.replace(mut link.exchanges, Vec.new_linear())
+        Vec.drain_with(move dropped) { move exchange => exchange_release(move exchange) }
+        if link.session.is_empty() { return true }
+        let _ = http_link_send(mut link, ExchangePurpose.CloseSession, b"")
+    }
+    let ignored: Vec<LinkEvent> = []
+    let _ = http_link_pump(mut link, now_ns, mut ignored)
+    link.exchanges.len_linear() == 0 || now_ns >= link.close_deadline_ns
+}
+
+priv fn http_link_release(move link: HttpLink) needs { std.sys.Net, http.Tls } {
+    let HttpLink { exchanges, .. } = move link
+    Vec.drain_with(move exchanges) { move exchange => exchange_release(move exchange) }
+}

@@ -8,6 +8,7 @@ priv const IMAGE_BACKSLASH_BYTE: u8 = 92
 priv const MAX_HYPERLINK_URL_LENGTH: u64 = 8192
 priv const KITTY_CHUNK_SIZE: u64 = 4096
 priv const KITTY_METADATA_CAP: u64 = 1000
+priv const KITTY_UPLOAD_CHUNK_OVERHEAD: u64 = 48
 priv const DEFAULT_CELL_WIDTH_PX: u64 = 9
 priv const DEFAULT_CELL_HEIGHT_PX: u64 = 18
 priv const MAX_SIGNED_32_BIT_ID: u64 = 0x7fffffff
@@ -77,6 +78,7 @@ pub struct ImageRenderOptions {
     pub preserve_aspect_ratio: bool = true
     pub image_id: Option<u64> = .None
     pub move_cursor: bool = true
+    pub include_source_dimensions: bool = false
 }
 
 /// Rendered image sequence and reserved cell footprint.
@@ -103,6 +105,51 @@ pub struct KittyEncodeOptions {
     pub rows: Option<u64> = .None
     pub image_id: Option<u64> = .None
     pub move_cursor: bool = true
+    pub source_dimensions: Option<ImageDimensions> = .None
+}
+
+/// Encodes a Kitty command that shows an already uploaded image, with its size in cells and pixels.
+pub fn encode_kitty_reference(metadata: KittyImageMetadata) -> str {
+    "\u{1b}_Ga=p,q=2,C=1,c=${metadata.columns},r=${metadata.rows},i=${metadata.image_id},w=${metadata.width_px},h=${metadata.height_px};\u{1b}\u{5c}"
+}
+
+/// Encodes Kitty commands that upload a PNG without showing it.
+pub fn encode_kitty_upload(png_base64: str, image_id: u64) -> str {
+    let chunk_count = png_base64.len() / KITTY_CHUNK_SIZE + 1
+    let sequence = std.text.with_capacity(png_base64.len() + chunk_count * KITTY_UPLOAD_CHUNK_OVERHEAD)
+    let offset: u64 = 0
+    while offset < png_base64.len() {
+        let end = std.num.min(offset + KITTY_CHUNK_SIZE, png_base64.len())
+        let more: u64 = if end < png_base64.len() { 1 } else { 0 }
+        sequence.push(KITTY_PREFIX)
+        if offset == 0 {
+            sequence.push("a=t,f=100,q=2,i=${image_id},")
+        }
+        sequence.push("m=${more};")
+        let chunk: view str = png_base64[offset..end]
+        sequence.push(chunk)
+        sequence.push("\u{1b}\u{5c}")
+        offset = end
+    }
+    sequence
+}
+
+/// Returns the image id when a line shows an already uploaded Kitty image.
+pub fn get_kitty_reference_id(line: str) -> Option<u64> {
+    let start = find_sub(line, KITTY_PREFIX, 0)?
+    let controls = kitty_command_controls(line, start)?
+    if has_exact_control(controls, "a", "p") {
+        parse_control_number(controls, "i")
+    } else {
+        .None
+    }
+}
+
+/// Raises the tallest image height that scrolling has to look back for.
+pub fn reserve_kitty_image_rows(mut registry: KittyImageRegistry, rows: u64) {
+    if rows > registry.max_rows {
+        registry.max_rows = rows
+    }
 }
 
 /// Width or height value embedded in an iTerm2 image header.
@@ -394,6 +441,10 @@ pub fn encode_kitty(base64_data: str, options: KittyEncodeOptions = KittyEncodeO
         }
         .None => (),
     }
+    if options.source_dimensions is .Some(source) {
+        params.push("s=${source.width_px}")
+        params.push("v=${source.height_px}")
+    }
     let controls = std.text.join(params, ",")
     if base64_data.len() <= KITTY_CHUNK_SIZE {
         let sequence = "\u{1b}_G"
@@ -646,7 +697,11 @@ pub fn get_kitty_image_placement(
     )
     .Some(KittyImagePlacement {
         image_id: metadata.metadata.image_id,
-        transmission_generation: metadata.transmission_generation,
+        transmission_generation: if metadata.transmission_generation > 0 {
+            metadata.transmission_generation
+        } else {
+            std.hash.xxh64(line[prefix_start + KITTY_PREFIX.len() + controls.len()..transmission_end], 0)
+        },
         transmission_bytes: transmission_end - prefix_start,
         estimated_decoded_bytes: estimated,
         rows,
@@ -975,6 +1030,7 @@ pub fn render_image(
             rows: .Some(size.rows),
             image_id: options.image_id,
             move_cursor: options.move_cursor,
+            source_dimensions: if options.include_source_dimensions { .Some(image_dimensions) } else { .None },
         })
         return .Some(ImageRenderResult {
             sequence,
@@ -1454,7 +1510,22 @@ priv fn registered_metadata_from_controls(
     controls: str,
 ) -> Option<RegisteredKittyImageMetadata> {
     let image_id = parse_control_number(controls, "i")?
-    registry.entries.lookup(image_id)
+    match registry.entries.lookup(image_id) {
+        .Some(metadata) => .Some(metadata),
+        .None => {
+            let transmits = has_exact_control(controls, "a", "T")
+            .Some(RegisteredKittyImageMetadata {
+                metadata: KittyImageMetadata {
+                    image_id,
+                    columns: parse_control_number(controls, "c")?,
+                    rows: parse_control_number(controls, "r")?,
+                    width_px: parse_control_number(controls, if transmits { "s" } else { "w" })?,
+                    height_px: parse_control_number(controls, if transmits { "v" } else { "h" })?,
+                },
+                transmission_generation: 0,
+            })
+        }
+    }
 }
 
 priv fn is_placement_control_key(key: str) -> bool {

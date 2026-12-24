@@ -1,0 +1,213 @@
+namespace pi_agent_login
+
+priv const COPILOT_CLIENT_ID: str = "Iv1.b507a08c87ecfe98"
+priv const KIMI_CLIENT_ID: str = "17e5f671-d194-4dfb-9706-5516cb48c098"
+priv const META_CLIENT_ID: str = "1031625952748946"
+priv const XAI_CLIENT_ID: str = "b1a00492-073a-47ea-816f-4c329264a828"
+priv const XAI_SCOPE: str = "openid profile email offline_access grok-cli:access api:access"
+priv const CODEX_DEVICE_PAGE: str = "https://auth.openai.com/codex/device"
+priv const CODEX_DEVICE_REDIRECT: str = "https://auth.openai.com/deviceauth/callback"
+priv const DEVICE_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+priv const DEVICE_LIFETIME_DEFAULT_S: f64 = 900.0
+priv const DEVICE_LIFETIME_MAX_S: u64 = 3_600
+priv const DEVICE_INTERVAL_DEFAULT_S: f64 = 5.0
+priv const DEVICE_INTERVAL_MIN_NS: u64 = 1_000_000_000
+priv const DEVICE_INTERVAL_MAX_S: u64 = 300
+priv const DEVICE_SLOW_DOWN_NS: u64 = 5_000_000_000
+priv const FORM_TYPE: str = "application/x-www-form-urlencoded"
+priv const JSON_TYPE: str = "application/json"
+priv const NANOS_PER_SECOND: f64 = 1_000_000_000.0
+
+priv fn form_spec(url: str, fields: Vec<(str, str)>) -> HttpSpec {
+    let body = ""
+    for field in fields {
+        append_param(mut body, field.0, field.1)
+    }
+    HttpSpec { post: true, url: url.clone(), content_type: FORM_TYPE, body }
+}
+
+priv fn json_spec(url: str, fields: Vec<(str, str)>) -> HttpSpec {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    for field in fields {
+        writer.field_str(field.0, field.1)
+    }
+    writer.end_object()
+    HttpSpec { post: true, url: url.clone(), content_type: JSON_TYPE, body: writer.finish() }
+}
+
+priv fn seconds_ns(seconds: f64, max_seconds: u64) -> u64 {
+    if !(seconds > 0.0) {
+        return 0
+    }
+    if seconds >= max_seconds.to_f64() {
+        return (max_seconds.to_f64() * NANOS_PER_SECOND).to_u64()
+    }
+    (seconds * NANOS_PER_SECOND).to_u64()
+}
+
+priv fn positive_number(body: str, name: str) -> Option<f64> {
+    match json_number(body, name) {
+        Option.Some(value) => if value > 0.0 { Option.Some(value) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+priv fn device_start_spec(flow: LoginFlow) -> HttpSpec {
+    match flow.account {
+        Account.Codex => json_spec("https://auth.openai.com/api/accounts/deviceauth/usercode", [("client_id", CODEX_CLIENT_ID)]),
+        Account.Copilot => form_spec("https://${flow.copilot.domain}/login/device/code", [("client_id", COPILOT_CLIENT_ID), ("scope", "read:user")]),
+        Account.Kimi => form_spec("${flow.origin}/api/oauth/device_authorization", [("client_id", KIMI_CLIENT_ID)]),
+        Account.Meta => form_spec("https://auth.meta.com/oidc/device/authorization/", [("client_id", META_CLIENT_ID)]),
+        Account.Radius => form_spec("${flow.origin}/v1/oauth/device", [("client_id", RADIUS_CLIENT_ID), ("scope", RADIUS_SCOPE)]),
+        Account.Xai => form_spec("https://auth.x.ai/oauth2/device/code", [("client_id", XAI_CLIENT_ID), ("scope", XAI_SCOPE), ("referrer", AGENT_NAME)]),
+        Account.Anthropic | Account.OpenAi | Account.GoogleUltra | Account.OpenRouter => HttpSpec {},
+    }
+}
+
+priv fn device_poll_spec(flow: LoginFlow) -> HttpSpec {
+    let code = flow.secrets.device_code.clone()
+    match flow.account {
+        Account.Codex => json_spec("https://auth.openai.com/api/accounts/deviceauth/token", [("device_auth_id", code), ("user_code", flow.user_code.clone())]),
+        Account.Copilot => form_spec("https://${flow.copilot.domain}/login/oauth/access_token", device_grant_fields(COPILOT_CLIENT_ID, code)),
+        Account.Kimi => form_spec("${flow.origin}/api/oauth/token", device_grant_fields(KIMI_CLIENT_ID, code)),
+        Account.Meta => form_spec("https://auth.meta.com/oidc/device/token/", device_grant_fields(META_CLIENT_ID, code)),
+        Account.Radius => form_spec("${flow.origin}/v1/oauth/token", device_grant_fields(RADIUS_CLIENT_ID, code)),
+        Account.Xai => form_spec("https://auth.x.ai/oauth2/token", device_grant_fields(XAI_CLIENT_ID, code)),
+        Account.Anthropic | Account.OpenAi | Account.GoogleUltra | Account.OpenRouter => HttpSpec {},
+    }
+}
+
+priv fn device_grant_fields(client_id: str, code: str) -> Vec<(str, str)> {
+    [("grant_type", DEVICE_GRANT), ("client_id", client_id.clone()), ("device_code", code.clone())]
+}
+
+priv fn codex_interval(body: str) -> Option<f64> {
+    match json_number(body, "interval") {
+        Option.Some(value) => if value >= 0.0 { Option.Some(value) } else { Option.None },
+        Option.None => try {
+            Option.Some(std.num.parse_f64(json_text_or_empty(body, "interval").trim())?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        },
+    }
+}
+
+priv fn device_page(account: Account, body: str) -> Option<str> {
+    if account == Account.Codex {
+        return Option.Some(CODEX_DEVICE_PAGE)
+    }
+    let https_only = account == Account.Xai
+    let page = trusted_url(json_text_or_empty(body, "verification_uri"), https_only)
+    let complete = trusted_url(json_text_or_empty(body, "verification_uri_complete"), https_only)
+    if account == Account.Copilot {
+        return page
+    }
+    if account == Account.Kimi {
+        return if page.is_some() { complete } else { Option.None }
+    }
+    if complete.is_some() && (page.is_some() || account == Account.Meta) { complete } else { page }
+}
+
+priv fn handle_device_start(mut flow: LoginFlow, reply: HttpReply) needs { std.sys.Clock } {
+    let account = flow.account
+    if !is_success(reply.status) {
+        if account == Account.Codex && reply.status == 404 {
+            fail_flow(mut flow, login_error(LoginErrorKind.Unsupported, "Device code login is not enabled for this account. Use the browser login"))
+            return
+        }
+        fail_flow(mut flow, rejected_error("Starting the ${account_label(account)} sign-in", reply.status, json_oauth_error(reply.body)))
+        return
+    }
+    let codex = account == Account.Codex
+    let code = json_text_or_empty(reply.body, if codex { "device_auth_id" } else { "device_code" })
+    let user_code = json_text_or_empty(reply.body, "user_code")
+    let lifetime = positive_number(reply.body, "expires_in")
+    let interval = if codex { codex_interval(reply.body) } else { Option.Some(positive_number(reply.body, "interval").unwrap_or(DEVICE_INTERVAL_DEFAULT_S)) }
+    let lifetime_required = account == Account.Copilot || account == Account.Radius || account == Account.Xai
+    let page = device_page(account, reply.body)
+    if !is_secret(code) || !is_user_code(user_code) || interval.is_none() || page.is_none() || (lifetime_required && lifetime.is_none()) {
+        fail_flow(mut flow, login_error(LoginErrorKind.BadResponse, "${account_label(account)} sent an incomplete device code response"))
+        return
+    }
+    let now_ns = std.sys.Clock.now()
+    flow.secrets.device_code = code
+    flow.user_code = user_code
+    flow.url = page.unwrap_or("")
+    flow.interval_ns = std.num.max<u64>(seconds_ns(interval.unwrap_or(DEVICE_INTERVAL_DEFAULT_S), DEVICE_INTERVAL_MAX_S), DEVICE_INTERVAL_MIN_NS)
+    flow.deadline_ns = now_ns + seconds_ns(lifetime.unwrap_or(DEVICE_LIFETIME_DEFAULT_S), DEVICE_LIFETIME_MAX_S)
+    flow.stage = Stage.DevicePoll
+    flow.phase = LoginPhase.WaitingForDevice
+    flow.message = "Enter the code on the sign-in page"
+    flow.not_before_ns = if codex || account == Account.Radius { now_ns } else { now_ns + flow.interval_ns }
+    flow.queued = Option.Some(device_poll_spec(flow))
+}
+
+priv fn poll_device_again(mut flow: LoginFlow) needs { std.sys.Clock } {
+    flow.not_before_ns = std.sys.Clock.now() + flow.interval_ns
+    flow.queued = Option.Some(device_poll_spec(flow))
+}
+
+priv fn handle_device_poll(mut flow: LoginFlow, reply: HttpReply) needs { std.sys.Clock, std.sys.Fs } {
+    let account = flow.account
+    let success = is_success(reply.status)
+    if account == Account.Codex {
+        if success {
+            finish_codex_device(mut flow, reply.body)
+            return
+        }
+        if reply.status == 403 || reply.status == 404 {
+            poll_device_again(mut flow)
+            return
+        }
+    } else if success && json_text(reply.body, "access_token").is_some() {
+        finish_device(mut flow, reply)
+        return
+    }
+    let code = json_oauth_error(reply.body)
+    if code == "authorization_pending" || (account == Account.Codex && code == "deviceauth_authorization_pending") {
+        poll_device_again(mut flow)
+    } else if code == "slow_down" {
+        flow.slowed = true
+        flow.interval_ns = match positive_number(reply.body, "interval") {
+            Option.Some(seconds) => std.num.max<u64>(seconds_ns(seconds, DEVICE_INTERVAL_MAX_S), DEVICE_INTERVAL_MIN_NS),
+            Option.None => flow.interval_ns + DEVICE_SLOW_DOWN_NS,
+        }
+        poll_device_again(mut flow)
+    } else if code == "access_denied" || code == "authorization_denied" {
+        fail_flow(mut flow, denied_error(account, code))
+    } else if code == "expired_token" {
+        fail_flow(mut flow, login_error(LoginErrorKind.Expired, "The device code expired. Start the login again"))
+    } else {
+        fail_flow(mut flow, rejected_error("The ${account_label(account)} sign-in", reply.status, code))
+    }
+}
+
+priv fn finish_codex_device(mut flow: LoginFlow, body: str) needs { std.sys.Clock } {
+    let code = json_text_or_empty(body, "authorization_code")
+    let verifier = json_text_or_empty(body, "code_verifier")
+    if !is_secret(code) || !is_secret(verifier) {
+        fail_flow(mut flow, login_error(LoginErrorKind.BadResponse, "OpenAI Codex sent an incomplete sign-in response"))
+        return
+    }
+    let spec = exchange_spec(flow, code, verifier, CODEX_DEVICE_REDIRECT, now_unix_ms())
+    queue_request(mut flow, Stage.Exchange, move spec, "Exchanging the authorization code")
+}
+
+priv fn finish_device(mut flow: LoginFlow, reply: HttpReply) needs { std.sys.Clock, std.sys.Fs } {
+    if flow.account != Account.Meta && flow.account != Account.Copilot {
+        handle_token_reply(mut flow, reply)
+        return
+    }
+    let token = json_text_or_empty(reply.body, "access_token")
+    if !is_secret(token) {
+        fail_flow(mut flow, login_error(LoginErrorKind.BadResponse, "${account_label(flow.account)} sent an incomplete sign-in response"))
+        return
+    }
+    flow.secrets.refresh = token
+    if flow.account == Account.Meta {
+        queue_request(mut flow, Stage.MetaKey, meta_key_spec(flow.secrets.refresh), "Enabling Meta Model API access")
+    } else {
+        queue_request(mut flow, Stage.CopilotToken, copilot_token_spec(flow), "Requesting a GitHub Copilot token")
+    }
+}

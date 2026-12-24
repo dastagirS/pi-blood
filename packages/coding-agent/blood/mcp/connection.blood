@@ -1,0 +1,683 @@
+namespace pi_agent_mcp
+
+priv const LATEST_PROTOCOL_VERSION: str = "2025-11-25"
+priv const MAX_PENDING_REQUESTS: u64 = 64
+priv const MAX_LIST_PAGES: u64 = 1_000
+priv const MAX_TOOLS_PER_SERVER: u64 = 4_096
+priv const MAX_TOOL_LIST_BYTES: u64 = 16_777_216
+priv const MAX_NOTICES: u64 = 128
+priv const MAX_NOTICE_BYTES: u64 = 1_024
+priv const MAX_CONNECT_RETRIES: u64 = 2
+priv const FIRST_RETRY_NS: u64 = 250_000_000
+priv const SECOND_RETRY_NS: u64 = 1_000_000_000
+priv const VALUE_COMMAND_NS: u64 = 10_000_000_000
+priv const TOOL_REFRESH_INTERVAL_NS: u64 = 250_000_000
+
+@derive(Copy, Eq, Show)
+pub enum McpServerState { Idle, Disabled, Connecting, Connected, Disconnected, NeedsAuth, Failed }
+
+@derive(Copy, Eq)
+priv enum ConnectStep { Settled, Retrying, Resolving, Initializing, Announcing, Listing }
+
+@derive(Copy, Eq)
+priv enum RequestKind { Initialize, ListTools, Call }
+
+pub struct McpTool {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub schema_json: str
+    pub read_only: bool = false
+    pub destructive: bool = false
+}
+
+@derive(Copy)
+priv struct PendingRequest {
+    id: u64
+    kind: RequestKind
+    deadline_ns: u64
+}
+
+priv struct Completion {
+    request_id: u64
+    failure: Option<LinkFailure> = .None
+    result: std.bytes.Bytes = std.bytes.Bytes.new()
+    progress: str = ""
+}
+
+priv struct Connection {
+    config: McpServerConfig
+    file_enabled: bool
+    retired: bool = false
+    state: McpServerState = McpServerState.Idle
+    step: ConnectStep = ConnectStep.Settled
+    error: str = ""
+    stdio: Vec<StdioLink>
+    http: Vec<HttpLink>
+    resolver: Vec<StdioLink>
+    closing_stdio: Vec<StdioLink>
+    closing_http: Vec<HttpLink>
+    resolved: Vec<McpPair> = []
+    resolver_deadline_ns: u64 = 0
+    retry_count: u64 = 0
+    retry_at_ns: u64 = 0
+    renewing: bool = false
+    bearer: str = ""
+    next_id: u64 = 1
+    pending: Vec<PendingRequest> = []
+    completed: Vec<Completion> = []
+    protocol_version: str = ""
+    server_name: str = ""
+    server_version: str = ""
+    instructions: str = ""
+    has_tools: bool = false
+    has_resources: bool = false
+    tools: Vec<McpTool> = []
+    tools_changed: bool = false
+    tools_stale: bool = false
+    refresh_at_ns: u64 = 0
+    listing: Vec<McpTool> = []
+    listing_bytes: u64 = 0
+    listing_active: bool = false
+    cursors: Vec<str> = []
+}
+
+priv fn connection_new(config: McpServerConfig) -> Connection {
+    Connection {
+        config: config.clone(),
+        file_enabled: config.enabled,
+        state: if config.enabled { McpServerState.Idle } else { McpServerState.Disabled },
+        stdio: Vec.new_linear(),
+        http: Vec.new_linear(),
+        resolver: Vec.new_linear(),
+        closing_stdio: Vec.new_linear(),
+        closing_http: Vec.new_linear(),
+    }
+}
+
+priv fn push_notice(mut notices: Vec<str>, server: str, text: str) {
+    if notices.len() >= MAX_NOTICES { return }
+    let shown = clean_text(text)
+    let kept = shown.floor_char_boundary(std.num.min(shown.len(), MAX_NOTICE_BYTES))
+    notices.push("[$server] ${shown[0..kept]}")
+}
+
+priv fn connection_send(mut c: Connection, purpose: ExchangePurpose, message: [u8]) -> bool {
+    if c.stdio.len_linear() > 0 { return stdio_send(mut c.stdio[0], message) }
+    if c.http.len_linear() > 0 { return http_link_send(mut c.http[0], purpose, message) }
+    false
+}
+
+priv fn connection_request(mut c: Connection, kind: RequestKind, method: str, params: str, now_ns: u64) -> Option<u64> {
+    if c.pending.len() >= MAX_PENDING_REQUESTS { return .None }
+    let id = c.next_id
+    let message = request_message(id, method, params)
+    if message.len() > MAX_MESSAGE_BYTES || !connection_send(mut c, ExchangePurpose.Request(id), message) { return .None }
+    c.next_id += 1
+    c.pending.push(PendingRequest { id, kind, deadline_ns: now_ns + c.config.timeout_ms * NANOS_PER_MILLI })
+    .Some(id)
+}
+
+priv fn connection_drop_links(mut c: Connection) {
+    while c.stdio.len_linear() > 0 {
+        let link = c.stdio.pop_linear() catch { std.NotFound { .. } => break }
+        c.closing_stdio.push_linear(move link)
+    }
+    while c.resolver.len_linear() > 0 {
+        let link = c.resolver.pop_linear() catch { std.NotFound { .. } => break }
+        c.closing_stdio.push_linear(move link)
+    }
+    while c.http.len_linear() > 0 {
+        let link = c.http.pop_linear() catch { std.NotFound { .. } => break }
+        c.closing_http.push_linear(move link)
+    }
+}
+
+priv fn connection_fail_pending(mut c: Connection, failure: LinkFailure) {
+    let dropped = std.mem.replace(mut c.pending, [])
+    for request in dropped {
+        if request.kind is .Call { c.completed.push(Completion { request_id: request.id, failure: .Some(failure.clone()) }) }
+    }
+    c.listing_active = false
+}
+
+priv fn connection_stop(mut c: Connection, state: McpServerState, failure: LinkFailure) {
+    connection_fail_pending(mut c, failure)
+    connection_drop_links(mut c)
+    c.state = state
+    c.step = ConnectStep.Settled
+    c.renewing = false
+    c.error = failure.message.clone()
+}
+
+priv fn with_stderr(c: Connection, message: str) -> str {
+    if c.stdio.len_linear() == 0 { return message.clone() }
+    let tail = stdio_error_tail(c.stdio[0])
+    if tail.is_empty() { message.clone() } else { "$message\n$tail" }
+}
+
+priv fn sign_in_message(config: McpServerConfig) -> str {
+    let provider = if config.endpoint is .Http { auth_provider, .. } { auth_provider.clone() } else { "" }
+    if provider.is_empty() {
+        "MCP server \"${config.name}\" requires sign-in. OAuth sign-in is not supported here; set an Authorization header."
+    } else {
+        "MCP server \"${config.name}\" requires sign-in. Run /login $provider to sign in."
+    }
+}
+
+priv fn connect_failed(mut c: Connection, failure: LinkFailure, now_ns: u64) {
+    if failure.transient && c.config.endpoint is .Http { .. } && c.retry_count < MAX_CONNECT_RETRIES {
+        c.retry_at_ns = now_ns + (if c.retry_count == 0 { FIRST_RETRY_NS } else { SECOND_RETRY_NS })
+        c.retry_count += 1
+        connection_fail_pending(mut c, failure)
+        connection_drop_links(mut c)
+        c.step = ConnectStep.Retrying
+        return
+    }
+    if failure.status == 401 {
+        connection_stop(mut c, McpServerState.NeedsAuth, LinkFailure { message: sign_in_message(c.config), ..failure })
+        return
+    }
+    connection_stop(mut c, McpServerState.Failed, LinkFailure { message: with_stderr(c, failure.message), ..failure })
+}
+
+priv fn connection_failed(mut c: Connection, failure: LinkFailure, now_ns: u64) {
+    if c.state is .Connecting {
+        connect_failed(mut c, failure, now_ns)
+    } else {
+        connection_stop(mut c, McpServerState.Disconnected, LinkFailure { message: with_stderr(c, failure.message), ..failure })
+    }
+}
+
+priv fn connection_begin(mut c: Connection) {
+    c.state = McpServerState.Connecting
+    c.step = ConnectStep.Resolving
+    c.error = ""
+    c.resolved = []
+}
+
+priv fn connection_start(mut c: Connection) {
+    if c.state is .Connecting || c.state is .Connected || c.state is .Disabled { return }
+    c.retry_count = 0
+    connection_begin(mut c)
+}
+
+priv fn connection_configure(mut c: Connection, server: McpServerConfig) {
+    let same_link = !c.retired && c.config.endpoint == server.endpoint && c.config.stateless_only == server.stateless_only
+    let enabled = if !c.retired && c.file_enabled == server.enabled { c.config.enabled } else { server.enabled }
+    c.config = server.clone()
+    c.config.enabled = enabled
+    c.file_enabled = server.enabled
+    c.retired = false
+    if !same_link || !enabled {
+        connection_stop(mut c, McpServerState.Disabled, link_failure("MCP server configuration changed"))
+        c.error = ""
+    }
+    if !same_link {
+        c.tools = []
+        c.tools_changed = true
+        c.has_resources = false
+        c.bearer = ""
+    }
+    if enabled && c.state is .Disabled {
+        c.state = McpServerState.Idle
+        connection_start(mut c)
+    }
+}
+
+priv fn connection_retire(mut c: Connection) {
+    connection_stop(mut c, McpServerState.Disabled, link_failure("MCP server was removed"))
+    c.config.enabled = false
+    c.retired = true
+}
+
+priv fn endpoint_pairs(config: McpServerConfig) -> Vec<McpPair> {
+    match config.endpoint {
+        McpEndpoint.Stdio { env, .. } => env.clone(),
+        McpEndpoint.Http { headers, .. } => headers.clone(),
+    }
+}
+
+priv fn value_label(config: McpServerConfig, name: str) -> str {
+    let kind = if config.endpoint is .Stdio { .. } { "env" } else { "header" }
+    "MCP server \"${config.name}\" $kind \"$name\""
+}
+
+priv fn resolver_result(mut link: StdioLink) -> Option<Result<str, str>> {
+    let _ = stdio_drain_stderr(mut link)
+    let _ = stdio_read(mut link)
+    if link.lines.pending.len() > MAX_CONFIG_BYTES { return .Some(Result.Err("output is too large")) }
+    if !link.ended { return .None }
+    let exit = link.children[0].try_wait() catch { std.sys.IoError { .. } => { return .Some(Result.Err("could not be run")) } }
+    let .Some(status) = exit else { return .None }
+    if !(status is .Code(0)) { return .Some(Result.Err("exited with an error")) }
+    let text = std.text.from_utf8_lossy(link.lines.pending).trim()
+    .Some(if text.is_empty() { Result.Err("printed nothing") } else { Result.Ok(text) })
+}
+
+priv fn connection_resolve(mut c: Connection, now_ns: u64) -> bool needs { std.sys.Process, std.sys.Env } fails { LinkFailure } {
+    let pairs = endpoint_pairs(c.config)
+    while c.resolved.len() < pairs.len() {
+        let pair = pairs[c.resolved.len()].clone()
+        let label = value_label(c.config, pair.name)
+        if !pair.value.starts_with("!") {
+            let value = expand_variables(pair.value) catch {
+                McpUnresolved { variables } => fail link_failure(unresolved_message(label, variables)),
+            }
+            c.resolved.push(McpPair { name: pair.name, value })
+            continue
+        }
+        if c.resolver.len_linear() == 0 {
+            let link = stdio_open("/bin/sh", ["-c", pair.value[1..].clone()], [], "") catch {
+                _ => fail link_failure("Failed to resolve $label: could not start the shell"),
+            }
+            link.children[0].close_stdin()
+            c.resolver.push_linear(move link)
+            c.resolver_deadline_ns = now_ns + VALUE_COMMAND_NS
+        }
+        let outcome = resolver_result(mut c.resolver[0])
+        let .Some(result) = outcome else {
+            if now_ns >= c.resolver_deadline_ns { fail link_failure("Failed to resolve $label: the command timed out") }
+            return false
+        }
+        let finished = c.resolver.pop_linear() catch { std.NotFound { .. } => fail link_failure("Failed to resolve $label") }
+        stdio_release(move finished)
+        match result {
+            .Ok(value) => c.resolved.push(McpPair { name: pair.name, value: value.clone() }),
+            .Err(problem) => fail link_failure("Failed to resolve $label: the command $problem"),
+        }
+    }
+    true
+}
+
+priv fn connection_open(mut c: Connection, cwd: str, now_ns: u64) needs { std.sys.Process, std.sys.Env } fails { LinkFailure } {
+    if c.config.stateless_only { fail link_failure("MCP protocol $STATELESS_PROTOCOL_VERSION is not supported") }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let endpoint = c.config.endpoint.clone()
+    match endpoint {
+        McpEndpoint.Stdio { command, args, cwd: directory, .. } => {
+            let program = expand_home(command, home)
+            let arguments = [expand_home(argument, home) for argument in args]
+            let folder = std.path.join(cwd, expand_home(directory, home))
+            let link = stdio_open(program, arguments, c.resolved, folder) catch {
+                std.sys.IoError { kind, .. } => fail link_failure("could not start \"$program\": ${kind.message()}"),
+                std.Malformed { .. } => fail link_failure("env has a name or value that cannot be passed to a program"),
+            }
+            c.stdio.push_linear(move link)
+        },
+        McpEndpoint.Http { url, auth_provider, .. } => {
+            if !auth_provider.is_empty() && c.bearer.is_empty() { fail LinkFailure { message: "sign-in required", status: 401 } }
+            let link = http_link_open(url, c.resolved, c.bearer) catch {
+                http.BadUrl { .. } => fail link_failure("url must be an http or https URL"),
+                _ => fail link_failure("headers have a name or value that HTTP does not allow"),
+            }
+            c.http.push_linear(move link)
+        },
+    }
+    c.resolved = []
+    let params = "{\"protocolVersion\":\"$LATEST_PROTOCOL_VERSION\",\"capabilities\":{\"roots\":{}},\"clientInfo\":{\"name\":\"pi\",\"version\":\"0.1.0\"}}"
+    if connection_request(mut c, RequestKind.Initialize, "initialize", params, now_ns) is .None { fail link_failure("could not send initialize") }
+    c.step = ConnectStep.Initializing
+}
+
+priv fn is_supported_version(version: str) -> bool {
+    version == LATEST_PROTOCOL_VERSION || version == "2025-06-18" || version == "2025-03-26" || version == "2024-11-05"
+}
+
+priv fn accept_initialize(mut c: Connection, result: [u8]) fails { LinkFailure } {
+    try {
+        let root = json_document(result)?
+        let version = root.field("protocolVersion")?.as_str()?
+        let info = root.field("serverInfo")?
+        let capabilities = root.field("capabilities")?
+        if !is_supported_version(version) { fail link_failure("MCP server selected unsupported protocol version $version") }
+        c.server_name = info.field("name")?.as_str()?
+        c.server_version = info.field("version")?.as_str()?
+        c.instructions = root.opt_str("instructions")? ?? ""
+        c.has_tools = capabilities.get_field("tools")? is .Some(_)
+        c.has_resources = capabilities.get_field("resources")? is .Some(_)
+        c.protocol_version = version
+    } catch {
+        std.json.Bad { .. } => fail link_failure("MCP server sent an invalid initialize result"),
+        _ => ?,
+    }
+    if c.http.len_linear() > 0 { c.http[0].protocol_version = c.protocol_version.clone() }
+    let message = notification_message("notifications/initialized", "")
+    if !connection_send(mut c, ExchangePurpose.Initialized, message) { fail link_failure("could not finish initialize") }
+    c.step = ConnectStep.Announcing
+}
+
+priv fn connection_ready(mut c: Connection, now_ns: u64) fails { LinkFailure } {
+    if c.http.len_linear() > 0 { let _ = http_link_send(mut c.http[0], ExchangePurpose.Stream, b"") }
+    if !c.has_tools {
+        c.tools_changed = c.tools_changed || !c.tools.is_empty()
+        c.tools = []
+        connection_connected(mut c)
+        return
+    }
+    c.step = ConnectStep.Listing
+    list_tools(mut c, now_ns)?
+}
+
+priv fn connection_connected(mut c: Connection) {
+    c.state = McpServerState.Connected
+    c.step = ConnectStep.Settled
+    c.retry_count = 0
+    c.error = ""
+}
+
+priv fn cursor_params(cursor: str) -> str {
+    if cursor.is_empty() { "" } else { "{\"cursor\":${json_quote(cursor)}}" }
+}
+
+priv fn list_tools(mut c: Connection, now_ns: u64) fails { LinkFailure } {
+    c.listing = []
+    c.listing_bytes = 0
+    c.cursors = []
+    c.tools_stale = false
+    c.listing_active = true
+    if connection_request(mut c, RequestKind.ListTools, "tools/list", "", now_ns) is .None { fail link_failure("could not send tools/list") }
+}
+
+priv fn read_tool(item: std.json.Cursor) -> McpTool fails { std.json.Bad } {
+    let schema = item.field("inputSchema")?
+    if !(schema.kind()? is .Object) { fail std.json.Bad { at: 0, expected: "an object", found: std.json.Token.Other } }
+    let tool = McpTool {
+        name: item.field("name")?.as_str()?,
+        title: item.opt_str("title")? ?? "",
+        description: (item.opt_str("description")? ?? "").trim(),
+        schema_json: normalized_schema(schema)?,
+    }
+    if item.opt_field("annotations")? is .Some(hints) {
+        if tool.title.is_empty() { tool.title = hints.opt_str("title")? ?? "" }
+        tool.read_only = hints.opt_bool("readOnlyHint")? ?? false
+        tool.destructive = hints.opt_bool("destructiveHint")? ?? false
+    }
+    tool
+}
+
+priv fn next_cursor(root: std.json.Cursor, mut seen: Vec<str>, method: str) -> str fails { std.json.Bad, LinkFailure } {
+    let cursor = root.opt_str("nextCursor")? ?? ""
+    if cursor.is_empty() { return cursor }
+    if seen.contains(cursor) { fail link_failure("MCP $method returned a duplicate cursor") }
+    if seen.len() + 1 >= MAX_LIST_PAGES { fail link_failure("MCP $method exceeded $MAX_LIST_PAGES pages") }
+    seen.push(cursor.clone())
+    cursor
+}
+
+priv fn accept_tools(mut c: Connection, result: [u8], now_ns: u64) fails { LinkFailure } {
+    let cursor = try {
+        let root = json_document(result)?
+        let items = root.field("tools")?
+        while items.next_elem()? is .Some(item) {
+            let tool = read_tool(item)?
+            c.listing_bytes += tool.schema_json.len() + tool.description.len()
+            if c.listing.len() >= MAX_TOOLS_PER_SERVER || c.listing_bytes > MAX_TOOL_LIST_BYTES { fail link_failure("MCP server offers too many tools") }
+            c.listing.push(tool)
+        }
+        next_cursor(root, mut c.cursors, "tools/list")?
+    } catch {
+        std.json.Bad { .. } => fail link_failure("MCP server sent an invalid tools/list result"),
+        _ => ?,
+    }
+    if !cursor.is_empty() {
+        if connection_request(mut c, RequestKind.ListTools, "tools/list", cursor_params(cursor), now_ns) is .None { fail link_failure("could not send tools/list") }
+        return
+    }
+    let seen: Set<str> = Set.new()
+    c.tools = []
+    for tool in std.mem.replace(mut c.listing, []) {
+        if seen.insert(tool.name.clone()) { c.tools.push(tool.clone()) }
+    }
+    c.tools_changed = true
+    c.listing_active = false
+    c.refresh_at_ns = now_ns + TOOL_REFRESH_INTERVAL_NS
+    if c.state is .Connecting { connection_connected(mut c) }
+}
+
+priv fn request_failed(mut c: Connection, kind: RequestKind, id: u64, failure: LinkFailure, now_ns: u64, mut notices: Vec<str>) {
+    match kind {
+        RequestKind.Call => c.completed.push(Completion { request_id: id, failure: .Some(failure.clone()) }),
+        RequestKind.Initialize => connect_failed(mut c, failure, now_ns),
+        RequestKind.ListTools => {
+            c.listing_active = false
+            if c.state is .Connecting {
+                connect_failed(mut c, failure, now_ns)
+            } else {
+                c.error = "Failed to refresh tools: ${failure.message}"
+                push_notice(mut notices, c.config.name, c.error)
+            }
+        },
+    }
+}
+
+priv fn take_pending(mut c: Connection, id: u64) -> Option<RequestKind> {
+    for i in 0..c.pending.len() {
+        if c.pending[i].id == id {
+            let kind = c.pending[i].kind
+            c.pending.swap_remove(i) catch { std.NotFound { .. } => { return .None } }
+            return .Some(kind)
+        }
+    }
+    .None
+}
+
+priv fn accept_response(mut c: Connection, id: u64, result: [u8], now_ns: u64, mut notices: Vec<str>) {
+    let .Some(kind) = take_pending(mut c, id) else { return }
+    try {
+        match kind {
+            RequestKind.Initialize => accept_initialize(mut c, result)?,
+            RequestKind.ListTools => accept_tools(mut c, result, now_ns)?,
+            RequestKind.Call => {
+                let copy = std.bytes.Bytes.with_capacity(result.len())
+                copy.push_bytes(result)
+                c.completed.push(Completion { request_id: id, result: copy })
+            },
+        }
+        if c.step is .Announcing && c.stdio.len_linear() > 0 { connection_ready(mut c, now_ns)? }
+    } catch {
+        failure => request_failed(mut c, kind, id, failure, now_ns, mut notices),
+    }
+}
+
+priv fn accept_progress(mut c: Connection, params: std.json.Cursor, now_ns: u64) fails { std.json.Bad } {
+    let .Some(id) = own_id(params.field("progressToken")?)? else { return }
+    let progress = std.text.from_utf8_lossy(params.field("progress")?.raw()?)
+    let total = match params.opt_field("total")? {
+        .Some(value) => "/${std.text.from_utf8_lossy(value.raw()?)}",
+        .None => "",
+    }
+    let text = clean_text(params.opt_str("message")? ?? "Progress $progress$total")
+    let kept = text.floor_char_boundary(std.num.min(text.len(), MAX_NOTICE_BYTES))
+    for request in mut c.pending {
+        if request.id != id { continue }
+        request.deadline_ns = now_ns + c.config.timeout_ms * NANOS_PER_MILLI
+        if request.kind is .Call { c.completed.push(Completion { request_id: id, progress: text[0..kept].clone() }) }
+        return
+    }
+}
+
+priv fn accept_notification(mut c: Connection, method: str, params: Option<std.json.Cursor>, now_ns: u64, mut notices: Vec<str>) fails { std.json.Bad } {
+    if method == "notifications/tools/list_changed" {
+        c.tools_stale = true
+        return
+    }
+    let .Some(body) = params else { return }
+    if method == "notifications/progress" { accept_progress(mut c, body, now_ns)? }
+    if method == "notifications/message" {
+        let level = body.opt_str("level")? ?? "info"
+        let text = match body.get_field("data")? {
+            .Some(data) => read_string(data)? ?? std.text.from_utf8_lossy(data.raw()?),
+            .None => "",
+        }
+        push_notice(mut notices, c.config.name, "$level: $text")
+    }
+}
+
+priv fn roots_result(cwd: str) -> str {
+    let uri = "file://"
+    std.enc.push_percent(mut uri, cwd, std.enc.PercentSet.Path)
+    let name = std.path.file_name(cwd) ?? cwd.clone()
+    "{\"roots\":[{\"uri\":${json_quote(uri)},\"name\":${json_quote(name)}}]}"
+}
+
+priv fn answer_request(mut c: Connection, id: [u8], method: str, cwd: str, mut notices: Vec<str>) {
+    let answer = if method == "ping" {
+        "\"result\":{}"
+    } else if method == "roots/list" {
+        "\"result\":${roots_result(cwd)}"
+    } else {
+        "\"error\":{\"code\":$METHOD_NOT_FOUND,\"message\":${json_quote("Method not found: $method")}}"
+    }
+    let message = text_message("{\"jsonrpc\":\"2.0\",\"id\":${std.text.from_utf8_lossy(id)},$answer}")
+    if !connection_send(mut c, ExchangePurpose.Notification, message) { push_notice(mut notices, c.config.name, "could not answer $method") }
+}
+
+priv fn accept_message(mut c: Connection, message: [u8], cwd: str, now_ns: u64, mut notices: Vec<str>) {
+    if std.bytes.trim_ascii(message).len() == 0 { return }
+    try {
+        let .Some(incoming) = parse_incoming(message)? else {
+            push_notice(mut notices, c.config.name, "ignored an invalid JSON-RPC message")
+            return
+        }
+        match incoming {
+            Incoming.Response { id, result } => accept_response(mut c, id, result, now_ns, mut notices),
+            Incoming.Failure { id, code, message: text } => {
+                if take_pending(mut c, id) is .Some(kind) {
+                    request_failed(mut c, kind, id, LinkFailure { message: "MCP error $code: $text", code }, now_ns, mut notices)
+                }
+            },
+            Incoming.Request { id, method } => answer_request(mut c, id, method, cwd, mut notices),
+            Incoming.Notification { method, params } => accept_notification(mut c, method, params, now_ns, mut notices)?,
+        }
+    } catch {
+        std.json.Bad { .. } => push_notice(mut notices, c.config.name, "ignored a malformed message"),
+    }
+}
+
+priv fn pump_stdio(mut c: Connection, cwd: str, now_ns: u64, mut notices: Vec<str>) -> bool {
+    let progressed = stdio_flush(mut c.stdio[0])
+    if stdio_drain_stderr(mut c.stdio[0]) { progressed = true }
+    if stdio_read(mut c.stdio[0]) { progressed = true }
+    for _step in 0..MAX_LINES_PER_PUMP {
+        if c.stdio.len_linear() == 0 { return true }
+        match line_reader_next(mut c.stdio[0].lines) {
+            LineStep.NeedMore => {
+                if c.stdio[0].ended {
+                    connection_failed(mut c, link_failure("MCP connection closed"), now_ns)
+                    return true
+                }
+                return progressed
+            },
+            LineStep.Oversized => push_notice(mut notices, c.config.name, "ignored a message over $MAX_MESSAGE_BYTES bytes"),
+            LineStep.Line { text } => accept_message(mut c, text, cwd, now_ns, mut notices),
+        }
+        progressed = true
+    }
+    progressed
+}
+
+priv fn pump_http(mut c: Connection, cwd: str, now_ns: u64, mut notices: Vec<str>) -> bool needs { std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup } {
+    let events: Vec<LinkEvent> = []
+    let progressed = http_link_pump(mut c.http[0], now_ns, mut events)
+    for event in events {
+        match event {
+            LinkEvent.Message { text } => accept_message(mut c, text, cwd, now_ns, mut notices),
+            LinkEvent.RequestFailed { id, failure } => {
+                if take_pending(mut c, id) is .Some(kind) { request_failed(mut c, kind, id, failure, now_ns, mut notices) }
+            },
+            LinkEvent.Ready => {
+                try { connection_ready(mut c, now_ns)? } catch { failure => connect_failed(mut c, failure, now_ns) }
+            },
+            LinkEvent.NotReady { failure } => connect_failed(mut c, failure, now_ns),
+            LinkEvent.Problem { text } => push_notice(mut notices, c.config.name, text),
+        }
+    }
+    progressed
+}
+
+priv fn connection_cancel(mut c: Connection, id: u64, reason: str) needs { std.sys.Net, http.Tls } {
+    if c.http.len_linear() > 0 { http_link_drop_request(mut c.http[0], id) }
+    let params = "{\"requestId\":$id,\"reason\":${json_quote(reason)}}"
+    let _ = connection_send(mut c, ExchangePurpose.Notification, notification_message("notifications/cancelled", params))
+}
+
+priv fn connection_expire(mut c: Connection, now_ns: u64, mut notices: Vec<str>) needs { std.sys.Net, http.Tls } {
+    let expired: Vec<PendingRequest> = [request for request in c.pending if now_ns >= request.deadline_ns]
+    for request in expired {
+        if take_pending(mut c, request.id) is .None { continue }
+        if !(request.kind is .Initialize) { connection_cancel(mut c, request.id, "Request timed out") }
+        request_failed(mut c, request.kind, request.id, link_failure("MCP request timed out after ${c.config.timeout_ms}ms"), now_ns, mut notices)
+    }
+}
+
+priv fn close_stdio_links(mut links: Vec<StdioLink>, now_ns: u64) -> bool needs { std.sys.Process } {
+    let waiting = std.mem.replace(mut links, Vec.new_linear())
+    let progressed = false
+    Vec.drain_with(move waiting) { move link =>
+        if stdio_close_step(mut link, now_ns) {
+            stdio_release(move link)
+            progressed = true
+        } else {
+            links.push_linear(move link)
+        }
+    }
+    progressed
+}
+
+priv fn close_http_links(mut links: Vec<HttpLink>, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup } {
+    let waiting = std.mem.replace(mut links, Vec.new_linear())
+    let progressed = false
+    Vec.drain_with(move waiting) { move link =>
+        if http_link_close_step(mut link, now_ns) {
+            http_link_release(move link)
+            progressed = true
+        } else {
+            links.push_linear(move link)
+        }
+    }
+    progressed
+}
+
+priv fn connection_pump(mut c: Connection, cwd: str, now_ns: u64, mut notices: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup } {
+    let progressed = close_stdio_links(mut c.closing_stdio, now_ns)
+    if close_http_links(mut c.closing_http, now_ns) { progressed = true }
+    if c.step is .Retrying && now_ns >= c.retry_at_ns { connection_begin(mut c) }
+    if c.step is .Resolving {
+        try {
+            if connection_resolve(mut c, now_ns)? {
+                connection_open(mut c, cwd, now_ns)?
+                progressed = true
+            }
+        } catch {
+            failure => connect_failed(mut c, failure, now_ns),
+        }
+    }
+    if c.stdio.len_linear() > 0 && pump_stdio(mut c, cwd, now_ns, mut notices) { progressed = true }
+    if c.http.len_linear() > 0 && pump_http(mut c, cwd, now_ns, mut notices) { progressed = true }
+    connection_expire(mut c, now_ns, mut notices)
+    if c.renewing && c.pending.is_empty() {
+        connection_drop_links(mut c)
+        c.renewing = false
+        c.retry_count = 0
+        connection_begin(mut c)
+    }
+    if c.state is .Connected && !c.renewing && c.tools_stale && !c.listing_active && now_ns >= c.refresh_at_ns {
+        c.refresh_at_ns = now_ns + TOOL_REFRESH_INTERVAL_NS
+        try { list_tools(mut c, now_ns)? } catch { failure => request_failed(mut c, RequestKind.ListTools, 0, failure, now_ns, mut notices) }
+    }
+    progressed
+}
+
+priv fn connection_is_closed(c: Connection) -> bool {
+    c.stdio.len_linear() == 0 && c.http.len_linear() == 0 && c.resolver.len_linear() == 0 && c.closing_stdio.len_linear() == 0 && c.closing_http.len_linear() == 0
+}
+
+priv fn connection_release(move c: Connection) needs { std.sys.Process, std.sys.Net, http.Tls } {
+    let Connection { stdio, http: links, resolver, closing_stdio, closing_http, .. } = move c
+    Vec.drain_with(move stdio) { move link => stdio_release(move link) }
+    Vec.drain_with(move resolver) { move link => stdio_release(move link) }
+    Vec.drain_with(move closing_stdio) { move link => stdio_release(move link) }
+    Vec.drain_with(move links) { move link => http_link_release(move link) }
+    Vec.drain_with(move closing_http) { move link => http_link_release(move link) }
+}

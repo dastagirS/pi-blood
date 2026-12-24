@@ -1,0 +1,314 @@
+namespace pi_agent_login
+
+priv const HTTP_TIMEOUT_MS: u64 = 30_000
+priv const RESPONSE_MAX_BYTES: u64 = 2_097_152
+priv const RESPONSE_HEAD_MAX_BYTES: u64 = 65_536
+priv const RESPONSE_READ_BYTES: u64 = 65_536
+priv const HTTP_ROUNDS_MAX: u64 = 4
+priv const HTTP_ROUND_WAIT_NS: u64 = 2_000_000
+priv const NANOS_PER_MILLI: u64 = 1_000_000
+
+priv struct HttpSpec {
+    post: bool = false,
+    url: str = "",
+    content_type: str = "",
+    body: str = "",
+    headers: Vec<pi_provider.AuthHeader> = Vec.new<pi_provider.AuthHeader>(),
+    timeout_ms: u64 = HTTP_TIMEOUT_MS,
+}
+
+priv struct HttpReply {
+    status: u16 = 0,
+    body: str = "",
+    dpop_nonce: str = "",
+    date: str = "",
+    retry_after: str = "",
+}
+
+priv enum HttpProgress {
+    Pending,
+    Replied { reply: HttpReply },
+    Failed { error: LoginError },
+}
+
+priv struct FlowIo {
+    core: http.ClientReactorCore,
+    config: http.ClientReactorConfig,
+    ticket: Option<http.ReactorTicket>,
+    body: Option<http.BodyHandle>,
+    received: std.bytes.Bytes,
+    reply: HttpReply,
+    roots: Option<tls.TrustStore>,
+    host: str,
+    addresses: Vec<str>,
+    listener: Option<std.os.Fd>,
+    peers: Vec<CallbackPeer>,
+    lock: Option<std.os.Fd>,
+}
+
+priv fn open_flow_io(allow_http: bool) -> Option<FlowIo> needs { std.sys.Poll } {
+    let config = http.ClientReactorConfig.default()
+        .with_allow_http(allow_http)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(0)
+        .with_max_head_bytes(RESPONSE_HEAD_MAX_BYTES)
+        .with_max_stream_body_bytes(Option.Some(RESPONSE_MAX_BYTES))
+    let opened: Option<http.ClientReactorCore> = try {
+        Option.Some(http.ClientReactorCore.open(config)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match move opened {
+        Option.Some(core) => Option.Some(FlowIo {
+            core,
+            config,
+            ticket: Option.None,
+            body: Option.None,
+            received: std.bytes.Bytes.new(),
+            reply: HttpReply {},
+            roots: Option.None,
+            host: "",
+            addresses: [],
+            listener: Option.None,
+            peers: Vec.new_linear<CallbackPeer>(),
+            lock: Option.None,
+        }),
+        Option.None => Option.None,
+    }
+}
+
+priv fn close_fd_slot(mut slot: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move std.mem.replace<Option<std.os.Fd>>(mut slot, Option.None) {
+        Option.Some(fd) => std.sys.Net.close_quiet(move fd),
+        Option.None => (),
+    }
+}
+
+priv fn release_lock(mut io: FlowIo) needs { std.sys.Fs } {
+    match move std.mem.replace<Option<std.os.Fd>>(mut io.lock, Option.None) {
+        Option.Some(fd) => std.sys.Fs.close_quiet(move fd),
+        Option.None => (),
+    }
+}
+
+priv fn close_flow_io(move io: FlowIo) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    stop_http(mut io)
+    close_fd_slot(mut io.listener)
+    release_lock(mut io)
+    let FlowIo { core, peers, listener, lock, body, .. } = move io
+    discard_empty(move listener, move lock, move body)
+    Vec.drain_with<CallbackPeer>(move peers, { move peer => close_peer(move peer) })
+    http.ClientReactorCore.shutdown(move core)
+}
+
+priv fn discard_empty(move listener: Option<std.os.Fd>, move lock: Option<std.os.Fd>, move body: Option<http.BodyHandle>) needs { std.sys.Net, std.sys.Fs } {
+    match move listener {
+        Option.Some(fd) => std.sys.Net.close_quiet(move fd),
+        Option.None => (),
+    }
+    match move lock {
+        Option.Some(fd) => std.sys.Fs.close_quiet(move fd),
+        Option.None => (),
+    }
+    match move body {
+        Option.Some(handle) => {
+            let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle)
+        },
+        Option.None => (),
+    }
+}
+
+priv fn close_body(mut io: FlowIo, abort: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move std.mem.replace<Option<http.BodyHandle>>(mut io.body, Option.None) {
+        Option.Some(handle) => {
+            let _ = io.core.submit_close(move handle, abort, std.sys.Clock.now())
+        },
+        Option.None => (),
+    }
+}
+
+priv fn stop_http(mut io: FlowIo) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if io.ticket is .Some(ticket) {
+        let _ = io.core.submit_cancel(ticket, std.sys.Clock.now())
+    }
+    io.ticket = Option.None
+    close_body(mut io, true)
+    let events = io.core.take_events()
+    Vec.drain_with<http.ReactorEvent>(move events, { move event =>
+        match event {
+            http.ReactorEvent.Opened { response, .. } => {
+                let (_, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move response)
+                let _ = io.core.submit_close(move handle, true, std.sys.Clock.now())
+            },
+            http.ReactorEvent.OpenFailed { .. } | http.ReactorEvent.ReadDone { .. } | http.ReactorEvent.ReadFailed { .. } | http.ReactorEvent.Closed { .. } => (),
+        }
+    })
+    io.received.zeroize()
+}
+
+priv fn client_request(spec: HttpSpec) -> http.ClientRequest fails { http.InvalidHeader } {
+    let request = if spec.post { http.ClientRequest.post(spec.url) } else { http.ClientRequest.get(spec.url) }
+    request = request.with_timeout(http.ClientTimeout {
+        connect_ms: spec.timeout_ms,
+        headers_ms: spec.timeout_ms,
+        total_ms: spec.timeout_ms,
+        idle_ms: spec.timeout_ms,
+    })
+    request = request.with_header("Accept", "application/json")?
+    for header in spec.headers {
+        request = request.with_header(header.name, header.value)?
+    }
+    if spec.post {
+        request = request.with_header("Content-Type", spec.content_type)?
+        request = request.with_text_body(spec.body)
+    }
+    request
+}
+
+priv fn network_error(error: http.ClientError) -> LoginError {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => login_error(LoginErrorKind.TimedOut, "The sign-in server did not answer in time"),
+            http.RequestError.Dns { .. } => login_error(LoginErrorKind.Network, "Could not find the sign-in server"),
+            http.RequestError.Tls { .. } => login_error(LoginErrorKind.Network, "Could not make a secure connection to the sign-in server"),
+            http.RequestError.Insecure => login_error(LoginErrorKind.Network, "The sign-in server must use HTTPS"),
+            _ => login_error(LoginErrorKind.Network, "Could not reach the sign-in server"),
+        },
+        http.ClientError.Response { .. } => login_error(LoginErrorKind.BadResponse, "The sign-in server sent a response that could not be read"),
+    }
+}
+
+priv fn load_roots(mut io: FlowIo) -> bool needs { std.sys.TlsRoots } {
+    if io.roots.is_some() {
+        return true
+    }
+    io.roots = try {
+        Option.Some(tls.TrustStore.system()?)
+    } catch {
+        _ => Option.None,
+    }
+    io.roots.is_some()
+}
+
+priv fn send_http(mut io: FlowIo, spec: HttpSpec) -> Option<LoginError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    stop_http(mut io)
+    let secure = spec.url.starts_with("https://")
+    if secure && !load_roots(mut io) {
+        return Option.Some(login_error(LoginErrorKind.Network, "Could not load the system's trusted certificates"))
+    }
+    let roots: Option<tls.TrustStore> = if secure { io.roots.clone() } else { Option.None }
+    let host: str = try {
+        http.parse_url(spec.url)?.host
+    } catch {
+        http.BadUrl { .. } => return Option.Some(login_error(LoginErrorKind.Internal, "The sign-in address is not valid")),
+    }
+    if host != io.host || io.addresses.is_empty() {
+        io.addresses = try {
+            http.HostLookup.resolve(host)?
+        } catch {
+            _ => return Option.Some(login_error(LoginErrorKind.Network, "Could not find the sign-in server")),
+        }
+        io.host = host
+    }
+    let prepared: Result<http.PreparedOpen, LoginError> = try {
+        Result.Ok(io.config.prepare_request(client_request(spec)?, move roots, io.addresses)?)
+    } catch {
+        _ => Result.Err(login_error(LoginErrorKind.Network, "Could not prepare the sign-in request")),
+    }
+    match move prepared {
+        Result.Ok(open) => {
+            io.reply = HttpReply {}
+            io.ticket = Option.Some(io.core.submit_open(move open, std.sys.Clock.now()))
+            Option.None
+        },
+        Result.Err(error) => Option.Some(error),
+    }
+}
+
+priv fn header_or_empty(headers: http.ClientHeaders, name: str) -> str {
+    headers.get(name).unwrap_or("")
+}
+
+priv fn pump_http(mut io: FlowIo) -> HttpProgress needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if io.ticket.is_none() {
+        return HttpProgress.Failed(login_error(LoginErrorKind.Internal, "No sign-in request is running"))
+    }
+    for _ in 0..HTTP_ROUNDS_MAX {
+        if !io.core.has_events() {
+            let polled: bool = try {
+                let _ = io.core.poll_once(Option.Some(HTTP_ROUND_WAIT_NS))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !polled {
+                stop_http(mut io)
+                return HttpProgress.Failed(login_error(LoginErrorKind.Network, "Could not wait for the sign-in server"))
+            }
+        }
+        let progress = take_http_events(mut io)
+        if !(progress is .Pending) {
+            stop_http(mut io)
+            return progress
+        }
+    }
+    HttpProgress.Pending
+}
+
+priv fn take_http_events(mut io: FlowIo) -> HttpProgress needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let events = io.core.take_events()
+    let error: Option<LoginError> = Option.None
+    let finished = false
+    let wants_read = false
+    Vec.drain_with<http.ReactorEvent>(move events, { move event =>
+        match event {
+            http.ReactorEvent.Opened { response, .. } => {
+                let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move response)
+                io.reply.status = status
+                io.reply.dpop_nonce = header_or_empty(headers, "DPoP-Nonce")
+                io.reply.date = header_or_empty(headers, "Date")
+                io.reply.retry_after = header_or_empty(headers, "Retry-After")
+                close_body(mut io, true)
+                match move std.mem.replace<Option<http.BodyHandle>>(mut io.body, Option.Some(move handle)) {
+                    Option.Some(old) => {
+                        let _ = io.core.submit_close(move old, true, std.sys.Clock.now())
+                    },
+                    Option.None => (),
+                }
+                wants_read = true
+            },
+            http.ReactorEvent.OpenFailed { err, .. } => error = Option.Some(network_error(err)),
+            http.ReactorEvent.ReadFailed { err, .. } => error = Option.Some(network_error(err)),
+            http.ReactorEvent.ReadDone { chunk, .. } => {
+                io.received.push_bytes(chunk.data)
+                if chunk.done { finished = true } else { wants_read = true }
+            },
+            http.ReactorEvent.Closed { .. } => (),
+        }
+    })
+    if error is .Some(found) {
+        return HttpProgress.Failed(found.clone())
+    }
+    if io.received.len() > RESPONSE_MAX_BYTES {
+        return HttpProgress.Failed(login_error(LoginErrorKind.BadResponse, "The sign-in server sent too much data"))
+    }
+    if finished {
+        let body: str = io.received.to_str() catch {
+            std.Malformed { .. } => return HttpProgress.Failed(login_error(LoginErrorKind.BadResponse, "The sign-in server sent a response that could not be read")),
+        }
+        let reply = std.mem.replace<HttpReply>(mut io.reply, HttpReply {})
+        reply.body = body
+        return HttpProgress.Replied(reply)
+    }
+    if wants_read {
+        let accepted: bool = match io.body {
+            Option.Some(handle) => io.core.submit_read(handle, RESPONSE_READ_BYTES, std.sys.Clock.now()).is_ok(),
+            Option.None => false,
+        }
+        if !accepted {
+            return HttpProgress.Failed(login_error(LoginErrorKind.Network, "Could not read the sign-in server's response"))
+        }
+    }
+    HttpProgress.Pending
+}

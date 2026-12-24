@@ -1,0 +1,455 @@
+namespace pi_agent_resources
+
+priv const MAX_WALK_DIRECTORIES: u64 = 4_096
+priv const MAX_WALK_ENTRIES: u64 = 50_000
+priv const MAX_WALK_DEPTH: u64 = 32
+priv const SKILL_FILE_NAME: str = "SKILL.md"
+
+@derive(Copy, Eq)
+priv enum WalkMode {
+    PiSkills,
+    AgentSkills,
+    Recursive,
+    DirectChildren,
+    DirectChildrenUnfiltered,
+}
+
+@derive(Copy, Eq)
+priv enum PatternSelection {
+    ConfiguredFiles,
+    DiscoveredFiles,
+}
+
+priv struct WalkItem {
+    path: str
+    relative: str
+    canonical: str
+    depth: u64
+    is_directory: bool
+}
+
+priv struct Candidate {
+    path: str
+    origin: ResourceOrigin
+    enabled: bool
+}
+
+priv struct ResourceSpec {
+    kind: ResourceKind
+    label: str
+    directory: str
+    extension: str
+    discover: bool
+    discovered_mode: WalkMode
+    configured_mode: WalkMode
+    explicit_mode: WalkMode
+}
+
+priv fn collect_resource_files(
+    options: ResourceOptions,
+    locations: Locations,
+    spec: ResourceSpec,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) -> Vec<Candidate> needs { std.sys.Fs } {
+    let candidates = Vec.new<Candidate>()
+    if spec.discover && options.project_trusted {
+        collect_scope(
+            locations,
+            spec,
+            .Project,
+            locations.project_config_dir,
+            resource_entries(options.project_settings, spec.kind),
+            mut candidates,
+            mut diagnostics,
+        )
+    }
+    if spec.discover && locations.agent_dir.len() > 0 {
+        collect_scope(
+            locations,
+            spec,
+            .User,
+            locations.agent_dir,
+            resource_entries(options.user_settings, spec.kind),
+            mut candidates,
+            mut diagnostics,
+        )
+    }
+    if spec.discover && options.shared_user_dir.len() > 0 {
+        let base = absolute_path(options.shared_user_dir, locations.cwd, locations.home_dir)
+        let files = walk_files(std.path.join(base, spec.directory), spec.discovered_mode, spec, mut diagnostics)
+        push_candidates(files, .User, base, Vec.new<str>(), .DiscoveredFiles, locations.home_dir, mut candidates)
+    }
+    let explicit: view Vec<str> = resource_entries(options.explicit_paths, spec.kind)
+    for entry in explicit.view_of() {
+        let path = absolute_path(entry.trim(), locations.cwd, locations.home_dir)
+        collect_explicit(spec, path, mut candidates, mut diagnostics)
+    }
+    let seen = Set.new<str>()
+    let unique = Vec.new<Candidate>()
+    for candidate in candidates {
+        if !seen.insert(canonical_path(candidate.path)) || !candidate.enabled {
+            continue
+        }
+        if !candidate.path.ends_with(spec.extension) {
+            diagnostics.push(warning(spec.kind, "${spec.label} path is not a ${spec.extension} file", candidate.path))
+            continue
+        }
+        unique.push(candidate.clone())
+    }
+    unique
+}
+
+priv fn resource_entries(paths: ResourcePaths, kind: ResourceKind) -> view Vec<str> {
+    match kind {
+        .Skill => paths.skills,
+        .PromptTemplate => paths.prompts,
+        _ => paths.themes,
+    }
+}
+
+priv fn collect_scope(
+    locations: Locations,
+    spec: ResourceSpec,
+    origin: ResourceOrigin,
+    base: str,
+    entries: Vec<str>,
+    mut candidates: Vec<Candidate>,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) needs { std.sys.Fs } {
+    for entry in entries {
+        if is_pattern_entry(entry) {
+            continue
+        }
+        let path = absolute_path(entry.trim(), base, locations.home_dir)
+        let files = match path_kind(path) {
+            .Directory => walk_files(path, spec.configured_mode, spec, mut diagnostics),
+            .File => {
+                let single = Vec.new<str>()
+                single.push(path.clone())
+                single
+            }
+            .Unreadable { message } => {
+                diagnostics.push(warning(spec.kind, message, path))
+                continue
+            }
+            .Missing => continue,
+            .Other => continue,
+        }
+        push_candidates(files, origin, base, entries, .ConfiguredFiles, locations.home_dir, mut candidates)
+    }
+    let discovered = walk_files(std.path.join(base, spec.directory), spec.discovered_mode, spec, mut diagnostics)
+    push_candidates(discovered, origin, base, entries, .DiscoveredFiles, locations.home_dir, mut candidates)
+    if spec.kind != ResourceKind.Skill {
+        return
+    }
+    for directory in agents_skill_directories(locations, origin) {
+        let files = walk_files(directory, .AgentSkills, spec, mut diagnostics)
+        let agents_base = std.path.parent_view(directory) ?? directory
+        push_candidates(files, origin, agents_base, entries, .DiscoveredFiles, locations.home_dir, mut candidates)
+    }
+}
+
+priv fn agents_skill_directories(locations: Locations, origin: ResourceOrigin) -> Vec<str> needs { std.sys.Fs } {
+    let directories = Vec.new<str>()
+    let user_directory = user_agents_skill_directory(locations.home_dir)
+    if origin == ResourceOrigin.User {
+        if user_directory.len() > 0 {
+            directories.push(user_directory)
+        }
+        return directories
+    }
+    let user_canonical = canonical_path(user_directory)
+    let chain = ancestors(locations.cwd)
+    let count = chain.len()
+    for i in 0..chain.len() {
+        if !(path_kind(std.path.join(chain[i], ".git")) is .Missing) {
+            count = i + 1
+            break
+        }
+    }
+    for i in 0..count {
+        let directory = std.path.join(chain[i], ".agents/skills")
+        if user_directory.len() == 0 || canonical_path(directory) != user_canonical {
+            directories.push(directory)
+        }
+    }
+    directories
+}
+
+priv fn user_agents_skill_directory(home_dir: str) -> str {
+    if home_dir.len() == 0 { "" } else { std.path.join(home_dir, ".agents/skills") }
+}
+
+priv fn collect_explicit(
+    spec: ResourceSpec,
+    path: str,
+    mut candidates: Vec<Candidate>,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) needs { std.sys.Fs } {
+    match path_kind(path) {
+        .Missing => diagnostics.push(warning(spec.kind, "${spec.label} path does not exist", path)),
+        .Unreadable { message } => diagnostics.push(warning(spec.kind, message, path)),
+        .Other => diagnostics.push(warning(spec.kind, "${spec.label} path is not a file or directory", path)),
+        .File => candidates.push(Candidate { path: path.clone(), origin: .Explicit, enabled: true }),
+        .Directory => {
+            for file in walk_files(path, spec.explicit_mode, spec, mut diagnostics) {
+                candidates.push(Candidate { path: file.clone(), origin: .Explicit, enabled: true })
+            }
+        }
+    }
+}
+
+priv fn push_candidates(
+    files: Vec<str>,
+    origin: ResourceOrigin,
+    base: str,
+    entries: Vec<str>,
+    selection: PatternSelection,
+    home_dir: str,
+    mut candidates: Vec<Candidate>,
+) {
+    for file in files {
+        candidates.push(Candidate {
+            path: file.clone(),
+            origin,
+            enabled: is_selected(file, base, entries, selection, home_dir),
+        })
+    }
+}
+
+priv fn is_pattern_entry(entry: str) -> bool {
+    entry.starts_with("!") || entry.starts_with("+") || entry.starts_with("-") || has_wildcard(entry)
+}
+
+priv fn has_wildcard(entry: str) -> bool {
+    entry.contains("*") || entry.contains("?")
+}
+
+priv fn is_selected(
+    path: str,
+    base: str,
+    entries: Vec<str>,
+    selection: PatternSelection,
+    home_dir: str,
+) -> bool {
+    let has_include = false
+    let included = false
+    let excluded = false
+    for entry in entries {
+        if entry.starts_with("!") {
+            excluded = excluded || matches_resource_pattern(path, base, entry[1..], home_dir)
+        } else if selection == PatternSelection.ConfiguredFiles
+            && !entry.starts_with("+")
+            && !entry.starts_with("-")
+            && has_wildcard(entry)
+        {
+            has_include = true
+            included = included || matches_resource_pattern(path, base, entry, home_dir)
+        }
+    }
+    let selected = !excluded && (!has_include || included)
+    for entry in entries {
+        if entry.starts_with("-") && matches_resource_path(path, base, entry[1..], home_dir) {
+            return false
+        }
+        if entry.starts_with("+") && matches_resource_path(path, base, entry[1..], home_dir) {
+            selected = true
+        }
+    }
+    selected
+}
+
+priv fn matches_resource_pattern(path: str, base: str, entry: str, home_dir: str) -> bool {
+    let pattern = expand_home(entry, home_dir)
+    for target in pattern_targets(path) {
+        if matches_path_glob(pattern, std.path.relative(base, target))
+            || matches_path_glob(pattern, target)
+            || matches_path_glob(pattern, std.path.file_name_view(target) ?? "")
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn matches_resource_path(path: str, base: str, entry: str, home_dir: str) -> bool {
+    let start: u64 = if entry.starts_with("./") { 2 } else { 0 }
+    let relative_entry = entry[start..].clone()
+    let expected = expand_home(relative_entry, home_dir)
+    for target in pattern_targets(path) {
+        if expected == target || expected == std.path.relative(base, target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn expand_home(entry: str, home_dir: str) -> str {
+    if home_dir.len() == 0 || !entry.starts_with("~/") {
+        return entry.clone()
+    }
+    let suffix = entry[2..].clone()
+    std.path.join(home_dir, suffix)
+}
+
+priv fn pattern_targets(path: str) -> Vec<str> {
+    let targets = Vec.new<str>()
+    targets.push(path.clone())
+    if (std.path.file_name_view(path) ?? "") == SKILL_FILE_NAME {
+        targets.push(parent_directory(path))
+    }
+    targets
+}
+
+priv fn parent_directory(path: str) -> str {
+    std.path.parent(path) ?? "/"
+}
+
+priv fn walk_files(
+    root: str,
+    mode: WalkMode,
+    spec: ResourceSpec,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let files = Vec.new<str>()
+    let rules = Vec.new<IgnoreRule>()
+    let visited = Set.new<str>()
+    let entry_count: u64 = 0
+    let pending = Vec.new<WalkItem>()
+    pending.push(WalkItem {
+        path: root.clone(),
+        relative: "",
+        canonical: canonical_path(root),
+        depth: 0,
+        is_directory: true,
+    })
+    while (try pending.pop()).ok() is .Some(item) {
+        if !item.is_directory {
+            files.push(item.path.clone())
+            continue
+        }
+        if visited.contains(item.canonical) {
+            continue
+        }
+        if visited.len() >= MAX_WALK_DIRECTORIES || entry_count >= MAX_WALK_ENTRIES {
+            diagnostics.push(warning(spec.kind, "${spec.label} discovery stopped at its directory or entry limit", root))
+            break
+        }
+        visited.insert(item.canonical.clone())
+        let entries = std.sys.Fs.list(item.path) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound | .NotDir) {
+                    diagnostics.push(warning(spec.kind, "could not list directory: ${kind.message()}", item.path))
+                }
+                continue
+            }
+        }
+        entry_count += entries.len()
+        entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+        if mode != WalkMode.DirectChildrenUnfiltered {
+            add_ignore_rules(item, entries, spec.kind, mut rules, mut diagnostics)
+        }
+        let children = visible_children(item, entries, mode, spec.extension, rules)
+        if children.len() > 0 && children[0].depth > MAX_WALK_DEPTH {
+            diagnostics.push(warning(spec.kind, "${spec.label} discovery stopped at its depth limit", item.path))
+            continue
+        }
+        children.reverse()
+        pending.append_move(move children)
+    }
+    files
+}
+
+priv fn add_ignore_rules(
+    item: WalkItem,
+    entries: Vec<std.sys.DirEntry>,
+    kind: ResourceKind,
+    mut rules: Vec<IgnoreRule>,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) needs { std.sys.Fs } {
+    let prefix = if item.relative.len() == 0 { "" } else { "${item.relative}/" }
+    for file_name in IGNORE_FILE_NAMES {
+        let present = false
+        for entry in entries {
+            present = present || entry.name == file_name
+        }
+        if !present {
+            continue
+        }
+        let path = std.path.join(item.path, file_name)
+        let text = read_text_file(path) catch {
+            ReadFailure { message } => {
+                diagnostics.push(warning(kind, message, path))
+                continue
+            }
+        }
+        for line in normalize_newlines(text).split("\n") {
+            if rules.len() >= MAX_IGNORE_RULES {
+                diagnostics.push(warning(kind, "ignore rules beyond the first ${MAX_IGNORE_RULES} are skipped", path))
+                return
+            }
+            if parse_ignore_rule(line, prefix) is .Some(rule) {
+                rules.push(rule)
+            }
+        }
+    }
+}
+
+priv fn visible_children(
+    item: WalkItem,
+    entries: Vec<std.sys.DirEntry>,
+    mode: WalkMode,
+    extension: str,
+    rules: Vec<IgnoreRule>,
+) -> Vec<WalkItem> needs { std.sys.Fs } {
+    let children = Vec.new<WalkItem>()
+    let finds_skills = mode == WalkMode.PiSkills || mode == WalkMode.AgentSkills
+    if finds_skills {
+        for entry in entries {
+            if entry.name != SKILL_FILE_NAME {
+                continue
+            }
+            let child = walk_child(item, entry)
+            if child is .Some(found) && !found.is_directory && !is_ignored(rules, found.relative, false) {
+                children.push(found)
+                return children
+            }
+        }
+    }
+    let descends = finds_skills || mode == WalkMode.Recursive
+    let takes_files = match mode {
+        .PiSkills => item.depth == 0,
+        .AgentSkills => item.depth > 0,
+        .Recursive => true,
+        .DirectChildren => true,
+        .DirectChildrenUnfiltered => true,
+    }
+    for entry in entries {
+        if mode != WalkMode.DirectChildrenUnfiltered && (entry.name.starts_with(".") || entry.name == "node_modules") {
+            continue
+        }
+        let .Some(child) = walk_child(item, entry) else { continue }
+        let wanted = if child.is_directory { descends } else { takes_files && entry.name.ends_with(extension) }
+        if wanted && !is_ignored(rules, child.relative, child.is_directory) {
+            children.push(child)
+        }
+    }
+    children
+}
+
+priv fn walk_child(parent: WalkItem, entry: std.sys.DirEntry) -> Option<WalkItem> needs { std.sys.Fs } {
+    let path = std.path.join(parent.path, entry.name)
+    let is_link = entry.kind is .Symlink
+    let kind = if is_link { path_kind(path) } else { PathKind.Missing }
+    let is_directory = entry.kind is .Dir || kind is .Directory
+    if !is_directory && !(entry.kind is .File || kind is .File) {
+        return .None
+    }
+    .Some(WalkItem {
+        relative: if parent.relative.len() == 0 { entry.name.clone() } else { "${parent.relative}/${entry.name}" },
+        canonical: if is_link { canonical_path(path) } else { std.path.join(parent.canonical, entry.name) },
+        path,
+        depth: parent.depth + 1,
+        is_directory,
+    })
+}

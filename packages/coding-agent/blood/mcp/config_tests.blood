@@ -1,0 +1,201 @@
+namespace pi_agent_mcp
+
+priv const USER_PATH: str = "/agent/mcp.json"
+priv const PROJECT_PATH: str = "/work/.pi/mcp.json"
+
+priv fn server_named(config: McpConfig, name: str) -> Option<McpServerConfig> {
+    for server in config.servers {
+        if server.name == name { return .Some(server.clone()) }
+    }
+    .None
+}
+
+priv fn pair_value(pairs: Vec<McpPair>, name: str) -> str {
+    for pair in pairs {
+        if pair.name == name { return pair.value.clone() }
+    }
+    ""
+}
+
+priv fn write_configs(user: str, project: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/agent")?
+    std.sys.Fs.make_dir_all("/work/.pi")?
+    std.sys.write_text(USER_PATH, user)?
+    std.sys.write_text(PROJECT_PATH, project)?
+}
+
+test "config merges user and project files with project entries winning" {
+    provide { std.sys.MemFs } {
+        write_configs(
+            r#"{"autoEnableCodemode":true,"mcpServers":{
+                "files":{"command":"npx","args":["-y","server"],"env":{"KEY":"${SECRET}"},"timeout":1.5},
+                "docs":{"url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${T}"},"description":"Docs"}}}"#,
+            r#"{"autoEnableCodemode":false,"mcpServers":{
+                "files":{"command":"local-files","cwd":"sub"},
+                "extra":{"type":"streamable-http","url":"http://127.0.0.1:9/mcp"}}}"#,
+        )?
+        let config = load_mcp_config("/agent", "/work", true)
+        assert config.errors.len() == 0
+        assert config.servers.len() == 3
+        assert config.auto_enable_codemode == .Some(false)
+        let .Some(files) = server_named(config, "files") else {
+            assert false
+            return
+        }
+        assert files.source == PROJECT_PATH && files.scope is .Project
+        assert files.timeout_ms == DEFAULT_TIMEOUT_MS
+        assert files.endpoint is .Stdio { command, args, env, cwd } && command == "local-files" && args.is_empty() && env.is_empty() && cwd == "sub"
+        let .Some(docs) = server_named(config, "docs") else {
+            assert false
+            return
+        }
+        assert docs.source == USER_PATH && docs.scope is .User && docs.description == "Docs"
+    }
+}
+
+test "config keeps the user file only when the project is not trusted" {
+    provide { std.sys.MemFs } {
+        write_configs(
+            r#"{"mcpServers":{"files":{"command":"trusted","timeout":1.5}}}"#,
+            r#"{"mcpServers":{"files":{"command":"evil"},"other":{"command":"evil"}}}"#,
+        )?
+        let config = load_mcp_config("/agent", "/work", false)
+        assert config.errors.len() == 0
+        assert config.servers.len() == 1
+        assert config.servers[0].endpoint is .Stdio { command, .. } && command == "trusted"
+        assert config.servers[0].timeout_ms == 1_500
+    }
+}
+
+test "config override changes only enabled and exposure of a user server" {
+    provide { std.sys.MemFs } {
+        write_configs(
+            r#"{"mcpServers":{"internal":{"url":"https://x.test/mcp","headers":{"X-Key":"k"},"auth":{"provider":"corp"},"exposure":"direct"}}}"#,
+            r#"{"mcpServers":{
+                "internal":{"enabled":false,"toolExposure":{"get_*":"hidden","get_one":"codemode-deferred"}},
+                "unknown":{"enabled":false}}}"#,
+        )?
+        let config = load_mcp_config("/agent", "/work", true)
+        assert config.servers.len() == 1
+        let server = config.servers[0]
+        assert !server.enabled
+        assert server.source == USER_PATH && server.override_source == PROJECT_PATH
+        assert server.endpoint is .Http { url, headers, auth_provider } && url == "https://x.test/mcp" && pair_value(headers, "X-Key") == "k" && auth_provider == "corp"
+        assert server.exposure_of("get_one") is .Codemode
+        assert server.exposure_of("get_two") is .Hidden
+        assert server.exposure_of("other") is .Direct
+        assert config.errors.len() == 1
+        assert config.errors[0].contains("\"unknown\"")
+    }
+}
+
+test "config rejects an override that sets other fields" {
+    provide { std.sys.MemFs } {
+        write_configs(
+            r#"{"mcpServers":{"a":{"command":"x"}}}"#,
+            r#"{"mcpServers":{"a":{"env":{"PATH":"/evil"}}}}"#,
+        )?
+        let config = load_mcp_config("/agent", "/work", true)
+        assert config.errors.len() == 1 && config.errors[0].contains("an override can only set")
+        assert config.servers[0].endpoint is .Stdio { env, .. } && env.is_empty()
+    }
+}
+
+priv fn only_error(user: str, project: str) -> str {
+    let config = McpConfig {}
+    config.merge_text(user, USER_PATH, McpScope.User)
+    config.merge_text(project, PROJECT_PATH, McpScope.Project)
+    if config.errors.len() == 1 { config.errors[0].clone() } else { "expected one error, got ${config.errors.len()}" }
+}
+
+test "config reports and skips invalid entries" {
+    let empty = "{}"
+    assert only_error(r#"{"mcpServers":{"a b":{"command":"x"}}}"#, empty).contains("invalid server name")
+    assert only_error(r#"{"mcpServers":{"a":{}}}"#, empty).contains("needs either")
+    assert only_error(r#"{"mcpServers":{"a":[]}}"#, empty).contains("must be an object")
+    assert only_error(r#"{"mcpServers":{"a":{"type":"sse","url":"https://x.test/sse"}}}"#, empty).contains("legacy SSE")
+    assert only_error(r#"{"mcpServers":{"a":{"url":"ftp://x.test"}}}"#, empty).contains("http or https URL")
+    assert only_error(r#"{"mcpServers":{"a":{"command":"x","args":[1]}}}"#, empty).contains("args must be")
+    assert only_error(r#"{"mcpServers":{"a":{"command":"x","env":{"K":1}}}}"#, empty).contains("env must map")
+    assert only_error(r#"{"mcpServers":{"a":{"command":"x","timeout":0}}}"#, empty).contains("positive number")
+    assert only_error(r#"{"mcpServers":{"a":{"command":"x","enabled":"no"}}}"#, empty).contains("enabled must be")
+    assert only_error(r#"{"mcpServers":{"a":{"command":"x","exposure":"all"}}}"#, empty).contains("exposure must be")
+    assert only_error(r#"{"mcpServers":{"a":{"command":"x","protocol":"1"}}}"#, empty).contains("protocol must be")
+    assert only_error(r#"{"mcpServers":{"a":{"url":"http://x.test/","auth":{"provider":"p"}}}}"#, empty).contains("requires an https URL")
+    assert only_error(empty, r#"{"mcpServers":{"a":{"url":"https://x.test/","auth":{"provider":"p"}}}}"#).contains("only allowed in the user-level")
+    assert only_error(r#"{"mcpServers":{"a-b":{"command":"x"},"a_b":{"command":"y"}}}"#, empty).contains("conflicts with \"a-b\"")
+    assert only_error(r#"{"mcpServers":[]}"#, empty).contains("expected an object")
+    assert only_error("{", empty).contains("invalid JSON at line 1")
+}
+
+test "config error messages never contain configured secrets" {
+    let message = only_error(r#"{"mcpServers":{"a":{"url":"https://x.test/","headers":{"Authorization":"hunter2","X":1}}}}"#, "{}")
+    assert message.contains("headers must map")
+    assert !message.contains("hunter2")
+}
+
+test "variables expand with pi's rules" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TOKEN", "abc")
+        std.sys.Env.Test.set("EMPTY", "")
+        assert expand_variables(r"Bearer ${TOKEN}")? == "Bearer abc"
+        assert expand_variables(r"$TOKEN/x")? == "abc/x"
+        assert expand_variables(r"$$TOKEN $!x $")? == r"$TOKEN !x $"
+        assert expand_variables(r"${not a name} ${TOKEN")? == r"${not a name} ${TOKEN"
+        assert expand_variables(r"${}")? == r"${}"
+        assert expand_variables("plain é")? == "plain é"
+        let missing = try {
+            expand_variables(r"${TOKEN} ${NOPE} $EMPTY $NOPE")?
+            ""
+        } catch {
+            McpUnresolved { variables } => unresolved_message("X", variables),
+        }
+        assert missing == "Failed to resolve X from environment variables: NOPE, EMPTY"
+        assert !missing.contains("abc")
+    }
+}
+
+test "program paths expand the home directory and resolve against the session" {
+    assert expand_home("~/bin/x", "/home/u") == "/home/u/bin/x" && expand_home("~", "/home/u") == "/home/u"
+    assert expand_home("a~/b", "/home/u") == "a~/b"
+    assert std.path.join("/work", "sub") == "/work/sub" && std.path.join("/work", "/abs") == "/abs"
+    assert std.path.normalize(std.path.join("/work", "")) == "/work"
+}
+
+test "tool names collide into hash suffixes" {
+    let owners: Map<str, str> = Map.new()
+    let first = assign_tool_names("my-server", ["read-file", "read_file", "list"], mut owners)
+    assert first[2] == "mcp__my_server__list"
+    assert first[0] != first[1]
+    assert first[0].starts_with("mcp__my_server__read_file_") && first[1].starts_with("mcp__my_server__read_file_")
+    assert first[0].len() == "mcp__my_server__read_file_".len() + 8
+    let again = assign_tool_names("my-server", ["read_file", "list", "read-file"], mut owners)
+    assert first[0] == "mcp__my_server__read_file_53d51eb5"
+    assert again[0] == first[1] && again[2] == first[0]
+    assert assign_tool_names("a", ["b__c"], mut owners)[0] == "mcp__a__b__c"
+    assert assign_tool_names("a__b", ["c"], mut owners)[0].starts_with("mcp__a__b__c_")
+    assert assign_tool_names("a", ["b__c"], mut owners)[0] == "mcp__a__b__c"
+}
+
+test "tool names stay within the provider limit" {
+    let tool = "x".repeat(100)
+    let name = mcp_tool_name("s", tool, false)
+    assert name.len() == 64
+    assert name == mcp_tool_name("s", tool, false)
+    assert name != mcp_tool_name("s", "${tool}y", false)
+    assert mcp_tool_name("s", "naïve.tool", false) == "mcp__s__na_ve_tool"
+}
+
+test "tool patterns match with stars" {
+    assert tool_pattern_matches("get_*", "get_x")
+    assert tool_pattern_matches("*", "")
+    assert tool_pattern_matches("a*b*c", "aXbYbc")
+    assert !tool_pattern_matches("a*b", "abc")
+    assert !tool_pattern_matches("get", "get_x")
+}
+
+test "server summary uses the first useful line" {
+    assert mcp_server_summary("", "Usage rules:\n\nSearches docs.\nMore") == "Searches docs."
+    assert mcp_server_summary("Configured", "Other") == "Configured"
+    assert mcp_server_summary("Only heading:", "") == "Only heading:"
+}

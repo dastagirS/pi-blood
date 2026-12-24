@@ -1,6 +1,8 @@
 namespace pi_coding_agent
 
-priv fn runtime_poll_stdin_readable(timeout_ms: i32) -> Option<bool> needs { std.sys.Poll } {
+priv const SIGNAL_EXIT_CODE: u8 = 143
+
+priv fn runtime_poll_readable(fd: i32, timeout_ms: i32) -> Option<bool> needs { std.sys.Poll } {
     let poller_result: Option<std.sys.Poller> = try {
         Option.Some(std.sys.Poll.open()?)
     } catch {
@@ -13,7 +15,7 @@ priv fn runtime_poll_stdin_readable(timeout_ms: i32) -> Option<bool> needs { std
     let token = std.sys.Token { raw: EVENT_POLL_TOKEN_STDIN }
     let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
     let registered: bool = try {
-        std.sys.Poll.register(mut poller, 0, token, interest)?
+        std.sys.Poll.register(mut poller, fd, token, interest)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -37,6 +39,14 @@ priv fn runtime_poll_stdin_readable(timeout_ms: i32) -> Option<bool> needs { std
     match count {
         Option.Some(value) => Option.Some(value > 0),
         Option.None => Option.None,
+    }
+}
+
+pub fn CodingApp.check_signals(mut app: CodingApp) needs { std.sys.Poll } {
+    let .Some(fd) = app.signal_fd else { return }
+    if runtime_poll_readable(fd, 0) ?? false {
+        app.abort_requested = true
+        app.finish_exit(SIGNAL_EXIT_CODE)
     }
 }
 
@@ -206,7 +216,7 @@ pub fn CodingApp.process_host_requests(mut app: CodingApp, now_ms: u64) needs { 
 }
 
 pub fn CodingApp.stream_tick(mut app: CodingApp, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Poll } {
-    match runtime_poll_stdin_readable(0) {
+    match runtime_poll_readable(0, 0) {
         Option.Some(readable) => {
             if readable {
                 match pi_tui.read_process_input_chunk() {
@@ -220,6 +230,7 @@ pub fn CodingApp.stream_tick(mut app: CodingApp, now_ms: u64) -> bool needs { st
         Option.None => (),
     }
     app.drain_stream_stdin(now_ms)
+    app.check_signals()
     if app.exit_requested || app.abort_requested {
         return false
     }
@@ -301,11 +312,16 @@ pub fn CodingApp.consume_provider_event(mut app: CodingApp, event: pi_provider.P
     app.stream_tick(now_ms)
 }
 
-pub fn CodingApp.stream_round(mut app: CodingApp, now_ms: u64) -> pi_provider.ProviderStreamResult needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
-    let request = app.session.build_request(
-        app.config.provider,
-        pi_agent_tools.tool_specs(),
-    )
+pub fn CodingApp.stream_round(mut app: CodingApp, now_ms: u64) -> pi_provider.ProviderStreamResult needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    app.refresh_login_before_request()
+    app.compact_before_request()
+    if app.abort_requested || app.exit_requested {
+        return pi_provider.ProviderStreamResult {
+            status: pi_provider.ProviderStatus.Aborted,
+            stop_reason: pi_provider.StopReason.Aborted,
+        }
+    }
+    let request = app.build_turn_request()
     app.ui.begin_assistant_message(now_ms)
     let result = pi_provider.stream_provider(
         app.config.provider.clone(),
@@ -319,7 +335,36 @@ pub fn CodingApp.stream_round(mut app: CodingApp, now_ms: u64) -> pi_provider.Pr
     result
 }
 
-pub fn CodingApp.execute_tool_call(mut app: CodingApp, call: pi_provider.ProviderToolCall, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Process, tui_native.NativePlatform } {
+pub fn CodingApp.show_command_output(mut app: CodingApp, call_id: str, mut live: str, text: str) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if text.len() > 0 {
+        live.push(text)
+        if live.len() > LIVE_COMMAND_OUTPUT_BYTES {
+            let start = std.text.floor_char_boundary(live, live.len() - LIVE_COMMAND_OUTPUT_BYTES)
+            live = live[start..live.len()].clone()
+        }
+        app.ui.update_tool_card(call_id, "", live, "", false, "running")
+    }
+    let _ = app.refresh_dimensions()
+    app.stream_tick(pi_tui.runtime_now_ms())
+}
+
+pub fn CodingApp.record_cancelled_tool_call(mut app: CodingApp, call: pi_provider.ProviderToolCall) needs { std.sys.Clock, std.sys.Fs } {
+    let result = pi_agent_tools.ToolResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        title: "Tool cancelled",
+        output: "Tool call cancelled by user before it ran",
+        is_error: true,
+    }
+    app.ui.add_tool_card(call.id, call.name, result.title, call.arguments_json)
+    app.ui.update_tool_card(call.id, result.title, result.output, "", true, "cancelled")
+    app.session.record_tool_result(call, result, pi_tui.runtime_now_ms())
+}
+
+pub fn CodingApp.execute_tool_call(mut app: CodingApp, call: pi_provider.ProviderToolCall, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if pi_agent_mcp.is_mcp_tool_name(call.name) {
+        return app.execute_mcp_call(call, now_ms)
+    }
     match pi_agent_tools.prepare_tool_call(call) {
         pi_agent_tools.ToolPrepareResult.Invalid { call_id, name, message } => {
             app.ui.add_tool_card(call_id, name, "Invalid tool call", message)
@@ -351,9 +396,6 @@ pub fn CodingApp.execute_tool_call(mut app: CodingApp, call: pi_provider.Provide
                     Option.None => true,
                 }
             }
-            if app.exit_requested || app.abort_requested {
-                return false
-            }
             if !approved {
                 let result = pi_agent_tools.ToolResult {
                     call_id: call.id.clone(),
@@ -377,13 +419,17 @@ pub fn CodingApp.execute_tool_call(mut app: CodingApp, call: pi_provider.Provide
                 return !app.exit_requested && !app.abort_requested
             }
             app.set_activity("Running ${call.name}", pi_tui.runtime_now_ms())
+            let workspace_root = app.config.workspace_root.clone()
+            let live = ""
             let result = pi_agent_tools.execute_tool(
                 call.id,
                 call.name,
                 invocation,
-                app.config.workspace_root,
+                workspace_root,
                 true,
+                |text: str| -> bool { app.show_command_output(call.id, mut live, text) },
             )
+            let images = app.store_tool_image(mut result, pi_tui.runtime_now_ms())
             let status = if result.is_error { "failed" } else { "done" }
             app.ui.update_tool_card(
                 call.id,
@@ -393,7 +439,8 @@ pub fn CodingApp.execute_tool_call(mut app: CodingApp, call: pi_provider.Provide
                 result.is_error,
                 status,
             )
-            app.session.record_tool_result(call, result, pi_tui.runtime_now_ms())
+            app.show_message_images(images)
+            app.session.record_tool_result_with_images(call, result, images, pi_tui.runtime_now_ms())
             app.mark_dirty_and_save()
             app.refresh_chrome()
             !app.exit_requested && !app.abort_requested
@@ -401,7 +448,7 @@ pub fn CodingApp.execute_tool_call(mut app: CodingApp, call: pi_provider.Provide
     }
 }
 
-pub fn CodingApp.request_tool_approval(mut app: CodingApp, request: pi_agent_tools.ApprovalRequest, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, tui_native.NativePlatform } {
+pub fn CodingApp.request_tool_approval(mut app: CodingApp, request: pi_agent_tools.ApprovalRequest, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     app.pending_approval = Option.Some(request.clone())
     app.approval_decision = Option.None
     app.ui.show_approval(
@@ -419,13 +466,14 @@ pub fn CodingApp.request_tool_approval(mut app: CodingApp, request: pi_agent_too
         && !app.exit_requested
         && !app.abort_requested
         && app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Approval {
+        app.check_signals()
         let loop_now = pi_tui.runtime_now_ms()
         let _ = app.refresh_dimensions()
         let _ = app.apply_advance(loop_now)
         let _ = app.flush_write_log()
         let _ = app.flush_output()
         let timeout = app.next_poll_timeout_ms(pi_tui.runtime_now_ms())
-        match runtime_poll_stdin_readable(timeout) {
+        match runtime_poll_readable(0, timeout) {
             Option.None => {
                 app.finish_exit(1)
                 break
@@ -448,6 +496,7 @@ pub fn CodingApp.request_tool_approval(mut app: CodingApp, request: pi_agent_too
         let _ = app.refresh_dimensions()
         app.ui.screen.terminal.refresh_native_shift_pressed()
         app.drain_approval_stdin(after_ms)
+        app.poll_features(after_ms)
         let _ = app.apply_advance(pi_tui.runtime_now_ms())
         let _ = app.flush_write_log()
         let _ = app.flush_output()
@@ -529,7 +578,9 @@ pub fn CodingApp.consume_approval_events(mut app: CodingApp, now_ms: u64) {
 pub fn CodingApp.record_user_prompt(mut app: CodingApp, prompt: str, now_ms: u64) needs { std.sys.Fs } {
     app.last_user_prompt = prompt.clone()
     app.ui.add_user_message(prompt)
-    app.session.record_user_message(prompt, now_ms)
+    let images = app.take_attached_images()
+    app.show_message_images(images)
+    app.session.record_user_message_with_images(prompt, images, now_ms)
     if app.session.title.len() == 0 || app.session.title == "New session" {
         let trimmed = prompt.trim()
         let lines = std.text.split(trimmed, "\n")
@@ -541,7 +592,7 @@ pub fn CodingApp.record_user_prompt(mut app: CodingApp, prompt: str, now_ms: u64
     app.persist_session()
 }
 
-pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     if app.busy {
         app.ui.flash("Request already in progress", now_ms)
         return
@@ -551,9 +602,13 @@ pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys
     let finished = false
     while !finished && rounds < MAX_TOOL_ROUNDS && !app.exit_requested && !app.abort_requested {
         rounds += 1
+        app.poll_features(pi_tui.runtime_now_ms())
         app.stream_error_message = ""
         app.set_activity(if rounds == 1u64 { "Thinking" } else { "Continuing" }, pi_tui.runtime_now_ms())
         let result = app.stream_round(pi_tui.runtime_now_ms())
+        if app.finish_provider_round(result) {
+            continue
+        }
         match result.status {
             pi_provider.ProviderStatus.Ok => {
                 let calls = app.session.record_assistant_result(result, pi_tui.runtime_now_ms())
@@ -569,6 +624,10 @@ pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys
                     while index < calls.len() && !app.exit_requested && !app.abort_requested {
                         let call = calls[index].clone()
                         let _ = app.execute_tool_call(call, pi_tui.runtime_now_ms())
+                        index += 1
+                    }
+                    while index < calls.len() {
+                        app.record_cancelled_tool_call(calls[index])
                         index += 1
                     }
                     if app.exit_requested || app.abort_requested {
@@ -613,7 +672,7 @@ pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys
     app.persist_session()
 }
 
-pub fn CodingApp.submit_prompt(mut app: CodingApp, text: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+pub fn CodingApp.submit_prompt(mut app: CodingApp, text: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     if app.busy {
         return
     }
@@ -637,7 +696,7 @@ pub fn CodingApp.submit_prompt(mut app: CodingApp, text: str, now_ms: u64) needs
     app.run_agent_turn(now_ms)
 }
 
-pub fn CodingApp.retry_last_turn(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+pub fn CodingApp.retry_last_turn(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     if app.busy {
         app.ui.flash("Request already in progress", now_ms)
         return
@@ -662,7 +721,7 @@ pub fn CodingApp.status_summary(app: view CodingApp) -> str {
     "Session `${app.session.id}` · `${app.session.title}`\nProvider `${provider_display_id(app.config.provider)}` · model `${app.config.provider.model.id}` · workspace `${app.config.workspace_root}`\nTokens in ${app.session.total_input_tokens} / out ${app.session.total_output_tokens} · cost ${format_cost(app.session.total_cost_usd)}\nAuto-approve ${app.config.auto_approve} · show thinking ${app.show_thinking} · messages ${app.session.messages.len()}"
 }
 
-pub fn CodingApp.handle_command(mut app: CodingApp, raw_name: str, argument: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+pub fn CodingApp.handle_command(mut app: CodingApp, raw_name: str, argument: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let name = normalize_command_name(raw_name)
     match name {
         "help" => {
@@ -730,7 +789,9 @@ pub fn CodingApp.handle_command(mut app: CodingApp, raw_name: str, argument: str
             app.finish_exit(0)
         },
         _ => {
-            app.ui.add_error_message("Unknown command `/${name}`. Type `/help` for available commands.")
+            if !app.run_feature_command(name, argument, now_ms) {
+                app.ui.add_error_message("Unknown command `/${name}`. Type `/help` for available commands.")
+            }
         },
     }
 }
@@ -746,7 +807,7 @@ pub fn normalize_command_name(raw: str) -> str {
     trimmed.clone()
 }
 
-pub fn CodingApp.consume_ui_events(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+pub fn CodingApp.consume_ui_events(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let count: u64 = 0
     while count < MAX_UI_EVENTS_PER_PASS && !app.exit_requested {
         match app.ui.take_event() {
@@ -762,7 +823,7 @@ pub fn CodingApp.consume_ui_events(mut app: CodingApp, now_ms: u64) needs { std.
     let _ = now_ms
 }
 
-pub fn CodingApp.handle_ui_event(mut app: CodingApp, event: pi_coding_ui.UiEvent, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+pub fn CodingApp.handle_ui_event(mut app: CodingApp, event: pi_coding_ui.UiEvent, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     match event {
         pi_coding_ui.UiEvent.SubmitPrompt { text } => {
             app.submit_prompt(text, now_ms)
@@ -818,10 +879,22 @@ pub fn CodingApp.handle_ui_event(mut app: CodingApp, event: pi_coding_ui.UiEvent
                 Option.None => (),
             }
         },
+        pi_coding_ui.UiEvent.PickerSelected { picker_id, value } => {
+            app.answer_feature_request(picker_id, Option.Some(value.clone()), now_ms)
+        },
+        pi_coding_ui.UiEvent.InputSubmitted { input_id, value } => {
+            app.answer_feature_request(input_id, Option.Some(value.clone()), now_ms)
+        },
+        pi_coding_ui.UiEvent.PickerCancelled { picker_id } => {
+            app.answer_feature_request(picker_id, Option.None, now_ms)
+        },
+        pi_coding_ui.UiEvent.InputCancelled { input_id } => {
+            app.answer_feature_request(input_id, Option.None, now_ms)
+        },
     }
 }
 
-pub fn run_coding_agent(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+pub fn run_coding_agent(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     if !app.raw.enter() {
         app.finish_exit(1)
         return app.exit_code
@@ -832,12 +905,14 @@ pub fn run_coding_agent(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys
     let start_ms = pi_tui.runtime_now_ms()
     app.ui.screen.start(start_ms)
     app.sync_exit_restore_sequence()
+    app.start_features(start_ms)
     app.ui.focus_editor()
     app.refresh_chrome()
     let _ = app.ui.screen.render_now(true, start_ms)
     let _ = app.flush_write_log()
     let _ = app.flush_output()
     while !app.exit_requested {
+        app.check_signals()
         let now_ms = pi_tui.runtime_now_ms()
         let _ = app.refresh_dimensions()
         let _ = app.apply_advance(now_ms)
@@ -847,7 +922,7 @@ pub fn run_coding_agent(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys
             break
         }
         let timeout = app.next_poll_timeout_ms(pi_tui.runtime_now_ms())
-        match runtime_poll_stdin_readable(timeout) {
+        match runtime_poll_readable(0, timeout) {
             Option.None => {
                 app.finish_exit(1)
                 break
@@ -875,6 +950,7 @@ pub fn run_coding_agent(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys
         }
         app.process_host_requests(after_ms)
         app.consume_ui_events(after_ms)
+        app.poll_features(after_ms)
         if app.exit_requested {
             break
         }
@@ -884,6 +960,7 @@ pub fn run_coding_agent(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys
         let _ = app.flush_output()
     }
     app.persist_session()
+    app.stop_features()
     if !app.ui.screen.stopped {
         app.ui.screen.terminal.begin_drain_input()
         let _ = pi_tui.drain_process_input(EVENT_DRAIN_MAX_MS, EVENT_DRAIN_IDLE_MS)

@@ -1,0 +1,329 @@
+namespace pi_agent_command
+
+const TEST_POLLS_MAX: u64 = 400
+const TEST_WAIT_MS: u64 = 25
+
+priv struct Finished {
+    streamed: str
+    outcome: CommandOutcome
+}
+
+priv fn elapsed_ms(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start_ns) / NANOSECONDS_PER_MILLISECOND
+}
+
+priv fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn process_gone_within(pid: u64, limit_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..limit_ms / 10 {
+        if !process_alive(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    !process_alive(pid)
+}
+
+priv fn poll_until_text(mut running: RunningCommand, needle: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let streamed = ""
+    for _ in 0..TEST_POLLS_MAX {
+        let step = running.poll(TEST_WAIT_MS)
+        streamed.push(step.text)
+        if streamed.contains(needle) || !(step.state is .Running) { break }
+    }
+    streamed
+}
+
+priv fn run_to_end(request: CommandRequest) -> Finished needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { CommandStartError } {
+    let running = RunningCommand.start(request)?
+    let streamed = ""
+    for _ in 0..TEST_POLLS_MAX {
+        let step = running.poll(TEST_WAIT_MS)
+        streamed.push(step.text)
+        if !(step.state is .Running) { break }
+    }
+    Finished { streamed, outcome: RunningCommand.finish(move running) }
+}
+
+test "zero exit returns merged stdout and stderr" {
+    provide { std.sys.Host } {
+        let done = run_to_end(CommandRequest { command: "echo out; echo err >&2", cwd: "/" })?
+        assert done.outcome.state == CommandState.Exited { code: 0 }
+        assert done.streamed == "out\nerr\n"
+        assert done.outcome.output.text == "out\nerr\n"
+        assert done.outcome.output.dropped_bytes == 0
+    }
+}
+
+test "command runs in the requested directory" {
+    provide { std.sys.Host } {
+        let done = run_to_end(CommandRequest { command: "pwd", cwd: "/usr" })?
+        assert done.streamed == "/usr\n"
+    }
+}
+
+test "non zero exit is reported" {
+    provide { std.sys.Host } {
+        let done = run_to_end(CommandRequest { command: "echo bad; exit 7", cwd: "/" })?
+        assert done.outcome.state == CommandState.Exited { code: 7 }
+        assert done.outcome.output.text == "bad\n"
+    }
+}
+
+test "signal death is not an exit code" {
+    provide { std.sys.Host } {
+        let done = run_to_end(CommandRequest { command: "kill -TERM $$$$", cwd: "/" })?
+        assert done.outcome.state == CommandState.Signaled { number: 15 }
+    }
+}
+
+test "configured timeout stops a silent command" {
+    provide { std.sys.Host } {
+        let start_ns = std.sys.Clock.now()
+        let done = run_to_end(CommandRequest { command: "echo begun; sleep 30", cwd: "/", timeout_ms: .Some(300) })?
+        let took_ms = elapsed_ms(start_ns)
+        assert done.outcome.state == CommandState.TimedOut
+        assert done.outcome.output.text == "begun\n"
+        assert took_ms >= 300
+        assert took_ms < 2_000
+    }
+}
+
+test "timeout kills a grandchild" {
+    provide { std.sys.Host } {
+        let done = run_to_end(CommandRequest { command: "sleep 30 & echo $$!; wait", cwd: "/", timeout_ms: .Some(300) })?
+        let pid = std.num.parse_u64(done.streamed.trim())?
+        assert done.outcome.state == CommandState.TimedOut
+        assert process_gone_within(pid, 1_000)
+    }
+}
+
+test "output arrives before the command exits" {
+    provide { std.sys.Host } {
+        let running = RunningCommand.start(CommandRequest { command: "echo first; sleep 1; echo second", cwd: "/" })?
+        let early = poll_until_text(mut running, "first")
+        let early_state = running.state()
+        let late = poll_until_text(mut running, "second")
+        let outcome = RunningCommand.finish(move running)
+        assert early == "first\n"
+        assert early_state == CommandState.Running
+        assert late == "second\n"
+        assert outcome.output.text == "first\nsecond\n"
+    }
+}
+
+test "poll returns within its wait while the command is silent" {
+    provide { std.sys.Host } {
+        let running = RunningCommand.start(CommandRequest { command: "sleep 30", cwd: "/" })?
+        let slowest_ms: u64 = 0
+        let start_ns = std.sys.Clock.now()
+        for _ in 0..10 {
+            let poll_ns = std.sys.Clock.now()
+            let step = running.poll(20)
+            slowest_ms = std.num.max(slowest_ms, elapsed_ms(poll_ns))
+            assert step.state == CommandState.Running
+            assert step.text == ""
+        }
+        let total_ms = elapsed_ms(start_ns)
+        let zero_ns = std.sys.Clock.now()
+        let _ = running.poll(0)
+        let zero_ms = elapsed_ms(zero_ns)
+        let _ = RunningCommand.finish(move running)
+        assert total_ms >= 190
+        assert slowest_ms < 120
+        assert zero_ms < 20
+    }
+}
+
+test "poll stays bounded when output is closed but the shell runs" {
+    provide { std.sys.Host } {
+        let running = RunningCommand.start(CommandRequest { command: "exec >/dev/null 2>&1; sleep 30", cwd: "/" })?
+        std.sys.Clock.sleep(std.time.millis(100))
+        let start_ns = std.sys.Clock.now()
+        let step = running.poll(50)
+        let took_ms = elapsed_ms(start_ns)
+        let _ = RunningCommand.finish(move running)
+        assert step.state == CommandState.Running
+        assert took_ms >= 45
+        assert took_ms < 200
+    }
+}
+
+test "poll stays bounded while output floods" {
+    provide { std.sys.Host } {
+        let running = RunningCommand.start(CommandRequest { command: "yes flood", cwd: "/", output_bytes_max: 1_000 })?
+        let slowest_ms: u64 = 0
+        let largest_bytes: u64 = 0
+        for _ in 0..20 {
+            let poll_ns = std.sys.Clock.now()
+            let step = running.poll(20)
+            slowest_ms = std.num.max(slowest_ms, elapsed_ms(poll_ns))
+            largest_bytes = std.num.max(largest_bytes, step.text.len())
+        }
+        running.cancel()
+        let outcome = RunningCommand.finish(move running)
+        assert slowest_ms < 200
+        assert largest_bytes > 0
+        assert largest_bytes <= READS_PER_POLL_MAX * 65_536
+        assert outcome.state == CommandState.Cancelled
+        assert outcome.output.text.len() <= 1_000
+        assert outcome.output.dropped_bytes > 0
+    }
+}
+
+test "cancel kills a grandchild" {
+    provide { std.sys.Host } {
+        let running = RunningCommand.start(CommandRequest { command: "(sleep 30 & echo $$!; wait) & wait", cwd: "/" })?
+        let pid = std.num.parse_u64(poll_until_text(mut running, "\n").trim()) ?? 0
+        let alive_before = process_alive(pid)
+        let start_ns = std.sys.Clock.now()
+        running.cancel()
+        let took_ms = elapsed_ms(start_ns)
+        let state = running.state()
+        let after = running.poll(500)
+        let gone = process_gone_within(pid, 1_000)
+        let outcome = RunningCommand.finish(move running)
+        assert alive_before
+        assert gone
+        assert took_ms < 500
+        assert state == CommandState.Cancelled
+        assert after.state == CommandState.Cancelled
+        assert outcome.state == CommandState.Cancelled
+    }
+}
+
+test "cancel kills children that ignore the terminate signal" {
+    provide { std.sys.Host } {
+        let running = RunningCommand.start(CommandRequest { command: "trap '' TERM INT HUP; sleep 30 & echo $$!; wait", cwd: "/" })?
+        let pid = std.num.parse_u64(poll_until_text(mut running, "\n").trim()) ?? 0
+        let alive_before = process_alive(pid)
+        running.cancel()
+        let gone = process_gone_within(pid, 1_000)
+        let _ = RunningCommand.finish(move running)
+        assert alive_before
+        assert gone
+    }
+}
+
+test "finish without cancel still kills the command" {
+    provide { std.sys.Host } {
+        let running = RunningCommand.start(CommandRequest { command: "sleep 30 & echo $$!; wait", cwd: "/" })?
+        let pid = std.num.parse_u64(poll_until_text(mut running, "\n").trim()) ?? 0
+        let alive_before = process_alive(pid)
+        let outcome = RunningCommand.finish(move running)
+        assert alive_before
+        assert outcome.state == CommandState.Cancelled
+        assert process_gone_within(pid, 1_000)
+    }
+}
+
+test "cancel after exit keeps the exit state" {
+    provide { std.sys.Host } {
+        let running = RunningCommand.start(CommandRequest { command: "exit 4", cwd: "/" })?
+        for _ in 0..TEST_POLLS_MAX {
+            if !(running.poll(TEST_WAIT_MS).state is .Running) { break }
+        }
+        running.cancel()
+        assert RunningCommand.finish(move running).state == CommandState.Exited { code: 4 }
+    }
+}
+
+test "silent background process does not hold the command open" {
+    provide { std.sys.Host } {
+        let start_ns = std.sys.Clock.now()
+        let done = run_to_end(CommandRequest { command: "sleep 30 & echo $$!", cwd: "/" })?
+        let took_ms = elapsed_ms(start_ns)
+        let pid = std.num.parse_u64(done.streamed.trim())?
+        let survived = process_alive(pid)
+        std.sys.Process.kill(pid, 9)?
+        assert done.outcome.state == CommandState.Exited { code: 0 }
+        assert took_ms < 2_000
+        assert survived
+    }
+}
+
+test "timeout stops a background writer after the shell exited" {
+    provide { std.sys.Host } {
+        let done = run_to_end(CommandRequest {
+            command: "(while :; do echo tick; sleep 0.02; done) & echo $$!",
+            cwd: "/",
+            timeout_ms: .Some(500),
+        })?
+        let pid_line: view str = done.streamed.replace("tick\n", "")
+        let pid = std.num.parse_u64(pid_line.trim())?
+        assert done.outcome.state == CommandState.TimedOut
+        assert done.outcome.duration_ms >= 500
+        assert process_gone_within(pid, 1_000)
+    }
+}
+
+test "output over the cap keeps the tail and counts dropped bytes" {
+    provide { std.sys.Host } {
+        let done = run_to_end(CommandRequest { command: "seq 1 50000", cwd: "/", output_bytes_max: 4_096 })?
+        let output = done.outcome.output
+        assert done.streamed.len() == 288_894
+        assert output.text.len() <= 4_096
+        assert output.text.len() > 4_080
+        assert output.text.ends_with("49999\n50000\n")
+        assert output.text.len() + output.dropped_bytes == 288_894
+        assert done.streamed.ends_with("\n${output.text}")
+    }
+}
+
+test "utf8 split across process writes stays intact" {
+    provide { std.sys.Host } {
+        let done = run_to_end(CommandRequest {
+            command: "printf 'a\\xe2'; sleep 0.2; printf '\\x82'; sleep 0.2; printf '\\xacb\\xf0\\x9f'; sleep 0.2; printf '\\x98\\x80'",
+            cwd: "/",
+        })?
+        assert done.streamed == "a\u{20AC}b\u{1F600}"
+        assert done.outcome.output.text == "a\u{20AC}b\u{1F600}"
+    }
+}
+
+test "incomplete utf8 at the end becomes a replacement character" {
+    provide { std.sys.Host } {
+        let done = run_to_end(CommandRequest { command: "printf 'a\\xe2\\x82'", cwd: "/" })?
+        assert done.streamed == "a\u{FFFD}"
+        assert done.outcome.output.text == "a\u{FFFD}"
+    }
+}
+
+test "invalid requests fail with a tagged error" {
+    provide { std.sys.Host } {
+        let empty = try run_to_end(CommandRequest { command: "  ", cwd: "/" })
+        assert empty is .Err(.EmptyCommand)
+        let zero = try run_to_end(CommandRequest { command: "true", cwd: "/", timeout_ms: .Some(0) })
+        assert zero is .Err(.InvalidTimeout { .. })
+        let uncapped = try run_to_end(CommandRequest { command: "true", cwd: "/", output_bytes_max: 0 })
+        assert uncapped is .Err(.InvalidOutputLimit { .. })
+        let missing = try run_to_end(CommandRequest { command: "true", cwd: "/pi-missing-directory" })
+        assert missing is .Err(.InvalidWorkingDirectory { .. })
+        let file = try run_to_end(CommandRequest { command: "true", cwd: "/etc/hosts" })
+        assert file is .Err(.InvalidWorkingDirectory { .. })
+    }
+}
+
+test "decoder joins every split of a multibyte text" {
+    let source = "x\u{E9}\u{20AC}\u{1F600}y"
+    let bytes = std.bytes.of_str(source)
+    for split in 0..bytes.len() + 1 {
+        let output = output_tail_new(64)
+        let text = output_append(mut output, bytes.view_of()[0..split])
+        text.push(output_append(mut output, bytes.view_of()[split..]))
+        text.push(output_flush(mut output))
+        assert text == source
+        assert output_snapshot(output).text == source
+    }
+}
+
+test "tail of one long line starts on a character boundary" {
+    let output = output_tail_new(10)
+    for _ in 0..100 {
+        let _ = output_append(mut output, std.bytes.of_str("\u{20AC}").view_of())
+        assert output.retained.len() <= 10 * RETAINED_BYTES_FACTOR
+    }
+    let kept = output_snapshot(output)
+    assert kept.text == "\u{20AC}\u{20AC}\u{20AC}"
+    assert kept.dropped_bytes == 291
+}

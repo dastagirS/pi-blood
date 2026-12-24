@@ -1,0 +1,274 @@
+namespace pi_agent_login
+
+priv const ANTHROPIC_CLIENT_ID: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+priv const ANTHROPIC_SCOPE: str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+priv const ANTHROPIC_COPY_CODE_REDIRECT: str = "https://platform.claude.com/oauth/code/callback"
+priv const CODEX_CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+priv const CODEX_SCOPE: str = "openid profile email offline_access"
+priv const CHATGPT_DYNAMIC_CLIENT_ID: str = "dynamic_agent_client"
+priv const CHATGPT_RESOURCE: str = "https://api.openai.com/v1"
+priv const CHATGPT_DIRECT_SCOPE: str = "chatgpt.tokens.use.direct"
+priv const CHATGPT_SCOPE: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+priv const RADIUS_CLIENT_ID: str = "pi-gateway"
+priv const RADIUS_SCOPE: str = "gateway offline_access"
+priv const AGENT_NAME: str = "pi"
+priv const AGENT_NAME_HINT: str = "Pi"
+priv const OPENROUTER_TIMEOUT_NS: u64 = 300_000_000_000
+priv const PASTE_MAX_BYTES: u64 = 16_384
+priv const STATE_BYTES: u64 = 32
+
+@derive(Copy, Eq)
+priv enum PortRule {
+    Fixed,
+    FixedOrPasteOnly,
+    PreferredOrAny,
+}
+
+priv struct BrowserPlan {
+    port: u16 = 0,
+    rule: PortRule = PortRule.PreferredOrAny,
+    host: str = "127.0.0.1",
+    path: str = "",
+}
+
+priv fn authorize_endpoint(account: Account) -> str {
+    match account {
+        Account.Anthropic => "https://claude.ai/oauth/authorize",
+        Account.OpenAi => "https://auth.openai.com/api/accounts/authorize",
+        Account.Codex => "https://auth.openai.com/oauth/authorize",
+        Account.GoogleUltra => "https://accounts.google.com/o/oauth2/v2/auth",
+        Account.OpenRouter => "https://openrouter.ai/auth",
+        Account.Copilot | Account.Kimi | Account.Meta | Account.Radius | Account.Xai => "",
+    }
+}
+
+priv fn browser_plan(account: Account, random_path: str) -> BrowserPlan {
+    match account {
+        Account.Anthropic => BrowserPlan { port: 53_692, host: "localhost", path: "/callback" },
+        Account.OpenAi => BrowserPlan { port: 1_455, rule: PortRule.Fixed, path: "/auth/callback" },
+        Account.Codex => BrowserPlan { port: 1_455, rule: PortRule.FixedOrPasteOnly, host: "localhost", path: "/auth/callback" },
+        Account.GoogleUltra => BrowserPlan { path: "/oauth2callback" },
+        Account.OpenRouter => BrowserPlan { path: "/oauth/callback/${random_path}" },
+        Account.Radius => BrowserPlan { port: 1_456, path: "/oauth/callback" },
+        Account.Copilot | Account.Kimi | Account.Meta | Account.Xai => BrowserPlan {},
+    }
+}
+
+priv fn append_param(mut query: str, name: str, value: str) {
+    if !query.is_empty() {
+        query.push("&")
+    }
+    std.url.encode_form(mut query, name)
+    query.push("=")
+    std.url.encode_form(mut query, value)
+}
+
+priv fn url_with_query(endpoint: str, query: str) -> str {
+    let end: u64 = std.text.find(endpoint, "?") catch {
+        std.NotFound { .. } => endpoint.len(),
+    }
+    "${endpoint[0..end]}?${query}"
+}
+
+priv fn is_uuid(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    try {
+        let _ = std.Uuid.parse(value)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn bind_callback(mut io: FlowIo, plan: BrowserPlan, mocked: bool) -> Option<u16> needs { std.sys.Net } {
+    if mocked {
+        return listen_loopback(mut io, 0)
+    }
+    let bound = listen_loopback(mut io, plan.port)
+    if bound.is_some() || plan.rule != PortRule.PreferredOrAny {
+        return bound
+    }
+    listen_loopback(mut io, 0)
+}
+
+priv fn open_browser(mut flow: LoginFlow, mut io: FlowIo, endpoint: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let account = flow.account
+    if account == Account.OpenAi && !is_uuid(flow.device_id) {
+        fail_flow(mut flow, login_error(LoginErrorKind.NotConfigured, "Sign in with ChatGPT needs a device ID (UUID) for this installation"))
+        return
+    }
+    let pkce = generate_pkce()
+    let state = random_token(STATE_BYTES)
+    let nonce = random_token(STATE_BYTES)
+    let (.Some(proof), .Some(state_value), .Some(nonce_value)) = (pkce, state, nonce) else {
+        fail_flow(mut flow, login_error(LoginErrorKind.Internal, "Could not read random data from the system"))
+        return
+    }
+    flow.secrets.verifier = proof.verifier.clone()
+    flow.secrets.state = if account == Account.Anthropic { proof.verifier.clone() } else { state_value.clone() }
+    flow.secrets.nonce = nonce_value
+    if account == Account.GoogleUltra {
+        let .Some(scalar) = new_dpop_scalar() else {
+            fail_flow(mut flow, login_error(LoginErrorKind.Internal, "Could not create a sign-in key"))
+            return
+        }
+        flow.secrets.dpop_scalar = scalar
+    }
+    let copy_code = flow.method == LoginMethodKind.CopyCode
+    if copy_code {
+        flow.redirect_uri = ANTHROPIC_COPY_CODE_REDIRECT
+    } else {
+        let plan = browser_plan(account, state_value)
+        let bound = bind_callback(mut io, plan, !flow.mock_origin.is_empty())
+        if bound.is_none() && plan.rule != PortRule.FixedOrPasteOnly && account != Account.Anthropic {
+            fail_flow(mut flow, login_error(LoginErrorKind.Network, "Port ${plan.port} is in use, probably by another unfinished login. Cancel that login and try again"))
+            return
+        }
+        flow.phase = if bound.is_some() { LoginPhase.WaitingForBrowser } else { LoginPhase.WaitingForCode }
+        flow.redirect_uri = "http://${plan.host}:${bound.unwrap_or(plan.port)}${plan.path}"
+        flow.callback = CallbackRule {
+            path: plan.path.clone(),
+            state: if account == Account.OpenRouter { "" } else { flow.secrets.state.clone() },
+            needs_client_id: account == Account.OpenAi,
+        }
+    }
+    if copy_code {
+        flow.phase = LoginPhase.WaitingForCode
+    }
+    flow.stage = Stage.Browser
+    flow.deadline_ns = std.sys.Clock.now() + if account == Account.OpenRouter { OPENROUTER_TIMEOUT_NS } else { BROWSER_TIMEOUT_NS }
+    flow.url = url_with_query(endpoint, authorize_query(flow, proof.challenge))
+    flow.message = browser_message(flow)
+}
+
+priv fn browser_message(flow: LoginFlow) -> str {
+    if flow.method == LoginMethodKind.CopyCode {
+        return "Sign in with your browser, then paste the code Anthropic shows"
+    }
+    if flow.account == Account.GoogleUltra {
+        return "Continue with Google in your browser, or paste the final address here. Requests on this plan follow Google's Unpaid Services terms: Google may log and review prompts and responses (https://ai.google.dev/gemini-api/terms#unpaid-services)"
+    }
+    "Complete the sign-in in your browser. If the browser is on another machine, paste the final address here"
+}
+
+priv fn authorize_query(flow: LoginFlow, challenge: str) -> str {
+    let query = ""
+    match flow.account {
+        Account.Anthropic => {
+            append_param(mut query, "code", "true")
+            append_param(mut query, "client_id", ANTHROPIC_CLIENT_ID)
+            append_param(mut query, "scope", ANTHROPIC_SCOPE)
+        },
+        Account.Codex => {
+            append_param(mut query, "client_id", CODEX_CLIENT_ID)
+            append_param(mut query, "scope", CODEX_SCOPE)
+            append_param(mut query, "id_token_add_organizations", "true")
+            append_param(mut query, "codex_cli_simplified_flow", "true")
+            append_param(mut query, "originator", AGENT_NAME)
+        },
+        Account.OpenAi => {
+            append_param(mut query, "client_id", CHATGPT_DYNAMIC_CLIENT_ID)
+            append_param(mut query, "agent_name_hint", AGENT_NAME_HINT)
+            append_param(mut query, "ext_agent_host_id", "urn:uuid:${std.text.ascii_lower_str(flow.device_id)}")
+            append_param(mut query, "resource", CHATGPT_RESOURCE)
+            append_param(mut query, "scope", CHATGPT_SCOPE)
+            append_param(mut query, "nonce", flow.secrets.nonce)
+        },
+        Account.GoogleUltra => {
+            append_param(mut query, "client_id", flow.client_id)
+            append_param(mut query, "scope", GOOGLE_SCOPE)
+            append_param(mut query, "nonce", flow.secrets.nonce)
+        },
+        Account.Radius => {
+            append_param(mut query, "client_id", RADIUS_CLIENT_ID)
+            append_param(mut query, "scope", RADIUS_SCOPE)
+            append_param(mut query, "handoff", "url")
+        },
+        Account.OpenRouter => {
+            append_param(mut query, "callback_url", flow.redirect_uri)
+            append_param(mut query, "code_challenge", challenge)
+            append_param(mut query, "code_challenge_method", "S256")
+            return query
+        },
+        Account.Copilot | Account.Kimi | Account.Meta | Account.Xai => return query,
+    }
+    append_param(mut query, "response_type", "code")
+    append_param(mut query, "redirect_uri", flow.redirect_uri)
+    append_param(mut query, "code_challenge", challenge)
+    append_param(mut query, "code_challenge_method", "S256")
+    append_param(mut query, "state", flow.secrets.state)
+    query
+}
+
+priv fn rejected_paste(kind: LoginErrorKind, message: str) -> CallbackResult {
+    CallbackResult.Rejected { error: login_error(kind, message) }
+}
+
+priv fn pasted_query(value: str) -> Option<str> {
+    let parsed: std.url.Url = std.url.parse(value) catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return Option.None
+    }
+    Option.Some(match parsed.query { Option.Some(query) => query.clone(), Option.None => "" })
+}
+
+priv fn read_pasted(flow: LoginFlow, input: str) -> CallbackResult {
+    let value = input.trim()
+    if value.is_empty() || value.len() > PASTE_MAX_BYTES || !is_visible_ascii(value) {
+        return rejected_paste(LoginErrorKind.InvalidInput, "Paste the code or the full address from the browser")
+    }
+    let address = pasted_query(value)
+    let strict = flow.account == Account.GoogleUltra || flow.account == Account.Radius || flow.account == Account.OpenAi
+    if strict && (address.is_none() || (flow.account == Account.OpenAi && !value.starts_with("${flow.redirect_uri}?"))) {
+        return rejected_paste(LoginErrorKind.InvalidInput, "Paste the full address from the browser's address bar")
+    }
+    let grant = CallbackGrant {}
+    let state = ""
+    if address is .Some(query) {
+        state = query_value(query, "state")
+        if strict && !std.crypto.ct_eq(state, flow.secrets.state) {
+            return rejected_paste(LoginErrorKind.StateMismatch, "This address belongs to another sign-in")
+        }
+        let error_code = query_value(query, "error")
+        if !error_code.is_empty() {
+            if flow.account != Account.OpenRouter && !std.crypto.ct_eq(state, flow.secrets.state) {
+                return rejected_paste(LoginErrorKind.StateMismatch, "This address belongs to another sign-in")
+            }
+            return CallbackResult.Refused { error_code }
+        }
+        grant.code = query_value(query, "code")
+        grant.client_id = query_value(query, "client_id")
+    } else if value.contains("code=") {
+        state = query_value(value, "state")
+        grant.code = query_value(value, "code")
+    } else if value.contains("#") && flow.account != Account.OpenRouter {
+        let parts = value.split("#")
+        grant.code = parts[0].clone()
+        state = parts[1].clone()
+    } else {
+        grant.code = value
+    }
+    if !state.is_empty() && flow.account != Account.OpenRouter && !std.crypto.ct_eq(state, flow.secrets.state) {
+        return rejected_paste(LoginErrorKind.StateMismatch, "This code belongs to another sign-in")
+    }
+    if !is_secret(grant.code) {
+        return rejected_paste(LoginErrorKind.InvalidInput, "The authorization code is missing")
+    }
+    if flow.account == Account.OpenAi && !is_secret(grant.client_id) {
+        return rejected_paste(LoginErrorKind.InvalidInput, "The address does not contain the issued client ID")
+    }
+    CallbackResult.Granted { grant }
+}
+
+priv fn begin_exchange(mut flow: LoginFlow, grant: CallbackGrant) needs { std.sys.Clock } {
+    if flow.account == Account.OpenAi {
+        flow.client_id = grant.client_id.clone()
+    }
+    let spec = exchange_spec(flow, grant.code, flow.secrets.verifier, flow.redirect_uri, now_unix_ms())
+    queue_request(mut flow, Stage.Exchange, move spec, "Exchanging the authorization code")
+}

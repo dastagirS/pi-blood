@@ -1,0 +1,376 @@
+namespace pi_provider
+
+priv const LOGIN_WIRE_TOKEN: str = "sk-ant-oat01-SECRET-sign-in-token"
+priv const LOGIN_WIRE_KEY: str = "sk-ant-api03-SECRET-api-key"
+priv const LOGIN_WIRE_NEVER_MS: u64 = 9_007_199_254_740_991u64
+priv const LOGIN_WIRE_ECHO_BYTES: u64 = 3_000u64
+
+bundle LoginWireHost = {
+    std.sys.Env.Test,
+    std.sys.MemFs,
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    std.sys.Dns.Live,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    http.DnsLookup,
+    http.tls.Live
+}
+
+priv struct LoginWire {
+    head: str = "",
+    body: str = "",
+    shown: str = "",
+}
+
+priv fn login_wire_echo(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net, std.sys.Poll } {
+    if !image_test_wait(listener) {
+        return ""
+    }
+    let received: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        let peer: std.os.Fd = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move peer) ?? () }
+        for _ in 0u64..IMAGE_TEST_READS_MAX {
+            if image_test_request_complete(received.view_of()) || !image_test_wait(peer) || std.sys.Net.recv_upto(peer, mut received, IMAGE_TEST_READ_BYTES)? == 0u64 {
+                break
+            }
+        }
+        let text: str = std.text.from_utf8_lossy(received.view_of())
+        let echo: str = text[0u64..text.floor_char_boundary(std.num.min<u64>(text.len(), LOGIN_WIRE_ECHO_BYTES))]
+        std.sys.Net.send(peer, if reply.is_empty() { "HTTP/1.1 400 Bad Request\r\nContent-Length: ${echo.len()}\r\nConnection: close\r\n\r\n${echo}" } else { reply })?
+        text
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+}
+
+priv fn login_wire_model(provider: str, model_id: str, api: ProviderApi) -> ModelSpec {
+    ModelSpec { id: model_id.clone(), name: model_id.clone(), provider: provider.clone(), api }
+}
+
+priv fn login_wire_send(model: ModelSpec, request: ProviderRequest) -> LoginWire
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Env.Test.set("PI_CODING_BASE_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+    let config: ProviderConfig = ProviderConfig {}
+    config.apply_model(model.clone())
+    std.sys.Env.Test.unset("PI_CODING_BASE_URL")
+    scope {
+        let server = fork { login_wire_echo(listener, "") }
+        let shown: str = ""
+        let result: ProviderStreamResult = stream_provider(config, request, Option.None, { event =>
+            match event {
+                ProviderEvent.Error { message, .. } => shown.push(message),
+                ProviderEvent.Retry { message, .. } => shown.push(message),
+                _ => (),
+            }
+            true
+        })
+        shown.push(result.error_message)
+        let received: str = match std.tasks.Task.join(move server) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => "",
+        }
+        let end: u64 = received.find("\r\n\r\n") ?? received.len()
+        LoginWire { head: received[0u64..end].clone(), body: received[end..received.len()].clone(), shown }
+    }
+}
+
+priv fn login_wire_request() -> ProviderRequest {
+    ProviderRequest { messages: [ProviderMessage { content: "Look" }], max_retries: 0u64, timeout_ms: 5_000u64 }
+}
+
+priv fn login_wire_header(wire: LoginWire, name: str) -> Option<str> {
+    for line in wire.head.split("\r\n") {
+        let at: u64 = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0u64..at], name) {
+            return Option.Some(line[at + 1u64..line.len()].trim())
+        }
+    }
+    Option.None
+}
+
+priv fn login_wire_store(credential: Credential) -> bool needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs } {
+    std.sys.Env.Test.set("HOME", "/home/me")
+    set_auth_credential(credential).is_ok()
+}
+
+priv fn login_wire_env(provider: str, key: str, values: Vec<(str, str)>) -> Credential {
+    let env: Vec<AuthEnvEntry> = []
+    for value in values {
+        env.push(AuthEnvEntry { name: value.0.clone(), value: value.1.clone() })
+    }
+    Credential.ApiKey { provider: provider.clone(), key: key.clone(), env, extra: [] }
+}
+
+priv fn login_wire_aws() -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("/home/me/.aws")?
+        std.sys.write_text("/home/me/.aws/credentials", "[stored]\naws_access_key_id = AKIASTORED\naws_secret_access_key = stored-SECRET-key\naws_session_token = stored-SECRET-session\n[ambient]\naws_access_key_id = AKIAAMBIENT\naws_secret_access_key = ambient-SECRET-key\n")?
+        std.sys.write_text("/home/me/.aws/config", "[profile stored]\nregion = eu-west-1\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "an anthropic api key stays on x-api-key" {
+    provide { LoginWireHost } {
+        assert login_wire_store(Credential.api_key("anthropic", LOGIN_WIRE_KEY))
+        std.sys.Env.Test.set("ANTHROPIC_AUTH_TOKEN", "ambient-SECRET-token")
+        let wire: LoginWire = login_wire_send(login_wire_model("anthropic", "claude-sonnet-5", ProviderApi.AnthropicMessages), login_wire_request())?
+        assert login_wire_header(wire, "x-api-key") == Option.Some(LOGIN_WIRE_KEY)
+        assert login_wire_header(wire, "authorization").is_none()
+        assert login_wire_header(wire, "anthropic-beta").is_none()
+    }
+}
+
+test "ANTHROPIC_AUTH_TOKEN goes out as a bearer token" {
+    provide { LoginWireHost } {
+        std.sys.Env.Test.set("ANTHROPIC_AUTH_TOKEN", "ambient-SECRET-token")
+        let wire: LoginWire = login_wire_send(login_wire_model("anthropic", "claude-sonnet-5", ProviderApi.AnthropicMessages), login_wire_request())?
+        assert login_wire_header(wire, "authorization") == Option.Some("Bearer ambient-SECRET-token")
+        assert login_wire_header(wire, "x-api-key").is_none()
+    }
+}
+
+test "model discovery sends an anthropic sign-in token as a bearer token" {
+    let token = discovery_build_request("anthropic", ProviderApi.AnthropicMessages, "https://api.anthropic.com/v1/models", LOGIN_WIRE_TOKEN)
+    match token {
+        Result.Ok { value } => {
+            assert value.headers.get("Authorization") == Option.Some("Bearer ${LOGIN_WIRE_TOKEN}")
+            assert value.headers.get("x-api-key").is_none()
+        },
+        Result.Err { error: _ } => assert false,
+    }
+    let key = discovery_build_request("anthropic", ProviderApi.AnthropicMessages, "https://api.anthropic.com/v1/models", LOGIN_WIRE_KEY)
+    match key {
+        Result.Ok { value } => assert value.headers.get("x-api-key") == Option.Some(LOGIN_WIRE_KEY) && value.headers.get("Authorization").is_none(),
+        Result.Err { error: _ } => assert false,
+    }
+}
+
+test "copilot requests carry the initiator, the intent and a bearer token but no editor identity" {
+    provide { LoginWireHost } {
+        assert login_wire_store(Credential.oauth("github-copilot", "tid-SECRET-copilot", "r", LOGIN_WIRE_NEVER_MS, ""))
+        let follow_up: ProviderRequest = ProviderRequest {
+            messages: [ProviderMessage { content: "Look" }, ProviderMessage { role: ProviderRole.Tool, content: "done", tool_call_id: "c1", tool_name: "read" }],
+            max_retries: 0u64,
+            timeout_ms: 5_000u64,
+        }
+        let credential: Credential = Credential.oauth("github-copilot", "tid-SECRET-copilot", "r", LOGIN_WIRE_NEVER_MS, "")
+        for api in [ProviderApi.AnthropicMessages, ProviderApi.OpenAiResponses, ProviderApi.OpenAiCompletions] {
+            for request in [login_wire_request(), follow_up.clone()] {
+                let wire: LoginWire = login_wire_copilot(credential, api, request)?
+                assert login_wire_header(wire, "authorization") == Option.Some("Bearer tid-SECRET-copilot")
+                assert login_wire_header(wire, "x-api-key").is_none()
+                assert login_wire_header(wire, "x-initiator") == Option.Some(if request.messages.len() == 1u64 { "user" } else { "agent" })
+                assert login_wire_header(wire, "openai-intent") == Option.Some("conversation-edits")
+                assert !std.text.lower(wire.head).contains("editor-") && !wire.head.contains("vscode") && !wire.head.contains("Copilot-Integration-Id")
+            }
+        }
+    }
+}
+
+priv fn login_wire_copilot(credential: Credential, api: ProviderApi, request: ProviderRequest) -> LoginWire
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let config: ProviderConfig = ProviderConfig {
+        kind: ProviderKind.OpenAiCompatible,
+        provider_id: "github-copilot",
+        api,
+        model: login_wire_model("github-copilot", "model", api),
+        base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}",
+        api_key: Credential.access_value(credential),
+    }
+    scope {
+        let server = fork { login_wire_echo(listener, "") }
+        let _ = stream_provider(config, request, Option.None, { _ => true })
+        let received: str = match std.tasks.Task.join(move server) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => "",
+        }
+        LoginWire { head: received }
+    }
+}
+
+test "a stored aws profile wins over the environment's profile and access keys" {
+    provide { LoginWireHost } {
+        assert login_wire_aws()
+        assert login_wire_store(login_wire_env("amazon-bedrock", "", [("AWS_PROFILE", "stored")]))
+        std.sys.Env.Test.set("AWS_PROFILE", "ambient")
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIAKEYS")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "keys-SECRET-key")
+        let model: ModelSpec = login_wire_model("amazon-bedrock", "amazon.nova-pro-v1:0", ProviderApi.BedrockConverseStream)
+        let wire: LoginWire = login_wire_send(model, login_wire_request())?
+        let sent: str = login_wire_header(wire, "authorization") ?? ""
+        assert sent.contains("Credential=AKIASTORED/")
+        assert sent.contains("/eu-west-1/bedrock/")
+        assert !wire.shown.contains("SECRET")
+    }
+}
+
+test "without a stored profile the environment's access keys win over its profile" {
+    provide { LoginWireHost } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert login_wire_aws()
+        let model: ModelSpec = login_wire_model("amazon-bedrock", "amazon.nova-pro-v1:0", ProviderApi.BedrockConverseStream)
+        std.sys.Env.Test.set("AWS_PROFILE", "ambient")
+        let profile: LoginWire = login_wire_send(model, login_wire_request())?
+        assert (login_wire_header(profile, "authorization") ?? "").contains("Credential=AKIAAMBIENT/")
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIAKEYS")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "keys-SECRET-key")
+        let keys: LoginWire = login_wire_send(model, login_wire_request())?
+        assert (login_wire_header(keys, "authorization") ?? "").contains("Credential=AKIAKEYS/")
+    }
+}
+
+test "the environment's bedrock token wins over a stored profile but not over a stored token" {
+    provide { LoginWireHost } {
+        assert login_wire_aws()
+        let model: ModelSpec = login_wire_model("amazon-bedrock", "amazon.nova-pro-v1:0", ProviderApi.BedrockConverseStream)
+        std.sys.Env.Test.set("AWS_BEARER_TOKEN_BEDROCK", "ambient-SECRET-bearer")
+        assert login_wire_store(login_wire_env("amazon-bedrock", "", [("AWS_PROFILE", "stored")]))
+        assert login_wire_header(login_wire_send(model, login_wire_request())?, "authorization") == Option.Some("Bearer ambient-SECRET-bearer")
+        assert login_wire_store(Credential.api_key("amazon-bedrock", "stored-SECRET-bearer"))
+        assert login_wire_header(login_wire_send(model, login_wire_request())?, "authorization") == Option.Some("Bearer stored-SECRET-bearer")
+    }
+}
+
+test "the bedrock host follows the region that signs the request" {
+    assert bedrock_endpoint("https://bedrock-runtime.us-east-1.amazonaws.com", "m", "eu-west-1") == "https://bedrock-runtime.eu-west-1.amazonaws.com/model/m/converse-stream"
+    assert bedrock_endpoint("https://bedrock-runtime.us-east-1.amazonaws.com", "m", "us-east-1") == "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse-stream"
+    assert bedrock_endpoint("https://proxy.example/aws", "m", "eu-west-1") == "https://proxy.example/aws/model/m/converse-stream"
+}
+
+test "a stored vertex project and location win over the environment" {
+    provide { LoginWireHost } {
+        assert login_wire_store(login_wire_env("google-vertex", "", [("GOOGLE_CLOUD_PROJECT", "stored-project"), ("GOOGLE_CLOUD_LOCATION", "europe-west4")]))
+        std.sys.Env.Test.set("GOOGLE_CLOUD_PROJECT", "ambient-project")
+        std.sys.Env.Test.set("GOOGLE_CLOUD_LOCATION", "us-central1")
+        std.sys.Env.Test.set("GOOGLE_ACCESS_TOKEN", "ya29-SECRET-token")
+        let model: ModelSpec = login_wire_model("google-vertex", "gemini-2.5-flash", ProviderApi.GoogleVertex)
+        let wire: LoginWire = login_wire_send(model, login_wire_request())?
+        assert wire.head.starts_with("POST /v1/projects/stored-project/locations/europe-west4/publishers/google/models/gemini-2.5-flash:streamGenerateContent")
+        assert login_wire_header(wire, "authorization") == Option.Some("Bearer ya29-SECRET-token")
+        assert delete_auth_credential("google-vertex") == Result.Ok(true)
+        let ambient: LoginWire = login_wire_send(model, login_wire_request())?
+        assert ambient.head.starts_with("POST /v1/projects/ambient-project/locations/us-central1/")
+    }
+}
+
+test "a stored vertex api key is sent as an api key and needs no project" {
+    provide { LoginWireHost } {
+        assert login_wire_store(Credential.api_key("google-vertex", "vertex-SECRET-key"))
+        let wire: LoginWire = login_wire_send(login_wire_model("google-vertex", "gemini-2.5-flash", ProviderApi.GoogleVertex), login_wire_request())?
+        assert wire.head.starts_with("POST /v1/publishers/google/models/gemini-2.5-flash:streamGenerateContent")
+        assert login_wire_header(wire, "x-goog-api-key") == Option.Some("vertex-SECRET-key")
+        assert login_wire_header(wire, "authorization").is_none()
+    }
+}
+
+test "vertex hosts follow the location" {
+    let target: GoogleVertexTarget = GoogleVertexTarget { project: "p", model_id: "m" }
+    for pair in [("us-central1", "us-central1-aiplatform.googleapis.com"), ("global", "aiplatform.googleapis.com"), ("eu", "aiplatform.eu.rep.googleapis.com")] {
+        target.location = pair.0.clone()
+        assert google_vertex_endpoint(target).starts_with("https://${pair.1}/v1/projects/p/locations/${pair.0}/publishers/")
+    }
+}
+
+test "a stored cloudflare login builds the address and wins field by field" {
+    provide { LoginWireHost } {
+        assert login_wire_store(login_wire_env("cloudflare-workers-ai", "stored-SECRET-cf", [("CLOUDFLARE_ACCOUNT_ID", "stored-account")]))
+        std.sys.Env.Test.set("CLOUDFLARE_API_KEY", "ambient-SECRET-cf")
+        std.sys.Env.Test.set("CLOUDFLARE_GATEWAY_ID", "ambient-gateway")
+        let workers: ProviderConfig = ProviderConfig {}
+        workers.apply_model(default_model_for_provider("cloudflare-workers-ai") ?? ModelSpec {})
+        assert workers.config_error == ""
+        assert workers.base_url.contains("/accounts/stored-account/")
+        assert workers.effective_api_key() == "stored-SECRET-cf"
+        assert login_wire_store(login_wire_env("cloudflare-ai-gateway", "stored-SECRET-cf", [("CLOUDFLARE_ACCOUNT_ID", "stored-account")]))
+        let gateway: ProviderConfig = ProviderConfig {}
+        gateway.apply_model(default_model_for_provider("cloudflare-ai-gateway") ?? ModelSpec {})
+        assert gateway.config_error == ""
+        assert gateway.base_url.contains("/stored-account/ambient-gateway/")
+    }
+}
+
+test "model discovery keeps the cloudflare gateway key out of the upstream authorization header" {
+    match discovery_build_request("cloudflare-ai-gateway", ProviderApi.OpenAiCompletions, "https://gateway.example/models", "stored-SECRET-cf") {
+        Result.Ok { value } => assert value.headers.get("cf-aig-authorization") == Option.Some("Bearer stored-SECRET-cf") && value.headers.get("Authorization").is_none(),
+        Result.Err { error: _ } => assert false,
+    }
+}
+
+test "a credential cut off by the message limit is still hidden" {
+    let request: http.ClientRequest = http.ClientRequest.post("https://a.example").with_bearer(LOGIN_WIRE_TOKEN)?
+    assert without_request_secrets(request, "bad ${LOGIN_WIRE_TOKEN} here") == "bad [hidden] here"
+    assert without_request_secrets(request, "bad ${LOGIN_WIRE_TOKEN[0u64..20u64]}") == "bad [hidden]"
+    assert without_request_secrets(request, "nothing here") == "nothing here"
+}
+
+test "a stored aws profile without access keys gives a clear error" {
+    provide { LoginWireHost } {
+        assert login_wire_store(login_wire_env("amazon-bedrock", "", [("AWS_PROFILE", "sso")]))
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIAKEYS")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "keys-SECRET-key")
+        let config: ProviderConfig = ProviderConfig {}
+        config.apply_model(login_wire_model("amazon-bedrock", "amazon.nova-pro-v1:0", ProviderApi.BedrockConverseStream))
+        let result: ProviderStreamResult = stream_provider(config, login_wire_request(), Option.None, { _ => true })
+        assert result.status == ProviderStatus.Failed
+        assert result.error_message.contains("`sso` has no access keys")
+    }
+}
+
+test "the cloudflare gateway key is sent only in the gateway header" {
+    provide { LoginWireHost } {
+        assert login_wire_store(login_wire_env("cloudflare-ai-gateway", "stored-SECRET-cf", [("CLOUDFLARE_ACCOUNT_ID", "a"), ("CLOUDFLARE_GATEWAY_ID", "g")]))
+        std.sys.Env.Test.set("CLOUDFLARE_API_KEY", "ambient-SECRET-cf")
+        for api in [ProviderApi.AnthropicMessages, ProviderApi.OpenAiResponses, ProviderApi.OpenAiCompletions] {
+            let wire: LoginWire = login_wire_send(login_wire_model("cloudflare-ai-gateway", "model", api), login_wire_request())?
+            assert login_wire_header(wire, "cf-aig-authorization") == Option.Some("Bearer stored-SECRET-cf")
+            assert login_wire_header(wire, "authorization").is_none()
+            assert login_wire_header(wire, "x-api-key").is_none()
+        }
+    }
+}
+
+test "a server that echoes the request cannot put a credential into an error message" {
+    provide { LoginWireHost } {
+        for provider in ["anthropic", "openai", "mistral", "google", "cloudflare-ai-gateway", "radius"] {
+            assert login_wire_store(login_wire_env(provider, "stored-SECRET-credential", [("CLOUDFLARE_ACCOUNT_ID", "a"), ("CLOUDFLARE_GATEWAY_ID", "g")]))
+            let model: ModelSpec = default_model_for_provider(provider) ?? ModelSpec {}
+            let wire: LoginWire = login_wire_send(model, login_wire_request())?
+            assert wire.head.contains("stored-SECRET-credential")
+            assert wire.shown.contains("400")
+            assert !wire.shown.contains("SECRET")
+        }
+    }
+}
+
+test "changing the provider drops the old login's headers and values" {
+    provide { LoginWireHost } {
+        assert login_wire_store(login_wire_env("cloudflare-ai-gateway", "stored-SECRET-cf", [("CLOUDFLARE_ACCOUNT_ID", "a"), ("CLOUDFLARE_GATEWAY_ID", "g")]))
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let config: ProviderConfig = ProviderConfig {}
+        config.apply_model(default_model_for_provider("cloudflare-ai-gateway") ?? ModelSpec {})
+        std.sys.Env.Test.set("PI_CODING_BASE_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+        config.apply_model(login_wire_model("groq", "model", ProviderApi.OpenAiCompletions))
+        let received: str = ""
+        scope {
+            let server = fork { login_wire_echo(listener, "") }
+            let _ = stream_provider(config, login_wire_request(), Option.None, { _ => true })
+            received = std.tasks.Task.join_ok(move server)
+        }
+        assert received.contains("Look")
+        assert !received.contains("SECRET")
+    }
+}

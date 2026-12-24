@@ -1,0 +1,792 @@
+namespace pi_coding_core
+
+priv fn sample_png(seed: u64, length: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(length + 40)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    out.push_u32_be(13)
+    out.push_str("IHDR")
+    out.push_u32_be(640)
+    out.push_u32_be(480)
+    let state = seed + 1
+    while out.len() < length {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push_u64_le(state)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sample_session(id: str) -> AgentSession {
+    let model = pi_provider.ModelSpec {
+        id: "model-a",
+        name: "Model A",
+        provider: "anthropic",
+        api: pi_provider.ProviderApi.AnthropicMessages,
+        base_url: "https://example.test",
+        context_window: 200_000,
+        max_output_tokens: 8192,
+        input_cost_per_million: 3.25,
+        output_cost_per_million: 15.5,
+        supports_tools: true,
+        supports_reasoning: false,
+        supports_images: true,
+    }
+    AgentSession.new(id, "/work space", model, "system \"prompt\"\n", 100)
+}
+
+priv fn full_session(store: view SessionStore, id: str) -> AgentSession needs { std.sys.Fs } fails { SessionError } {
+    let session = sample_session(id)
+    session.thinking_level = "high"
+    let image = store.add_image(session, "image/png", sample_png(1, 3000), 101)?
+    session.record_user_message_with_images("look at naïve ✓ \"this\"\n", [image], 102)
+    let _ = session.record_assistant_result(pi_provider.ProviderStreamResult {
+        text: "answer",
+        thinking: "thoughts",
+        tool_calls: [
+            pi_provider.ProviderToolCall { id: "c1", name: "read", arguments_json: "{\"path\":\"a\"}" },
+            pi_provider.ProviderToolCall { id: "c2", name: "list" },
+        ],
+        usage: pi_provider.TokenUsage { input_tokens: 11, output_tokens: 7, cost_usd: 0.125 },
+    }, 103)
+    session.record_tool_result(
+        pi_provider.ProviderToolCall { id: "c1", name: "read" },
+        pi_agent_tools.ToolResult {
+            call_id: "c1",
+            name: "read",
+            title: "Read a",
+            output: "failed text",
+            diff: "+a\n-b",
+            is_error: true,
+            exit_code: .Some(-3),
+            duration_ms: 42,
+        },
+        104,
+    )
+    session.record_compaction("summary of earlier work", session.messages[1].id, 9000, 105)
+    session.messages.push(ConversationMessage {
+        role: pi_provider.ProviderRole.System,
+        content: "note",
+        error: "distinct error",
+        tool_result: .Some(pi_agent_tools.ToolResult { output: "distinct output" }),
+    })
+    session.title = "Renamed"
+    session.updated_at_ms = 106
+    session
+}
+
+priv fn same_message(a: view ConversationMessage, b: view ConversationMessage) -> bool {
+    let results = match a.tool_result {
+        .Some(x) => match b.tool_result {
+            .Some(y) => x.call_id == y.call_id
+                && x.name == y.name
+                && x.title == y.title
+                && x.output == y.output
+                && x.diff == y.diff
+                && x.is_error == y.is_error
+                && x.exit_code == y.exit_code
+                && x.duration_ms == y.duration_ms,
+            .None => false,
+        },
+        .None => b.tool_result.is_none(),
+    }
+    results
+        && a.role == b.role
+        && a.content == b.content
+        && a.thinking == b.thinking
+        && a.tool_call_id == b.tool_call_id
+        && a.tool_name == b.tool_name
+        && a.tool_calls == b.tool_calls
+        && a.is_error == b.is_error
+        && a.error == b.error
+        && a.images == b.images
+}
+
+priv fn same_session(a: view AgentSession, b: view AgentSession) -> bool {
+    if a.messages.len() != b.messages.len() || a.compactions.len() != b.compactions.len() {
+        return false
+    }
+    for index in 0..a.messages.len() {
+        if !same_message(a.messages[index], b.messages[index]) {
+            return false
+        }
+    }
+    for index in 0..a.compactions.len() {
+        if a.compactions[index] != b.compactions[index] {
+            return false
+        }
+    }
+    a.id == b.id
+        && a.title == b.title
+        && a.workspace_root == b.workspace_root
+        && a.model == b.model
+        && a.system_prompt == b.system_prompt
+        && a.thinking_level == b.thinking_level
+        && a.created_at_ms == b.created_at_ms
+        && a.updated_at_ms == b.updated_at_ms
+        && a.total_input_tokens == b.total_input_tokens
+        && a.total_output_tokens == b.total_output_tokens
+        && a.total_cost_usd == b.total_cost_usd
+}
+
+priv fn chat_session(id: str, turns: u64) -> AgentSession {
+    let session = sample_session(id)
+    for turn in 0..turns {
+        session.record_user_message("message number ${turn}", 200 + turn)
+    }
+    session
+}
+
+priv fn check_round_trip(format: SessionFormat) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let store = SessionStore.with_format("/s", format)
+    let session = full_session(store, "full")?
+    let _ = store.try_save(session)?
+    let loaded = store.try_load("full")?
+    let reader = store.open_reader("full")?
+    defer SessionReader.close(move reader)
+    let image = reader.read_image(session.messages[0].images[0].blob_id)?
+    same_session(session, loaded) && reader.format == format && image == sample_png(1, 3000)
+}
+
+test "session store round trips every entry kind in both formats" {
+    provide { std.sys.MemFs } {
+        assert check_round_trip(SessionFormat.Binary)?
+        assert std.sys.Fs.exists("/s/full.pi-session")?
+        std.sys.Fs.remove("/s/full.pi-session")?
+        assert check_round_trip(SessionFormat.Jsonl)?
+        assert std.sys.Fs.exists("/s/full.pi-session.jsonl")?
+        let store = SessionStore.new("/s")
+        assert store.try_load("full")?.title == "Renamed"
+    }
+}
+
+priv fn save_sizes(format: SessionFormat, turns: u64) -> (u64, u64, u64) needs { std.sys.Fs } fails { SessionError } {
+    let store = SessionStore.with_format("/sizes-${turns}", format)
+    let session = chat_session("grow", turns)
+    let _ = store.try_save(session)?
+    let idle = store.try_save(session)?
+    session.record_user_message("one more message", 9000)
+    let first = store.try_save(session)?
+    session.record_user_message("one more message", 9001)
+    (idle, first, store.try_save(session)?)
+}
+
+test "session save writes only new entries at any session length" {
+    provide { std.sys.MemFs } {
+        let short = save_sizes(SessionFormat.Binary, 3)?
+        let long = save_sizes(SessionFormat.Binary, 900)?
+        assert short.0 == 0
+        assert long.0 == 0
+        assert short.1 > 0
+        assert short.1 == long.1
+        assert short.2 == long.2
+        let short_line = save_sizes(SessionFormat.Jsonl, 4)?
+        let long_line = save_sizes(SessionFormat.Jsonl, 901)?
+        assert long_line.0 == 0
+        assert long_line.1 < short_line.1 + 40
+    }
+}
+
+priv fn check_tree(format: SessionFormat) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let store = SessionStore.with_format("/tree", format)
+    let session = chat_session("tree", 4)
+    let _ = store.try_save(session)?
+    let ids = [message.id for message in session.messages]
+    store.move_leaf("tree", ids[1], 300)?
+    let back = store.try_load("tree")?
+    back.record_user_message("other branch", 301)
+    let _ = store.try_save(back)?
+    let branch = store.try_load("tree")?
+    let reader = store.open_reader("tree")?
+    defer SessionReader.close(move reader)
+    let new_leaf = reader.leaf()
+    let children = reader.children(ids[1])?
+    let path = reader.path(ids[3])?
+    let missing = try { let _ = reader.path(12345)?
+        false } catch { SessionError.NotInSession { .. } => true, _ => ? }
+    let summary_count = store.list()[0].message_count
+    back.messages.len() == 3
+        && branch.messages.len() == 3
+        && branch.messages[2].content == "other branch"
+        && children == [ids[2], new_leaf]
+        && path == ids
+        && missing
+        && summary_count == 3
+}
+
+test "session tree moves the leaf and keeps both branches" {
+    provide { std.sys.MemFs } {
+        assert check_tree(SessionFormat.Binary)?
+        std.sys.Fs.remove_tree("/tree")?
+        assert check_tree(SessionFormat.Jsonl)?
+    }
+}
+
+test "session leaf can return to the start" {
+    provide { std.sys.MemFs } {
+        let store = SessionStore.new("/s")
+        let session = chat_session("root", 2)
+        assert store.save(session)
+        store.move_leaf("root", 0, 400)?
+        assert store.try_load("root")?.messages.len() == 0
+        session.clear(401)
+        session.record_user_message("again", 402)
+        assert store.save(session)
+        let loaded = store.try_load("root")?
+        assert loaded.messages.len() == 1
+        assert store.list()[0].message_count == 1
+    }
+}
+
+priv fn check_fork(format: SessionFormat) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let store = SessionStore.with_format("/fork", format)
+    let session = sample_session("source")
+    let one = store.add_image(session, "image/png", sample_png(1, 2000), 101)?
+    session.record_user_message_with_images("first", [one.clone(), one.clone()], 102)
+    let _ = store.try_save(session)?
+    let two = store.add_image(session, "image/png", sample_png(2, 2000), 103)?
+    session.record_user_message_with_images("second", [two.clone()], 104)
+    let _ = store.try_save(session)?
+    let forked = store.fork("source", session.messages[0].id, "forked", 500)?
+    let cloned = store.clone_session("source", "cloned", 501)?
+    let fork_session = store.try_load("forked")?
+    let clone_loaded = store.try_load("cloned")?
+    let kept = store.read_image("forked", one.blob_id)? == sample_png(1, 2000)
+    let dropped = try { let _ = store.read_image("forked", two.blob_id)?
+        false } catch { SessionError.NotInSession { .. } => true, _ => ? }
+    let refused = try { let _ = store.clone_session("source", "cloned", 502)?
+        false } catch { SessionError.AlreadyExists => true, _ => ? }
+    fork_session.record_user_message("continues", 503)
+    let _ = store.try_save(fork_session)?
+    forked.images == 1
+        && cloned.images == 2
+        && fork_session.id == "forked"
+        && clone_loaded.messages.len() == 2
+        && clone_loaded.model == session.model
+        && store.try_load("forked")?.messages.len() == 2
+        && store.try_load("source")?.messages.len() == 2
+        && store.read_image("cloned", two.blob_id)? == sample_png(2, 2000)
+        && kept
+        && dropped
+        && refused
+}
+
+test "session fork and clone copy only the images on the path" {
+    provide { std.sys.MemFs } {
+        assert check_fork(SessionFormat.Binary)?
+        std.sys.Fs.remove_tree("/fork")?
+        assert check_fork(SessionFormat.Jsonl)?
+    }
+}
+
+test "session exports to JSONL and imports back" {
+    provide { std.sys.MemFs } {
+        let store = SessionStore.new("/s")
+        let session = full_session(store, "full")?
+        assert store.save(session)
+        store.move_leaf("full", session.messages[0].id, 300)?
+        let before = std.sys.Fs.read("/s/full.pi-session")?
+        let exported = store.export_jsonl("full", "/out.jsonl")?
+        assert exported.images == 1
+        assert exported.skipped == 0
+        assert std.sys.Fs.read("/s/full.pi-session")? == before
+        let imported = store.import_jsonl("/out.jsonl", "copy")?
+        assert imported.entries == exported.entries
+        let copy = store.try_load("copy")?
+        assert copy.id == "copy"
+        assert copy.messages.len() == 1
+        let reader = store.open_reader("copy")?
+        defer SessionReader.close(move reader)
+        assert reader.format == SessionFormat.Binary
+        assert reader.path(session.compactions[0].id)?.len() == 4
+        assert reader.read_image(session.messages[0].images[0].blob_id)? == sample_png(1, 3000)
+        let refused = try { let _ = store.export_jsonl("full", "/out.jsonl")?
+            false } catch { SessionError.AlreadyExists => true, _ => false }
+        assert refused
+    }
+}
+
+priv fn append_unknown(store: view SessionStore, id: str, flags: u16) needs { std.sys.Fs } fails { SessionError } {
+    let writer = store.open_writer(id)?
+    defer SessionWriter.close(move writer)
+    let body = encode_text(writer.reader.format, "future data")
+    let state = writer.reader.state
+    let head = FrameHead { kind: 77, flags, id: 999, parent: state.leaf, at_ms: 700 }
+    let leaf: u64 = if flags & FLAG_NODE != 0 { 999 } else { state.leaf }
+    writer_push(mut writer, move head, leaf, state.messages, body)?
+    writer_flush(mut writer)?
+}
+
+priv fn check_unknown(format: SessionFormat) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let store = SessionStore.with_format("/unknown", format)
+    let session = chat_session("future", 2)
+    let _ = store.try_save(session)?
+    append_unknown(store, "future", 0)?
+    append_unknown(store, "future", FLAG_NODE)?
+    let loaded = store.try_load("future")?
+    loaded.record_user_message("after", 701)
+    let _ = store.try_save(loaded)?
+    let copied = store.clone_session("future", "copied", 702)?
+    copied.skipped == 1
+        && store.try_load("future")?.messages.len() == 3
+        && store.try_load("copied")?.messages.len() == 3
+        && store.list().len() == 2
+}
+
+test "session skips unknown entry kinds" {
+    provide { std.sys.MemFs } {
+        assert check_unknown(SessionFormat.Binary)?
+        std.sys.Fs.remove_tree("/unknown")?
+        assert check_unknown(SessionFormat.Jsonl)?
+    }
+}
+
+priv fn prefix_matches(loaded: view AgentSession, full: view AgentSession) -> bool {
+    if loaded.messages.len() > full.messages.len() {
+        return false
+    }
+    for index in 0..loaded.messages.len() {
+        if loaded.messages[index].content != full.messages[index].content {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_cuts(format: SessionFormat, step: u64) -> u64 needs { std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let store = SessionStore.with_format("/cut", format)
+    let session = chat_session("cut", 4)
+    let _ = store.try_save(session)?
+    let path = session_path("/cut", "cut", format)
+    let bytes = std.sys.Fs.read(path)?
+    let at = header_length(format)
+    let checked: u64 = 0
+    let longest: u64 = 0
+    while at < bytes.len() {
+        std.sys.Fs.write(path, bytes.slice(0, at))?
+        let loaded = store.try_load("cut")?
+        if !prefix_matches(loaded, session) || loaded.messages.len() < longest || std.sys.Fs.read(path)?.len() != at {
+            return 0
+        }
+        longest = loaded.messages.len()
+        loaded.id = "cut"
+        loaded.record_user_message("resumed", 800)
+        let _ = store.try_save(loaded)?
+        let resumed = store.try_load("cut")?
+        if resumed.messages.len() != longest + 1 || resumed.messages[longest].content != "resumed" {
+            return 0
+        }
+        checked += 1
+        at += step
+    }
+    checked
+}
+
+test "session recovers the valid prefix of a cut tail" {
+    provide { std.sys.MemFs } {
+        assert check_cuts(SessionFormat.Binary, 7)? > 100
+        std.sys.Fs.remove_tree("/cut")?
+        assert check_cuts(SessionFormat.Jsonl, 23)? > 50
+    }
+}
+
+priv fn check_flips(format: SessionFormat, step: u64) -> u64 needs { std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let store = SessionStore.with_format("/flip", format)
+    let session = chat_session("flip", 6)
+    let _ = store.try_save(session)?
+    let path = session_path("/flip", "flip", format)
+    let bytes = std.sys.Fs.read(path)?
+    let at = header_length(format)
+    let checked: u64 = 0
+    while at < bytes.len() {
+        let damaged = bytes.clone()
+        damaged[at] = damaged[at] ^ 0x20
+        std.sys.Fs.write(path, damaged)?
+        let loaded = store.try_load("flip")?
+        let wrong: u64 = 0
+        for message in loaded.messages {
+            if !message.content.starts_with("message number ") && message.content != DAMAGED_MESSAGE_TEXT {
+                wrong += 1
+            }
+        }
+        if wrong > 0 || loaded.messages.len() + 1 < session.messages.len() {
+            return 0
+        }
+        checked += 1
+        at += step
+    }
+    checked
+}
+
+test "session survives a flipped byte anywhere" {
+    provide { std.sys.MemFs } {
+        assert check_flips(SessionFormat.Binary, 11)? > 50
+        std.sys.Fs.remove_tree("/flip")?
+        assert check_flips(SessionFormat.Jsonl, 37)? > 50
+    }
+}
+
+priv fn first_image_position(store: view SessionStore, id: str) -> (u64, u64) needs { std.sys.Fs } fails { SessionError } {
+    let reader = store.open_reader(id)?
+    defer SessionReader.close(move reader)
+    let count = reader.image_count()?
+    (count, reader.blobs[0].frame.offset + reader.blobs[0].frame.head_length + 2000)
+}
+
+priv fn check_corrupt_image(format: SessionFormat) -> bool needs { std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let store = SessionStore.with_format("/blob", format)
+    let session = sample_session("blob")
+    let bad = store.add_image(session, "image/png", sample_png(1, 5000), 101)?
+    let good = store.add_image(session, "image/png", sample_png(2, 5000), 102)?
+    session.record_user_message_with_images("two images", [bad.clone(), good.clone()], 103)
+    let _ = store.try_save(session)?
+    let path = session_path("/blob", "blob", format)
+    let (count, at) = first_image_position(store, "blob")?
+    let bytes = std.sys.Fs.read(path)?
+    bytes[at] = bytes[at] ^ 1
+    std.sys.Fs.write(path, bytes)?
+    let loaded = store.try_load("blob")?
+    let refused = try { let _ = store.read_image("blob", bad.blob_id)?
+        false } catch { SessionError.Damaged { .. } => true, _ => ? }
+    count == 2
+        && refused
+        && loaded.messages.len() == 1
+        && loaded.messages[0].images == [bad, good.clone()]
+        && store.read_image("blob", good.blob_id)? == sample_png(2, 5000)
+}
+
+test "session with a corrupt image opens and only that image fails" {
+    provide { std.sys.MemFs } {
+        assert check_corrupt_image(SessionFormat.Binary)?
+        std.sys.Fs.remove_tree("/blob")?
+        assert check_corrupt_image(SessionFormat.Jsonl)?
+    }
+}
+
+test "session stores identical images once and reads their size" {
+    provide { std.sys.MemFs } {
+        let store = SessionStore.new("/s")
+        let session = sample_session("dup")
+        let first = store.add_image(session, "image/png", sample_png(5, 4000), 101)?
+        let size = std.sys.Fs.stat("/s/dup.pi-session")?.len
+        let second = store.add_image(session, "image/png", sample_png(5, 4000), 102)?
+        assert first == second
+        assert std.sys.Fs.stat("/s/dup.pi-session")?.len == size
+        assert first.width == 640
+        assert first.height == 480
+        assert first.byte_length == sample_png(5, 4000).len()
+        session.record_user_message_with_images("missing", [ImageRef { blob_id: 7 }], 103)
+        let refused = try { let _ = store.try_save(session)?
+            false } catch { SessionError.NotInSession { .. } => true, _ => false }
+        assert refused
+        assert image_size(b"GIF89a\x02\x00\x03\x00") == ImageSize { width: 2, height: 3 }
+        assert image_size(b"\xff\xd8\xff\xe0\x00\x04ab\xff\xc0\x00\x11\x08\x00\x05\x00\x09\x03") == ImageSize { width: 9, height: 5 }
+        assert image_size(b"plain") == ImageSize {}
+    }
+}
+
+priv fn check_locking(store: view SessionStore) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let session = chat_session("locked", 2)
+    let _ = store.try_save(session)?
+    let writer = store.open_writer("locked")?
+    defer SessionWriter.close(move writer)
+    let refused = try { let _ = store.try_save(session)?
+        false } catch { SessionError.Busy => true, _ => ? }
+    let delete_refused = !store.delete("locked")
+    let reader = store.open_reader("locked")?
+    defer SessionReader.close(move reader)
+    let before = reader.session()?.messages.len()
+    session.record_user_message("live", 900)
+    let _ = writer.save(session)?
+    reader.refresh()?
+    refused && delete_refused && before == 2 && reader.session()?.messages.len() == 3
+}
+
+priv fn check_locking_on_disk() -> bool needs { std.sys.Env, std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("pi-core-lock")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    check_locking(SessionStore.new(temp.join("sessions")?))?
+}
+
+test "session refuses a second writer and keeps readers open" {
+    provide { std.sys.Host } {
+        assert check_locking_on_disk()?
+    }
+}
+
+priv fn check_modes() -> bool needs { std.sys.Env, std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("pi-core-mode")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let directory = temp.join("sessions")?
+    let mask: u16 = 0o777
+    let private = true
+    for format in [SessionFormat.Binary, SessionFormat.Jsonl] {
+        let store = SessionStore.with_format(directory, format)
+        let id = if format == SessionFormat.Binary { "one" } else { "two" }
+        let _ = store.try_save(chat_session(id, 1))?
+        private = private && std.sys.Fs.stat(session_path(directory, id, format))?.mode & mask == 0o600
+    }
+    private && std.sys.Fs.stat(directory)?.mode & mask == 0o700 && std.sys.Fs.list(directory)?.len() == 2
+}
+
+test "session files are private to the user" {
+    provide { std.sys.Host } {
+        assert check_modes()?
+    }
+}
+
+priv fn check_reads_change_nothing(format: SessionFormat) -> bool needs { std.sys.Env, std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("pi-core-read")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let store = SessionStore.with_format(temp.path(), format)
+    let _ = store.try_save(chat_session("torn", 3))?
+    let path = session_path(temp.path(), "torn", format)
+    let whole = std.sys.Fs.read(path)?
+    std.sys.Fs.write(path, whole.slice(0, whole.len() - 9))?
+    let bytes = std.sys.Fs.read(path)?
+    let before = std.sys.Fs.stat(path)?
+    let listed = store.list().len()
+    let loaded = store.try_load("torn")?.messages.len()
+    let tail = store.tail("torn", 2)?.len()
+    let writer = store.open_writer("torn")?
+    SessionWriter.close(move writer)
+    let after = std.sys.Fs.stat(path)?
+    listed == 1
+        && loaded > 0
+        && tail == 2
+        && std.sys.Fs.read(path)? == bytes
+        && after.modified == before.modified
+        && after.changed == before.changed
+        && after.inode == before.inode
+}
+
+test "session open and list leave files unchanged" {
+    provide { std.sys.Host } {
+        assert check_reads_change_nothing(SessionFormat.Binary)?
+        assert check_reads_change_nothing(SessionFormat.Jsonl)?
+    }
+}
+
+priv fn check_foreign_file(name: str, id: str, content: view Vec<u8>) -> bool needs { std.sys.Env, std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("pi-core-foreign")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = temp.join(name)?
+    std.sys.Fs.write(path, content.to_owned())?
+    let store = SessionStore.new(temp.path())
+    let before = std.sys.Fs.stat(path)?
+    let refused = store.list().len() == 0
+        && store.load(id).is_none()
+        && !store.save(chat_session(id, 1))
+        && !store.delete(id)
+    let after = std.sys.Fs.stat(path)?
+    refused
+        && std.bytes.eq(std.sys.Fs.read(path)?, content.view_of())
+        && after.modified == before.modified
+        && after.inode == before.inode
+        && std.sys.Fs.list(temp.path())?.len() == 1
+}
+
+test "session store never changes a file it does not know" {
+    let newer = encode_header(SessionFormat.Binary)
+    newer.set(8, 9)
+    let newer_bytes = std.bytes.Bytes.into_vec(move newer)
+    provide { std.sys.Host } {
+        assert check_foreign_file("a.pi-session", "a", newer_bytes)?
+        assert check_foreign_file("a.pi-session", "a", std.bytes.of_str("something else entirely"))?
+        assert check_foreign_file("a.pi-session", "a", Vec.new<u8>())?
+        assert check_foreign_file("a.pi-session.jsonl", "a", std.bytes.of_str("{\"pi_blood_session\":9}\n{}\n"))?
+        assert check_foreign_file("a.pi-session.jsonl", "a", std.bytes.of_str("{\"type\":\"session\",\"version\":3}\n"))?
+    }
+}
+
+test "session store ignores old JSON session files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/s/old.json", std.bytes.of_str("{}"))?
+        let store = SessionStore.new("/s")
+        assert store.list().len() == 0
+        assert !store.delete("old")
+        assert store.save(chat_session("old", 1))
+        assert std.sys.Fs.read_text("/s/old.json")? == "{}"
+    }
+}
+
+test "session store falls back to JSONL when the binary file cannot be created" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s/blocked.pi-session")?
+        std.sys.Fs.make_dir_all("/s/staged.pi-session.0-0.partial")?
+        let store = SessionStore.new("/s")
+        for id in ["blocked", "staged"] {
+            let session = chat_session(id, 2)
+            assert store.save(session)
+            session.record_user_message("third", 500)
+            assert store.save(session)
+            assert std.sys.Fs.exists(session_path("/s", id, SessionFormat.Jsonl))?
+            assert store.try_load(id)?.messages.len() == 3
+        }
+        assert store.list().len() == 2
+    }
+}
+
+test "session tail reads the last entries" {
+    provide { std.sys.MemFs } {
+        for format in [SessionFormat.Binary, SessionFormat.Jsonl] {
+            let store = SessionStore.with_format("/tail", format)
+            let id = if format == SessionFormat.Binary { "one" } else { "two" }
+            let session = chat_session(id, 30)
+            assert store.save(session)
+            let entries = store.tail(id, 5)?
+            assert entries.len() == 5
+            assert entries[4].id == session.messages[29].id
+            assert entries[0].id == session.messages[25].id
+            store.move_leaf(id, session.messages[9].id, 600)?
+            let moved = store.tail(id, 50)?
+            assert moved.len() == 10
+            assert moved[9].id == session.messages[9].id
+        }
+    }
+}
+
+test "session store rejects unsafe ids and deletes sessions" {
+    provide { std.sys.MemFs } {
+        let store = SessionStore.new("/s")
+        assert !store.save(chat_session("../escape", 1))
+        assert store.load("a/b").is_none()
+        assert store.save(chat_session("gone", 1))
+        assert store.exists("gone")?
+        assert store.delete("gone")
+        assert !store.exists("gone")?
+        assert !store.delete("gone")
+    }
+}
+
+priv fn check_damaged_trailer(format: SessionFormat) -> bool needs { std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let store = SessionStore.with_format("/trailer", format)
+    let id = if format == SessionFormat.Binary { "one" } else { "two" }
+    let session = chat_session(id, 3)
+    let _ = store.try_save(session)?
+    let path = session_path("/trailer", id, format)
+    let bytes = std.sys.Fs.read(path)?
+    let last = bytes.len() - 3
+    bytes[last] = bytes[last] ^ 1
+    std.sys.Fs.write(path, bytes)?
+    let loaded = store.try_load(id)?
+    loaded.record_user_message("next", 900)
+    let _ = store.try_save(loaded)?
+    store.try_load(id)?.messages.len() == 4 && store.tail(id, 10)?.len() == 4
+}
+
+test "session keeps an intact last entry whose trailer is damaged" {
+    provide { std.sys.MemFs } {
+        assert check_damaged_trailer(SessionFormat.Binary)?
+        assert check_damaged_trailer(SessionFormat.Jsonl)?
+    }
+}
+
+priv fn open_heap_bytes(store: view SessionStore, id: str, image_bytes: u64) -> u64 needs { std.sys.Fs } fails { SessionError } {
+    let session = sample_session(id)
+    for index in 0..8u64 {
+        let image = store.add_image(session, "image/png", sample_png(index, image_bytes), 101)?
+        session.record_user_message_with_images("image ${index}", [image], 102)
+        let _ = store.try_save(session)?
+    }
+    let before = std.perf.heap_bytes()
+    let loaded = store.try_load(id)?
+    let used = std.perf.heap_bytes() - before
+    if loaded.messages.len() == 8 { used } else { std.u64.MAX }
+}
+
+priv fn check_open_heap(format: SessionFormat) -> bool needs { std.sys.Env, std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("pi-core-heap")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let store = SessionStore.with_format(temp.path(), format)
+    let small = open_heap_bytes(store, "small", 100_000)?
+    let large = open_heap_bytes(store, "large", 2_000_000)?
+    large < small + 65_536 && large < 2_000_000
+}
+
+test "session open allocates the same for small and large images" {
+    provide { std.sys.Host } {
+        assert check_open_heap(SessionFormat.Binary)?
+        assert check_open_heap(SessionFormat.Jsonl)?
+    }
+}
+
+priv fn check_held_writer_after_torn_tail(format: SessionFormat) -> bool needs { std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let store = SessionStore.with_format("/held", format)
+    let id = if format == SessionFormat.Binary { "one" } else { "two" }
+    let session = chat_session(id, 1)
+    let _ = store.try_save(session)?
+    let path = session_path("/held", id, format)
+    let torn = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+    torn.push_str(std.text.repeat("x", 1500))
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move torn))?
+    let writer = store.open_writer(id)?
+    defer SessionWriter.close(move writer)
+    session.title = "Renamed"
+    session.updated_at_ms = 900
+    let first = writer.save(session)?
+    let second = writer.save(session)?
+    first > 0 && second == 0 && store.try_load(id)?.title == "Renamed"
+}
+
+test "session writer held open after a torn tail reads its own new entries" {
+    provide { std.sys.MemFs } {
+        assert check_held_writer_after_torn_tail(SessionFormat.Binary)?
+        assert check_held_writer_after_torn_tail(SessionFormat.Jsonl)?
+    }
+}
+
+priv fn check_branches(format: SessionFormat) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let store = SessionStore.with_format("/branches", format)
+    let session = chat_session("tips", 3)
+    let writer = store.open_or_create_writer(session)?
+    defer SessionWriter.close(move writer)
+    let _ = writer.save(session)?
+    let first_leaf = session.leaf()
+    writer.move_leaf(session.messages[0].id, 300)?
+    let other = writer.session()?
+    other.record_user_message("second try", 301)
+    let _ = other.record_assistant_result(pi_provider.ProviderStreamResult { text: "second answer" }, 302)
+    let _ = writer.save(other)?
+    let branches = writer.branches(10)?
+    branches.len() == 2
+        && branches[0].leaf == other.leaf()
+        && branches[0].prompt == "second try"
+        && branches[0].reply == "second answer"
+        && branches[0].messages == 3
+        && branches[1].leaf == first_leaf
+        && branches[1].prompt == "message number 2"
+        && branches[1].messages == 3
+        && writer.branches(1)?.len() == 1
+        && other.parent_of(other.messages[1].id) == Option.Some(session.messages[0].id)
+        && other.parent_of(other.messages[0].id) == Option.Some(0)
+        && other.parent_of(12345).is_none()
+        && session_id_from_hex(session_id_hex(first_leaf)) == Option.Some(first_leaf)
+}
+
+test "session lists its branches newest first" {
+    provide { std.sys.MemFs } {
+        assert check_branches(SessionFormat.Binary)?
+        std.sys.Fs.remove_tree("/branches")?
+        assert check_branches(SessionFormat.Jsonl)?
+    }
+}
+
+priv fn check_removed_file() -> bool needs { std.sys.Env, std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("pi-core-removed")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let store = SessionStore.new(temp.path())
+    let session = chat_session("removed", 1)
+    let writer = store.open_or_create_writer(session)?
+    defer SessionWriter.close(move writer)
+    let _ = writer.save(session)?
+    std.sys.Fs.remove(session_path(temp.path(), "removed", SessionFormat.Binary))?
+    session.record_user_message("next", 300)
+    try { let _ = writer.save(session)?
+        false } catch { SessionError.NotFound => true, _ => ? }
+}
+
+test "session writer notices that its file was removed" {
+    provide { std.sys.Host } {
+        assert check_removed_file()?
+    }
+}

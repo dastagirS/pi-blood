@@ -1,0 +1,224 @@
+namespace pi_agent_mcp
+
+pub const MAX_RESULT_TEXT_BYTES: u64 = 20_480
+
+priv const MAX_SCHEMA_NODES: u64 = 20_000
+priv const MAX_PROPERTY_NAME_BYTES: u64 = 64
+priv const BYTES_PER_TOKEN: u64 = 4
+priv const BYTES_PER_KIB: u64 = 1_024
+priv const RESULT_HEADER_BYTES: u64 = 256
+
+priv struct BoundedText {
+    text: str
+    truncated: bool
+}
+
+priv fn is_text_mime(mime: str) -> bool {
+    let kind = std.text.ascii_lower_str(mime.split(";")[0].trim())
+    kind.starts_with("text/") || kind == "application/json" || kind.ends_with("+json") || kind.ends_with("+xml")
+}
+
+priv fn size_text(bytes: u64) -> str {
+    if bytes < BYTES_PER_KIB { "${bytes}B" } else { "${(bytes + BYTES_PER_KIB - 1) / BYTES_PER_KIB}KB" }
+}
+
+priv fn resource_text(resource: std.json.Cursor) -> str fails { std.json.Bad } {
+    if resource.opt_str("text")? is .Some(text) { return text }
+    let uri = resource.opt_str("uri")? ?? ""
+    let mime = resource.opt_str("mimeType")? ?? ""
+    let blob = resource.opt_str("blob")? ?? ""
+    let data = std.enc.base64_decode_vec(blob, std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => { return "[Binary resource $uri could not be decoded]" },
+    }
+    if is_text_mime(mime) { return std.text.from_utf8_lossy(data) }
+    let kind = if mime.is_empty() { "unknown type" } else { mime }
+    "[Binary resource $uri ($kind, ${size_text(data.len())}) omitted]"
+}
+
+priv fn resource_link_text(server: str, block: std.json.Cursor) -> str fails { std.json.Bad } {
+    let uri = block.opt_str("uri")? ?? ""
+    let name = block.opt_str("title")? ?? (block.opt_str("name")? ?? uri)
+    let details: Vec<str> = []
+    if block.opt_str("mimeType")? is .Some(mime) { details.push(mime) }
+    if block.opt_u64("size")? is .Some(size) { details.push(size_text(size)) }
+    let detail = if details.is_empty() { "" } else { " (${std.text.join(details, ", ")})" }
+    let description = match block.opt_str("description")? {
+        .Some(text) => ": $text",
+        .None => "",
+    }
+    "[Resource $uri \"$name\"$detail$description. Read it with $READ_RESOURCE_TOOL (server \"$server\")]"
+}
+
+priv fn block_text(server: str, block: std.json.Cursor) -> str fails { std.json.Bad } {
+    let kind = block.opt_str("type")? ?? "unknown"
+    if kind == "text" { return block.opt_str("text")? ?? "" }
+    if kind == "resource_link" { return resource_link_text(server, block)? }
+    if kind == "resource" {
+        if block.get_field("resource")? is .Some(resource) { return resource_text(resource)? }
+        return "[empty MCP resource]"
+    }
+    if kind == "image" || kind == "audio" { return "[$kind ${block.opt_str("mimeType")? ?? "of unknown type"} omitted]" }
+    "[unsupported MCP content $kind]"
+}
+
+priv fn push_line(mut out: str, text: str) {
+    if !out.is_empty() { out.push("\n") }
+    out.push(text)
+}
+
+priv fn tool_result_text(server: str, tool: str, result: [u8]) -> (str, bool) fails { std.json.Bad } {
+    let root = json_document(result)?
+    let is_error = root.opt_bool("isError")? ?? false
+    let out = ""
+    let block_count: u64 = 0
+    if root.get_field("content")? is .Some(blocks) {
+        while blocks.next_elem()? is .Some(block) {
+            block_count += 1
+            push_line(mut out, block_text(server, block)?)
+        }
+    }
+    if block_count == 0 {
+        if root.get_field("structuredContent")? is .Some(value) {
+            out = std.json.format_pretty(std.text.from_utf8_lossy(value.raw()?))?
+        }
+    }
+    if is_error && out.trim().is_empty() { out = "MCP tool $server/$tool returned an error" }
+    (out, is_error)
+}
+
+priv fn read_result_text(uri: str, result: [u8]) -> str fails { std.json.Bad } {
+    let contents = json_document(result)?.field("contents")?
+    let counting = contents
+    let count: u64 = 0
+    while counting.next_elem()? is .Some(_) { count += 1 }
+    let out = ""
+    while contents.next_elem()? is .Some(item) {
+        if count > 1 { push_line(mut out, "${item.opt_str("uri")? ?? ""}:") }
+        push_line(mut out, resource_text(item)?)
+    }
+    if out.is_empty() { "Resource $uri is empty." } else { out }
+}
+
+priv fn limit_text(text: str) -> BoundedText {
+    if text.len() <= MAX_RESULT_TEXT_BYTES { return BoundedText { text: text.clone(), truncated: false } }
+    let half = MAX_RESULT_TEXT_BYTES / 2
+    let head_end = text.floor_char_boundary(half)
+    let bytes: [u8] = text
+    let tail_start = text.len() - half
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) { tail_start += 1 }
+    let removed: u64 = 0
+    for i in head_end..tail_start {
+        if bytes[i] & 0xc0 != 0x80 { removed += 1 }
+    }
+    let line_count: u64 = if text.ends_with("\n") { 0 } else { 1 }
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' { line_count += 1 }
+    }
+    let token_count = (text.len() + BYTES_PER_TOKEN - 1) / BYTES_PER_TOKEN
+    let out = std.text.with_capacity(MAX_RESULT_TEXT_BYTES + RESULT_HEADER_BYTES)
+    out.push("Warning: truncated output (original token count: $token_count)\nTotal output lines: $line_count\n\n")
+    out.push(text[0..head_end])
+    out.push("…$removed chars truncated…")
+    out.push(text[tail_start..])
+    BoundedText { text: out, truncated: true }
+}
+
+priv fn is_app_resource(item: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let uri = item.opt_str("uri")? ?? (item.opt_str("uriTemplate")? ?? "")
+    if uri.starts_with("ui://") { return true }
+    let mime = std.text.ascii_lower_str(item.opt_str("mimeType")? ?? "").replace(" ", "").replace("\"", "")
+    mime.contains(";profile=mcp-app")
+}
+
+priv fn push_listed_items(server: str, items: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let rest = items
+    while rest.next_elem()? is .Some(item) {
+        if is_app_resource(item)? { continue }
+        if !out.is_empty() { out.push_byte(',') }
+        out.push_str("{\"server\":${json_quote(server)}")
+        let fields = item
+        while fields.next_field()? is .Some(field) {
+            if field.key_eq("_meta") || field.key_eq("icons") || field.key_eq("server") { continue }
+            out.push_str(",\"")
+            out.push_bytes(field.key_raw)
+            out.push_str("\":")
+            out.push_bytes(field.value.raw()?)
+        }
+        out.push_byte('}')
+    }
+}
+
+priv fn normalized_schema(schema: std.json.Cursor) -> str fails { std.json.Bad } {
+    let raw = schema.raw()?
+    let added = ""
+    if schema.get_field("type")? is .None { added.push("\"type\":\"object\"") }
+    if schema.get_field("properties")? is .None {
+        if !added.is_empty() { added.push(",") }
+        added.push("\"properties\":{}")
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    if added.is_empty() { return text }
+    let fields = schema
+    let separator = if fields.next_field()? is .None { "" } else { "," }
+    "{$added$separator${text[1..]}"
+}
+
+priv fn is_property_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_PROPERTY_NAME_BYTES { return false }
+    let bytes: [u8] = name
+    for i in 0..bytes.len() {
+        if !is_alphanumeric(bytes[i]) && bytes[i] != '_' && bytes[i] != '.' && bytes[i] != '-' { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum SchemaScope { Items, Keywords, Properties }
+
+priv fn enter_schema_value(mut scan: std.json.Pull, mut scopes: Vec<SchemaScope>, object_scope: SchemaScope) fails { std.json.Bad } {
+    match scan.peek_kind()? {
+        std.json.Kind.Array => {
+            scan.enter_array()?
+            scopes.push(SchemaScope.Items)
+        },
+        std.json.Kind.Object => {
+            scan.enter_object()?
+            scopes.push(object_scope)
+        },
+        _ => scan.skip_value()?,
+    }
+}
+
+priv fn is_schema_declarable(schema: str) -> bool fails { std.json.Bad } {
+    let scan = std.json.Pull.new(schema)
+    let scopes: Vec<SchemaScope> = []
+    enter_schema_value(mut scan, mut scopes, SchemaScope.Keywords)?
+    for _step in 0..MAX_SCHEMA_NODES {
+        if scopes.is_empty() { return true }
+        let scope = scopes[scopes.len() - 1]
+        let key = ""
+        let finished = if scope is .Items {
+            scan.next_elem_kind()? is .None
+        } else {
+            match scan.next_field_key()? {
+                .Some(raw) => {
+                    key = std.json.key_str(raw)?
+                    false
+                },
+                .None => true,
+            }
+        }
+        if finished {
+            scopes.truncate(scopes.len() - 1)
+            continue
+        }
+        if scope is .Properties && !is_property_name(key) { return false }
+        if scope is .Keywords && (key == "const" || key == "enum" || key == "default" || key == "examples") {
+            scan.skip_value()?
+            continue
+        }
+        let object_scope = if scope is .Keywords && key == "properties" { SchemaScope.Properties } else { SchemaScope.Keywords }
+        enter_schema_value(mut scan, mut scopes, object_scope)?
+    }
+    false
+}

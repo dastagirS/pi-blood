@@ -1,0 +1,426 @@
+namespace pi_agent_compaction
+
+priv const LONG_TEXT: str = "this message text is longer than an inline string"
+
+priv fn message(role: pi_provider.ProviderRole, content: str) -> pi_provider.ProviderMessage {
+    pi_provider.ProviderMessage { role, content: content.clone() }
+}
+
+priv fn user(content: str) -> pi_provider.ProviderMessage { message(pi_provider.ProviderRole.User, content) }
+
+priv fn assistant(content: str) -> pi_provider.ProviderMessage { message(pi_provider.ProviderRole.Assistant, content) }
+
+priv fn system(content: str) -> pi_provider.ProviderMessage { message(pi_provider.ProviderRole.System, content) }
+
+priv fn calling(calls: Vec<(str, str)>) -> pi_provider.ProviderMessage {
+    let caller = assistant("")
+    for call in calls {
+        caller.tool_calls.push(pi_provider.ProviderToolCall {
+            id: "id",
+            name: call.0.clone(),
+            arguments_json: call.1.clone(),
+        })
+    }
+    caller
+}
+
+priv fn tool_result(content: str) -> pi_provider.ProviderMessage { message(pi_provider.ProviderRole.Tool, content) }
+
+priv fn text_of_tokens(tokens: u64) -> str { std.text.repeat("abcd", tokens) }
+
+priv fn keep(tokens: u64) -> CompactionSettings { CompactionSettings { keep_recent_tokens: tokens } }
+
+priv fn test_config(api: pi_provider.ProviderApi) -> pi_provider.ProviderConfig {
+    pi_provider.ProviderConfig {
+        api,
+        model: pi_provider.ModelSpec { context_window: 200_000, max_output_tokens: 64_000 },
+    }
+}
+
+priv fn prompt_of(request: view pi_provider.ProviderRequest) -> str {
+    assert request.messages.len() == 1
+    assert request.messages[0].role is .User
+    assert request.tools.is_empty()
+    assert request.system_prompt == SUMMARIZATION_SYSTEM_PROMPT
+    request.messages[0].content.clone()
+}
+
+test "compaction starts only above the window minus the reserve" {
+    let settings = CompactionSettings { reserve_tokens: 10_000 }
+    assert !should_compact(90_000, 100_000, settings)
+    assert should_compact(90_001, 100_000, settings)
+    assert !should_compact(95_000, 100_000, CompactionSettings { enabled: false, reserve_tokens: 10_000 })
+    assert !should_compact(95_000, 0, settings)
+    assert should_compact(1, 5_000, settings)
+    assert CompactionSettings {}.reserve_tokens == 16_384
+    assert CompactionSettings {}.keep_recent_tokens == 20_000
+}
+
+test "message estimates round up and count every sent field" {
+    assert estimate_message_tokens(user("")) == 0
+    assert estimate_message_tokens(user("abcde")) == 2
+    let message = calling([("read", "{}")])
+    message.content = "abcd"
+    message.thinking = "efgh"
+    assert estimate_message_tokens(message) == 4
+}
+
+test "each image counts as 1200 tokens" {
+    let message = user("abcd")
+    message.images = [pi_provider.ProviderImage { mime_type: "image/png", data: text_of_tokens(50_000) }, pi_provider.ProviderImage {}]
+    assert estimate_message_tokens(message) == 2_401
+}
+
+test "context estimate adds later messages to the last report" {
+    let messages = [user(text_of_tokens(500)), assistant("ok"), user(text_of_tokens(30))]
+    let estimate = estimate_context_tokens(messages, .Some(ReportedUsage { context_tokens: 1_000, message_index: 1 }), 77)
+    assert estimate == ContextEstimate { tokens: 1_030, reported_tokens: 1_000, estimated_tokens: 30 }
+    let unreported = estimate_context_tokens(messages, .None, 77)
+    assert unreported == ContextEstimate { tokens: 608, estimated_tokens: 608 }
+    let stale = estimate_context_tokens(messages, .Some(ReportedUsage { context_tokens: 9_000, message_index: 3 }), 0)
+    assert stale.tokens == 531
+}
+
+test "context estimate handles an empty chat" {
+    let messages: Vec<pi_provider.ProviderMessage> = []
+    assert estimate_context_tokens(messages, .None, 0).tokens == 0
+    assert estimate_prefix_tokens("abcd", [pi_provider.ProviderToolSpec { name: "ab", description: "cd" }]) == 3
+}
+
+test "cached tokens count once for APIs that include them in the prompt" {
+    let usage = pi_provider.TokenUsage { input_tokens: 100, cache_read_tokens: 60, cache_write_tokens: 5, output_tokens: 10 }
+    assert usage_context_tokens(pi_provider.ProviderApi.OpenAiCompletions, usage) == 115
+    assert usage_context_tokens(pi_provider.ProviderApi.MistralConversations, usage) == 115
+    assert usage_context_tokens(pi_provider.ProviderApi.AnthropicMessages, usage) == 175
+}
+
+test "only a completed response with usage becomes a report" {
+    let api = pi_provider.ProviderApi.AnthropicMessages
+    let usage = pi_provider.TokenUsage { input_tokens: 90, output_tokens: 10 }
+    let done = pi_provider.ProviderStreamResult { usage }
+    assert reported_usage(api, done, 4) == .Some(ReportedUsage { context_tokens: 100, message_index: 4 })
+    assert reported_usage(api, pi_provider.ProviderStreamResult {}, 4).is_none()
+    let failed = pi_provider.ProviderStreamResult { status: pi_provider.ProviderStatus.Failed, usage }
+    assert reported_usage(api, failed, 4).is_none()
+    let aborted = pi_provider.ProviderStreamResult { stop_reason: pi_provider.StopReason.Aborted, usage }
+    assert reported_usage(api, aborted, 4).is_none()
+}
+
+priv fn estimate_allocations(count: u64, text: str) -> (u64, u64, u64) {
+    let messages = Vec.with_capacity<pi_provider.ProviderMessage>(count)
+    for i in 0..count {
+        let next = if i % 2 == 0 { user(text) } else { calling([("read", text.clone())]) }
+        next.thinking = text.clone()
+        messages.push(next)
+    }
+    let allocations = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let copies = std.perf.buffer_copies()
+    let estimate = estimate_context_tokens(messages, .None, 0)
+    let spent = (std.perf.heap_allocs() - allocations, std.perf.heap_bytes() - bytes, std.perf.buffer_copies() - copies)
+    assert estimate.tokens >= count * 2 * (text.len() / 4)
+    spent
+}
+
+test "estimating 10000 messages allocates nothing" {
+    let before = std.perf.heap_allocs()
+    let copied = LONG_TEXT.clone()
+    copied.push("!")
+    assert std.perf.heap_allocs() > before
+    assert estimate_allocations(10_000, text_of_tokens(256)) == (0, 0, 0)
+}
+
+test "choosing a cut in 10000 messages allocates nothing" {
+    let messages = Vec.with_capacity<pi_provider.ProviderMessage>(10_000)
+    for i in 0u64..10_000 {
+        messages.push(if i % 2 == 0 { user(LONG_TEXT) } else { assistant(LONG_TEXT) })
+    }
+    let before = std.perf.heap_allocs()
+    let cut = find_cut_point(messages, 0, 50_000)
+    assert std.perf.heap_allocs() - before == 0
+    assert cut.first_kept_index > 0
+}
+
+test "the cut keeps recent turns and starts at a user message" {
+    let messages = [user(text_of_tokens(100)), assistant(text_of_tokens(100)), user(text_of_tokens(100)), assistant(text_of_tokens(100))]
+    assert find_cut_point(messages, 0, 200) == CutPoint { first_kept_index: 2 }
+    assert find_cut_point(messages, 0, 201) == CutPoint { first_kept_index: 1, turn_start_index: .Some(0) }
+    assert find_cut_point(messages, 0, 5_000) == CutPoint { first_kept_index: 0 }
+}
+
+test "the cut never separates parallel tool results from their call" {
+    let messages = [
+        user("start"),
+        calling([("read", "{}"), ("list", "{}")]),
+        tool_result(text_of_tokens(50)),
+        tool_result(text_of_tokens(50)),
+        user("next"),
+    ]
+    for budget in 3u64..100 {
+        let cut = find_cut_point(messages, 0, budget)
+        assert !(messages[cut.first_kept_index].role is .Tool)
+        assert cut.first_kept_index == 4 || cut.first_kept_index == 1
+    }
+}
+
+test "a message between a call and its results is not a cut point" {
+    let messages = [
+        user("start"),
+        calling([("read", "{}"), ("list", "{}")]),
+        tool_result("first"),
+        user("steer"),
+        tool_result(text_of_tokens(50)),
+        user("next"),
+    ]
+    assert find_cut_point(messages, 0, 52) == CutPoint { first_kept_index: 5 }
+    assert find_cut_point(messages[..5], 0, 51) == CutPoint { first_kept_index: 1, turn_start_index: .Some(0) }
+}
+
+test "every cut in a tool-heavy chat keeps each result with its call" {
+    let messages: Vec<pi_provider.ProviderMessage> = []
+    for i in 0u64..12 {
+        messages.push(user(text_of_tokens(i + 1)))
+        messages.push(calling([("read", text_of_tokens(3)), ("edit", text_of_tokens(5))]))
+        messages.push(tool_result(text_of_tokens(7)))
+        messages.push(tool_result(text_of_tokens(i * 3)))
+        messages.push(assistant(text_of_tokens(4)))
+    }
+    for budget in 1u64..700 {
+        let cut = find_cut_point(messages, 0, budget)
+        assert !(messages[cut.first_kept_index].role is .Tool)
+        if cut.turn_start_index is .Some(turn_start) {
+            assert turn_start < cut.first_kept_index
+            assert messages[turn_start].role is .User
+        }
+    }
+}
+
+test "oversized trailing tool results keep their call" {
+    let messages = [user("go"), assistant("thinking about it"), calling([("read", "{}")]), tool_result(text_of_tokens(900))]
+    assert find_cut_point(messages, 0, 100) == CutPoint { first_kept_index: 2, turn_start_index: .Some(0) }
+}
+
+test "one oversized turn is split and summarized as a turn prefix" {
+    let messages = [
+        user("Fix the parser"),
+        calling([("read", "{\"path\":\"a.blood\"}")]),
+        tool_result(text_of_tokens(400)),
+        calling([("edit", "{\"path\":\"b.blood\"}")]),
+        tool_result(text_of_tokens(400)),
+    ]
+    let .Some(plan) = prepare_compaction(messages, keep(300)) else {
+        assert false
+        return
+    }
+    assert plan.first_kept_index == 3
+    assert plan.history_end_index == 0
+    assert plan.parts == [SummaryPart.TurnPrefix]
+    let prompt = prompt_of(build_compaction_request(test_config(pi_provider.ProviderApi.Faux), messages, plan, SummaryPart.TurnPrefix, "tests"))
+    assert prompt.starts_with("# Conversation\n[User]: Fix the parser\n\n[Assistant tool calls]: read(path=\"a.blood\")\n\n[Tool result]: ")
+    assert prompt.contains("# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}")
+    assert prompt.ends_with("\n\nAdditional focus: tests")
+    assert !prompt.contains("b.blood")
+    let summary = finish_compaction_summary(plan, ["prefix"])?
+    assert summary == "No prior history.\n\n---\n\n**Turn Context (split turn):**\n\nprefix\n\n<read-files>\na.blood\n</read-files>"
+}
+
+test "a split turn after older turns needs both summaries in order" {
+    let messages = [user("old"), assistant("done"), user("new"), assistant(text_of_tokens(50)), assistant(text_of_tokens(50))]
+    let .Some(plan) = prepare_compaction(messages, keep(50)) else {
+        assert false
+        return
+    }
+    assert plan.parts == [SummaryPart.History, SummaryPart.TurnPrefix]
+    assert plan.history_end_index == 2 && plan.first_kept_index == 4
+    assert finish_compaction_summary(plan, ["H", "T"])? == "H\n\n---\n\n**Turn Context (split turn):**\n\nT"
+    let missing = try finish_compaction_summary(plan, ["H"])
+    assert missing is .Err(SummaryError.PartCountMismatch { expected: 2, actual: 1 })
+    let empty = try finish_compaction_summary(plan, ["H", "  "])
+    assert empty is .Err(SummaryError.Empty)
+}
+
+test "empty and tiny chats have nothing to compact" {
+    let empty: Vec<pi_provider.ProviderMessage> = []
+    assert prepare_compaction(empty, keep(1)).is_none()
+    assert prepare_compaction([user("hi")], keep(1)).is_none()
+    assert prepare_compaction([user(text_of_tokens(500))], keep(1)).is_none()
+    assert prepare_compaction([system("rules")], keep(1)).is_none()
+    assert prepare_compaction([user("hi"), assistant("hello")], CompactionSettings {}).is_none()
+    assert prepare_compaction([tool_result("orphan")], keep(1)).is_none()
+    assert prepare_compaction([compaction_summary_message("only a summary")], keep(1)).is_none()
+    assert replacement_messages(empty, 9, "s").len() == 1
+}
+
+test "the first compaction asks for a new summary" {
+    let messages = [user("one"), assistant("two"), user("three")]
+    messages[1].thinking = "private reasoning"
+    let .Some(plan) = prepare_compaction(messages, keep(1)) else {
+        assert false
+        return
+    }
+    let prompt = prompt_of(build_compaction_request(test_config(pi_provider.ProviderApi.Faux), messages, plan, SummaryPart.History, "  "))
+    assert prompt == "<conversation>\n[User]: one\n\n[Assistant]: two\n</conversation>\n\n${SUMMARIZATION_PROMPT}"
+}
+
+test "repeated compaction updates the previous summary and carries files" {
+    let first = [
+        system("rules"),
+        user("one"),
+        calling([("read", "{\"path\":\"a\"}"), ("write", "{\"path\":\"b\"}")]),
+        tool_result("ok"),
+        user("two"),
+        assistant("reply two"),
+    ]
+    let .Some(first_plan) = prepare_compaction(first, keep(4)) else {
+        assert false
+        return
+    }
+    assert first_plan.first_kept_index == 4
+    let first_summary = finish_compaction_summary(first_plan, ["FIRST"])?
+    let second = replacement_messages(first, first_plan.first_kept_index, first_summary)
+    assert second.len() == 4
+    assert second[0].role is .System
+    assert second[1].content.starts_with(COMPACTION_SUMMARY_PREFIX)
+    second.push(calling([("edit", "{\"path\":\"a\"}"), ("read", "{\"path\":\"c\"}")]))
+    second.push(tool_result("ok"))
+    second.push(user("three"))
+    let .Some(plan) = prepare_compaction(second, keep(1)) else {
+        assert false
+        return
+    }
+    assert plan.previous_summary == "FIRST"
+    assert plan.history_start_index == 2
+    assert plan.files == FileLists { read_files: ["c"], modified_files: ["a", "b"] }
+    let prompt = prompt_of(build_compaction_request(test_config(pi_provider.ProviderApi.Faux), second, plan, SummaryPart.History, "keep names"))
+    assert prompt.starts_with("<conversation>\n[User]: two\n\n[Assistant]: reply two\n\n")
+    assert prompt.contains("\n</conversation>\n\n<previous-summary>\nFIRST\n</previous-summary>\n\n${UPDATE_SUMMARIZATION_PROMPT}")
+    assert prompt.ends_with("\n\nAdditional focus: keep names")
+    let third = replacement_messages(second, plan.first_kept_index, finish_compaction_summary(plan, ["SECOND"])?)
+    assert third.len() == 3
+    assert third[0].role is .System
+    assert third[1].content == "${COMPACTION_SUMMARY_PREFIX}SECOND\n\n<read-files>\nc\n</read-files>\n\n<modified-files>\na\nb\n</modified-files>${COMPACTION_SUMMARY_SUFFIX}"
+    assert third[2].content == "three"
+}
+
+test "a split turn after a compaction keeps the previous summary text" {
+    let messages = [compaction_summary_message("EARLIER"), user("go"), assistant(text_of_tokens(50)), assistant(text_of_tokens(50))]
+    let .Some(plan) = prepare_compaction(messages, keep(50)) else {
+        assert false
+        return
+    }
+    assert plan.parts == [SummaryPart.TurnPrefix]
+    assert finish_compaction_summary(plan, ["T"])?.starts_with("EARLIER\n\n---\n\n")
+}
+
+test "file tracking uses the Blood tools and ignores unusable calls" {
+    let messages = [
+        calling([
+            ("read", "{\"path\":\"z.txt\"}"),
+            ("read", "{\"path\":\"both.txt\"}"),
+            ("read", "{\"path\":\"z.txt\"}"),
+            ("write", "{\"content\":\"x\",\"path\":\"new.txt\"}"),
+            ("edit", "{\"path\":\"both.txt\"}"),
+            ("list", "{\"path\":\"dir\"}"),
+            ("run_command", "{\"command\":\"cat q.txt\"}"),
+            ("read", "{\"path\":"),
+            ("read", "{\"path\":7}"),
+            ("read", "{}"),
+            ("write", "{\"path\":\"  \"}"),
+            ("write", "{\"path\":\"a\\nb\"}"),
+        ]),
+        calling([("read", "{\"path\":\"a \\\"q\\\".txt\"}")]),
+        user("<read-files>\nfake.txt\n</read-files>"),
+        branch_summary_message("branch\n\n<modified-files>\nold.txt\n</modified-files>"),
+    ]
+    assert collect_files(messages) == FileLists {
+        read_files: ["a \"q\".txt", "z.txt"],
+        modified_files: ["both.txt", "new.txt", "old.txt"],
+    }
+}
+
+test "long tool results are cut on a character boundary" {
+    let messages = [tool_result("a${std.text.repeat("é", 1_500)}")]
+    let out = std.text.Builder.new()
+    push_conversation(mut out, messages)
+    let text = out.finish()
+    assert text.starts_with("[Tool result]: aé")
+    assert text.ends_with("é\n\n[... 1002 more bytes truncated]")
+}
+
+test "malformed tool arguments are kept as written" {
+    let messages = [calling([("read", "{\"path\":\"a\", oops"), ("list", "{}")])]
+    let out = std.text.Builder.new()
+    push_conversation(mut out, messages)
+    assert out.finish() == "[Assistant tool calls]: read({\"path\":\"a\", oops); list()"
+}
+
+test "summary requests limit output to what fits the window" {
+    let messages = [user("one"), user("two")]
+    let .Some(plan) = prepare_compaction(messages, keep(1)) else {
+        assert false
+        return
+    }
+    let config = test_config(pi_provider.ProviderApi.AnthropicMessages)
+    assert build_compaction_request(config, messages, plan, SummaryPart.History, "").max_output_tokens == .Some(64_000)
+    config.model.context_window = 32_000
+    let limited = build_compaction_request(config, messages, plan, SummaryPart.History, "")
+    let input_tokens = bytes_to_tokens(limited.system_prompt.len() + limited.messages[0].content.len())
+    assert limited.max_output_tokens == .Some(32_000 - input_tokens - 4_096)
+    config.model.context_window = 100
+    assert build_compaction_request(config, messages, plan, SummaryPart.History, "").max_output_tokens == .Some(1)
+    let codex = test_config(pi_provider.ProviderApi.OpenAiCodexResponses)
+    assert build_compaction_request(codex, messages, plan, SummaryPart.History, "").max_output_tokens.is_none()
+}
+
+test "only a complete text response becomes a summary" {
+    assert summary_text(pi_provider.ProviderStreamResult { text: "done" })? == "done"
+    let cut_short = try summary_text(pi_provider.ProviderStreamResult { text: "half", stop_reason: pi_provider.StopReason.Length })
+    assert cut_short is .Err(SummaryError.Incomplete)
+    let cancelled = try summary_text(pi_provider.ProviderStreamResult { text: "half", status: pi_provider.ProviderStatus.Aborted })
+    assert cancelled is .Err(SummaryError.Aborted)
+    let called = try summary_text(pi_provider.ProviderStreamResult { text: "x", stop_reason: pi_provider.StopReason.ToolCalls })
+    assert called is .Err(SummaryError.CalledTool)
+    let blank = try summary_text(pi_provider.ProviderStreamResult { text: " \n" })
+    assert blank is .Err(SummaryError.Empty)
+    let filtered = try summary_text(pi_provider.ProviderStreamResult { text: "x", stop_reason: pi_provider.StopReason.ContentFilter })
+    assert filtered is .Err(SummaryError.ProviderFailed { .. })
+    let failed = try summary_text(pi_provider.ProviderStreamResult { status: pi_provider.ProviderStatus.Failed, error_message: "boom" })
+    let .Err(error) = failed else {
+        assert false
+        return
+    }
+    assert error.describe() == "Summarization failed: boom"
+}
+
+test "branch summary keeps the newest messages that fit" {
+    let messages = [
+        user("oldest ${text_of_tokens(500)}"),
+        calling([("write", "{\"path\":\"kept.txt\"}")]),
+        tool_result(text_of_tokens(5_000)),
+        user("newest"),
+    ]
+    let .Some(plan) = prepare_branch_summary(messages, 1_000, 600) else {
+        assert false
+        return
+    }
+    assert plan.first_index == 1
+    let config = test_config(pi_provider.ProviderApi.Faux)
+    let prompt = prompt_of(build_branch_summary_request(config, messages, plan, BranchInstructions.Default))
+    assert prompt == "<conversation>\n[Assistant tool calls]: write(path=\"kept.txt\")\n\n[User]: newest\n</conversation>\n\n${BRANCH_SUMMARY_PROMPT}"
+    let focused = prompt_of(build_branch_summary_request(config, messages, plan, BranchInstructions.Focus { text: "names" }))
+    assert focused.ends_with("${BRANCH_SUMMARY_PROMPT}\n\nAdditional focus: names")
+    let replaced = prompt_of(build_branch_summary_request(config, messages, plan, BranchInstructions.Replace { text: "Only names." }))
+    assert replaced.ends_with("</conversation>\n\nOnly names.")
+    let summary = finish_branch_summary(plan, "B")?
+    assert summary == "${BRANCH_SUMMARY_PREAMBLE}B\n\n<modified-files>\nkept.txt\n</modified-files>"
+    assert collect_files([branch_summary_message(summary)]).modified_files == ["kept.txt"]
+}
+
+test "branch summary has nothing to do without conversation" {
+    let empty: Vec<pi_provider.ProviderMessage> = []
+    assert prepare_branch_summary(empty, 0, 0).is_none()
+    assert prepare_branch_summary([system("rules"), tool_result("x")], 0, 0).is_none()
+    assert prepare_branch_summary([user(text_of_tokens(900))], 1_000, 500).is_none()
+    let blank = try finish_branch_summary(BranchPlan {}, "")
+    assert blank is .Err(SummaryError.Empty)
+}

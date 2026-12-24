@@ -1,0 +1,463 @@
+namespace pi_coding_agent
+
+priv const BENCH_IMAGES: u64 = 2_500
+priv const BENCH_SCROLL_FRAMES: u64 = 200
+priv const BENCH_RESIZE_FRAMES: u64 = 10
+priv const BENCH_FILES: u64 = 24
+priv const BENCH_FRAME_GAP_MS: i64 = 5
+priv const WORKER_WAIT_NS: u64 = 20_000_000_000
+
+bundle ImagesTestHost = {
+    std.sys.MemFs,
+    std.sys.Env.Test,
+    std.sys.Clock.Live,
+    std.sys.Poll.Test,
+    std.sys.SystemStdio,
+    std.sys.Tty.Live,
+    std.sys.Process.Test,
+    std.sys.Net.Live,
+    std.sys.Dns.Live,
+    std.sys.Random.Fixed,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    http.DnsLookup,
+    http.TlsNone,
+    tui_native.NativePlatform.Unavailable
+}
+
+priv fn images_app(supports_images: bool) -> CodingApp needs { std.sys.Fs, std.sys.Env } {
+    let config = pi_coding_core.AppConfig.default("/ws")
+    config.session_id = "pictures"
+    config.provider.model.supports_images = supports_images
+    CodingApp.new(pi_tui.Terminal.memory(80, 24), config, 1)
+}
+
+priv fn kitty_app() -> CodingApp needs { std.sys.Fs, std.sys.Env } {
+    let app = images_app(true)
+    app.ui.screen.set_terminal_environment(tui_terminal.TerminalEnvironment { term_program: "kitty" })
+    app.ui.screen.start(1)
+    app
+}
+
+priv fn test_picture(width: u64, height: u64, seed: u64) -> image.Image {
+    let pixels = Vec.with_capacity<u8>(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            pixels.push(((x / 8 + seed) % 4 * 60).to_u8())
+            pixels.push(((y / 8 + seed / 4) % 4 * 60).to_u8())
+            pixels.push((seed / 16 % 4 * 60).to_u8())
+            pixels.push(255)
+        }
+    }
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels }
+}
+
+priv fn picture_file(kind: str, width: u64, height: u64, seed: u64) -> Vec<u8> {
+    let picture = test_picture(width, height, seed)
+    try {
+        match kind {
+            "png" => image.png_encode(picture)?,
+            "jpg" => image.jpeg_encode_420(picture, 85)?,
+            "gif" => image.gif_encode(picture)?,
+            _ => image.webp_encode(picture)?,
+        }
+    } catch {
+        image.Error.Malformed => [],
+        image.Error.Unsupported => [],
+        image.Error.PixelLimit { .. } => [],
+    }
+}
+
+priv fn mime_of(kind: str) -> str {
+    if kind == "jpg" { "image/jpeg" } else { "image/${kind}" }
+}
+
+priv fn add_picture(mut app: CodingApp, kind: str, width: u64, height: u64, seed: u64) -> pi_coding_core.ImageRef needs { std.sys.Fs } {
+    match app.add_session_image(mime_of(kind), picture_file(kind, width, height, seed), 1) {
+        Result.Ok(stored) => stored.clone(),
+        Result.Err(_) => pi_coding_core.ImageRef {},
+    }
+}
+
+priv fn paste(mut app: CodingApp, text: str) {
+    let _ = app.ui.handle_input(pi_tui.paste_input_sequence(text), 5)
+}
+
+priv fn screen_text(app: view CodingApp) -> str {
+    tui_utils.strip_terminal_sequences(std.text.join(app.ui.screen.get_screen_lines(), "\n"))
+}
+
+test "images convert to PNG of the display size" {
+    for kind in ["png", "jpg", "gif", "webp"] {
+        for size in [(64u64, 48u64, 64u64, 48u64), (2_400u64, 1_000u64, 1_200u64, 500u64)] {
+            let .Some(png) = display_png(picture_file(kind, size.0, size.1, 3)) else {
+                assert false
+                return
+            }
+            assert pi_agent_tools.image_mime_type(png) == Option.Some("image/png")
+            let decoded = image.decode(png, image.Caps {})?
+            assert decoded.w.to_u64() == size.2
+            assert decoded.h.to_u64() == size.3
+        }
+    }
+}
+
+test "images that are damaged unsupported or too large have no preview" {
+    for kind in ["jpg", "gif", "webp"] {
+        let cut = picture_file(kind, 640, 480, 1)
+        cut.truncate(40)
+        assert display_png(cut).is_none()
+    }
+    assert display_png(std.bytes.of_str("not an image")).is_none()
+    assert display_png([]).is_none()
+    let claimed = picture_file("gif", 16, 16, 1)
+    for index in 6u64..10 {
+        claimed[index] = 255
+    }
+    assert pi_coding_core.image_size(claimed).width == 65_535
+    let allocated = std.perf.heap_bytes()
+    assert display_png(claimed).is_none()
+    assert std.perf.heap_bytes() - allocated < 1_048_576
+}
+
+test "images preview cache stays within its limit and drops the oldest" {
+    let feature = ImagesFeature {}
+    let entry = std.text.repeat("A", IMAGE_PREVIEW_CACHE_BYTES_MAX / 4)
+    for image_id in 1u64..=9 {
+        keep_preview(mut feature, image_id, Option.Some(entry.clone()))
+        assert feature.preview_bytes <= IMAGE_PREVIEW_CACHE_BYTES_MAX
+        assert feature.preview_bytes == feature.previews.len() * entry.len()
+    }
+    assert feature.previews.len() == 4
+    assert !feature.previews.contains(5)
+    assert feature.previews.contains(9)
+    keep_preview(mut feature, 10, Option.Some(std.text.repeat("A", IMAGE_PREVIEW_CACHE_BYTES_MAX + 1)))
+    assert feature.failed.contains(10)
+    assert feature.preview_bytes <= IMAGE_PREVIEW_CACHE_BYTES_MAX
+}
+
+test "images attach by command and go out with the original bytes after a reload" {
+    provide { ImagesTestHost } {
+        assert test_mkdir("/ws")
+        let app = images_app(true)
+        for kind in ["png", "jpg", "gif", "webp"] {
+            std.sys.Fs.write("/ws/a ${kind}.${kind}", picture_file(kind, 40, 30, 1))?
+            assert app.run_images_command("image", "a ${kind}.${kind}", 2)
+        }
+        let _ = app.ui.screen.start(2)
+        let _ = app.ui.advance(2)
+        assert screen_text(app).contains("Attached: a png.png, a jpg.jpg")
+        app.record_user_prompt("look", 3)
+        assert app.images_feature.attached.len() == 0
+        app.record_user_prompt("no pictures", 4)
+
+        let reloaded = images_app(true)
+        reloaded.load_session_by_id("pictures", 5)
+        assert reloaded.session.messages.len() == 2
+        assert reloaded.session.messages[1].images.len() == 0
+        for candidate in [app.session.messages[0].clone(), reloaded.session.messages[0].clone()] {
+            let sent = reloaded.message_images(candidate)
+            assert sent.len() == 4
+            let index: u64 = 0
+            for kind in ["png", "jpg", "gif", "webp"] {
+                assert sent[index].mime_type == mime_of(kind)
+                assert sent[index].data == std.enc.base64_str(picture_file(kind, 40, 30, 1), std.enc.Base64.Standard)
+                index += 1
+            }
+        }
+    }
+}
+
+test "images clear removes attachments and bad files are refused in plain words" {
+    provide { ImagesTestHost } {
+        assert test_mkdir("/ws")
+        std.sys.Fs.write("/ws/ok.png", picture_file("png", 20, 20, 1))?
+        assert test_write("/ws/fake.png", "text")
+        let cut = picture_file("png", 20, 20, 1)
+        cut.truncate(12)
+        std.sys.Fs.write("/ws/cut.png", cut)?
+        let large = std.bytes.Bytes.zeroed(pi_agent_tools.IMAGE_FILE_BYTES_MAX + 1)
+        std.sys.Fs.write("/ws/large.png", std.bytes.Bytes.into_vec(move large))?
+        let app = images_app(true)
+        assert attach_image(mut app, "ok.png", 2) == Result.Ok("Attached ok.png")
+        assert app.run_images_command("image", "clear", 3)
+        app.record_user_prompt("nothing attached", 4)
+        assert app.session.messages[0].images.len() == 0
+        assert attach_image(mut app, "fake.png", 5) == Result.Err("fake.png is not a PNG, JPEG, GIF or WebP image")
+        assert attach_image(mut app, "cut.png", 5) == Result.Err("cut.png is damaged: its size could not be read")
+        if attach_image(mut app, "large.png", 5) is .Err(reason) { assert reason.contains("the limit for an image") } else { assert false }
+        if attach_image(mut app, "missing.png", 5) is .Err(reason) { assert reason.starts_with("Could not read missing.png") } else { assert false }
+        assert app.images_feature.attached.len() == 0
+        assert !app.run_images_command("other", "", 6)
+    }
+}
+
+test "images attach from a pasted path and other pasted text stays" {
+    provide { ImagesTestHost } {
+        assert test_mkdir("/ws")
+        std.sys.Fs.write("/ws/my shot.png", picture_file("png", 20, 20, 1))?
+        let app = images_app(true)
+        app.ui.set_editor_text("before ")
+        for pasted in ["/ws/my\\ shot.png", "'/ws/my shot.png'", "file:///ws/my%20shot.png"] {
+            paste(mut app, pasted)
+            app.poll_images(6)
+        }
+        assert app.images_feature.attached.len() == 3
+        paste(mut app, "gone.png")
+        app.poll_images(7)
+        assert app.images_feature.attached.len() == 3
+        let _ = app.ui.handle_input("\r", 8)
+        if app.ui.take_event() is .Some(pi_coding_ui.UiEvent.SubmitPrompt { text }) {
+            assert text == "before gone.png"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "images of a text only model become a note and carry no data" {
+    provide { ImagesTestHost } {
+        let app = images_app(false)
+        let stored = add_picture(mut app, "png", 20, 20, 1)
+        app.session.record_user_message_with_images("look", [stored], 2)
+        let message = app.session.messages[0].clone()
+        let sent = app.message_images(message)
+        assert sent.len() == 1
+        assert sent[0].mime_type == "image/png"
+        assert sent[0].data == ""
+    }
+}
+
+test "images over the request limit leave out the oldest and unreadable ones are skipped" {
+    provide { ImagesTestHost } {
+        let app = images_app(true)
+        let small = add_picture(mut app, "png", 20, 20, 1)
+        let half = small.clone()
+        half.byte_length = REQUEST_IMAGE_BYTES_MAX / 2
+        app.session.record_user_message_with_images("oldest", [half.clone()], 2)
+        app.session.record_user_message_with_images("newer", [half], 3)
+        app.session.record_user_message_with_images("newest", [small, pi_coding_core.ImageRef { blob_id: 99, mime_type: "image/png" }], 4)
+        let counts = Vec.new<u64>()
+        for message in app.session.messages.clone() {
+            counts.push(app.message_images(message).len())
+        }
+        assert counts == [0u64, 1u64, 1u64]
+        assert app.images_feature.omitted == OmittedImages { over_limit: 1, unreadable: 1 }
+    }
+}
+
+test "images from the read tool are stored with the session" {
+    provide { ImagesTestHost } {
+        let app = images_app(true)
+        let bytes = picture_file("jpg", 40, 30, 1)
+        let result = pi_agent_tools.ToolResult {
+            output: "Image file",
+            image: Option.Some(pi_agent_tools.ToolImage { mime_type: "image/jpeg", bytes: bytes.clone() }),
+        }
+        let stored = app.store_tool_image(mut result, 2)
+        assert stored.len() == 1
+        assert result.image.is_none()
+        assert app.read_session_image(stored[0].blob_id) == Result.Ok(bytes)
+        assert app.store_tool_image(mut result, 3).len() == 0
+    }
+}
+
+test "images use the real terminal environment and Kitty gets PNG data" {
+    provide { ImagesTestHost } {
+        std.sys.Env.Test.set("TERM_PROGRAM", "ghostty")
+        let app = images_app(true)
+        app.ui.screen.start(1)
+        assert app.ui.screen.image_protocol == tui_terminal.ImageProtocol.None
+        app.start_images(1)
+        assert app.ui.screen.image_protocol == tui_terminal.ImageProtocol.Kitty
+        let stored = add_picture(mut app, "jpg", 400, 300, 1)
+        app.show_message_images([stored])
+        let _ = app.ui.advance(2)
+        let rows = app.ui.screen.get_screen_lines()
+        assert app.ui.screen.terminal.take_output().contains("[Loading image]")
+        app.poll_images(IMAGE_IDLE_MS + 1)
+        let _ = app.ui.screen.terminal.take_output()
+        let _ = app.ui.advance(IMAGE_IDLE_MS + 2)
+        let output = app.ui.screen.terminal.take_output()
+        assert output.contains("a=t,f=100,q=2,i=1,")
+        assert output.contains(";iVBORw0KGgo")
+        assert !output.contains("[Loading image]")
+        assert app.ui.screen.get_screen_lines() == rows
+    }
+}
+
+test "images wait for idle convert one per poll and skip those scrolled away" {
+    provide { ImagesTestHost } {
+        let app = kitty_app()
+        for seed in 0u64..3 {
+            app.show_message_images([add_picture(mut app, "gif", 400, 20, seed)])
+        }
+        let _ = app.ui.advance(2)
+        assert app.ui.screen.image_requests.len() == 3
+        app.ui.last_input_ms = 1_000
+        app.poll_images(1_000 + IMAGE_IDLE_MS - 1)
+        assert app.images_feature.previews.len() == 0
+        app.busy = true
+        app.poll_images(5_000)
+        assert app.images_feature.previews.len() == 0
+        app.busy = false
+        app.poll_images(5_001)
+        assert app.images_feature.previews.len() == 1
+        app.poll_images(5_002)
+        assert app.images_feature.previews.len() == 2
+        for line in 0u64..60 {
+            app.ui.add_system_message("line ${line}")
+        }
+        app.ui.screen.scroll_to_bottom()
+        let _ = app.ui.advance(5_003)
+        assert app.ui.screen.image_requests.len() == 0
+        app.poll_images(6_000)
+        assert app.images_feature.previews.len() == 2
+    }
+}
+
+test "images that cannot be shown leave a note" {
+    provide { ImagesTestHost } {
+        let app = kitty_app()
+        let missing = pi_coding_core.ImageRef { blob_id: 77, mime_type: "image/png", width: 400, height: 20, byte_length: 10 }
+        let huge = pi_coding_core.ImageRef { blob_id: 78, mime_type: "image/jpeg", width: 6_000, height: 4_000, byte_length: 10 }
+        app.show_message_images([missing, huge])
+        let _ = app.ui.advance(2)
+        assert screen_text(app).contains("[image/jpeg] 6000x4000 is too large to preview")
+        app.poll_images(1_000)
+        app.poll_images(1_001)
+        let _ = app.ui.screen.terminal.take_output()
+        let _ = app.ui.advance(1_002)
+        assert app.ui.screen.terminal.take_output().contains("[Image could not be loaded]")
+        assert app.ui.screen.image_requests.len() == 0
+    }
+}
+
+test "images convert on the worker while the main loop goes on" {
+    provide { ImagesTestHost } {
+        let app = kitty_app()
+        app.show_message_images([add_picture(mut app, "jpg", 1_600, 1_200, 1)])
+        let _ = app.ui.advance(2)
+        let jobs = std.sync.Channel.new<ImageJob>(1)
+        let done = std.sync.Shared.new_mutex<Vec<ConvertedImage>>([])
+        open_image_lane(mut app, jobs, done)
+        let polls: u64 = 0
+        scope {
+            let worker = fork { convert_queued_images(jobs, done.share()) }
+            let deadline = std.sys.Clock.now() + WORKER_WAIT_NS
+            while app.images_feature.previews.len() == 0 && std.sys.Clock.now() < deadline {
+                app.poll_images(1_000 + polls)
+                polls += 1
+            }
+            close_image_lane(mut app, jobs)
+            assert std.tasks.Task.join(move worker).is_ok()
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Shared.release_mutex(move done)
+        assert polls > 1
+        assert app.images_feature.previews.len() == 1
+        assert app.images_feature.lane == 0
+        assert app.images_feature.converting.is_none()
+    }
+}
+
+priv fn microseconds(nanoseconds: u64) -> u64 {
+    nanoseconds / 1_000
+}
+
+priv fn time_frame(mut app: CodingApp, now_ms: u64) -> u64 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let started = std.perf.now_ns()
+    app.poll_images(now_ms)
+    let _ = app.ui.advance(now_ms)
+    let elapsed = std.perf.now_ns() - started
+    let _ = app.ui.screen.terminal.take_output()
+    elapsed
+}
+
+test "images benchmark with 2500 references" {
+    provide { ImagesTestHost } {
+        let app = kitty_app()
+        let refs = Vec.new<pi_coding_core.ImageRef>()
+        for seed in 0u64..BENCH_FILES {
+            refs.push(add_picture(mut app, "jpg", 1_600, 1_200, seed))
+        }
+        for index in 0u64..BENCH_IMAGES {
+            app.ui.add_user_message("message ${index}")
+            app.show_message_images([refs[index % BENCH_FILES].clone()])
+        }
+        let first = time_frame(mut app, 2)
+        let jobs = std.sync.Channel.new<ImageJob>(1)
+        let done = std.sync.Shared.new_mutex<Vec<ConvertedImage>>([])
+        open_image_lane(mut app, jobs, done)
+        let now_ms: u64 = 1_000
+        let total: u64 = 0
+        let longest: u64 = 0
+        let resize: u64 = 0
+        let converted: u64 = 0
+        scope {
+            let worker = fork { convert_queued_images(jobs, done.share()) }
+            for _ in 0u64..BENCH_SCROLL_FRAMES {
+                now_ms += IMAGE_IDLE_MS
+                app.ui.screen.scroll_by(-7)
+                let frame = time_frame(mut app, now_ms)
+                total += frame
+                longest = std.num.max(longest, frame)
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.millis(BENCH_FRAME_GAP_MS))?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                assert slept
+            }
+            converted = app.images_feature.previews.len()
+            for index in 0u64..BENCH_RESIZE_FRAMES {
+                app.ui.screen.terminal.resize(if index % 2 == 0 { 79 } else { 80 }, 24)
+                app.ui.screen.request_render(true)
+                resize += time_frame(mut app, now_ms)
+            }
+            close_image_lane(mut app, jobs)
+            assert std.tasks.Task.join(move worker).is_ok()
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Shared.release_mutex(move done)
+        let report = "scroll_us=${microseconds(total / BENCH_SCROLL_FRAMES)} longest_us=${microseconds(longest)} resize_us=${microseconds(resize / BENCH_RESIZE_FRAMES)}"
+        assert app.images_feature.preview_bytes <= IMAGE_PREVIEW_CACHE_BYTES_MAX
+        assert app.images_feature.known.len() == BENCH_FILES
+        app.images_feature.previews.clear()
+        app.images_feature.preview_bytes = 0
+        app.ui.screen.set_terminal_environment(tui_terminal.TerminalEnvironment { term_program: "kitty" })
+        let _ = time_frame(mut app, 0)
+        let without_worker = time_frame(mut app, now_ms + IMAGE_IDLE_MS)
+        let peak_mb = (std.perf.peak_rss_bytes() ?? 0) / 1_048_576
+        std.sys.Stdio.eprintln("images=${BENCH_IMAGES} first_us=${microseconds(first)} ${report} converted=${converted} idle_frame_without_worker_us=${microseconds(without_worker)} peak_mb=${peak_mb}")
+        assert first > 0
+    }
+}
+
+test "images read by the model are saved, reloaded and sent back to it" {
+    provide { ImagesTestHost } {
+        assert test_mkdir("/ws")
+        let bytes = picture_file("jpg", 40, 30, 1)
+        std.sys.Fs.write("/ws/shot.jpg", bytes.clone())?
+        let app = images_app(true)
+        app.config.auto_approve = true
+        app.session.record_user_message("look at shot.jpg", 1)
+        let call = pi_provider.ProviderToolCall { id: "call-1", name: "read", arguments_json: "{\"path\":\"shot.jpg\"}" }
+        let _ = app.session.record_assistant_result(pi_provider.ProviderStreamResult { tool_calls: [call.clone()] }, 2)
+        app.begin_busy("Working", 3)
+        assert app.execute_tool_call(call, 3)
+        app.release_session()
+        let reloaded = images_app(true)
+        reloaded.load_session_by_id("pictures", 4)
+        let expected = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+        for request in [app.build_turn_request(), reloaded.build_turn_request()] {
+            assert request.messages.len() == 3
+            assert request.messages[2].images.len() == 1
+            assert request.messages[2].images[0].mime_type == "image/jpeg"
+            assert request.messages[2].images[0].data == expected
+        }
+        assert reloaded.images_feature.known.len() == 1
+        reloaded.release_session()
+    }
+}

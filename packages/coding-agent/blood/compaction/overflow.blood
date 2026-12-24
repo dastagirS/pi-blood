@@ -1,0 +1,240 @@
+namespace pi_agent_compaction
+
+priv const ERROR_SCAN_BYTES_MAX: u64 = 16_384
+priv const STATUS_DIGIT_COUNT: u64 = 3
+priv const STATUS_PAYLOAD_TOO_LARGE: u64 = 413
+priv const STATUS_TOO_MANY_REQUESTS: u64 = 429
+priv const REQUEST_TOO_LARGE_CODE: str = "request_too_large"
+
+priv const OVERFLOW_PATTERNS: [str; 27] = [
+    "prompt [is ]too long",
+    "prompt exceeds max length",
+    "decoded body exceeds # bytes",
+    "input is too long for requested model",
+    "exceeds the context window",
+    "exceeds [the ][model's ][models ]maximum context length of # token",
+    "exceeds [the ][model's ][models ]maximum context length[ ](#)",
+    "context window exceeded",
+    "maximum prompt length is #",
+    "reduce the length of the messages",
+    "maximum context length is # tokens",
+    "exceeds [the ]maximum allowed input length of # token",
+    "input (# tokens) is longer than the model's context length (# tokens)",
+    "input (# tokens) is longer than the models context length (# tokens)",
+    "exceeds the limit of #",
+    "exceeds the available context size",
+    "greater than the context length",
+    "context window exceeds limit",
+    "exceeded model token limit",
+    "too large for model with # maximum context length",
+    "prompt has # token[s], but the configured context size is # token",
+    "model_context_window_exceeded",
+    "range of input length should be",
+    "context[_][ ]length[_][ ]exceeded",
+    "too many tokens",
+    "token limit exceeded",
+    "exceed context limit: #",
+]
+
+@derive(Copy)
+priv struct ErrorPrefix {
+    status: u64 = 0
+    body_index: u64 = 0
+}
+
+pub fn is_context_overflow(
+    config: view pi_provider.ProviderConfig,
+    result: view pi_provider.ProviderStreamResult,
+) -> bool {
+    match result.status {
+        pi_provider.ProviderStatus.Aborted => false,
+        pi_provider.ProviderStatus.Failed => {
+            is_context_overflow_message(config.provider_id, result.error_message)
+                || (result.status_code == STATUS_PAYLOAD_TOO_LARGE && !is_rate_limit(result.error_message))
+        },
+        pi_provider.ProviderStatus.Ok => {
+            let context_window = config.model.context_window
+            if context_window == 0 {
+                return false
+            }
+            let prompt_tokens = usage_prompt_tokens(config.api, result.usage)
+            match result.stop_reason {
+                pi_provider.StopReason.Stop => prompt_tokens > context_window,
+                pi_provider.StopReason.Length => {
+                    result.usage.output_tokens == 0 && prompt_tokens >= context_window - context_window / 100
+                },
+                _ => false,
+            }
+        },
+    }
+}
+
+pub fn is_context_overflow_message(provider_id: str, error_message: str) -> bool {
+    let text = normalized_error(error_message)
+    let prefix = parse_error_prefix(text)
+    let body: view str = text[prefix.body_index..]
+    if prefix.status == STATUS_TOO_MANY_REQUESTS || is_rate_limit_body(body) {
+        return false
+    }
+    if prefix.status == STATUS_PAYLOAD_TOO_LARGE || (prefix.status == 0 && starts_with_payload_too_large(body)) {
+        return true
+    }
+    if provider_id == "cerebras" && text == "http 400 error" {
+        return true
+    }
+    for pattern in OVERFLOW_PATTERNS {
+        if contains_pattern(body, pattern) {
+            return true
+        }
+    }
+    contains_input_count_overflow(body) || contains_request_too_large_code(body)
+}
+
+priv fn is_rate_limit(error_message: str) -> bool {
+    let text = normalized_error(error_message)
+    let prefix = parse_error_prefix(text)
+    is_rate_limit_body(text[prefix.body_index..])
+}
+
+priv fn normalized_error(error_message: str) -> str {
+    let end = std.text.floor_char_boundary(error_message, std.num.min<u64>(error_message.len(), ERROR_SCAN_BYTES_MAX))
+    let scanned: str = error_message[..end].clone()
+    std.text.ascii_lower_str(scanned.trim())
+}
+
+priv fn parse_error_prefix(text: str) -> ErrorPrefix {
+    if text.starts_with("provider error: ") {
+        return ErrorPrefix { body_index: "provider error: ".len() }
+    }
+    let digits_index = "http ".len()
+    let digits_end = digits_index + STATUS_DIGIT_COUNT
+    if !text.starts_with("http ") || text.len() < digits_end {
+        return ErrorPrefix {}
+    }
+    let status: u64 = 0
+    for i in digits_index..digits_end {
+        let byte = text.byte(i)
+        if !std.text.is_ascii_digit(byte) {
+            return ErrorPrefix {}
+        }
+        status = status * 10 + (byte - '0').to_u64()
+    }
+    if std.text.matches_at(text, digits_end, ": ") {
+        return ErrorPrefix { status, body_index: digits_end + ": ".len() }
+    }
+    if text.len() == digits_end || std.text.matches_at(text, digits_end, " error") {
+        return ErrorPrefix { status, body_index: digits_end }
+    }
+    ErrorPrefix {}
+}
+
+priv fn is_rate_limit_body(body: str) -> bool {
+    body.starts_with("throttling error:")
+        || body.starts_with("service unavailable:")
+        || body.contains("rate limit")
+        || body.contains("too many requests")
+}
+
+priv fn starts_with_payload_too_large(body: str) -> bool {
+    if body.starts_with("413") {
+        return body.len() == STATUS_DIGIT_COUNT
+            || body.byte(STATUS_DIGIT_COUNT) == ':'
+            || std.text.is_ascii_space(body.byte(STATUS_DIGIT_COUNT))
+    }
+    let label_end = body.find(" api error (413):") catch {
+        NotFound { .. } => return false,
+    }
+    if label_end == 0 {
+        return false
+    }
+    for i in 0..label_end {
+        let byte = body.byte(i)
+        if !is_word_byte(byte) && byte != ' ' && byte != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_input_count_overflow(body: str) -> bool {
+    for line in body.lines() {
+        let count_index = line.find("input token count") catch {
+            NotFound { .. } => continue,
+        }
+        let tail: view str = line[count_index..]
+        if tail.contains("exceeds the maximum") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_request_too_large_code(body: str) -> bool {
+    let from: u64 = 0
+    while from < body.len() {
+        let index = body.find_from(REQUEST_TOO_LARGE_CODE, from) catch {
+            NotFound { .. } => return false,
+        }
+        let end = index + REQUEST_TOO_LARGE_CODE.len()
+        let starts_word = index == 0 || !is_word_byte(body.byte(index - 1))
+        let ends_word = end == body.len() || !is_word_byte(body.byte(end))
+        if starts_word && ends_word {
+            return true
+        }
+        from = end
+    }
+    false
+}
+
+priv fn is_word_byte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_'
+}
+
+priv fn contains_pattern(text: [u8], pattern: [u8]) -> bool {
+    for start in 0..text.len() {
+        if text[start] == pattern[0] && pattern_matches_at(text, start, pattern) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pattern_matches_at(text: [u8], start: u64, pattern: [u8]) -> bool {
+    let at = start
+    let index: u64 = 0
+    while index < pattern.len() {
+        if pattern[index] == '#' {
+            let number_start = at
+            while at < text.len() && (std.text.is_ascii_digit(text[at]) || text[at] == ',') {
+                at += 1
+            }
+            if at == number_start {
+                return false
+            }
+            index += 1
+        } else if pattern[index] == '[' {
+            index += 1
+            let optional_at = at
+            let is_present = true
+            while index < pattern.len() && pattern[index] != ']' {
+                if optional_at < text.len() && text[optional_at] == pattern[index] {
+                    optional_at += 1
+                } else {
+                    is_present = false
+                }
+                index += 1
+            }
+            if is_present {
+                at = optional_at
+            }
+            index += 1
+        } else {
+            if at >= text.len() || text[at] != pattern[index] {
+                return false
+            }
+            at += 1
+            index += 1
+        }
+    }
+    true
+}

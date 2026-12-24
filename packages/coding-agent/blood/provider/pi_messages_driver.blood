@@ -73,15 +73,8 @@ pub fn pi_messages_stream(
     let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
     let max_attempts: u64 = max_retries_capped + 1u64
 
-    let payload_result: Result<str, std.json.Bad> = try {
-        Result.Ok { value: pi_messages_encode_request(config, request)? }
-    } catch {
-        error => Result.Err { error },
-    }
-    let payload: str = match payload_result {
-        Result.Ok { value } => value,
-        Result.Err { error } => {
-            let _ = error
+    let payload: str = pi_messages_encode_request(config, request) catch {
+        std.json.Bad { .. } => {
             let message: str = "Failed to encode pi-messages request JSON"
             let _ = on_event(ProviderEvent.Error {
                 message: message.clone(),
@@ -99,14 +92,8 @@ pub fn pi_messages_stream(
         },
     }
 
-    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
-        Result.Ok { value: pi_messages_build_request(endpoint, api_key, payload, request.timeout_ms)? }
-    } catch {
-        error => Result.Err { error },
-    }
-    let base_request: http.ClientRequest = match built_request {
-        Result.Ok { value } => value,
-        Result.Err { error } => {
+    let base_request: http.ClientRequest = pi_messages_build_request(endpoint, api_key, move payload, request.timeout_ms) catch {
+        error => {
             let _ = error
             let message: str = "Invalid pi-messages request headers"
             let _ = on_event(ProviderEvent.Error {
@@ -144,6 +131,7 @@ pub fn pi_messages_stream(
         )
         let emitted: bool = outcome.emitted
         let result: ProviderStreamResult = outcome.result
+        result.error_message = without_request_secrets(base_request, result.error_message)
         result.attempts = attempt
         let failed: bool = match result.status {
             ProviderStatus.Failed => true,
@@ -241,7 +229,7 @@ priv fn pi_messages_valid_json_object(raw: str) -> str {
 priv fn pi_messages_build_request(
     endpoint: str,
     api_key: str,
-    payload: str,
+    move payload: str,
     timeout_ms: u64,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
     let effective_timeout: u64 = pi_messages_effective_timeout_ms(timeout_ms)
@@ -256,7 +244,7 @@ priv fn pi_messages_build_request(
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
     let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
     let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
-    let request: http.ClientRequest = request.with_json_body(payload)
+    let request: http.ClientRequest = request_with_json_payload(move request, move payload)
     if !api_key.is_empty() {
         return request.with_bearer(api_key)?
     }
@@ -503,6 +491,28 @@ priv fn pi_messages_write_message_entry(mut w: std.json.Writer, role: str, conte
     w.end_object()
 }
 
+priv fn pi_messages_write_image(mut w: std.json.Writer, image: view ProviderImage) {
+    w.begin_object()
+    w.field_str("type", "image")
+    w.field_str("data", image.data)
+    w.field_str("mimeType", image.mime_type)
+    w.end_object()
+}
+
+priv fn pi_messages_write_user_entry(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool) {
+    if message.images.is_empty() {
+        pi_messages_write_message_entry(mut w, "user", message.content)
+        return
+    }
+    w.begin_object()
+    w.field_str("role", "user")
+    image_write_content(mut w, message, accepts_images, !message.content.is_empty(), "text", { mut out, image =>
+        pi_messages_write_image(mut out, image)
+    })
+    w.field_u64("timestamp", 0u64)
+    w.end_object()
+}
+
 priv fn pi_messages_write_leading_system_entry(
     mut w: std.json.Writer,
     request: view ProviderRequest,
@@ -579,17 +589,27 @@ priv fn pi_messages_write_assistant_entry(
     w.end_object()
 }
 
-priv fn pi_messages_write_tool_result_entry(mut w: std.json.Writer, message: view ProviderMessage) {
+priv fn pi_messages_write_tool_result_entry(
+    mut w: std.json.Writer,
+    message: view ProviderMessage,
+    accepts_images: bool,
+) {
     w.begin_object()
     w.field_str("role", "toolResult")
     w.field_str("toolCallId", message.tool_call_id)
     w.field_str("toolName", message.tool_name)
     w.key("content")
     w.begin_array()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", message.content)
-    w.end_object()
+    if message.images.is_empty() || !message.content.is_empty() {
+        image_write_text_block(mut w, "text", message.content)
+    }
+    if accepts_images {
+        for image in message.images {
+            pi_messages_write_image(mut w, image)
+        }
+    } else if !message.images.is_empty() && message.content != IMAGE_TOOL_OMITTED_NOTE {
+        image_write_text_block(mut w, "text", IMAGE_TOOL_OMITTED_NOTE)
+    }
     w.end_array()
     w.field_bool("isError", message.is_error)
     w.field_u64("timestamp", 0u64)
@@ -603,7 +623,7 @@ priv fn pi_messages_encode_request(
     let api_name: str = provider_api_name(config.api)
     let provider_id: str = if config.provider_id.is_empty() { config.model.provider } else { config.provider_id }
     let model_id: str = config.model.id
-    let w: std.json.Writer = std.json.Writer.new()
+    let w: std.json.Writer = request_json_writer(request)
     w.begin_object()
     w.field_str("model", model_id)
     w.key("context")
@@ -618,11 +638,11 @@ priv fn pi_messages_encode_request(
             ProviderRole.System => {
                 pi_messages_write_message_entry(mut w, "system", message.content)
             },
-            ProviderRole.User => pi_messages_write_message_entry(mut w, "user", message.content),
+            ProviderRole.User => pi_messages_write_user_entry(mut w, message, config.model.supports_images),
             ProviderRole.Assistant => {
                 pi_messages_write_assistant_entry(mut w, message, api_name, provider_id, model_id)?
             },
-            ProviderRole.Tool => pi_messages_write_tool_result_entry(mut w, message),
+            ProviderRole.Tool => pi_messages_write_tool_result_entry(mut w, message, config.model.supports_images),
         }
     }
     w.end_array()
@@ -1324,9 +1344,8 @@ priv fn pi_messages_run_attempt(
     on_event: ProviderEvent -> bool,
 ) -> PiMessagesAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let stream_config: http.StreamConfig = pi_messages_stream_config()
-    let request_copy: http.ClientRequest = base_request.clone()
     let opened: Result<http.HttpStream, http.ClientError> = try {
-        Result.Ok { value: pi_messages_open_stream(request_copy, cancel, stream_config)? }
+        Result.Ok { value: pi_messages_open_stream(base_request, cancel, stream_config)? }
     } catch {
         error => Result.Err { error },
     }

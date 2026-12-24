@@ -1,0 +1,142 @@
+namespace pi_agent_login
+
+priv const DEVICE_START_BODY: str = "{\"device_code\":\"device-SECRET-dddd\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://login.example/device\",\"verification_uri_complete\":\"https://login.example/device?c=1\",\"expires_in\":600,\"interval\":5}"
+
+test "the device flow waits while pending, slows down, then stores the credential" {
+    provide { LoginTestHost } {
+        let server = open_mock([
+            mock_ok(DEVICE_START_BODY),
+            mock_bad("{\"error\":\"authorization_pending\"}"),
+            mock_bad("{\"error\":\"slow_down\"}"),
+            mock_bad("{\"error\":\"slow_down\",\"interval\":7}"),
+            mock_ok(token_body(TEST_ACCESS)),
+        ])?
+        defer close_mock(move server)
+        let flow = begin_login(test_options("xai", "device-code", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.WaitingForDevice
+        assert flow.user_code == "ABCD-1234"
+        assert flow.url == "https://login.example/device?c=1"
+        assert flow.interval_ns == 5_000_000_000
+        assert flow.not_before_ns > std.sys.Clock.now() + 4_000_000_000
+        assert flow.poll() == LoginPhase.WaitingForDevice
+        assert server.requests.len() == 1
+        flow.not_before_ns = 0
+        drive(mut flow, mut server, 2)
+        assert flow.phase == LoginPhase.WaitingForDevice
+        assert flow.interval_ns == 5_000_000_000
+        flow.not_before_ns = 0
+        drive(mut flow, mut server, 3)
+        assert flow.interval_ns == 10_000_000_000
+        flow.not_before_ns = 0
+        drive(mut flow, mut server, 4)
+        assert flow.interval_ns == 7_000_000_000
+        flow.not_before_ns = 0
+        drive(mut flow, mut server, 5)
+        assert flow.phase == LoginPhase.Succeeded
+        assert server.requests[1].contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code")
+        assert server.requests[1].contains("device_code=${TEST_DEVICE_CODE}")
+        assert pi_provider.Credential.access_value(stored_credential(MEMORY_AUTH_PATH, "xai")) == TEST_ACCESS
+        assert flow.user_code.is_empty()
+    }
+}
+
+test "device logins report expiry, denial, cancel and unsafe pages" {
+    provide { LoginTestHost } {
+        for code in ["expired_token", "access_denied", "${TEST_CODE}"] {
+            let server = open_mock([mock_ok(DEVICE_START_BODY), mock_bad("{\"error\":\"${code}\",\"error_description\":\"${TEST_CODE}\"}")])?
+            defer close_mock(move server)
+            let flow = begin_login(test_options("kimi-coding", "device-code", MEMORY_AUTH_PATH), server.origin)?
+            defer { let _ = flow.cancel() }
+            drive(mut flow, mut server, 1)
+            flow.not_before_ns = 0
+            drive(mut flow, mut server, 2)
+            assert flow.phase == LoginPhase.Failed
+            assert flow.error.kind == if code == "expired_token" { LoginErrorKind.Expired } else if code == "access_denied" { LoginErrorKind.Denied } else { LoginErrorKind.Rejected }
+            assert !has_secret(flow.error.message)
+        }
+        let server = open_mock([mock_ok(DEVICE_START_BODY), mock_ok(DEVICE_START_BODY), mock_ok("{\"device_code\":\"d\",\"user_code\":\"u\",\"verification_uri\":\"file:///etc/passwd\",\"expires_in\":600}")])?
+        defer close_mock(move server)
+        let late = begin_login(test_options("xai", "device-code", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = late.cancel() }
+        drive(mut late, mut server, 1)
+        late.deadline_ns = std.sys.Clock.now()
+        assert late.poll() == LoginPhase.Failed
+        assert late.error.kind == LoginErrorKind.Expired
+        let stopped = begin_login(test_options("xai", "device-code", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = stopped.cancel() }
+        drive(mut stopped, mut server, 2)
+        assert stopped.cancel()
+        assert stopped.phase == LoginPhase.Cancelled
+        assert stopped.secrets.device_code.is_empty()
+        let unsafe_page = begin_login(test_options("xai", "device-code", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = unsafe_page.cancel() }
+        drive(mut unsafe_page, mut server, 3)
+        assert unsafe_page.phase == LoginPhase.Failed
+        assert unsafe_page.url.is_empty()
+        assert !std.sys.Fs.exists(MEMORY_AUTH_PATH)?
+    }
+}
+
+test "codex, radius and meta device logins finish" {
+    provide { LoginTestHost } {
+        let codex = test_jwt("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-2\"}}")
+        let codex_replies: Vec<str> = [
+            mock_ok("{\"device_auth_id\":\"device-SECRET-dddd\",\"user_code\":\"WXYZ\",\"interval\":\"5\"}"),
+            mock_reply("403 Forbidden", "", "{}"),
+            mock_ok("{\"authorization_code\":\"${TEST_CODE}\",\"code_verifier\":\"v\"}"),
+            mock_ok(token_body(codex)),
+        ]
+        let radius_replies: Vec<str> = [mock_ok(DEVICE_START_BODY), mock_ok(token_body(TEST_ACCESS))]
+        let meta_replies: Vec<str> = [mock_ok(DEVICE_START_BODY), mock_ok("{\"access_token\":\"${TEST_REFRESH}\"}"), mock_ok("{\"api_key\":\"${TEST_ACCESS}\"}")]
+        for provider in ["openai-codex", "radius", "meta"] {
+            let server = open_mock(if provider == "openai-codex" { codex_replies.clone() } else if provider == "radius" { radius_replies.clone() } else { meta_replies.clone() })?
+            defer close_mock(move server)
+            let flow = begin_login(test_options(provider, "device-code", MEMORY_AUTH_PATH), server.origin)?
+            defer { let _ = flow.cancel() }
+            for count in 1..=server.replies.len() {
+                drive(mut flow, mut server, count)
+                flow.not_before_ns = 0
+            }
+            assert flow.error.message == ""
+            assert flow.phase == LoginPhase.Succeeded
+        }
+        assert pi_provider.Credential.account_value(stored_credential(MEMORY_AUTH_PATH, "openai-codex")) == "acct-2"
+        let meta = stored_credential(MEMORY_AUTH_PATH, "meta")
+        assert pi_provider.Credential.access_value(meta) == TEST_ACCESS
+        assert pi_provider.Credential.refresh_value(meta) == TEST_REFRESH
+    }
+}
+
+test "copilot login loads models, enables policies and records the enterprise domain" {
+    provide { LoginTestHost } {
+        let server = open_mock([
+            mock_ok(DEVICE_START_BODY),
+            mock_ok("{\"access_token\":\"${TEST_REFRESH}\"}"),
+            mock_ok("{\"token\":\"${TEST_ACCESS}\",\"expires_at\":9999999999}"),
+            mock_reply("429 Too Many Requests", "Retry-After: 0\r\n", "{}"),
+            mock_ok("{\"data\":[{\"id\":\"claude-haiku-4.5\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"unconfigured\"}},{\"id\":\"off\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"disabled\"}},{\"id\":\"judge\",\"capabilities\":{\"type\":\"decisions\"}}]}"),
+            mock_ok("{}"),
+        ])?
+        defer close_mock(move server)
+        let options = test_options("github-copilot", "device-code", MEMORY_AUTH_PATH)
+        options.enterprise_domain = "https://company.ghe.com/login"
+        let flow = begin_login(options, server.origin)?
+        defer { let _ = flow.cancel() }
+        for count in 1..=server.replies.len() {
+            drive(mut flow, mut server, count)
+            flow.not_before_ns = 0
+        }
+        assert flow.error.message == ""
+        assert flow.phase == LoginPhase.Succeeded
+        assert server.requests.len() == 6
+        assert server.requests[5].starts_with("POST /models/claude-haiku-4.5/policy ")
+        let saved = stored_credential(MEMORY_AUTH_PATH, "github-copilot")
+        assert pi_provider.Credential.extra_raw(saved, "availableModelIds") == Option.Some("[\"claude-haiku-4.5\"]")
+        assert pi_provider.Credential.extra_raw(saved, "availableClassifierModelIds") == Option.Some("[\"judge\"]")
+        assert pi_provider.Credential.extra_string(saved, "enterpriseUrl") == Option.Some("company.ghe.com")
+        assert copilot_base_url("tid=1;proxy-ep=proxy.individual.githubcopilot.com;x=1", "github.com") == COPILOT_INDIVIDUAL_URL
+        assert copilot_base_url("tid=1;proxy-ep=evil.example/path", "github.com") == COPILOT_INDIVIDUAL_URL
+    }
+}

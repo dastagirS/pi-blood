@@ -1,0 +1,191 @@
+namespace pi_agent_login
+
+priv const KIMI_RETRIES_MAX: u64 = 3
+priv const KIMI_RETRY_BASE_NS: u64 = 1_000_000_000
+priv const LOCK_FILE_MODE: u32 = 0o600
+
+pub fn needs_refresh(provider: str) -> Result<bool, LoginError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    needs_refresh_at(pi_provider.auth_path(), provider)
+}
+
+pub fn needs_refresh_at(path: str, provider: str) -> Result<bool, LoginError> needs { std.sys.Fs, std.sys.Clock } {
+    match pi_provider.load_auth_credential_at(path, provider) {
+        Result.Ok(stored) => match stored {
+            Option.Some(credential) => Result.Ok(pi_provider.oauth_needs_refresh(credential, now_unix_ms())),
+            Option.None => Result.Ok(false),
+        },
+        Result.Err(error) => Result.Err(storage_error(error)),
+    }
+}
+
+pub fn start_refresh(options: LoginOptions) -> Result<LoginFlow, LoginError>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    start_refresh_against(options, "")
+}
+
+priv fn start_refresh_against(options: LoginOptions, mock_origin: str) -> Result<LoginFlow, LoginError>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(account) = account_of(options.provider) else {
+        return Result.Err(login_error(LoginErrorKind.Unsupported, "This provider has no sign-in to renew"))
+    }
+    match new_flow(options, account, LoginMethodKind.Browser, Stage.RefreshLock, mock_origin) {
+        Result.Ok(flow) => {
+            flow.refreshing = true
+            flow.message = "Renewing the ${account_label(account)} sign-in"
+            Result.Ok(flow)
+        },
+        Result.Err(error) => Result.Err(error),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LockState {
+    Held,
+    Busy,
+    Broken,
+}
+
+priv fn try_refresh_lock(mut io: FlowIo, path: str) -> LockState needs { std.sys.Fs } {
+    if io.lock.is_none() {
+        let opened: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNoFollow, LOCK_FILE_MODE)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match move opened {
+            Option.Some(fd) => match move std.mem.replace<Option<std.os.Fd>>(mut io.lock, Option.Some(move fd)) {
+                Option.Some(old) => std.sys.Fs.close_quiet(move old),
+                Option.None => (),
+            },
+            Option.None => return LockState.Broken,
+        }
+    }
+    match io.lock {
+        Option.Some(fd) => try {
+            std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+            LockState.Held
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { LockState.Busy } else { LockState.Broken },
+        },
+        Option.None => LockState.Broken,
+    }
+}
+
+priv fn step_refresh_lock(mut flow: LoginFlow, mut io: FlowIo) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let stored: Option<pi_provider.Credential> = match pi_provider.load_auth_credential_at(flow.auth_path, flow.provider) {
+        Result.Ok(value) => value,
+        Result.Err(error) => {
+            fail_flow(mut flow, storage_error(error))
+            return
+        },
+    }
+    if !is_oauth_credential(stored) {
+        fail_flow(mut flow, login_error(LoginErrorKind.NotConfigured, "There is no ${account_label(flow.account)} sign-in to renew"))
+        return
+    }
+    match try_refresh_lock(mut io, "${flow.auth_path}.${flow.provider}.refresh.lock") {
+        LockState.Busy => return,
+        LockState.Broken => {
+            fail_flow(mut flow, login_error(LoginErrorKind.Storage, "Could not lock the credential file"))
+            return
+        },
+        LockState.Held => (),
+    }
+    match pi_provider.load_auth_credential_at(flow.auth_path, flow.provider) {
+        Result.Ok(current) => match current {
+            Option.Some(credential) => begin_refresh(mut flow, credential),
+            Option.None => fail_flow(mut flow, login_error(LoginErrorKind.NotConfigured, "There is no ${account_label(flow.account)} sign-in to renew")),
+        },
+        Result.Err(error) => fail_flow(mut flow, storage_error(error)),
+    }
+}
+
+priv fn is_oauth_credential(stored: Option<pi_provider.Credential>) -> bool {
+    match stored {
+        Option.Some(credential) => pi_provider.Credential.is_oauth(credential),
+        Option.None => false,
+    }
+}
+
+priv fn begin_refresh(mut flow: LoginFlow, credential: pi_provider.Credential) needs { std.sys.Clock, std.sys.Random } {
+    if !pi_provider.oauth_needs_refresh(credential, now_unix_ms()) || flow.account == Account.OpenRouter {
+        finish_flow(mut flow, LoginPhase.Succeeded, "The ${account_label(flow.account)} sign-in is up to date")
+        return
+    }
+    flow.secrets.refresh = pi_provider.Credential.refresh_value(credential)
+    if !is_secret(flow.secrets.refresh) {
+        fail_flow(mut flow, sign_in_again(flow.account))
+        return
+    }
+    let stage = match flow.account {
+        Account.Copilot => Stage.CopilotToken,
+        Account.Meta => Stage.MetaKey,
+        _ => Stage.Refresh,
+    }
+    match flow.account {
+        Account.OpenAi => {
+            flow.client_id = pi_provider.Credential.extra_string(credential, "clientId").unwrap_or("")
+            if !is_secret(flow.client_id) {
+                fail_flow(mut flow, sign_in_again(flow.account))
+                return
+            }
+        },
+        Account.Copilot => {
+            let enterprise = pi_provider.Credential.extra_string(credential, "enterpriseUrl").unwrap_or("")
+            flow.copilot.domain = if enterprise.is_empty() { COPILOT_DEFAULT_DOMAIN } else { url_host(enterprise) ?? COPILOT_DEFAULT_DOMAIN }
+        },
+        Account.Radius => {
+            let issuer = pi_provider.Credential.extra_string(credential, "gateway").unwrap_or("")
+            if !issuer.is_empty() && issuer != flow.origin {
+                fail_flow(mut flow, login_error(LoginErrorKind.SignInAgain, "This Radius sign-in belongs to another gateway. Sign in to Radius again"))
+                return
+            }
+        },
+        Account.GoogleUltra => {
+            flow.secrets.dpop_scalar = json_text_or_empty(pi_provider.Credential.extra_raw(credential, "dpopKey").unwrap_or(""), "d")
+            flow.secrets.dpop_nonce = pi_provider.Credential.extra_string(credential, "dpopNonce").unwrap_or("")
+            flow.secrets.nonce = random_token(STATE_BYTES).unwrap_or("")
+            if dpop_scalar(flow.secrets.dpop_scalar).is_none() || flow.secrets.nonce.is_empty() {
+                fail_flow(mut flow, sign_in_again(flow.account))
+                return
+            }
+        },
+        _ => (),
+    }
+    let spec = refresh_spec(flow, now_unix_ms())
+    let message = flow.message.clone()
+    queue_request(mut flow, stage, move spec, message)
+}
+
+priv fn refresh_spec(flow: LoginFlow, now_ms: u64) -> HttpSpec {
+    let refresh = flow.secrets.refresh
+    match flow.account {
+        Account.Anthropic => json_spec(ANTHROPIC_TOKEN_URL, refresh_fields(ANTHROPIC_CLIENT_ID, refresh)),
+        Account.OpenAi => {
+            let fields = refresh_fields(flow.client_id, refresh)
+            fields.push(("resource", CHATGPT_RESOURCE))
+            form_spec(CHATGPT_TOKEN_URL, fields)
+        },
+        Account.Codex => form_spec(CODEX_TOKEN_URL, refresh_fields(CODEX_CLIENT_ID, refresh)),
+        Account.Copilot => copilot_token_spec(flow),
+        Account.GoogleUltra => google_refresh_spec(flow, now_ms),
+        Account.Kimi => form_spec("${flow.origin}/api/oauth/token", refresh_fields(KIMI_CLIENT_ID, refresh)),
+        Account.Meta => meta_key_spec(refresh),
+        Account.Radius => form_spec("${flow.origin}/v1/oauth/token", refresh_fields(RADIUS_CLIENT_ID, refresh)),
+        Account.Xai => form_spec(XAI_TOKEN_URL, refresh_fields(XAI_CLIENT_ID, refresh)),
+        Account.OpenRouter => HttpSpec {},
+    }
+}
+
+priv fn retry_kimi(mut flow: LoginFlow) -> bool needs { std.sys.Clock } {
+    if flow.retries >= KIMI_RETRIES_MAX {
+        return false
+    }
+    let delay_ns = KIMI_RETRY_BASE_NS << flow.retries
+    flow.retries += 1
+    let spec = refresh_spec(flow, now_unix_ms())
+    let message = flow.message.clone()
+    queue_request(mut flow, Stage.Refresh, move spec, message)
+    flow.not_before_ns = std.sys.Clock.now() + delay_ns
+    true
+}

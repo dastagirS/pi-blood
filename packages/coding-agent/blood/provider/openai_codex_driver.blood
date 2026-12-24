@@ -104,15 +104,8 @@ pub fn openai_codex_stream(
     let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
     let max_attempts: u64 = max_retries_capped + 1u64
 
-    let payload_result: Result<str, std.json.Bad> = try {
-        Result.Ok { value: codex_encode_request(config.model.id, request, max_tokens)? }
-    } catch {
-        error => Result.Err { error },
-    }
-    let payload: str = match payload_result {
-        Result.Ok { value } => value,
-        Result.Err { error } => {
-            let _ = error
+    let payload: str = codex_encode_request(config.model.id, request, max_tokens, config.model.supports_images) catch {
+        std.json.Bad { .. } => {
             let message: str = "Failed to encode OpenAI Codex request JSON"
             return codex_preflight_failure(on_event, message)
         },
@@ -125,14 +118,8 @@ pub fn openai_codex_stream(
         account_id,
         session_id,
     }
-    let built_request: Result<http.ClientRequest, http.InvalidHeader> = try {
-        Result.Ok { value: codex_build_request(auth, payload, effective_timeout_ms)? }
-    } catch {
-        error => Result.Err { error },
-    }
-    let base_request: http.ClientRequest = match built_request {
-        Result.Ok { value } => value,
-        Result.Err { error } => {
+    let base_request: http.ClientRequest = codex_build_request(auth, move payload, effective_timeout_ms) catch {
+        error => {
             let _ = error
             let message: str = "Invalid OpenAI Codex request headers"
             return codex_preflight_failure(on_event, message)
@@ -161,6 +148,7 @@ pub fn openai_codex_stream(
         let emitted: bool = outcome.emitted
         let retry_after_ms: Option<u64> = outcome.retry_after_ms
         let result: ProviderStreamResult = outcome.result
+        result.error_message = without_request_secrets(base_request, result.error_message)
         result.attempts = attempt
         let failed: bool = match result.status {
             ProviderStatus.Failed => true,
@@ -405,19 +393,6 @@ priv fn codex_write_developer_message(mut w: std.json.Writer, text: str) {
     w.end_object()
 }
 
-priv fn codex_write_user_message(mut w: std.json.Writer, message: view ProviderMessage) {
-    w.begin_object()
-    w.field_str("role", "user")
-    w.key("content")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("type", "input_text")
-    w.field_str("text", message.content)
-    w.end_object()
-    w.end_array()
-    w.end_object()
-}
-
 priv fn codex_write_assistant_message(
     mut w: std.json.Writer,
     message: view ProviderMessage,
@@ -461,18 +436,11 @@ priv fn codex_write_assistant_message(
     }
 }
 
-priv fn codex_write_tool_message(mut w: std.json.Writer, message: view ProviderMessage) {
-    w.begin_object()
-    w.field_str("type", "function_call_output")
-    w.field_str("call_id", message.tool_call_id)
-    w.field_str("output", message.content)
-    w.end_object()
-}
-
 priv fn codex_write_input_item(
     mut w: std.json.Writer,
     message: view ProviderMessage,
     message_index: u64,
+    accepts_images: bool,
 ) {
     match message.role {
         ProviderRole.System => {
@@ -480,9 +448,9 @@ priv fn codex_write_input_item(
                 codex_write_developer_message(mut w, message.content)
             }
         },
-        ProviderRole.User => codex_write_user_message(mut w, message),
+        ProviderRole.User => image_write_responses_user(mut w, message, accepts_images),
         ProviderRole.Assistant => codex_write_assistant_message(mut w, message, message_index),
-        ProviderRole.Tool => codex_write_tool_message(mut w, message),
+        ProviderRole.Tool => image_write_responses_tool_output(mut w, message, accepts_images),
     }
 }
 
@@ -500,10 +468,11 @@ priv fn codex_encode_request(
     configured_model_id: str,
     request: view ProviderRequest,
     max_tokens: Option<u64>,
+    accepts_images: bool,
 ) -> str fails { std.json.Bad } {
     let trimmed_model: str = configured_model_id.trim()
     let model_id: str = if trimmed_model.is_empty() { CODEX_DEFAULT_MODEL_ID.clone() } else { trimmed_model }
-    let w: std.json.Writer = std.json.Writer.new()
+    let w: std.json.Writer = request_json_writer(request)
     w.begin_object()
     w.field_str("model", model_id)
     w.field_bool("store", false)
@@ -525,7 +494,7 @@ priv fn codex_encode_request(
     }
     let message_index: u64 = 0u64
     for message in request.messages {
-        codex_write_input_item(mut w, message, message_index)
+        codex_write_input_item(mut w, message, message_index, accepts_images)
         message_index += 1u64
     }
     w.end_array()
@@ -551,7 +520,7 @@ priv fn codex_encode_request(
 
 priv fn codex_build_request(
     auth: CodexRequestAuth,
-    payload: str,
+    move payload: str,
     effective_timeout_ms: u64,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
     let timeout: http.ClientTimeout = http.ClientTimeout {
@@ -572,9 +541,9 @@ priv fn codex_build_request(
     if !auth.session_id.is_empty() {
         let request: http.ClientRequest = request.with_header(CODEX_SESSION_HEADER, auth.session_id)?
         let request: http.ClientRequest = request.with_header(CODEX_CLIENT_REQUEST_HEADER, auth.session_id)?
-        return request.with_json_body(payload)
+        return request_with_json_payload(move request, move payload)
     }
-    request.with_json_body(payload)
+    request_with_json_payload(move request, move payload)
 }
 
 priv fn codex_stream_config() -> http.StreamConfig {
@@ -1959,9 +1928,8 @@ priv fn codex_run_attempt(
     on_event: ProviderEvent -> bool,
 ) -> CodexAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let stream_config: http.StreamConfig = codex_stream_config()
-    let request_copy: http.ClientRequest = base_request.clone()
     let opened: Result<http.HttpStream, http.ClientError> = try {
-        Result.Ok { value: codex_open_stream(request_copy, cancel, stream_config)? }
+        Result.Ok { value: codex_open_stream(base_request, cancel, stream_config)? }
     } catch {
         error => Result.Err { error },
     }
