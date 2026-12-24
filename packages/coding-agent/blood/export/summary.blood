@@ -1,0 +1,126 @@
+namespace pi_agent_export
+
+priv const SUMMARY_SYSTEM_PROMPT: str = "You are helping a user file a bug report about pi, the coding agent they are talking to. You will be shown the conversation transcript. Write a report for the pi developers describing what the user was doing and what went wrong.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the report."
+priv const SUMMARY_INSTRUCTIONS: str = "Write the bug report in Markdown with these sections:\n\n## What the user was doing\nOne short paragraph.\n\n## What went wrong\nConcrete description of the failure: wrong output, errors, hangs, tool failures, unexpected behavior. Quote error messages and tool output verbatim where they exist.\n\n## Steps to reproduce\nNumbered list, as specific as the transcript allows.\n\n## Relevant details\nTool calls involved, files touched, model behavior, anything else that helps a developer reproduce or locate the problem.\n\nDo not include file contents, secrets, or credentials from the transcript; refer to files by path only. Keep the report factual and concise."
+priv const SUMMARY_OUTPUT_TOKENS_MAX: u64 = 4_096
+priv const DEFAULT_CONTEXT_WINDOW: u64 = 128_000
+priv const CONTEXT_SHARE_PERCENT: u64 = 60
+priv const TOOL_RESULT_CHARS_MAX: u64 = 2_000
+priv const IMAGE_CHARS: u64 = 4_800
+priv const CHARS_PER_TOKEN: u64 = 4
+
+priv fn message_tokens(message: view pi_provider.ProviderMessage) -> u64 {
+    let length = message.content.len() + message.thinking.len() + message.images.len() * IMAGE_CHARS
+    for call in message.tool_calls {
+        length += call.name.len() + call.arguments_json.len()
+    }
+    (length + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
+}
+
+priv fn first_message_index(messages: [pi_provider.ProviderMessage], token_budget: u64) -> u64 {
+    let tokens: u64 = 0
+    let index = messages.len
+    while index > 0 {
+        let next = message_tokens(messages[index - 1])
+        if index < messages.len && tokens + next > token_budget {
+            break
+        }
+        tokens += next
+        index -= 1
+    }
+    index
+}
+
+priv fn call_text(call: view pi_provider.ProviderToolCall) -> str {
+    let arguments = ""
+    try {
+        let cursor = std.json.Cursor.new(std.bytes.of_str(call.arguments_json))
+        while cursor.next_field()? is .Some(field) {
+            if !arguments.is_empty() {
+                arguments.push(", ")
+            }
+            arguments.push("${std.text.from_utf8_lossy(field.key_raw)}=${std.text.from_utf8_lossy(field.value.raw()?)}")
+        }
+    } catch {
+        std.json.Bad { .. } => arguments = call.arguments_json.clone(),
+    }
+    "${call.name}(${arguments})"
+}
+
+priv fn tool_result_text(content: str) -> str {
+    let count = std.text.char_count(content)
+    if count <= TOOL_RESULT_CHARS_MAX {
+        return content.clone()
+    }
+    let end: u64 = 0
+    for _ in 0..TOOL_RESULT_CHARS_MAX {
+        end += std.text.decode_char(content, end).len
+    }
+    "${content[0..end]}\n\n[... ${count - TOOL_RESULT_CHARS_MAX} more characters truncated]"
+}
+
+priv fn conversation_text(messages: [pi_provider.ProviderMessage]) -> str {
+    let parts = Vec.new<str>()
+    for message in messages {
+        match message.role {
+            pi_provider.ProviderRole.User if !message.content.is_empty() => parts.push("[User]: ${message.content}"),
+            pi_provider.ProviderRole.Assistant => {
+                if !message.content.is_empty() {
+                    parts.push("[Assistant]: ${message.content}")
+                }
+                if !message.tool_calls.is_empty() {
+                    let calls = Vec.new<str>()
+                    for call in message.tool_calls {
+                        calls.push(call_text(call))
+                    }
+                    parts.push("[Assistant tool calls]: ${std.text.join(calls, "; ")}")
+                }
+            },
+            pi_provider.ProviderRole.Tool if !message.content.is_empty() => parts.push("[Tool result]: ${tool_result_text(message.content)}"),
+            _ => (),
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+pub fn summary_request(config: view pi_provider.ProviderConfig, messages: [pi_provider.ProviderMessage], hint: str) -> pi_provider.ProviderRequest {
+    let context_window = if config.model.context_window > 0 { config.model.context_window } else { DEFAULT_CONTEXT_WINDOW }
+    let first = first_message_index(messages, context_window * CONTEXT_SHARE_PERCENT / 100)
+    let prompt = ""
+    if first > 0 {
+        prompt.push("Note: only the last ${messages.len - first} of ${messages.len} messages are shown.\n\n")
+    }
+    prompt.push("<conversation>\n${conversation_text(messages[first..])}\n</conversation>\n\n")
+    let description = hint.trim()
+    if !description.is_empty() {
+        prompt.push("<user-report>\n${description}\n</user-report>\n\n")
+    }
+    prompt.push(SUMMARY_INSTRUCTIONS)
+    let limit = config.model.max_output_tokens
+    pi_provider.ProviderRequest {
+        messages: [pi_provider.ProviderMessage { role: pi_provider.ProviderRole.User, content: prompt }],
+        system_prompt: SUMMARY_SYSTEM_PROMPT.clone(),
+        max_output_tokens: Option.Some(if limit > 0 { std.num.min(limit, SUMMARY_OUTPUT_TOKENS_MAX) } else { SUMMARY_OUTPUT_TOKENS_MAX }),
+        timeout_ms: config.timeout_ms,
+        max_retries: config.max_retries,
+        faux_scenario: config.faux_scenario,
+        faux_chunk_delay_ms: config.faux_chunk_delay_ms,
+    }
+}
+
+pub fn summary_result(result: view pi_provider.ProviderStreamResult) -> Result<str, str> {
+    if result.status is .Aborted || result.stop_reason is .Aborted {
+        return Result.Err("Bug report summary was cancelled")
+    }
+    if result.status is .Failed || result.stop_reason is .Error | .ContentFilter {
+        return Result.Err("Bug report summary failed: ${if result.error_message.is_empty() { "Unknown error" } else { result.error_message }}")
+    }
+    if result.stop_reason is .Length {
+        return Result.Err("Bug report summary failed: generation hit the token cap and the summary is incomplete")
+    }
+    if result.stop_reason is .ToolCalls || !result.tool_calls.is_empty() {
+        return Result.Err("Bug report summary attempted to call a tool")
+    }
+    let text = result.text.trim()
+    if text.is_empty() { Result.Err("Bug report summary was empty") } else { Result.Ok(text) }
+}

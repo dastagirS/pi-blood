@@ -41,6 +41,7 @@ priv struct CodexOutputSlot {
     arguments_json: str = ""
     closed: bool = false
     finalized: bool = false
+    reply_index: Option<u64> = Option.None
 }
 
 priv struct CodexStreamState {
@@ -52,6 +53,7 @@ priv struct CodexStreamState {
     stop_reason: StopReason = StopReason.Stop
     has_terminal: bool = false
     emitted: bool = false
+    reply: ReplyDetails = ReplyDetails {}
 }
 
 priv enum CodexDispatch {
@@ -98,13 +100,15 @@ pub fn openai_codex_stream(
             return codex_preflight_failure(on_event, message)
         },
     }
-    let session_id: str = codex_env_trimmed(CODEX_SESSION_ID_ENV)
+    let env_session_id: str = codex_env_trimmed(CODEX_SESSION_ID_ENV)
+    let session_id: str = clamped_session_id(if env_session_id.is_empty() { request.session_id } else { env_session_id })
     let endpoint: str = codex_endpoint(config.base_url)
-    let max_tokens: Option<u64> = codex_effective_max_tokens(request)
+    let plan: ResponsesPlan = codex_plan(config, request)
+    plan.cache_key = session_id.clone()
     let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
     let max_attempts: u64 = max_retries_capped + 1u64
 
-    let payload: str = codex_encode_request(config.model.id, request, max_tokens, config.model.supports_images) catch {
+    let payload: str = codex_encode_request(config, request, plan) catch {
         std.json.Bad { .. } => {
             let message: str = "Failed to encode OpenAI Codex request JSON"
             return codex_preflight_failure(on_event, message)
@@ -118,7 +122,7 @@ pub fn openai_codex_stream(
         account_id,
         session_id,
     }
-    let base_request: http.ClientRequest = codex_build_request(auth, move payload, effective_timeout_ms) catch {
+    let base_request: http.ClientRequest = codex_build_request(config, auth, move payload, effective_timeout_ms) catch {
         error => {
             let _ = error
             let message: str = "Invalid OpenAI Codex request headers"
@@ -140,6 +144,7 @@ pub fn openai_codex_stream(
         attempt += 1u64
         let outcome: CodexAttempt = codex_run_attempt(
             base_request,
+            new_reply(config, request, plan.marker),
             input_cost_per_million,
             output_cost_per_million,
             cancel,
@@ -465,25 +470,28 @@ priv fn codex_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec) fa
 }
 
 priv fn codex_encode_request(
-    configured_model_id: str,
+    config: view ProviderConfig,
     request: view ProviderRequest,
-    max_tokens: Option<u64>,
-    accepts_images: bool,
+    plan: view ResponsesPlan,
 ) -> str fails { std.json.Bad } {
-    let trimmed_model: str = configured_model_id.trim()
+    let accepts_images: bool = config.model.supports_images
+    let trimmed_model: str = config.model.id.trim()
     let model_id: str = if trimmed_model.is_empty() { CODEX_DEFAULT_MODEL_ID.clone() } else { trimmed_model }
     let w: std.json.Writer = request_json_writer(request)
     w.begin_object()
     w.field_str("model", model_id)
     w.field_bool("store", false)
     w.field_bool("stream", true)
+    if !plan.cache_key.is_empty() {
+        w.field_str(PROMPT_CACHE_KEY_FIELD, plan.cache_key)
+    }
     w.field_str("tool_choice", "auto")
     w.field_bool("parallel_tool_calls", true)
-    match max_tokens {
+    match plan.max_tokens {
         Option.Some { value } => w.field_u64("max_output_tokens", value),
         Option.None => (),
     }
-    match request.temperature {
+    match plan.temperature {
         Option.Some { value } => w.field_f64("temperature", value),
         Option.None => (),
     }
@@ -492,11 +500,19 @@ priv fn codex_encode_request(
     if !request.system_prompt.trim().is_empty() {
         codex_write_developer_message(mut w, request.system_prompt)
     }
-    let message_index: u64 = 0u64
-    for message in request.messages {
-        codex_write_input_item(mut w, message, message_index, accepts_images)
-        message_index += 1u64
+    let effort: str = plan.effort.clone()
+    for message_index in 0u64..request.messages.len() {
+        let message: view ProviderMessage = request.messages[message_index]
+        if reply_pieces(message) is .Some(pieces) {
+            if responses_reply_is_sent(config, message, pieces) {
+                responses_write_marker(mut w, plan, mut effort, responses_reply_level(config, message))
+            }
+            responses_write_reply(mut w, config, message, pieces, message_index)?
+        } else {
+            codex_write_input_item(mut w, message, message_index, accepts_images)
+        }
     }
+    responses_write_marker(mut w, plan, mut effort, plan.marker)
     w.end_array()
     w.key("include")
     w.begin_array()
@@ -514,11 +530,13 @@ priv fn codex_encode_request(
         }
         w.end_array()
     }
+    responses_write_reasoning(mut w, plan.effort, plan.summarizes)
     w.end_object()
     w.finish()
 }
 
 priv fn codex_build_request(
+    config: view ProviderConfig,
     auth: CodexRequestAuth,
     move payload: str,
     effective_timeout_ms: u64,
@@ -532,6 +550,8 @@ priv fn codex_build_request(
     let request: http.ClientRequest = http.ClientRequest.post(auth.endpoint)
     let request: http.ClientRequest = request.with_timeout(timeout)
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request_with_identity(move request, config, "")?
+    let request: http.ClientRequest = request_with_extra_headers(move request, config)?
     let request: http.ClientRequest = request.with_bearer(auth.access_token)?
     let request: http.ClientRequest = request.with_header(CODEX_ACCEPT_HEADER, CODEX_EVENT_STREAM_CONTENT_TYPE)?
     let request: http.ClientRequest = request.with_header(CODEX_CONTENT_TYPE_HEADER, CODEX_JSON_CONTENT_TYPE)?
@@ -915,6 +935,10 @@ priv fn codex_output_index(cursor: std.json.Cursor) -> u64 fails { std.json.Bad 
     }
 }
 
+priv fn codex_bounded_output_index(cursor: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    std.num.min<u64>(codex_output_index(cursor)?, CODEX_MAX_OUTPUT_SLOTS - 1u64)
+}
+
 priv fn codex_ensure_slot(mut state: CodexStreamState, output_index: u64) {
     let need: u64 = output_index + 1u64
     let missing: u64 = if need > state.slots.len() { need - state.slots.len() } else { 0u64 }
@@ -928,14 +952,24 @@ priv fn codex_ensure_slot(mut state: CodexStreamState, output_index: u64) {
     }
 }
 
+priv fn codex_reply_block(mut state: CodexStreamState, output_index: u64, kind: ReplyBlockKind) -> u64 {
+    codex_ensure_slot(mut state, output_index)
+    let block: u64 = state.slots[output_index].reply_index ?? open_reply_block(mut state.reply.blocks, kind)
+    state.slots[output_index].reply_index = Option.Some(block)
+    block
+}
+
 priv fn codex_apply_text_delta(
     mut state: CodexStreamState,
+    output_index: u64,
     delta: str,
     on_event: ProviderEvent -> bool,
 ) -> CodexDispatch {
     if delta.is_empty() {
         return CodexDispatch.Continue
     }
+    let block: u64 = codex_reply_block(mut state, output_index, ReplyBlockKind.Text)
+    grow_reply_block(mut state.reply.blocks, block, delta.len())
     state.text.push(delta)
     state.emitted = true
     if !on_event(ProviderEvent.TextDelta { text: delta.clone() }) {
@@ -946,12 +980,15 @@ priv fn codex_apply_text_delta(
 
 priv fn codex_apply_thinking_delta(
     mut state: CodexStreamState,
+    output_index: u64,
     delta: str,
     on_event: ProviderEvent -> bool,
 ) -> CodexDispatch {
     if delta.is_empty() {
         return CodexDispatch.Continue
     }
+    let block: u64 = codex_reply_block(mut state, output_index, ReplyBlockKind.Thinking)
+    grow_reply_block(mut state.reply.blocks, block, delta.len())
     state.thinking.push(delta)
     state.emitted = true
     if !on_event(ProviderEvent.ThinkingDelta { text: delta.clone() }) {
@@ -1007,6 +1044,7 @@ priv fn codex_register_tool_call(
         name: name.clone(),
         arguments_json: initial_arguments.clone(),
     })
+    let _ = codex_reply_block(mut state, output_index, ReplyBlockKind.ToolCall)
     state.slots[output_index].kind = CodexSlotKind.ToolCall
     state.slots[output_index].tool_index = tool_index
     state.slots[output_index].arguments_json = initial_arguments.clone()
@@ -1183,7 +1221,7 @@ priv fn codex_handle_output_item_done(
     if item_type == "message" {
         let text: str = codex_message_text(item)?
         if state.text.is_empty() && !text.is_empty() {
-            let dispatch: CodexDispatch = codex_apply_text_delta(mut state, text, on_event)
+            let dispatch: CodexDispatch = codex_apply_text_delta(mut state, output_index, text, on_event)
             match dispatch {
                 CodexDispatch.Continue => (),
                 other => return other,
@@ -1196,7 +1234,7 @@ priv fn codex_handle_output_item_done(
         let content: str = codex_join_part_text(item, "content")?
         let thinking_text: str = if !summary.is_empty() { summary } else { content }
         if state.thinking.is_empty() && !thinking_text.is_empty() {
-            let dispatch: CodexDispatch = codex_apply_thinking_delta(mut state, thinking_text, on_event)
+            let dispatch: CodexDispatch = codex_apply_thinking_delta(mut state, output_index, thinking_text, on_event)
             match dispatch {
                 CodexDispatch.Continue => (),
                 other => return other,
@@ -1488,6 +1526,7 @@ priv fn codex_handle_terminal_event(
     match cursor.opt_field("response")? {
         Option.Some { value: response } => match response.kind()? {
             std.json.Kind.Object => {
+                responses_finish_reply(mut state.reply, response)?
                 match response.opt_str("status")? {
                     Option.Some { value } => status = value,
                     Option.None => (),
@@ -1583,6 +1622,22 @@ priv fn codex_handle_terminal_event(
     CodexDispatch.Continue
 }
 
+priv fn codex_sign_reply_block(mut state: CodexStreamState, cursor: std.json.Cursor) fails { std.json.Bad } {
+    let output_index: u64 = codex_output_index(cursor)?
+    let .Some(item) = cursor.opt_field("item")? else { return }
+    if output_index >= CODEX_MAX_OUTPUT_SLOTS || !(item.kind()? is .Object) {
+        return
+    }
+    let kind: ReplyBlockKind = match item.str_or("type", "")? {
+        "reasoning" => ReplyBlockKind.Thinking,
+        "message" => ReplyBlockKind.Text,
+        "function_call" => ReplyBlockKind.ToolCall,
+        _ => return,
+    }
+    let block: u64 = codex_reply_block(mut state, output_index, kind)
+    state.reply.blocks[block].signature = responses_item_signature(item)?
+}
+
 priv fn codex_handle_sse_data_inner(
     mut state: CodexStreamState,
     data: str,
@@ -1613,14 +1668,16 @@ priv fn codex_handle_sse_data_inner(
         return codex_handle_output_item_added(mut state, cursor, on_event)?
     }
     if event_type == "response.output_item.done" {
-        return codex_handle_output_item_done(mut state, cursor, on_event)?
+        let dispatch: CodexDispatch = codex_handle_output_item_done(mut state, cursor, on_event)?
+        codex_sign_reply_block(mut state, cursor)?
+        return dispatch
     }
     if event_type == "response.output_text.delta" || event_type == "response.refusal.delta" {
         let delta: str = match cursor.opt_str("delta")? {
             Option.Some { value } => value,
             Option.None => "",
         }
-        return codex_apply_text_delta(mut state, delta, on_event)
+        return codex_apply_text_delta(mut state, codex_bounded_output_index(cursor)?, delta, on_event)
     }
     if event_type == "response.reasoning_summary_text.delta"
         || event_type == "response.reasoning_text.delta"
@@ -1629,10 +1686,10 @@ priv fn codex_handle_sse_data_inner(
             Option.Some { value } => value,
             Option.None => "",
         }
-        return codex_apply_thinking_delta(mut state, delta, on_event)
+        return codex_apply_thinking_delta(mut state, codex_bounded_output_index(cursor)?, delta, on_event)
     }
     if event_type == "response.reasoning_summary_part.done" {
-        return codex_apply_thinking_delta(mut state, "\n\n", on_event)
+        return codex_apply_thinking_delta(mut state, codex_bounded_output_index(cursor)?, "\n\n", on_event)
     }
     if event_type == "response.function_call_arguments.delta" {
         return codex_handle_tool_arguments_delta(mut state, cursor, on_event)?
@@ -1738,7 +1795,7 @@ priv fn codex_finish_state_attempt(
     status_code: u16,
 ) -> CodexAttempt {
     let emitted: bool = state.emitted
-    let CodexStreamState { text, thinking, tool_calls, usage, .. } = move state
+    let CodexStreamState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = codex_finalize_tool_calls(tool_calls)
     CodexAttempt {
         emitted,
@@ -1754,6 +1811,7 @@ priv fn codex_finish_state_attempt(
             retryable,
             status_code,
             attempts: 1u64,
+            reply,
         },
     }
 }
@@ -1824,13 +1882,14 @@ priv fn codex_open_stream(
 
 priv fn codex_read_sse(
     status_code: u16,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> CodexAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let state: CodexStreamState = CodexStreamState {}
+    let state: CodexStreamState = CodexStreamState { reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
     let saw_done: bool = false
@@ -1922,6 +1981,7 @@ priv fn codex_read_sse(
 
 priv fn codex_run_attempt(
     base_request: http.ClientRequest,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
@@ -1980,6 +2040,7 @@ priv fn codex_run_attempt(
     }
     codex_read_sse(
         status_code,
+        reply,
         input_cost_per_million,
         output_cost_per_million,
         mut stream,

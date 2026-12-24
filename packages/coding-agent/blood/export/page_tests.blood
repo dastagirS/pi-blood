@@ -1,0 +1,126 @@
+namespace pi_agent_export
+
+priv const PAGE_SOURCE: str = "coding-agent/src/core/export-html"
+priv const HOSTILE_TEXT: str = "</script><script>alert(1)</script><img src=x onerror=alert(2)> $$& $$$$ {{JS}} \u{1F600}"
+
+priv fn original_parts() -> PageParts needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    PageParts {
+        html: std.sys.Fs.read_text("${PAGE_SOURCE}/template.html")?,
+        css: std.sys.Fs.read_text("${PAGE_SOURCE}/template.css")?,
+        script: std.sys.Fs.read_text("${PAGE_SOURCE}/template.js")?,
+        marked: std.sys.Fs.read_text("${PAGE_SOURCE}/vendor/marked.min.js")?,
+        marked_cjk: std.sys.Fs.read_text("${PAGE_SOURCE}/vendor/marked-cjk-friendly.min.js")?,
+        highlight: std.sys.Fs.read_text("${PAGE_SOURCE}/vendor/highlight.min.js")?,
+    }
+}
+
+priv fn small_parts() -> PageParts {
+    PageParts {
+        html: "<style>{{CSS}}</style><data>{{SESSION_DATA}}</data><a>{{MARKED_JS}}</a><b>{{MARKED_CJK_FRIENDLY_JS}}</b><c>{{HIGHLIGHT_JS}}</c><d>{{JS}}</d>",
+        css: "{{THEME_VARS}}|{{BODY_BG}}|{{CONTAINER_BG}}|{{INFO_BG}}",
+        script: "$$$$ {{SESSION_DATA}}",
+        marked: "marked",
+        marked_cjk: "cjk",
+        highlight: "$$&",
+    }
+}
+
+priv fn small_colors() -> PageColors {
+    PageColors { variables: "vars", page: "p", card: "c", info: "i" }
+}
+
+priv fn between(text: str, before: str, after: str) -> str {
+    let start = (std.text.find(text, before) ?? text.len()) + before.len()
+    if start > text.len() {
+        return ""
+    }
+    let end = std.text.find_from(text, after, start) ?? start
+    text[start..end].clone()
+}
+
+priv fn page_data(page: str, before: str, after: str) -> str fails { std.Malformed } {
+    std.text.from_utf8(std.enc.base64_decode_vec(std.bytes.of_str(between(page, before, after)), .Standard)?)?
+}
+
+priv fn json_line(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "message")
+    w.field_str("text", text)
+    w.end_object()
+    w.finish()
+}
+
+test "page holds the session as data and the scripts unchanged" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("pi-export-page")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let source = folder.join("session.jsonl")?
+        let target = folder.join("page.html")?
+        std.sys.write_text(source, "{\"type\":\"session\",\"id\":\"s1\"}\n${json_line(HOSTILE_TEXT)}\n")?
+        let parts = original_parts()?
+        write_page(parts, page_colors(builtin_theme("dark")?), PageSession { jsonl_path: source, leaf_id: "a1", system_prompt: "be kind", tools: [pi_provider.ProviderToolSpec { name: "read", description: "Read", parameters_json: "{\"type\":\"object\"}" }] }, target)?
+        let page = std.sys.Fs.read_text(target)?
+        assert page.contains(parts.script)
+        assert page.contains(parts.marked)
+        assert page.contains(parts.marked_cjk)
+        assert page.contains(parts.highlight)
+        assert !page.contains("alert(1)")
+        assert !page.contains("onerror=alert(2)")
+        assert page.contains("--exportPageBg: #21252c;")
+        let expected = "{\"header\":{\"type\":\"session\",\"id\":\"s1\"},\"entries\":[${json_line(HOSTILE_TEXT)}],\"leafId\":\"a1\",\"systemPrompt\":\"be kind\",\"tools\":[{\"name\":\"read\",\"description\":\"Read\",\"parameters\":{\"type\":\"object\"}}]}"
+        assert page_data(page, "<script id=\"session-data\" type=\"application/json\">", "</script>")? == expected
+    }
+}
+
+test "page places values without reading them as template text" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/s.jsonl", "{\"type\":\"session\"}\n")?
+        write_page(small_parts(), small_colors(), PageSession { jsonl_path: "/s.jsonl" }, "/p.html")?
+        let page = std.sys.Fs.read_text("/p.html")?
+        assert page.starts_with("<style>vars|p|c|i</style><data>")
+        assert page.ends_with("</data><a>marked</a><b>cjk</b><c>$$&</c><d>$$$$ {{SESSION_DATA}}</d>")
+        assert page_data(page, "<data>", "</data>")? == "{\"header\":{\"type\":\"session\"},\"entries\":[],\"leafId\":null}"
+    }
+}
+
+test "page data survives lines that cross every read boundary" {
+    provide { std.sys.MemFs } {
+        let source = "{\"type\":\"session\"}\n"
+        let entries = ""
+        for index in 0..400 {
+            let line = json_line(std.text.repeat("\u{e9}", index * 7))
+            source.push("${line}\n")
+            entries.push(if index == 0 { "" } else { "," })
+            entries.push(line)
+        }
+        std.sys.write_text("/s.jsonl", source)?
+        write_page(small_parts(), small_colors(), PageSession { jsonl_path: "/s.jsonl", leaf_id: "z" }, "/p.html")?
+        let page = std.sys.Fs.read_text("/p.html")?
+        assert page_data(page, "<data>", "</data>")? == "{\"header\":{\"type\":\"session\"},\"entries\":[${entries}],\"leafId\":\"z\"}"
+    }
+}
+
+priv fn page_failure(parts: view PageParts, session: view PageSession) -> str needs { std.sys.Fs } {
+    try {
+        write_page(parts, small_colors(), session, "/p.html")?
+        ""
+    } catch {
+        error => error.message(),
+    }
+}
+
+test "a failed page leaves the old file alone and no other file behind" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/p.html", "old")?
+        std.sys.write_text("/bad.jsonl", "{\"type\":\"session\"}\n{\"a\":1}\n{broken\n")?
+        assert page_failure(PageParts {}, PageSession { jsonl_path: "/bad.jsonl" }) == "The page template is missing from this build"
+        assert page_failure(small_parts(), PageSession { jsonl_path: "/bad.jsonl" }) == "Line 3 of the session is not valid JSON"
+        assert page_failure(small_parts(), PageSession { jsonl_path: "/none.jsonl" }).starts_with("/none.jsonl: ")
+        let changed = small_parts()
+        changed.html = "<p></p>"
+        assert page_failure(changed, PageSession { jsonl_path: "/bad.jsonl" }).starts_with("The page template has no place for ")
+        assert std.sys.Fs.read_text("/p.html")? == "old"
+        assert std.sys.Fs.list("/")?.len() == 2
+    }
+}

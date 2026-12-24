@@ -1,0 +1,320 @@
+namespace pi_agent_export
+
+pub const APP_IMPLEMENTATION: str = "blood"
+priv const PI_SERVICE_URL: str = "https://pi.dev"
+
+pub struct ReportEnvironment {
+    pub platform: str = ""
+    pub arch: str = ""
+    pub os_release: str = ""
+    pub os_version: str = ""
+    pub variables: Vec<(str, str)> = Vec.new<(str, str)>()
+}
+
+pub struct ReportProvider {
+    pub id: str = ""
+    pub name: str = ""
+    pub base_url: str = ""
+    pub header_names: Vec<str> = Vec.new<str>()
+    pub takes_api_key: bool = false
+    pub takes_oauth: bool = false
+    pub configured: bool = false
+    pub auth_source: str = ""
+    pub using_oauth: bool = false
+}
+
+pub struct FailedTurn {
+    pub entry_id: str = ""
+    pub timestamp: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    pub api: str = ""
+    pub stop_reason: str = ""
+    pub error_message: str = ""
+    pub diagnostics_json: str = "[]"
+}
+
+pub struct SessionDiagnostics {
+    pub entry_count: u64 = 0
+    pub assistant_count: u64 = 0
+    pub failed_turns: Vec<FailedTurn> = Vec.new<FailedTurn>()
+}
+
+pub struct BugReport {
+    pub id: str = ""
+    pub created_at: str = ""
+    pub hint: str = ""
+    pub environment: ReportEnvironment = ReportEnvironment {}
+    pub session_id: str = ""
+    pub cwd: str = ""
+    pub include_session: bool = false
+    pub message_count: u64 = 0
+    pub diagnostics: SessionDiagnostics = SessionDiagnostics {}
+    pub model: pi_provider.ModelSpec = pi_provider.ModelSpec {}
+    pub provider: ReportProvider = ReportProvider {}
+    pub thinking_level: str = ""
+    pub global_settings_json: str = "{}"
+    pub project_settings_json: str = "{}"
+    pub crashes_json: str = "[]"
+    pub session_jsonl: str = ""
+    pub summary: str = ""
+}
+
+priv const REPORT_SCHEMA_VERSION: u64 = 1
+priv const PI_VARIABLE_PREFIX: str = "PI_"
+
+priv fn variable(environment: view ReportEnvironment, name: str) -> str {
+    for entry in environment.variables {
+        if entry.0 == name {
+            return entry.1.clone()
+        }
+    }
+    ""
+}
+
+priv fn has_variable(environment: view ReportEnvironment, names: [str]) -> bool {
+    for name in names {
+        if !variable(environment, name).is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn field_text(mut w: std.json.Writer, name: str, value: str) {
+    if value.is_empty() {
+        w.field_null(name)
+    } else {
+        w.field_str(name, value)
+    }
+}
+
+priv fn field_names(mut w: std.json.Writer, name: str, move values: Vec<str>) {
+    values.sort()
+    w.key(name)
+    w.begin_array()
+    for value in values {
+        w.str(value)
+    }
+    w.end_array()
+}
+
+priv fn field_json(mut w: std.json.Writer, name: str, json: str, fallback: str) {
+    w.field_raw(name, json) catch {
+        std.json.Bad { .. } => w.field_raw(name, fallback) catch { std.json.Bad { .. } => w.field_null(name) },
+    }
+}
+
+priv fn without_fields(source: str, names: [str]) -> str fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(source))
+    let w = std.json.Writer.with_capacity(source.len())
+    w.begin_object()
+    while cursor.next_field()? is .Some(field) {
+        let key = std.text.from_utf8_lossy(field.key_raw)
+        let dropped = false
+        for name in names {
+            dropped = dropped || key == name
+        }
+        if !dropped {
+            w.key(key)
+            w.raw(std.text.from_utf8_lossy(field.value.raw()?))?
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn safe_settings(source: str) -> str {
+    try {
+        redact_json(without_fields(source, ["trackingId", "deviceId"])?)?
+    } catch {
+        std.json.Bad { .. } => "{}",
+    }
+}
+
+pub fn crash_records(source: str) -> str {
+    try {
+        let cursor = std.json.Cursor.new(std.bytes.of_str(source))
+        let w = std.json.Writer.with_capacity(source.len())
+        w.begin_array()
+        while cursor.next_elem()? is .Some(record) {
+            w.raw(without_fields(std.text.from_utf8_lossy(record.raw()?), ["notified"])?)?
+        }
+        w.end_array()
+        w.finish()
+    } catch {
+        std.json.Bad { .. } => "[]",
+    }
+}
+
+priv fn write_environment(mut w: std.json.Writer, environment: view ReportEnvironment) {
+    w.key("environment")
+    w.begin_object()
+    w.field_str("implementation", APP_IMPLEMENTATION)
+    w.field_str("version", pi_provider.PI_VERSION)
+    w.field_str("userAgent", pi_provider.pi_user_agent(PI_SERVICE_URL))
+    w.field_str("runtime", "blood/${pi_provider.BLOOD_VERSION}")
+    w.field_str("platform", environment.platform)
+    w.field_str("arch", environment.arch)
+    field_text(mut w, "osRelease", environment.os_release)
+    field_text(mut w, "osVersion", environment.os_version)
+    field_text(mut w, "shell", gist_id(variable(environment, "SHELL")))
+    w.key("terminal")
+    w.begin_object()
+    field_text(mut w, "term", variable(environment, "TERM"))
+    field_text(mut w, "program", variable(environment, "TERM_PROGRAM"))
+    field_text(mut w, "programVersion", variable(environment, "TERM_PROGRAM_VERSION"))
+    field_text(mut w, "colorterm", variable(environment, "COLORTERM"))
+    w.field_bool("tmux", has_variable(environment, ["TMUX"]))
+    w.field_bool("ssh", has_variable(environment, ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]))
+    w.field_bool("ci", has_variable(environment, ["CI"]))
+    w.end_object()
+    let names = Vec.new<str>()
+    for entry in environment.variables {
+        if entry.0.starts_with(PI_VARIABLE_PREFIX) {
+            names.push(entry.0.clone())
+        }
+    }
+    field_names(mut w, "piEnvironmentVariables", move names)
+    w.end_object()
+}
+
+priv fn write_model(mut w: std.json.Writer, model: view pi_provider.ModelSpec) {
+    w.key("model")
+    w.begin_object()
+    w.field_str("provider", model.provider)
+    w.field_str("id", model.id)
+    w.field_str("name", model.name)
+    w.field_str("api", pi_provider.provider_api_name(model.api))
+    w.field_str("baseUrl", redact_url(model.base_url))
+    w.field_bool("reasoning", model.supports_reasoning)
+    w.key("input")
+    w.begin_array()
+    w.str("text")
+    if model.supports_images {
+        w.str("image")
+    }
+    w.end_array()
+    w.field_u64("contextWindow", model.context_window)
+    w.field_u64("maxTokens", model.max_output_tokens)
+    w.end_object()
+}
+
+priv fn write_provider(mut w: std.json.Writer, provider: view ReportProvider) {
+    if provider.id.is_empty() {
+        w.field_null("provider")
+        return
+    }
+    w.key("provider")
+    w.begin_object()
+    w.field_str("id", provider.id)
+    w.field_str("name", provider.name)
+    field_text(mut w, "baseUrl", redact_url(provider.base_url))
+    field_names(mut w, "headerNames", provider.header_names.clone())
+    w.key("authTypes")
+    w.begin_array()
+    if provider.takes_api_key {
+        w.str("api_key")
+    }
+    if provider.takes_oauth {
+        w.str("oauth")
+    }
+    w.end_array()
+    w.key("authStatus")
+    w.begin_object()
+    w.field_bool("configured", provider.configured)
+    if !provider.auth_source.is_empty() {
+        w.field_str("source", provider.auth_source)
+    }
+    w.end_object()
+    w.field_bool("usingOAuth", provider.using_oauth)
+    w.field_bool("registeredByExtension", false)
+    w.end_object()
+}
+
+priv fn metadata_json(report: view BugReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schemaVersion", REPORT_SCHEMA_VERSION)
+    w.field_str("id", report.id)
+    w.field_str("createdAt", report.created_at)
+    field_text(mut w, "hint", report.hint.trim())
+    write_environment(mut w, report.environment)
+    w.key("session")
+    w.begin_object()
+    w.field_str("id", report.session_id)
+    w.field_bool("included", report.include_session)
+    w.field_bool("summaryIncluded", !report.summary.is_empty())
+    w.field_u64("messageCount", report.message_count)
+    if report.include_session {
+        w.field_str("cwd", report.cwd)
+    }
+    w.end_object()
+    write_model(mut w, report.model)
+    write_provider(mut w, report.provider)
+    field_text(mut w, "thinkingLevel", report.thinking_level)
+    field_names(mut w, "extensions", Vec.new<str>())
+    field_names(mut w, "extensionErrors", Vec.new<str>())
+    w.key("settings")
+    w.begin_object()
+    field_json(mut w, "global", safe_settings(report.global_settings_json), "{}")
+    field_json(mut w, "project", safe_settings(report.project_settings_json), "{}")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn diagnostics_json(report: view BugReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schemaVersion", REPORT_SCHEMA_VERSION)
+    w.field_str("sessionId", report.session_id)
+    w.field_u64("entryCount", report.diagnostics.entry_count)
+    w.field_u64("assistantMessageCount", report.diagnostics.assistant_count)
+    w.key("assistant")
+    w.begin_array()
+    for turn in report.diagnostics.failed_turns {
+        w.begin_object()
+        w.field_str("entryId", turn.entry_id)
+        field_text(mut w, "timestamp", turn.timestamp)
+        field_text(mut w, "provider", turn.provider)
+        field_text(mut w, "model", turn.model)
+        field_text(mut w, "api", turn.api)
+        w.field_str("stopReason", turn.stop_reason)
+        if !turn.error_message.is_empty() {
+            w.field_str("errorMessage", turn.error_message)
+        }
+        field_json(mut w, "diagnostics", turn.diagnostics_json, "[]")
+        w.end_object()
+    }
+    w.end_array()
+    field_json(mut w, "crashes", crash_records(report.crashes_json), "[]")
+    w.end_object()
+    w.finish()
+}
+
+priv fn json_file(name: str, json: str) -> ReportFile {
+    let pretty = std.json.format_pretty(json) catch {
+        std.json.Bad { .. } => json.clone(),
+    }
+    ReportFile { name: name.clone(), content_type: "application/json", data: "${pretty}\n" }
+}
+
+pub fn report_files(move report: BugReport) -> Vec<ReportFile> {
+    let files: Vec<ReportFile> = [json_file("report.json", metadata_json(report)), json_file("diagnostics.json", diagnostics_json(report))]
+    let BugReport { include_session, session_jsonl, summary, .. } = report
+    if include_session {
+        files.push(ReportFile { name: "session.jsonl", content_type: "application/x-ndjson", data: session_jsonl })
+    }
+    if !summary.is_empty() {
+        if !summary.ends_with("\n") {
+            summary.push("\n")
+        }
+        files.push(ReportFile { name: "summary.md", content_type: "text/markdown", data: summary })
+    }
+    files
+}
+
+pub fn archive_name(id: str) -> str {
+    "pi-bug-report-${id}.zip"
+}

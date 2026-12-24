@@ -80,7 +80,7 @@ test "google refresh signs a DPoP proof and retries with the server nonce" {
         assert json_number(payload, "iat") == Option.Some(784_111_777.0)
         let signature = std.enc.base64_decode_vec(parts[2], std.enc.Base64.UrlNoPad)?
         assert signature.len() == 64
-        assert std.sys.Fs.read_text(MEMORY_AUTH_PATH)?.contains("\"dpopNonce\":\"nonce-1\"")
+        assert std.sys.Fs.read_text(MEMORY_AUTH_PATH)?.contains("\"dpopNonce\": \"nonce-1\"")
     }
 }
 
@@ -147,6 +147,7 @@ test "a logout during a refresh is not undone, and a sent refresh cannot be canc
         let flow = begin_renewal(test_options("xai", "", MEMORY_AUTH_PATH), server.origin)?
         defer { let _ = flow.cancel() }
         let _ = flow.poll()
+        let _ = flow.poll()
         assert !flow.cancel()
         assert logout_at(MEMORY_AUTH_PATH, "xai") == Result.Ok(true)
         drive(mut flow, mut server, 1)
@@ -170,5 +171,116 @@ test "kimi refresh waits and retries after a server error" {
         drive(mut flow, mut server, 3)
         assert flow.phase == LoginPhase.Succeeded
         assert server.requests.len() == 2
+    }
+}
+
+priv const MEMORY_LOCK_PATH: str = "/agent/auth.json.lock"
+
+priv fn sent_renewal(origin: str) -> LoginFlow
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup }
+    fails { TestSetupFailed } {
+    if !store_expired(MEMORY_AUTH_PATH, "xai", []) {
+        fail TestSetupFailed { message: "no stored sign-in" }
+    }
+    let flow = begin_renewal(test_options("xai", "", MEMORY_AUTH_PATH), origin)?
+    let _ = flow.poll()
+    let _ = flow.poll()
+    flow
+}
+
+priv fn take_over_lock() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: 7_000_000 } }
+    std.sys.Fs.set_times(MEMORY_LOCK_PATH, at, at)?
+}
+
+test "a renewal holds the credential lock until its token is stored" {
+    provide { LoginTestHost } {
+        let server = open_mock([mock_ok(token_body(TEST_ACCESS))])?
+        defer close_mock(move server)
+        let flow = sent_renewal(server.origin)?
+        defer { let _ = flow.cancel() }
+        assert std.sys.Fs.exists(MEMORY_LOCK_PATH)?
+        match pi_provider.set_auth_credential_at(MEMORY_AUTH_PATH, pi_provider.Credential.api_key("openai", "k")) {
+            Result.Ok(_) => assert false,
+            Result.Err(error) => assert error == pi_provider.AuthError.Busy,
+        }
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Succeeded
+        assert !std.sys.Fs.exists(MEMORY_LOCK_PATH)?
+    }
+}
+
+test "a rejected, abandoned or cancelled renewal leaves no lock behind" {
+    provide { LoginTestHost } {
+        let server = open_mock([mock_bad("{\"error\":\"invalid_grant\"}")])?
+        defer close_mock(move server)
+        let rejected = sent_renewal(server.origin)?
+        drive(mut rejected, mut server, 1)
+        assert rejected.phase == LoginPhase.Failed
+        assert !std.sys.Fs.exists(MEMORY_LOCK_PATH)?
+        let abandoned = sent_renewal(server.origin)?
+        assert std.sys.Fs.exists(MEMORY_LOCK_PATH)?
+        abandoned.abandon()
+        assert !std.sys.Fs.exists(MEMORY_LOCK_PATH)?
+        let cancelled = sent_renewal(server.origin)?
+        assert !cancelled.cancel()
+        assert !std.sys.Fs.exists(MEMORY_LOCK_PATH)?
+        cancelled.abandon()
+    }
+}
+
+test "a renewal in the background keeps no lock and still stores its token" {
+    provide { LoginTestHost } {
+        let server = open_mock([mock_ok(token_body(TEST_ACCESS))])?
+        defer close_mock(move server)
+        let flow = sent_renewal(server.origin)?
+        assert !flow.cancel()
+        assert pi_provider.set_auth_credential_at(MEMORY_AUTH_PATH, pi_provider.Credential.api_key("openai", "k")).is_ok()
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Succeeded
+        assert pi_provider.Credential.access_value(stored_credential(MEMORY_AUTH_PATH, "xai")) == TEST_ACCESS
+        assert pi_provider.Credential.key_value(stored_credential(MEMORY_AUTH_PATH, "openai")) == "k"
+        assert !std.sys.Fs.exists(MEMORY_LOCK_PATH)?
+    }
+}
+
+test "a renewal that lost its lock neither writes nor removes the lock of its new owner" {
+    provide { LoginTestHost } {
+        let server = open_mock([mock_ok(token_body(TEST_ACCESS))])?
+        defer close_mock(move server)
+        let flow = sent_renewal(server.origin)?
+        take_over_lock()?
+        let newer = "{\"xai\":{\"type\":\"oauth\",\"access\":\"theirs\",\"refresh\":\"theirs\",\"expires\":${NEVER_EXPIRES_MS}}}"
+        std.sys.write_text(MEMORY_AUTH_PATH, newer)?
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Succeeded
+        assert std.sys.Fs.read_text(MEMORY_AUTH_PATH)? == newer
+        assert std.sys.Fs.stat(MEMORY_LOCK_PATH)?.modified.ns == 7_000_000
+    }
+}
+
+test "a rejected renewal uses the sign-in another pi has just stored" {
+    provide { LoginTestHost } {
+        let server = open_mock([mock_bad("{\"error\":\"invalid_grant\"}")])?
+        defer close_mock(move server)
+        let flow = sent_renewal(server.origin)?
+        assert !flow.cancel()
+        assert save_credential(MEMORY_AUTH_PATH, pi_provider.Credential.oauth("xai", "theirs", "theirs", NEVER_EXPIRES_MS, "")).is_ok()
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Succeeded && flow.error.message == ""
+        assert pi_provider.Credential.access_value(stored_credential(MEMORY_AUTH_PATH, "xai")) == "theirs"
+    }
+}
+
+test "a renewal keeps stored fields it does not know" {
+    provide { LoginTestHost } {
+        assert store_expired(MEMORY_AUTH_PATH, "xai", [extra_field("future", "{\"a\": 1}")])
+        let server = open_mock([mock_ok(token_body(TEST_ACCESS))])?
+        defer close_mock(move server)
+        let flow = begin_renewal(test_options("xai", "", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Succeeded
+        assert pi_provider.Credential.extra_raw(stored_credential(MEMORY_AUTH_PATH, "xai"), "future").is_some()
     }
 }

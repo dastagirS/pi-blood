@@ -1,0 +1,461 @@
+namespace pi_provider
+
+priv struct OpenAiPlan {
+    level: Option<ThinkingLevel> = Option.None
+    max_tokens: Option<u64> = Option.None
+    max_tokens_field: str = "max_tokens"
+    format: str = ""
+    supports_effort: bool = false
+    budget: Option<u64> = Option.None
+    cache_key: str = ""
+    traits: ModelTraits = ModelTraits {}
+}
+
+priv struct ReasoningField {
+    name: str = ""
+    json: str = ""
+}
+
+priv struct ReasoningDetail {
+    kind: str = ""
+    body_name: str = ""
+    body: str = ""
+    fields: Vec<ReasoningField> = Vec.new<ReasoningField>()
+}
+
+priv struct OpenAiHost {
+    max_tokens_field: str = "max_completion_tokens"
+    format: str = "openai"
+    supports_effort: bool = true
+    requires_reasoning_content: bool = false
+    supports_long_cache: bool = true
+}
+
+priv fn openai_host(config: view ProviderConfig) -> OpenAiHost {
+    let provider: str = config.model.provider.clone()
+    let url: str = if config.base_url.is_empty() { config.model.base_url.clone() } else { config.base_url.clone() }
+    let zai = provider == "zai" || provider == "zai-coding-cn" || url.contains("api.z.ai") || url.contains("open.bigmodel.cn")
+    let together = provider == "together" || url.contains("api.together.ai") || url.contains("api.together.xyz")
+    let moonshot = provider == "moonshotai" || provider == "moonshotai-cn" || url.contains("api.moonshot.")
+    let gateway = provider == "cloudflare-ai-gateway" || url.contains("gateway.ai.cloudflare.com")
+    let nvidia = provider == "nvidia" || url.contains("integrate.api.nvidia.com")
+    let ant_ling = provider == "ant-ling" || url.contains("api.ant-ling.com")
+    let deepseek = provider == "deepseek" || std.text.lower(url).contains("deepseek.com")
+    let grok = provider == "xai" || url.contains("api.x.ai")
+    let old_field = url.contains("chutes.ai") || deepseek || moonshot || gateway || together || nvidia || ant_ling || zai
+    OpenAiHost {
+        max_tokens_field: if old_field { "max_tokens" } else { "max_completion_tokens" },
+        format: if deepseek || ant_ling {
+            "deepseek"
+        } else if zai {
+            "zai"
+        } else if together {
+            "together"
+        } else if provider == "openrouter" || url.contains("openrouter.ai") {
+            "openrouter"
+        } else {
+            "openai"
+        },
+        supports_effort: !(grok || zai || moonshot || together || gateway || nvidia || ant_ling),
+        requires_reasoning_content: deepseek,
+        supports_long_cache: !(together || provider == "cloudflare-workers-ai" || url.contains("api.cloudflare.com") || gateway || nvidia || ant_ling),
+    }
+}
+
+priv fn openai_cache_key(config: view ProviderConfig, session_id: str, keeps_long: bool) -> str {
+    let traits = config.model_traits()
+    let sends = match traits.prompt_cache_key_mode {
+        "enabled" => true,
+        "disabled" => false,
+        _ => config.base_url.contains("api.openai.com") || (keeps_long && (traits.supports_long_cache ?? openai_host(config).supports_long_cache)),
+    }
+    if sends { clamped_session_id(session_id) } else { "" }
+}
+
+priv fn openai_plan(config: view ProviderConfig, request: view ProviderRequest) -> OpenAiPlan {
+    let traits = config.model_traits()
+    let plan = OpenAiPlan { max_tokens: openai_effective_max_tokens(request) }
+    let .Some(requested) = requested_thinking_level(config, request) else {
+        plan.traits = traits
+        return plan
+    }
+    let level = clamp_requested_level(traits, requested)
+    let host = openai_host(config)
+    plan.level = Option.Some(level)
+    plan.max_tokens = thinking_max_tokens(config, request)
+    plan.max_tokens_field = if traits.max_tokens_field.is_empty() { host.max_tokens_field } else { traits.max_tokens_field.clone() }
+    plan.format = if traits.thinking_format.is_empty() {
+        host.format
+    } else if traits.thinking_format == "ant-ling" {
+        "deepseek"
+    } else {
+        traits.thinking_format.clone()
+    }
+    plan.supports_effort = traits.supports_reasoning_effort ?? host.supports_effort
+    if level != ThinkingLevel.Off {
+        let ceiling = plan.max_tokens ?? config.model.max_output_tokens
+        let budget = budget_with_answer_room(thinking_budget(request.thinking_budgets, level), ceiling)
+        plan.budget = if budget > 0 { Option.Some(budget) } else { Option.None }
+    }
+    traits.requires_reasoning_content = Option.Some(traits.requires_reasoning_content ?? host.requires_reasoning_content)
+    plan.traits = traits
+    plan
+}
+
+priv fn effort_or_name(traits: view ModelTraits, level: ThinkingLevel) -> str {
+    if traits.level_value(level) is .Mapped(value) { value.clone() } else { ThinkingLevel.name(level) }
+}
+
+priv fn openai_off_value(traits: view ModelTraits) -> Option<str> {
+    match traits.level_value(ThinkingLevel.Off) {
+        LevelValue.Hidden => Option.None,
+        LevelValue.Mapped(value) => Option.Some(value),
+        LevelValue.Default => Option.Some("none"),
+    }
+}
+
+priv fn openai_write_switch(mut w: std.json.Writer, enabled: bool) {
+    w.key("thinking")
+    w.begin_object()
+    w.field_str("type", if enabled { "enabled" } else { "disabled" })
+}
+
+priv fn openai_write_template_arguments(
+    mut w: std.json.Writer,
+    name: str,
+    arguments: Vec<TemplateArgument>,
+    plan: view OpenAiPlan,
+    level: ThinkingLevel,
+) fails { std.json.Bad } {
+    let active = level != ThinkingLevel.Off
+    let open = false
+    for argument in arguments {
+        let value: str = if argument.variable.is_empty() {
+            argument.literal_json.clone()
+        } else if !active && argument.omit_when_off {
+            ""
+        } else if argument.variable == "thinking.enabled" {
+            if active { "true" } else { "false" }
+        } else if argument.variable == "thinking.budget" {
+            if plan.budget is .Some(tokens) { "${tokens}" } else { "" }
+        } else if active || plan.traits.level_value(level) is .Mapped(_) {
+            std.json.encode<str>(effort_or_name(plan.traits, level))
+        } else {
+            ""
+        }
+        if value.is_empty() {
+            continue
+        }
+        if !open {
+            w.key(name)
+            w.begin_object()
+            open = true
+        }
+        w.field_raw(argument.name, value)?
+    }
+    if open {
+        w.end_object()
+    }
+}
+
+priv fn openai_write_thinking(mut w: std.json.Writer, plan: view OpenAiPlan) fails { std.json.Bad } {
+    let level = plan.level ?? return
+    let active = level != ThinkingLevel.Off
+    let effort: str = effort_or_name(plan.traits, level)
+    let off_value: Option<str> = openai_off_value(plan.traits)
+    let sends_effort = active && plan.supports_effort
+    match plan.format {
+        "zai" => {
+            openai_write_switch(mut w, active)
+            if active {
+                w.field_bool("clear_thinking", false)
+            }
+            w.end_object()
+        },
+        "qwen" => w.field_bool("enable_thinking", active),
+        "qwen-chat-template" => {
+            sends_effort = false
+            w.key("chat_template_kwargs")
+            w.begin_object()
+            w.field_bool("enable_thinking", active)
+            w.field_bool("preserve_thinking", true)
+            w.end_object()
+        },
+        "chat-template" => {
+            sends_effort = false
+            openai_write_template_arguments(mut w, "chat_template_kwargs", plan.traits.chat_template_kwargs, plan, level)?
+        },
+        "baseten" => {
+            openai_write_template_arguments(mut w, "chat_template_args", plan.traits.chat_template_args, plan, level)?
+            sends_effort = plan.supports_effort && (active || plan.traits.level_value(level) is .Mapped(_))
+        },
+        "deepseek" => {
+            if active || off_value.is_some() {
+                openai_write_switch(mut w, active)
+                w.end_object()
+            }
+        },
+        "openrouter" => {
+            sends_effort = false
+            if active || off_value.is_some() {
+                w.key("reasoning")
+                w.begin_object()
+                w.field_str("effort", if active { effort } else { off_value ?? "none" })
+                w.end_object()
+            }
+        },
+        "together" => {
+            w.key("reasoning")
+            w.begin_object()
+            w.field_bool("enabled", active)
+            w.end_object()
+        },
+        "string-thinking" => {
+            sends_effort = false
+            if active || off_value.is_some() {
+                w.field_str("thinking", if active { effort } else { off_value ?? "none" })
+            }
+        },
+        _ => {
+            sends_effort = plan.supports_effort && (active || plan.traits.level_value(level) is .Mapped(_))
+        },
+    }
+    if sends_effort {
+        w.field_str("reasoning_effort", effort)
+    }
+    if !plan.traits.thinking_budget_field.is_empty() && plan.budget is .Some(tokens) {
+        w.field_u64(plan.traits.thinking_budget_field, tokens)
+    }
+}
+
+priv fn json_starts_with(text: str, opening: str) -> bool {
+    if !text.starts_with(opening) {
+        return false
+    }
+    try {
+        let probe: std.json.Writer = std.json.Writer.new()
+        probe.raw(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn openai_is_reasoning_field(name: str) -> bool {
+    name == "reasoning_content" || name == "reasoning" || name == "reasoning_text"
+}
+
+priv fn openai_write_reply(
+    mut w: std.json.Writer,
+    config: view ProviderConfig,
+    message: view ProviderMessage,
+    pieces: Vec<ReplyPiece>,
+    plan: view OpenAiPlan,
+) fails { std.json.Bad } {
+    let same_model = reply_from_model(config, message.reply)
+    let text = ""
+    let thinking = ""
+    let field = ""
+    let opaque = ""
+    let details = ""
+    for piece in pieces {
+        if piece.kind is .Text && !message.content[piece.start..piece.end].trim().is_empty() {
+            text.push(message.content[piece.start..piece.end])
+        }
+        if !same_model || !(piece.kind is .Thinking) {
+            continue
+        }
+        let signature: str = piece.signature.clone()
+        let found: str = if openai_is_reasoning_field(signature) { signature.clone() } else { "" }
+        if details.is_empty() && json_starts_with(signature, "[") && signature != "[]" {
+            details = signature
+        } else if json_starts_with(signature, "{") {
+            let stored = std.json.Cursor.new(signature)
+            let value: str = stored.str_or("reasoning_opaque", "") ?? ""
+            if !value.is_empty() {
+                opaque = value
+                found = stored.str_or("field", "") ?? ""
+            }
+        }
+        if !message.thinking[piece.start..piece.end].trim().is_empty() {
+            if !thinking.is_empty() {
+                thinking.push("\n")
+            }
+            thinking.push(message.thinking[piece.start..piece.end])
+            if field.is_empty() && openai_is_reasoning_field(found) {
+                field = found.clone()
+            }
+        }
+    }
+    if text.is_empty() && message.tool_calls.is_empty() {
+        return
+    }
+    if field == "reasoning" && config.model.provider == "opencode-go" {
+        field = "reasoning_content"
+    }
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field_str("content", text)
+    let sends_field = details.is_empty() && !field.is_empty() && !thinking.is_empty()
+    if sends_field {
+        w.field_str(field, thinking)
+    }
+    if !message.tool_calls.is_empty() {
+        w.key("tool_calls")
+        w.begin_array()
+        for call in message.tool_calls {
+            openai_write_tool_call(mut w, call)
+        }
+        w.end_array()
+    }
+    if !details.is_empty() {
+        w.field_raw("reasoning_details", details)?
+    } else if !opaque.is_empty() {
+        w.field_str("reasoning_opaque", opaque)
+    }
+    if openai_needs_reasoning_content(plan) && !(sends_field && field == "reasoning_content") {
+        w.field_str("reasoning_content", "")
+    }
+    w.end_object()
+}
+
+priv fn openai_write_routing(mut w: std.json.Writer, traits: view ModelTraits) fails { std.json.Bad } {
+    if !traits.priority_json.is_empty() {
+        w.field_raw("priority", traits.priority_json)?
+    }
+    if !traits.openrouter_json.is_empty() {
+        w.field_raw("provider", traits.openrouter_json)?
+    }
+    if traits.gateway_json.is_empty() {
+        return
+    }
+    let routing = std.json.Cursor.new(traits.gateway_json)
+    if routing.opt_field("only")?.is_none() && routing.opt_field("order")?.is_none() {
+        return
+    }
+    w.key("providerOptions")
+    w.begin_object()
+    w.key("gateway")
+    w.begin_object()
+    for name in ["only", "order"] {
+        if routing.opt_field(name)? is .Some(list) {
+            w.field_raw(name, std.text.from_utf8_lossy(list.raw()?))?
+        }
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn openai_needs_reasoning_content(plan: view OpenAiPlan) -> bool {
+    plan.level.is_some() && (plan.traits.requires_reasoning_content ?? false)
+}
+
+priv fn reasoning_field_json(detail: view ReasoningDetail, name: str) -> str {
+    for field in detail.fields {
+        if field.name == name && field.json != "null" && field.json != "\"\"" {
+            return field.json.clone()
+        }
+    }
+    ""
+}
+
+priv fn parse_reasoning_detail(value: std.json.Cursor) -> Option<ReasoningDetail> fails { std.json.Bad } {
+    if !(value.kind()? is .Object) {
+        return Option.None
+    }
+    let detail = ReasoningDetail { kind: value.str_or("type", "")? }
+    detail.body_name = match detail.kind {
+        "reasoning.text" => "text",
+        "reasoning.summary" => "summary",
+        "reasoning.encrypted" => "data",
+        _ => return Option.None,
+    }
+    let has_body = false
+    let fields: std.json.Cursor = value
+    for _ in 0..MODEL_TRAIT_FIELDS_MAX {
+        let .Some(field) = fields.next_field()? else { break }
+        let name: str = field.key_str()?
+        if name == detail.body_name && field.value.kind()? is .Str {
+            detail.body = field.value.as_str()?
+            has_body = true
+        } else if name == detail.body_name {
+            continue
+        }
+        detail.fields.push(ReasoningField { name, json: std.text.from_utf8_lossy(field.value.raw()?) })
+    }
+    if !has_body {
+        if detail.kind != "reasoning.text" || reasoning_field_json(detail, "signature").is_empty() {
+            return Option.None
+        }
+        detail.fields.push(ReasoningField { name: "text", json: "\"\"" })
+    }
+    Option.Some(detail)
+}
+
+priv fn append_reasoning_detail(mut details: Vec<ReasoningDetail>, move detail: ReasoningDetail) {
+    if details.is_empty() || detail.kind == "reasoning.encrypted" {
+        details.push(detail)
+        return
+    }
+    let last = details.len() - 1
+    let index = reasoning_field_json(detail, "index")
+    let last_index = reasoning_field_json(details[last], "index")
+    if details[last].kind != detail.kind || (!index.is_empty() && !last_index.is_empty() && index != last_index) {
+        details.push(detail)
+        return
+    }
+    details[last].body.push(detail.body)
+    for name in ["signature", "id", "format", "index"] {
+        let value = reasoning_field_json(detail, name)
+        if value.is_empty() || !reasoning_field_json(details[last], name).is_empty() {
+            continue
+        }
+        let known = false
+        for at in 0..details[last].fields.len() {
+            if details[last].fields[at].name == name {
+                details[last].fields[at].json = value.clone()
+                known = true
+            }
+        }
+        if !known {
+            details[last].fields.push(ReasoningField { name: name.clone(), json: value })
+        }
+    }
+}
+
+priv fn encode_reasoning_details(details: view Vec<ReasoningDetail>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    for at in 0..details.len() {
+        w.begin_object()
+        for field in details[at].fields {
+            if field.name == details[at].body_name {
+                w.field_str(field.name, details[at].body)
+            } else {
+                w.field_raw(field.name, field.json) catch {
+                    std.json.Bad { .. } => (),
+                }
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn openai_reasoning_signature(field: str, opaque: str, details: view Vec<ReasoningDetail>) -> str {
+    if !details.is_empty() {
+        return encode_reasoning_details(details)
+    }
+    if opaque.is_empty() {
+        return field.clone()
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if !field.is_empty() {
+        w.field_str("field", field)
+    }
+    w.field_str("reasoning_opaque", opaque)
+    w.end_object()
+    w.finish()
+}

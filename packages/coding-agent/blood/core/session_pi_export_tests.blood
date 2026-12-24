@@ -1,0 +1,203 @@
+namespace pi_coding_core
+
+priv fn pi_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lines = std.sys.Fs.read_text(path)?.lines()
+    lines
+}
+
+priv fn pi_field(line: str, name: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(line).str_or(name, "")?
+}
+
+test "pi export writes a version 3 header and a linked branch" {
+    provide { std.sys.MemFs } {
+        for format in [SessionFormat.Binary, SessionFormat.Jsonl] {
+            let store = SessionStore.with_format("/s", format)
+            let id = if format is .Binary { "one" } else { "two" }
+            let session = full_session(store, id)?
+            let _ = store.try_save(session)?
+            let report = store.write_pi_jsonl(id, "/out/${id}.jsonl", .CurrentBranch, 1_700_000_000_123)?
+            assert report.skipped == 0
+            let lines = pi_lines("/out/${id}.jsonl")?
+            assert lines.len() == report.entries + 1
+            let header = std.json.Cursor.new(lines[0])
+            assert header.field("version")?.as_u64()? == 3
+            assert pi_field(lines[0], "id")? == id
+            assert pi_field(lines[0], "cwd")? == "/work space"
+            assert pi_field(lines[0], "timestamp")? == "2023-11-14T22:13:20.123Z"
+            let parent = ""
+            for index in 1..lines.len() {
+                if parent.len() == 0 {
+                    assert std.json.Cursor.new(lines[index]).field("parentId")?.kind()? is .Null
+                } else {
+                    assert pi_field(lines[index], "parentId")? == parent
+                }
+                parent = pi_field(lines[index], "id")?
+            }
+            assert parent == report.leaf_id
+            let text = std.sys.Fs.read_text("/out/${id}.jsonl")?
+            assert text.contains(std.enc.base64_str(sample_png(1, 3000), std.enc.Base64.Standard))
+        }
+    }
+}
+
+test "pi export keeps every branch with its real parent" {
+    provide { std.sys.MemFs } {
+        let store = SessionStore.new("/s")
+        let session = chat_session("tree", 3)
+        let _ = store.try_save(session)?
+        store.move_leaf("tree", session.messages[0].id, 300)?
+        let other = store.try_load("tree")?
+        other.record_user_message("other branch", 301)
+        let _ = store.try_save(other)?
+        let all = store.write_pi_jsonl("tree", "/all.jsonl", .AllEntries, 1)?
+        let branch = store.write_pi_jsonl("tree", "/branch.jsonl", .CurrentBranch, 1)?
+        assert all.leaf_id == session_id_hex(other.leaf())
+        assert branch.leaf_id == all.leaf_id
+        assert all.entries == branch.entries + 2
+        let root = session_id_hex(session.messages[0].id)
+        let children: u64 = 0
+        for line in pi_lines("/all.jsonl")? {
+            if pi_field(line, "type")? != "session" && std.json.Cursor.new(line).field("parentId")?.kind()? is .Str && pi_field(line, "parentId")? == root {
+                children += 1
+            }
+        }
+        assert children == 2
+        assert !std.sys.Fs.read_text("/branch.jsonl")?.contains("message number 1")
+    }
+}
+
+priv fn save_with_custom_entry(store: view SessionStore, mut session: AgentSession) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let writer = store.open_or_create_writer(session)?
+    defer SessionWriter.close(move writer)
+    let _ = writer.save(session)?
+    writer.add_custom_entry("pi.bug", "{\"n\":\n1}", 400)?
+    let refused = try { writer.add_custom_entry("pi.bug", "{broken", 401)?
+        false } catch { SessionError.InvalidEntry => true, _ => ? }
+    session.record_user_message("after", 402)
+    let _ = writer.save(session)?
+    refused
+}
+
+test "custom entry survives reload clone and export and later messages link after it" {
+    provide { std.sys.MemFs } {
+        for format in [SessionFormat.Binary, SessionFormat.Jsonl] {
+            let store = SessionStore.with_format("/s", format)
+            let id = if format is .Binary { "one" } else { "two" }
+            let session = chat_session(id, 2)
+            assert save_with_custom_entry(store, mut session)?
+            let loaded = store.try_load(id)?
+            assert [message.content.clone() for message in loaded.messages] == ["message number 0", "message number 1", "after"]
+            assert store.list()[0].message_count == 3
+            let copied = store.clone_session(id, "${id}-copy", 500)?
+            assert copied.skipped == 0
+            for name in [id.clone(), "${id}-copy"] {
+                let report = store.write_pi_jsonl(name, "/${name}.jsonl", .CurrentBranch, 1)?
+                assert report.skipped == 0
+                let lines = pi_lines("/${name}.jsonl")?
+                let found = false
+                for index in 1..lines.len() {
+                    if pi_field(lines[index], "type")? == "custom" {
+                        found = true
+                        assert pi_field(lines[index], "customType")? == "pi.bug"
+                        assert std.json.Cursor.new(lines[index]).field("data")?.field("n")?.as_u64()? == 1
+                        assert pi_field(lines[index], "parentId")? == pi_field(lines[index - 1], "id")?
+                        assert pi_field(lines[index + 1], "parentId")? == pi_field(lines[index], "id")?
+                    }
+                }
+                assert found
+            }
+        }
+    }
+}
+
+priv fn export_refused(store: view SessionStore, path: str) -> bool needs { std.sys.Fs } fails { SessionError } {
+    try { let _ = store.write_pi_jsonl("kept", path, .CurrentBranch, 1)?
+        false } catch { SessionError.AlreadyExists => true, _ => ? }
+}
+
+priv fn check_export_targets() -> bool needs { std.sys.Env, std.sys.Fs } fails { SessionError, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("pi-core-export")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let store = SessionStore.new("${root}/sessions")
+    let _ = store.try_save(chat_session("kept", 2))?
+    let own = "${root}/sessions/theirs.jsonl"
+    std.sys.Fs.write(own, std.bytes.of_str("theirs"))?
+    std.sys.Fs.symlink(own, "${root}/link.jsonl")?
+    std.sys.Fs.symlink("${root}/sessions", "${root}/folder")?
+    std.sys.Fs.make_dir_all("${root}/other")?
+    let refused = export_refused(store, own)?
+        && export_refused(store, "${root}/link.jsonl")?
+        && export_refused(store, "${root}/folder/theirs.jsonl")?
+        && export_refused(store, "${root}/other/../sessions/theirs.jsonl")?
+        && export_refused(store, "${root}/sessions/kept.pi-session")?
+    std.sys.Fs.write("${root}/other/old.jsonl", std.bytes.of_str("old"))?
+    let _ = store.write_pi_jsonl("kept", "${root}/other/old.jsonl", .CurrentBranch, 1)?
+    let _ = store.write_pi_jsonl("kept", "${root}/new/deep/out.jsonl", .CurrentBranch, 1)?
+    let mask: u16 = 0o777
+    refused
+        && std.sys.Fs.read(own)? == std.bytes.of_str("theirs")
+        && std.sys.Fs.read("${root}/other/old.jsonl")? != std.bytes.of_str("old")
+        && std.sys.Fs.stat("${root}/new/deep/out.jsonl")?.mode & mask == 0o600
+        && std.sys.Fs.list("${root}/other")?.len() == 1
+        && std.sys.Fs.list("${root}/new/deep")?.len() == 1
+        && std.sys.Fs.list("${root}/sessions")?.len() == 2
+}
+
+test "pi export replaces other files but never a file in the sessions folder" {
+    provide { std.sys.Host } {
+        assert check_export_targets()?
+    }
+}
+
+priv fn replayed_session(id: str) -> AgentSession {
+    let session = sample_session(id)
+    session.record_user_message("question", 101)
+    let _ = session.record_assistant_result(pi_provider.ProviderStreamResult {
+        text: "firstsecond",
+        thinking: "why",
+        tool_calls: [pi_provider.ProviderToolCall { id: "c1", name: "read", arguments_json: "{\"path\":\"a\"}" }],
+        stop_reason: pi_provider.StopReason.ToolCalls,
+        usage: pi_provider.TokenUsage { input_tokens: 5, output_tokens: 6, cache_read_tokens: 7, cache_write_tokens: 8, cost_usd: 0.5 },
+        reply: pi_provider.ReplyDetails {
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "claude-x",
+            response_model: "claude-x-1",
+            response_id: "msg_1",
+            thinking_level: "high",
+            provider_thinking_level: "max",
+            blocks: [
+                pi_provider.ReplyBlock { kind: .Text, length: 5, signature: "sig-text" },
+                pi_provider.ReplyBlock { kind: .Thinking, length: 3, signature: "sig-think", redacted: true },
+                pi_provider.ReplyBlock { kind: .ToolCall, signature: "sig-call" },
+                pi_provider.ReplyBlock { kind: .Text, length: 6 },
+            ],
+        },
+    }, 102)
+    session
+}
+
+test "reply details survive save reload clone and export" {
+    provide { std.sys.MemFs } {
+        for format in [SessionFormat.Binary, SessionFormat.Jsonl] {
+            let store = SessionStore.with_format("/s", format)
+            let id = if format is .Binary { "one" } else { "two" }
+            let session = replayed_session(id)
+            let _ = store.try_save(session)?
+            let _ = store.clone_session(id, "${id}-copy", 500)?
+            for name in [id.clone(), "${id}-copy"] {
+                let loaded = store.try_load(name)?
+                assert loaded.messages[1].reply == session.messages[1].reply
+                assert loaded.messages[1].usage == session.messages[1].usage
+                assert loaded.messages[1].stop_reason == pi_provider.StopReason.ToolCalls
+                assert loaded.total_cache_read_tokens == 7
+            }
+            let _ = store.write_pi_jsonl(id, "/${id}.jsonl", .CurrentBranch, 1)?
+            let text = std.sys.Fs.read_text("/${id}.jsonl")?
+            assert text.contains("[{\"type\":\"text\",\"text\":\"first\",\"textSignature\":\"sig-text\"},{\"type\":\"thinking\",\"thinking\":\"why\",\"thinkingSignature\":\"sig-think\",\"redacted\":true},{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\",\"arguments\":{\"path\":\"a\"},\"thoughtSignature\":\"sig-call\"},{\"type\":\"text\",\"text\":\"second\"}]")
+            assert text.contains("\"responseModel\":\"claude-x-1\",\"responseId\":\"msg_1\",\"thinkingLevel\":\"high\",\"providerThinkingLevel\":\"max\"")
+        }
+    }
+}

@@ -1,0 +1,182 @@
+namespace pi_agent_export
+
+priv const PROGRAM_OUTPUT_BYTES_MAX: u64 = 1_048_576
+priv const PROGRAM_READS_MAX: u64 = 64
+priv const PROGRAM_CLOSE_GRACE_NS: u64 = 500_000_000
+
+pub enum ProgramStartError {
+    Missing,
+    Failed { reason: str },
+}
+
+pub struct ProgramResult {
+    pub succeeded: bool = false
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+@derive(Copy)
+pub struct Program {
+    priv handle: u64 = 0
+}
+
+pub fn Program.idle() -> Program {
+    Program {}
+}
+
+priv struct ProgramIo {
+    child: std.sys.IoChild
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+    stdout_open: bool
+    stderr_open: bool
+    exit: Option<std.sys.Exit>
+    exited_ns: u64
+}
+
+@derive(Copy, Eq)
+priv enum ProgramRead { Received, Quiet, Closed }
+
+pub fn Program.start(name: str, arguments: [str]) -> Result<Program, ProgramStartError> needs { std.sys.Process } {
+    let command = std.sys.command(name)
+    for argument in arguments {
+        std.sys.arg(mut command, argument)
+    }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let spawned: Result<std.sys.IoChild, ProgramStartError> = try {
+        Result.Ok(std.sys.spawn_io(command, options)?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(if kind is .NotFound { ProgramStartError.Missing } else { ProgramStartError.Failed { reason: kind.message() } }),
+    }
+    match move spawned {
+        Result.Err(error) => Result.Err(error),
+        Result.Ok(child) => {
+            let io = ProgramIo {
+                child,
+                stdout: std.bytes.Bytes.new(),
+                stderr: std.bytes.Bytes.new(),
+                stdout_open: true,
+                stderr_open: true,
+                exit: Option.None,
+                exited_ns: 0,
+            }
+            match move std.hot.try_box_new<ProgramIo>(move io) {
+                Result.Ok(handle) => Result.Ok(Program { handle }),
+                Result.Err(back) => {
+                    stop_program(move back)
+                    Result.Err(ProgramStartError.Failed { reason: "could not start the program" })
+                },
+            }
+        },
+    }
+}
+
+priv fn stop_program(move io: ProgramIo) needs { std.sys.Process } {
+    let ProgramIo { child, .. } = move io
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn release_program(move io: ProgramIo) needs { std.sys.Process } {
+    let ProgramIo { child, .. } = move io
+    match move std.sys.IoChild.detach(move child) {
+        Result.Ok(_) => (),
+        Result.Err(failure) => {
+            let std.sys.IoDetachError { child: attached, error: _ } = move failure
+            std.sys.IoChild.abort(move attached)
+        },
+    }
+}
+
+pub fn Program.is_active(program: view Program) -> bool {
+    program.handle != 0
+}
+
+pub fn Program.cancel(mut program: Program) needs { std.sys.Process } {
+    match move std.hot.try_box_take<ProgramIo>(program.handle) {
+        Option.Some(io) => stop_program(move io),
+        Option.None => (),
+    }
+    program.handle = 0
+}
+
+pub fn Program.poll(mut program: Program) -> Option<ProgramResult> needs { std.sys.Process, std.sys.Clock } {
+    match move std.hot.try_box_take<ProgramIo>(program.handle) {
+        Option.None => Option.Some(ProgramResult { stderr: "the program is no longer running" }),
+        Option.Some(io) => {
+            if pump_program(mut io) {
+                program.handle = 0
+                let result = ProgramResult {
+                    succeeded: io.exit is .Some(exit) && exit is .Code { code: 0 },
+                    stdout: std.text.from_utf8_lossy(io.stdout.view_of()),
+                    stderr: std.text.from_utf8_lossy(io.stderr.view_of()),
+                }
+                release_program(move io)
+                return Option.Some(result)
+            }
+            match move std.hot.try_box_put<ProgramIo>(program.handle, move io) {
+                Option.None => Option.None,
+                Option.Some(back) => {
+                    stop_program(move back)
+                    program.handle = 0
+                    Option.Some(ProgramResult { stderr: "the program could not be continued" })
+                },
+            }
+        },
+    }
+}
+
+priv fn read_kind(kind: std.sys.IoKind) -> ProgramRead {
+    if kind is .TimedOut | .WouldBlock || kind.is_interrupted() { ProgramRead.Quiet } else { ProgramRead.Closed }
+}
+
+priv fn read_output(mut io: ProgramIo, from_stderr: bool) -> ProgramRead {
+    let chunk = std.bytes.Bytes.new()
+    let count: Result<u64, std.sys.IoKind> = try {
+        Result.Ok(if from_stderr { io.child.read_stderr_within(mut chunk, 0)? } else { io.child.read_stdout_within(mut chunk, 0)? })
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(kind),
+    }
+    match count {
+        Result.Err(kind) => read_kind(kind),
+        Result.Ok(0) => ProgramRead.Closed,
+        Result.Ok(_) => {
+            if from_stderr {
+                push_bounded(mut io.stderr, chunk)
+            } else {
+                push_bounded(mut io.stdout, chunk)
+            }
+            ProgramRead.Received
+        },
+    }
+}
+
+priv fn push_bounded(mut out: std.bytes.Bytes, chunk: view std.bytes.Bytes) {
+    let count = std.num.min(chunk.len(), PROGRAM_OUTPUT_BYTES_MAX - std.num.min(out.len(), PROGRAM_OUTPUT_BYTES_MAX))
+    out.push_bytes(chunk.view_of()[0..count])
+}
+
+priv fn pump_program(mut io: ProgramIo) -> bool needs { std.sys.Clock } {
+    for _ in 0..PROGRAM_READS_MAX {
+        let received = false
+        if io.stdout_open {
+            let step = read_output(mut io, false)
+            io.stdout_open = step != ProgramRead.Closed
+            received = step == ProgramRead.Received
+        }
+        if io.stderr_open {
+            let step = read_output(mut io, true)
+            io.stderr_open = step != ProgramRead.Closed
+            received = received || step == ProgramRead.Received
+        }
+        if !received {
+            break
+        }
+    }
+    if io.exit.is_none() {
+        io.exit = io.child.try_wait() catch {
+            std.sys.IoError { .. } => Option.Some(std.sys.Exit.Unknown),
+        }
+        io.exited_ns = std.sys.Clock.now()
+    }
+    io.exit.is_some() && ((!io.stdout_open && !io.stderr_open) || std.sys.Clock.now() - io.exited_ns >= PROGRAM_CLOSE_GRACE_NS)
+}

@@ -1,0 +1,249 @@
+namespace pi_agent_export
+
+pub struct PageParts {
+    pub html: str = ""
+    pub css: str = ""
+    pub script: str = ""
+    pub marked: str = ""
+    pub marked_cjk: str = ""
+    pub highlight: str = ""
+}
+
+pub struct PageSession {
+    pub jsonl_path: str = ""
+    pub leaf_id: str = ""
+    pub system_prompt: str = ""
+    pub tools: Vec<pi_provider.ProviderToolSpec> = Vec.new<pi_provider.ProviderToolSpec>()
+}
+
+pub enum PageError {
+    PartsMissing,
+    TemplateChanged { name: str },
+    BadSession { line: u64 },
+    Io { path: str, reason: str },
+}
+
+pub fn PageError.message(error: view PageError) -> str {
+    match error {
+        PageError.PartsMissing => "The page template is missing from this build",
+        PageError.TemplateChanged { name } => "The page template has no place for ${name}",
+        PageError.BadSession { line } => "Line ${line} of the session is not valid JSON",
+        PageError.Io { path, reason } => "${path}: ${reason}",
+    }
+}
+
+priv const PAGE_FILE_MODE: u32 = 0o600
+priv const READ_BYTES: u64 = 65_536
+priv const BASE64_GROUP_BYTES: u64 = 3
+
+priv struct DataWriter {
+    pending: std.bytes.Bytes
+    encoded: str
+}
+
+priv fn file_error(path: str, kind: std.sys.IoKind) -> PageError {
+    PageError.Io { path: path.clone(), reason: kind.message() }
+}
+
+priv fn write_text_to(file: view std.sys.AtomicFile, path: str, text: [u8]) needs { std.sys.Fs } fails { PageError } {
+    file.write_all(text) catch {
+        std.sys.IoError { kind, .. } => fail file_error(path, kind),
+    }
+}
+
+priv fn write_data(file: view std.sys.AtomicFile, path: str, mut data: DataWriter, finish: bool) needs { std.sys.Fs } fails { PageError } {
+    let length = data.pending.len()
+    let ready = if finish { length } else { length - length % BASE64_GROUP_BYTES }
+    if ready == 0 {
+        return
+    }
+    data.encoded = ""
+    std.enc.push_base64(mut data.encoded, data.pending.view_of(), ready, .Standard)
+    write_text_to(file, path, std.bytes.of_str(data.encoded))?
+    let rest = std.bytes.Bytes.with_capacity(READ_BYTES)
+    rest.push_bytes(data.pending.view_of()[ready..length])
+    data.pending = rest
+}
+
+priv const PAGE_PLACES: [str; 6] = ["{{CSS}}", "{{SESSION_DATA}}", "{{MARKED_JS}}", "{{MARKED_CJK_FRIENDLY_JS}}", "{{HIGHLIGHT_JS}}", "{{JS}}"]
+priv const CSS_PLACES: [str; 4] = ["{{THEME_VARS}}", "{{BODY_BG}}", "{{CONTAINER_BG}}", "{{INFO_BG}}"]
+
+priv fn place_start(template: str, name: str, from: u64) -> u64 fails { PageError } {
+    std.text.find_from(template, name, from) catch {
+        NotFound { .. } => fail PageError.TemplateChanged { name: name.clone() },
+    }
+}
+
+priv fn write_filled(
+    file: view std.sys.AtomicFile,
+    path: str,
+    parts: view PageParts,
+    css: str,
+    session: view PageSession,
+) needs { std.sys.Fs } fails { PageError } {
+    let at: u64 = 0
+    for name in PAGE_PLACES {
+        let start = place_start(parts.html, name, at)?
+        write_text_to(file, path, std.bytes.of_str(parts.html[at..start]))?
+        match name {
+            "{{CSS}}" => write_text_to(file, path, std.bytes.of_str(css))?,
+            "{{SESSION_DATA}}" => write_session(file, path, session)?,
+            "{{MARKED_JS}}" => write_text_to(file, path, std.bytes.of_str(parts.marked))?,
+            "{{MARKED_CJK_FRIENDLY_JS}}" => write_text_to(file, path, std.bytes.of_str(parts.marked_cjk))?,
+            "{{HIGHLIGHT_JS}}" => write_text_to(file, path, std.bytes.of_str(parts.highlight))?,
+            _ => write_text_to(file, path, std.bytes.of_str(parts.script))?,
+        }
+        at = start + name.len()
+    }
+    write_text_to(file, path, std.bytes.of_str(parts.html[at..]))?
+}
+
+priv fn filled_css(css: str, colors: view PageColors) -> str fails { PageError } {
+    let out = std.text.Builder.with_capacity(css.len() + colors.variables.len())
+    let at: u64 = 0
+    for name in CSS_PLACES {
+        let start = place_start(css, name, at)?
+        out.push_str(css[at..start])
+        match name {
+            "{{THEME_VARS}}" => out.push_str(colors.variables),
+            "{{BODY_BG}}" => out.push_str(colors.page),
+            "{{CONTAINER_BG}}" => out.push_str(colors.card),
+            _ => out.push_str(colors.info),
+        }
+        at = start + name.len()
+    }
+    out.push_str(css[at..])
+    out.finish()
+}
+
+priv fn push_line(mut data: DataWriter, line: [u8], number: u64) fails { PageError } {
+    let cursor = std.json.Cursor.new(line)
+    let kind: std.json.Kind = try {
+        let found = cursor.kind()?
+        cursor.skip_value()?
+        found
+    } catch {
+        std.json.Bad { .. } => fail PageError.BadSession { line: number },
+    }
+    if kind != std.json.Kind.Object || skip_json_space(line, cursor.offset()) < line.len {
+        fail PageError.BadSession { line: number }
+    }
+    data.pending.push_str(if number == 1 { "{\"header\":" } else if number == 2 { ",\"entries\":[" } else { "," })
+    data.pending.push_bytes(line)
+}
+
+priv fn read_lines(path: str, visit: ([u8], u64) -> () fails E) -> u64 needs { std.sys.Fs } fails { PageError, E } {
+    let source = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind, .. } => fail file_error(path, kind),
+    }
+    defer std.sys.Fs.close_quiet(move source)
+    let size = std.sys.Fs.size(source) catch {
+        std.sys.IoError { kind, .. } => fail file_error(path, kind),
+    }
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(READ_BYTES)
+    let number: u64 = 0
+    let offset: u64 = 0
+    while offset < size {
+        chunk.clear()
+        let count = std.sys.Fs.read_at(source, offset, std.num.min(READ_BYTES, size - offset), mut chunk) catch {
+            std.sys.IoError { kind, .. } => fail file_error(path, kind),
+        }
+        if count == 0 {
+            break
+        }
+        offset += count
+        let from: u64 = 0
+        while from < count {
+            let end = std.bytes.find_byte(chunk.view_of(), from, count, '\n')
+            line.push_bytes(chunk.view_of()[from..end])
+            from = end + 1
+            if end < count && line.len() > 0 {
+                number += 1
+                visit(line.view_of(), number)?
+                line.clear()
+            }
+        }
+    }
+    if line.len() > 0 {
+        number += 1
+        visit(line.view_of(), number)?
+    }
+    number
+}
+
+priv fn write_session(file: view std.sys.AtomicFile, path: str, session: view PageSession) needs { std.sys.Fs } fails { PageError } {
+    let data = DataWriter { pending: std.bytes.Bytes.with_capacity(READ_BYTES), encoded: "" }
+    let count = read_lines(session.jsonl_path, { line, number =>
+        push_line(mut data, line, number)?
+        if data.pending.len() >= READ_BYTES {
+            write_data(file, path, mut data, false)?
+        }
+    })?
+    if count == 0 {
+        fail PageError.BadSession { line: 1 }
+    }
+    data.pending.push_str(if count == 1 { ",\"entries\":[]" } else { "]" })
+    push_page_context(mut data.pending, session)
+    write_data(file, path, mut data, true)?
+}
+
+priv fn push_page_context(mut out: std.bytes.Bytes, session: view PageSession) {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("leafId")
+    if session.leaf_id.len() > 0 {
+        w.str(session.leaf_id)
+    } else {
+        w.null()
+    }
+    if session.system_prompt.len() > 0 {
+        w.field_str("systemPrompt", session.system_prompt)
+    }
+    if session.tools.len() > 0 {
+        write_tools(mut w, session.tools)
+    }
+    w.end_object()
+    out.push_byte(',')
+    out.push_bytes(w.view_of()[1..])
+}
+
+priv fn write_tools(mut w: std.json.Writer, tools: [pi_provider.ProviderToolSpec]) {
+    w.key("tools")
+    w.begin_array()
+    for tool in tools {
+        w.begin_object()
+        w.field_str("name", tool.name)
+        w.field_str("description", tool.description)
+        w.field_raw("parameters", tool.parameters_json) catch {
+            std.json.Bad { .. } => w.field_object("parameters") { mut _empty => () },
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+pub fn write_page(parts: view PageParts, colors: view PageColors, session: view PageSession, path: str) needs { std.sys.Fs } fails { PageError } {
+    if parts.html.is_empty() || parts.css.is_empty() || parts.script.is_empty() || parts.marked.is_empty() || parts.marked_cjk.is_empty() || parts.highlight.is_empty() {
+        fail PageError.PartsMissing
+    }
+    let css = filled_css(parts.css, colors)?
+    let file = std.sys.AtomicFile.create(path, PAGE_FILE_MODE) catch {
+        std.sys.IoError { kind, .. } => fail file_error(path, kind),
+    }
+    let failure: Option<PageError> = try {
+        write_filled(file, path, parts, css, session)?
+        Option.None
+    } catch {
+        error => Option.Some(error),
+    }
+    match move failure {
+        Option.Some(error) => {
+            std.sys.AtomicFile.abort(move file)
+            fail error
+        },
+        Option.None => std.sys.AtomicFile.commit(move file) catch {
+            std.sys.IoError { kind, .. } => fail file_error(path, kind),
+        },
+    }
+}

@@ -1,0 +1,298 @@
+namespace pi_provider
+
+priv const RESPONSES_MANAGED_REQUEST_EFFORT: str = "medium"
+priv const RESPONSES_ENCRYPTED_REASONING: str = "reasoning.encrypted_content"
+priv const RESPONSES_MESSAGE_ID_BYTES_MAX: u64 = 64
+priv const RESPONSES_OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+
+priv struct ResponsesPlan {
+    max_tokens: Option<u64> = Option.None
+    temperature: Option<f64> = Option.None
+    effort: str = ""
+    summarizes: bool = false
+    marker: str = ""
+    skips_repeated_markers: bool = false
+    includes_encrypted: bool = false
+    cache_key: str = ""
+}
+
+priv fn responses_is_chatgpt_sign_in(config: view ProviderConfig, api_key: str) -> bool {
+    config.model.provider == "openai"
+        && config.base_url == RESPONSES_OPENAI_BASE_URL
+        && !api_key.is_empty()
+        && !api_key.starts_with("sk-")
+}
+
+priv fn responses_plan(config: view ProviderConfig, request: view ProviderRequest, api_key: str) -> ResponsesPlan {
+    let plan = ResponsesPlan {
+        max_tokens: openai_responses_effective_max_output_tokens(config, request),
+        temperature: openai_responses_effective_temperature(config, request),
+        cache_key: if config.model_traits().prompt_cache_key_mode == "disabled" { "" } else { clamped_session_id(request.session_id) },
+    }
+    let .Some(requested) = requested_thinking_level(config, request) else { return plan }
+    let traits = config.model_traits()
+    let level = clamp_requested_level(traits, requested)
+    let sign_in = responses_is_chatgpt_sign_in(config, api_key)
+    plan.max_tokens = Option.None
+    if sign_in {
+        plan.temperature = Option.None
+    } else if traits.supports_max_output_tokens && thinking_max_tokens(config, request) is .Some(limit) {
+        plan.max_tokens = Option.Some(std.num.max<u64>(limit, openai_responses_MIN_OUTPUT_TOKENS))
+    }
+    if level == ThinkingLevel.Off {
+        plan.effort = if is_copilot(config) { "" } else { openai_off_value(traits) ?? "" }
+    } else {
+        plan.effort = effort_or_name(traits, level)
+        plan.summarizes = true
+        if traits.mid_conversation_effort && !sign_in && config.api != ProviderApi.AzureOpenAiResponses {
+            plan.marker = plan.effort.clone()
+            plan.effort = RESPONSES_MANAGED_REQUEST_EFFORT.clone()
+        }
+    }
+    plan.includes_encrypted = plan.summarizes || config.model.provider == "xai"
+    plan
+}
+
+priv fn codex_plan(config: view ProviderConfig, request: view ProviderRequest) -> ResponsesPlan {
+    let plan = ResponsesPlan { max_tokens: codex_effective_max_tokens(request), temperature: request.temperature }
+    let .Some(requested) = requested_thinking_level(config, request) else { return plan }
+    let traits = config.model_traits()
+    let level = clamp_requested_level(traits, requested)
+    plan.max_tokens = match thinking_max_tokens(config, request) {
+        Option.Some(limit) => if traits.supports_max_output_tokens { Option.Some(std.num.max<u64>(limit, CODEX_MIN_OUTPUT_TOKENS)) } else { Option.None },
+        Option.None => Option.None,
+    }
+    plan.effort = if level == ThinkingLevel.Off { openai_off_value(traits) ?? "" } else { effort_or_name(traits, level) }
+    plan.summarizes = true
+    if !traits.mid_conversation_effort || plan.effort.is_empty() {
+        return plan
+    }
+    plan.marker = plan.effort.clone()
+    plan.skips_repeated_markers = true
+    for index in 0..request.messages.len() {
+        let message: view ProviderMessage = request.messages[index]
+        let earlier = responses_reply_level(config, message)
+        if !earlier.is_empty() && reply_pieces(message) is .Some(pieces) && responses_reply_is_sent(config, message, pieces) {
+            plan.effort = earlier
+            break
+        }
+    }
+    plan
+}
+
+priv fn responses_reply_level(config: view ProviderConfig, message: view ProviderMessage) -> str {
+    if reply_from_model(config, message.reply) { message.reply.provider_thinking_level.clone() } else { "" }
+}
+
+priv fn responses_reply_is_sent(config: view ProviderConfig, message: view ProviderMessage, pieces: Vec<ReplyPiece>) -> bool {
+    let same_model = reply_from_model(config, message.reply)
+    for piece in pieces {
+        if !(piece.kind is .Thinking) || (same_model && json_starts_with(piece.signature, "{")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn responses_write_marker(mut w: std.json.Writer, plan: view ResponsesPlan, mut current: str, effort: str) {
+    if plan.marker.is_empty() || effort.is_empty() || (plan.skips_repeated_markers && current == effort) {
+        return
+    }
+    current = effort.clone()
+    w.begin_object()
+    w.field_str("type", "configuration_update")
+    responses_write_reasoning(mut w, effort, false)
+    w.end_object()
+}
+
+priv fn responses_write_reasoning(mut w: std.json.Writer, effort: str, summarizes: bool) {
+    if effort.is_empty() {
+        return
+    }
+    w.key("reasoning")
+    w.begin_object()
+    w.field_str("effort", effort)
+    if summarizes {
+        w.field_str("summary", "auto")
+    }
+    w.end_object()
+}
+
+@overflow(wrap)
+priv fn responses_mix(high: u32, low: u32) -> u32 {
+    ((high ^ (high >> 16)) * 2_246_822_507) ^ ((low ^ (low >> 13)) * 3_266_489_909)
+}
+
+priv fn responses_base36(value: u32) -> str {
+    let digits: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out: str = ""
+    let rest = value
+    for _ in 0..7 {
+        let at = (rest % 36).to_u64()
+        out = "${digits[at..at + 1]}${out}"
+        rest = rest / 36
+        if rest == 0 {
+            break
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn responses_short_hash(text: str) -> str {
+    let first: u32 = 0xdeadbeef
+    let second: u32 = 0x41c6ce57
+    for c in text.chars() {
+        first = (first ^ c) * 2_654_435_761
+        second = (second ^ c) * 1_597_334_677
+    }
+    first = responses_mix(first, second)
+    second = responses_mix(second, first)
+    "${responses_base36(second)}${responses_base36(first)}"
+}
+
+priv fn responses_text_signature(id: str, phase: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("v", 1)
+    w.field_str("id", id)
+    if !phase.is_empty() {
+        w.field_str("phase", phase)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn responses_write_text(mut w: std.json.Writer, text: str, signature: str, fallback_id: str) {
+    let id: str = signature.clone()
+    let phase: str = ""
+    if json_starts_with(signature, "{") {
+        let stored = std.json.Cursor.new(signature)
+        id = stored.str_or("id", "") ?? ""
+        phase = stored.str_or("phase", "") ?? ""
+    }
+    if id.is_empty() {
+        id = fallback_id.clone()
+    } else if id.len() > RESPONSES_MESSAGE_ID_BYTES_MAX {
+        id = "msg_${responses_short_hash(id)}"
+    }
+    w.begin_object()
+    w.field_str("type", "message")
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "output_text")
+    w.field_str("text", text)
+    w.key("annotations")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.field_str("status", "completed")
+    w.field_str("id", id)
+    if phase == "commentary" || phase == "final_answer" {
+        w.field_str("phase", phase)
+    }
+    w.end_object()
+}
+
+priv fn responses_write_call(mut w: std.json.Writer, call: view ProviderToolCall, item_id: str) {
+    w.begin_object()
+    w.field_str("type", "function_call")
+    if item_id.starts_with("fc_") {
+        w.field_str("id", item_id)
+    }
+    w.field_str("call_id", call.id)
+    w.field_str("name", call.name)
+    w.field_str("status", "completed")
+    w.field_str("arguments", openai_responses_valid_json_object(call.arguments_json))
+    w.end_object()
+}
+
+priv fn responses_write_reply(
+    mut w: std.json.Writer,
+    config: view ProviderConfig,
+    message: view ProviderMessage,
+    pieces: Vec<ReplyPiece>,
+    message_index: u64,
+) fails { std.json.Bad } {
+    let same_model = reply_from_model(config, message.reply)
+    let text_count: u64 = 0
+    for piece in pieces {
+        let signature: str = if same_model { piece.signature.clone() } else { "" }
+        match piece.kind {
+            ReplyBlockKind.Thinking => {
+                if json_starts_with(signature, "{") {
+                    w.raw(signature)?
+                }
+            },
+            ReplyBlockKind.Text => {
+                let fallback_id = if text_count == 0 { "msg_pi_${message_index}" } else { "msg_pi_${message_index}_${text_count}" }
+                text_count += 1
+                responses_write_text(mut w, message.content[piece.start..piece.end], signature, fallback_id)
+            },
+            ReplyBlockKind.ToolCall => responses_write_call(mut w, message.tool_calls[piece.call_index], signature),
+        }
+    }
+}
+
+priv fn responses_item_signature(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    match item.str_or("type", "")? {
+        "reasoning" => std.text.from_utf8_lossy(item.raw()?),
+        "message" => {
+            let id: str = item.str_or("id", "")?
+            if id.is_empty() { "" } else { responses_text_signature(id, item.str_or("phase", "") ?? "") }
+        },
+        "function_call" => item.str_or("id", "") ?? "",
+        _ => "",
+    }
+}
+
+priv fn responses_with_encrypted(stored: str, encrypted: str) -> str fails { std.json.Bad } {
+    let w: std.json.Writer = std.json.Writer.new()
+    let fields = std.json.Cursor.new(stored)
+    w.begin_object()
+    for _ in 0..MODEL_TRAIT_FIELDS_MAX {
+        let .Some(field) = fields.next_field()? else { break }
+        let name: str = field.key_str()?
+        if name != "encrypted_content" {
+            w.field_raw(name, std.text.from_utf8_lossy(field.value.raw()?))?
+        }
+    }
+    w.field_str("encrypted_content", encrypted)
+    w.end_object()
+    w.finish()
+}
+
+priv fn responses_finish_reply(mut reply: ReplyDetails, response: std.json.Cursor) fails { std.json.Bad } {
+    let response_id: str = response.str_or("id", "") ?? ""
+    if !response_id.is_empty() {
+        reply.response_id = response_id
+    }
+    let .Some(output) = response.opt_field("output")? else { return }
+    if !(output.kind()? is .Array) {
+        return
+    }
+    let items: std.json.Cursor = output
+    while items.next_elem()? is .Some(item) {
+        if !(item.kind()? is .Object) {
+            continue
+        }
+        let encrypted: str = item.str_or("encrypted_content", "") ?? ""
+        let id: str = item.str_or("id", "") ?? ""
+        if encrypted.is_empty() || id.is_empty() {
+            continue
+        }
+        for index in 0..reply.blocks.len() {
+            let stored: str = reply.blocks[index].signature.clone()
+            if !(reply.blocks[index].kind is .Thinking) || !json_starts_with(stored, "{") {
+                continue
+            }
+            let known = std.json.Cursor.new(stored)
+            if (known.str_or("id", "") ?? "") == id && (known.str_or("encrypted_content", "") ?? "").is_empty() {
+                reply.blocks[index].signature = responses_with_encrypted(stored, encrypted)?
+            }
+        }
+    }
+}

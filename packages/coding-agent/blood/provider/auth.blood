@@ -1,11 +1,11 @@
 namespace pi_provider
 
 pub const BLOOD_AUTH_FILE_NAME: str = "auth.json"
-pub const BLOOD_CONFIG_DIR_NAME: str = ".pi-coding-agent"
-pub const BLOOD_AGENT_DIR_ENV: str = "PI_BLOOD_AGENT_DIR"
+pub const BLOOD_AGENT_DIR_ENV: str = "PI_CODING_AGENT_DIR"
 pub const OAUTH_REFRESH_SKEW_MS: u64 = 300_000u64
 
-priv const PI_CONFIG_DIR_NAME: str = ".pi"
+priv const AGENT_DIR_DEFAULT: str = ".pi/agent"
+priv const FILE_URL_PREFIX: str = "file://"
 priv const AUTH_MAX_FILE_BYTES: u64 = 1_048_576u64
 priv const AUTH_MAX_REFRESH_PAYLOAD_BYTES: u64 = 1_048_576u64
 priv const AUTH_MAX_CREDENTIALS: u64 = 512u64
@@ -14,7 +14,19 @@ priv const AUTH_MAX_ENV_ENTRIES: u64 = 64u64
 priv const AUTH_MAX_EXTRA_FIELDS: u64 = 64u64
 priv const AUTH_FILE_MODE: u32 = 0o600
 priv const AUTH_DIR_MODE: u32 = 0o700
-priv const AUTH_SHARED_MODE_BITS: u16 = 0o077
+priv const AUTH_DIR_DEPTH_MAX: u64 = 256
+priv const AUTH_LOCK_STALE_MS: u64 = 30_000
+priv const AUTH_LOCK_ATTEMPTS: u64 = 50
+priv const AUTH_EMPTY_TEXT: str = "{}"
+priv const AUTH_EXPIRES_MAX: f64 = 9_007_199_254_740_991.0
+priv const LOCK_DIR_MODE: u32 = 0o777
+priv const LOCK_RETRY_DELAY_NS: i64 = 20_000_000
+priv const LOCK_REFRESH_INTERVAL_NS: u64 = 4_000_000_000
+priv const LOCK_CREATE_ATTEMPTS: u64 = 2
+priv const NANOS_PER_MILLI: i64 = 1_000_000
+priv const SETTLED_READS_MAX: u64 = 8
+priv const SETTLED_POLLS_MAX: u64 = 4_000
+priv const CONFIG_REFERENCES_MAX: u64 = 1_024
 
 @derive(Eq, Copy)
 pub enum CredentialKind {
@@ -24,6 +36,7 @@ pub enum CredentialKind {
 
 @derive(Eq)
 pub enum AuthError {
+    Busy,
     Io { message: str },
     Malformed { message: str },
     InvalidCredential { provider: str },
@@ -68,6 +81,21 @@ pub enum Credential {
 @derive(Eq)
 pub struct AuthRecord {
     pub credentials: Vec<Credential> = Vec.new<Credential>(),
+    pub invalid_providers: Vec<str> = Vec.new<str>(),
+}
+
+/// A lock folder in the protocol of proper-lockfile, shared with the TypeScript pi.
+pub linear struct FileLock {
+    priv path: str,
+    priv inode: u64,
+    priv modified_ns: i64,
+    priv refreshed_ns: u64,
+}
+
+@derive(Eq)
+pub enum FileLockError {
+    Busy,
+    Io { message: str },
 }
 
 @derive(Eq)
@@ -143,6 +171,52 @@ pub fn Credential.key_value(credential: view Credential) -> str {
         Credential.ApiKey { key, .. } => key.clone(),
         Credential.OAuth { .. } => "",
     }
+}
+
+/// The API key to send: `$NAME` and `$${NAME}` read the credential's own values, then the environment.
+/// Empty for an OAuth credential, for a missing variable, and for a `!command` key, which is never sent as text.
+pub fn Credential.resolved_key(credential: view Credential) -> str needs { std.sys.Env } {
+    let config = Credential.key_value(credential)
+    if config.starts_with("!") {
+        return ""
+    }
+    let resolved = ""
+    let at: u64 = 0
+    for _ in 0..CONFIG_REFERENCES_MAX {
+        let dollar = config.find_from("$$", at) ?? config.len()
+        resolved.push(config[at..dollar])
+        if dollar == config.len() {
+            return resolved.trim()
+        }
+        let next: u8 = if dollar + 1 < config.len() { config.byte(dollar + 1) } else { 0 }
+        if next == '$' || next == '!' {
+            resolved.push(config[dollar + 1..dollar + 2])
+            at = dollar + 2
+            continue
+        }
+        let braced = next == '{'
+        let start = if braced { dollar + 2 } else { dollar + 1 }
+        let end = auth_variable_end(config, start)
+        let close = if braced { config.find_from("}", start) ?? config.len() } else { end }
+        if close == config.len() && braced || end == start && !braced {
+            resolved.push("$$")
+            at = dollar + 1
+            continue
+        }
+        if end == start || end != close {
+            resolved.push(config[dollar..close + 1])
+            at = close + 1
+            continue
+        }
+        let name = config[start..end].clone()
+        let value = Credential.env_value(credential, name) ?? (std.sys.Env.var_non_empty(name) ?? "")
+        if value.is_empty() {
+            return ""
+        }
+        resolved.push(value)
+        at = if braced { end + 1 } else { end }
+    }
+    ""
 }
 
 /// The stored OAuth access token, or an empty string for an API-key credential.
@@ -258,26 +332,6 @@ pub fn AuthRecord.set(mut record: AuthRecord, credential: Credential) {
     record.credentials.push(credential.clone())
 }
 
-/// Remove the credential for a provider id, reporting whether one existed.
-pub fn AuthRecord.delete(mut record: AuthRecord, provider: str) -> bool {
-    let index: u64 = 0u64
-    while index < record.credentials.len() {
-        let matches = match record.credentials.get_view(index) {
-            Option.Some(current) => Credential.provider(current) == provider,
-            Option.None => false,
-        }
-        if matches {
-            let removed = record.credentials.remove(index) catch {
-                NotFound { .. } => { return false },
-            }
-            let _ = removed
-            return true
-        }
-        index += 1u64
-    }
-    false
-}
-
 /// Stored provider ids in record order.
 pub fn AuthRecord.providers(record: view AuthRecord) -> Vec<str> {
     let names = Vec.new<str>()
@@ -299,23 +353,160 @@ pub fn ResolvedAuth.header_value(auth: view ResolvedAuth, name: str) -> Option<s
 }
 
 
-/// Resolve the Blood agent config directory from the environment.
+/// Resolve the agent folder shared with the TypeScript pi from the environment.
 pub fn auth_dir() -> str needs { std.sys.Env } {
-    let configured = auth_env_value(BLOOD_AGENT_DIR_ENV)
-    if !configured.is_empty() {
-        let chosen = std.path.normalize_in(std.path.host_flavor(), auth_expand_home(configured))
-        if auth_pi_folder_start(auth_absolute(chosen)).is_none() {
-            return chosen
+    if std.sys.Env.var_non_empty(BLOOD_AGENT_DIR_ENV) is .Some(configured) {
+        let expanded = auth_expand_home(configured)
+        if expanded.starts_with(FILE_URL_PREFIX) {
+            let decoded = ""
+            std.enc.push_percent_decode_lossy(mut decoded, expanded[FILE_URL_PREFIX.len()..])
+            expanded = decoded
         }
+        return std.path.normalize_in(std.path.host_flavor(), expanded)
     }
     let home = auth_home_dir()
-    let base = if home.is_empty() { "." } else { home }
-    let absolute = auth_absolute(base)
-    let parent = match auth_pi_folder_start(absolute) {
-        Option.Some(start) => absolute[0..start].clone(),
-        Option.None => base,
+    std.path.normalize_in(std.path.host_flavor(), std.path.join(if home.is_empty() { "." } else { home }, AGENT_DIR_DEFAULT))
+}
+
+/// Take a lock folder now, or report that another process holds it.
+/// A folder that was not touched for `stale_ms` belongs to a process that is gone and is taken over.
+pub fn FileLock.try_acquire(path: str, stale_ms: u64) -> Result<FileLock, FileLockError> needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..LOCK_CREATE_ATTEMPTS {
+        let created = try std.sys.Fs.create_dir_mode(path, LOCK_DIR_MODE)
+        if created is .Err(error) {
+            if !(error.kind is .Exists) {
+                return .Err(FileLockError.Io { message: error.kind.message() })
+            }
+        } else {
+            let stamped = try file_lock_stamp(path)
+            return match stamped {
+                .Ok(stat) => .Ok(FileLock {
+                    path: path.clone(),
+                    inode: stat.inode,
+                    modified_ns: stat.modified.ns,
+                    refreshed_ns: std.sys.Clock.now(),
+                }),
+                .Err(error) => {
+                    let _ = auth_remove_quiet(path)
+                    .Err(FileLockError.Io { message: error.kind.message() })
+                },
+            }
+        }
+        let found = try std.sys.Fs.stat(path)
+        match found {
+            .Ok(stat) => {
+                if !(stat.kind is .Dir) {
+                    return .Err(FileLockError.Io { message: "${path} is not a lock folder. Remove it if no pi is running" })
+                }
+                if std.sys.Clock.wall().ns - stat.modified.ns <= stale_ms.to_i64() * NANOS_PER_MILLI {
+                    return .Err(FileLockError.Busy)
+                }
+                let _ = auth_remove_quiet(path)
+            },
+            .Err(error) => {
+                if !(error.kind is .NotFound) {
+                    return .Err(FileLockError.Io { message: error.kind.message() })
+                }
+            },
+        }
     }
-    std.path.normalize_in(std.path.host_flavor(), std.path.join(parent, BLOOD_CONFIG_DIR_NAME))
+    .Err(FileLockError.Busy)
+}
+
+/// Take a lock folder, trying again every 20 ms while another process holds it.
+pub fn FileLock.acquire(path: str, stale_ms: u64, attempts: u64) -> Result<FileLock, FileLockError> needs { std.sys.Fs, std.sys.Clock } {
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std.sys.Clock.sleep(std.time.Duration { ns: LOCK_RETRY_DELAY_NS })
+        }
+        match move FileLock.try_acquire(path, stale_ms) {
+            .Ok(lock) => return .Ok(move lock),
+            .Err(error) => if !(error is .Busy) {
+                return .Err(error.clone())
+            },
+        }
+    }
+    .Err(FileLockError.Busy)
+}
+
+/// Keep a lock that is held for long from looking abandoned. Answers false when it was lost.
+pub fn FileLock.keep_fresh(mut lock: FileLock) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if std.sys.Clock.now() < lock.refreshed_ns + LOCK_REFRESH_INTERVAL_NS {
+        return true
+    }
+    if !FileLock.is_held(lock) {
+        return false
+    }
+    let stamped = try file_lock_stamp(lock.path)
+    if stamped is .Ok(stat) {
+        lock.modified_ns = stat.modified.ns
+        lock.refreshed_ns = std.sys.Clock.now()
+    }
+    true
+}
+
+/// Whether the lock folder is still the one this lock created.
+pub fn FileLock.is_held(lock: view FileLock) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat(lock.path)
+    match found {
+        .Ok(stat) => stat.inode == lock.inode && stat.modified.ns == lock.modified_ns,
+        .Err(_) => false,
+    }
+}
+
+/// Remove the lock folder, unless another process has taken it over.
+pub fn FileLock.release(move lock: FileLock) needs { std.sys.Fs } {
+    let held = FileLock.is_held(lock)
+    let FileLock { path, .. } = move lock
+    if held {
+        let _ = auth_remove_quiet(path)
+    }
+}
+
+/// Read a JSON file that the TypeScript pi rewrites in place, waiting briefly for a write that is under way.
+/// Answers `None` when the file is missing, and a damaged file's text as it is.
+/// A caller that holds the lock itself uses `read_locked_json`.
+pub fn read_settled_json(path: str, lock_path: str, bytes_max: u64) -> Result<Option<str>, AuthError> needs { std.sys.Fs } {
+    let seen = auth_file_stamp(path)
+    let read = auth_read_text(path, bytes_max)
+    let polls: u64 = 0
+    for _ in 0..SETTLED_READS_MAX {
+        if !(read is .Ok(.Some(text))) || auth_is_json(text) {
+            return read
+        }
+        let is_locked = true
+        let current = seen
+        while is_locked && current == seen && polls < SETTLED_POLLS_MAX {
+            polls += 1
+            is_locked = std.sys.Fs.exists(lock_path) ?? false
+            current = auth_file_stamp(path)
+        }
+        if current == seen {
+            return read
+        }
+        seen = current
+        read = auth_read_text(path, bytes_max)
+    }
+    read
+}
+
+/// Read a JSON file once while the caller holds its lock.
+pub fn read_locked_json(path: str, lock: view FileLock, bytes_max: u64) -> Result<Option<str>, AuthError> needs { std.sys.Fs } {
+    let _ = lock
+    auth_read_text(path, bytes_max)
+}
+
+/// Replace a file's text without replacing the file, so its mode and any link to it stay.
+/// Leftover bytes of a longer old text are blanked before they are cut off, so a stop in between
+/// leaves valid JSON. `mode` applies only when the file is created.
+pub fn write_in_place(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, mode)?
+    let written = try auth_overwrite(fd, text)
+    if written is .Err(error) {
+        std.sys.Fs.close_quiet(move fd)
+        fail error.clone()
+    }
+    std.sys.Fs.close(move fd)?
 }
 
 /// Resolve the default auth.json path from the environment.
@@ -330,47 +521,68 @@ pub fn load_auth() -> Result<AuthRecord, AuthError> needs { std.sys.Env, std.sys
 
 /// Load auth credentials from an explicit auth file path.
 pub fn load_auth_at(path: str) -> Result<AuthRecord, AuthError> needs { std.sys.Fs } {
-    match auth_read_text(path) {
-        Result.Ok { value: Option.None } => Result.Ok { value: AuthRecord.new() },
-        Result.Ok { value: Option.Some(text) } => auth_parse_record(text),
-        Result.Err { error } => Result.Err { error },
-    }
+    auth_record_of(move read_settled_json(path, "${auth_target(path)}.lock", AUTH_MAX_FILE_BYTES))
 }
 
-/// Replace the default auth file with the given credential record.
-pub fn save_auth(record: view AuthRecord) -> Result<(), AuthError> needs { std.sys.Env, std.sys.Fs } {
-    save_auth_at(auth_path(), record)
-}
-
-/// Replace an explicit auth file with the given credential record.
-pub fn save_auth_at(path: str, record: view AuthRecord) -> Result<(), AuthError> needs { std.sys.Fs } {
-    auth_with_lock(path, { => auth_save_unlocked(path, record) })
+/// Take the lock that every pi holds while it changes the auth file or renews a login.
+pub fn try_lock_auth_at(path: str) -> Result<FileLock, AuthError> needs { std.sys.Fs, std.sys.Clock } {
+    auth_lock(path, 1)
 }
 
 /// Store a credential in the default auth file.
-pub fn set_auth_credential(credential: Credential) -> Result<(), AuthError> needs { std.sys.Env, std.sys.Fs } {
+pub fn set_auth_credential(credential: Credential) -> Result<(), AuthError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     set_auth_credential_at(auth_path(), credential)
 }
 
 /// Store a credential in an explicit auth file using a locked read-modify-write.
-pub fn set_auth_credential_at(path: str, credential: Credential) -> Result<(), AuthError> needs { std.sys.Fs } {
-    auth_with_lock(path, { => auth_set_locked(path, credential) })
+pub fn set_auth_credential_at(path: str, credential: Credential) -> Result<(), AuthError> needs { std.sys.Fs, std.sys.Clock } {
+    auth_with_lock(path) { lock => set_auth_credential_locked(path, lock, credential) }
 }
 
-/// Replace a renewed OAuth credential only while the stored one still holds `expected_refresh`.
+/// Store a credential while the caller holds the auth file's lock.
+pub fn set_auth_credential_locked(path: str, lock: view FileLock, credential: Credential) -> Result<(), AuthError> needs { std.sys.Fs } {
+    let _ = lock
+    let text = match auth_read_text(path, AUTH_MAX_FILE_BYTES) {
+        Result.Ok { value } => value ?? "",
+        Result.Err { error } => return Result.Err { error },
+    }
+    auth_write_entry(path, text, Credential.provider(credential), Option.Some(credential.clone()))
+}
+
+/// Replace a renewed OAuth credential while the caller holds the auth file's lock, and only while
+/// the stored one still holds `expected_refresh`. Stored fields the new one does not set are kept.
 /// Answers false, without writing, when it was removed or replaced in the meantime.
-pub fn replace_auth_credential_at(path: str, expected_refresh: str, credential: Credential) -> Result<bool, AuthError> needs { std.sys.Fs } {
-    auth_with_lock(path, { => auth_replace_locked(path, expected_refresh, credential) })
+pub fn replace_auth_credential_locked(path: str, lock: view FileLock, expected_refresh: str, credential: Credential) -> Result<bool, AuthError> needs { std.sys.Fs } {
+    let _ = lock
+    let provider = Credential.provider(credential)
+    let text = match auth_read_text(path, AUTH_MAX_FILE_BYTES) {
+        Result.Ok { value } => value ?? "",
+        Result.Err { error } => return Result.Err { error },
+    }
+    let record = match auth_parse_record(text) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let .Some(stored) = AuthRecord.get(record, provider) else {
+        return Result.Ok { value: false }
+    }
+    if !Credential.is_oauth(stored) || Credential.refresh_value(stored) != expected_refresh {
+        return Result.Ok { value: false }
+    }
+    match auth_write_entry(path, text, provider, Option.Some(auth_with_kept_fields(credential, stored))) {
+        Result.Ok { value: _ } => Result.Ok { value: true },
+        Result.Err { error } => Result.Err { error },
+    }
 }
 
 /// Delete the stored credential for a provider from the default auth file.
-pub fn delete_auth_credential(provider: str) -> Result<bool, AuthError> needs { std.sys.Env, std.sys.Fs } {
+pub fn delete_auth_credential(provider: str) -> Result<bool, AuthError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     delete_auth_credential_at(auth_path(), provider)
 }
 
 /// Delete a provider credential from an explicit auth file with a locked write.
-pub fn delete_auth_credential_at(path: str, provider: str) -> Result<bool, AuthError> needs { std.sys.Fs } {
-    auth_with_lock(path, { => auth_delete_locked(path, provider) })
+pub fn delete_auth_credential_at(path: str, provider: str) -> Result<bool, AuthError> needs { std.sys.Fs, std.sys.Clock } {
+    auth_with_lock(path) { _ => auth_delete_locked(path, provider) }
 }
 
 /// Read a single provider credential from the default auth file.
@@ -380,11 +592,12 @@ pub fn load_auth_credential(provider: str) -> Result<Option<Credential>, AuthErr
 
 /// Read a single provider credential from an explicit auth file.
 pub fn load_auth_credential_at(path: str, provider: str) -> Result<Option<Credential>, AuthError> needs { std.sys.Fs } {
-    let record = match load_auth_at(path) {
-        Result.Ok { value } => value,
-        Result.Err { error } => return Result.Err { error },
-    }
-    Result.Ok { value: AuthRecord.get(record, provider) }
+    auth_stored_credential(move load_auth_at(path), provider)
+}
+
+/// Read a single provider credential while the caller holds the auth file's lock.
+pub fn load_auth_credential_locked(path: str, lock: view FileLock, provider: str) -> Result<Option<Credential>, AuthError> needs { std.sys.Fs } {
+    auth_stored_credential(move auth_record_of(move read_locked_json(path, lock, AUTH_MAX_FILE_BYTES)), provider)
 }
 
 /// Environment variable names that can supply an API key for a provider.
@@ -501,6 +714,9 @@ pub fn resolve_provider_auth_with_record(
     api: str,
     record: view AuthRecord,
 ) -> Option<ResolvedAuth> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if record.invalid_providers.contains(provider_id) {
+        return Option.None
+    }
     let stored = AuthRecord.get(record, provider_id)
     match stored {
         Option.Some(credential) => {
@@ -632,24 +848,17 @@ pub fn oauth_parse_refresh_response(
     auth_refresh_response_credential(previous, trimmed, now_ms)
 }
 
-priv fn auth_absolute(path: str) -> str needs { std.sys.Env } {
-    let flavor = std.path.host_flavor()
-    std.path.normalize_in(flavor, std.path.join_in(flavor, auth_env_value("PWD"), path))
-}
-
-priv fn auth_pi_folder_start(path: str) -> Option<u64> {
-    let windows = std.path.host_flavor() is .Windows
-    let start: u64 = 0
-    for index in 0..=path.len() {
-        let ends = index == path.len() || path.byte(index) == '/' || (windows && path.byte(index) == '\\')
-        if ends {
-            if std.text.eq_ignore_ascii_case(path[start..index], PI_CONFIG_DIR_NAME) {
-                return Option.Some(start)
-            }
-            start = index + 1
+priv fn auth_variable_end(text: str, start: u64) -> u64 {
+    let end = start
+    while end < text.len() {
+        let byte = text.byte(end)
+        let is_name = byte == '_' || std.text.is_ascii_lower(byte) || std.text.is_ascii_upper(byte) || (end > start && std.text.is_ascii_digit(byte))
+        if !is_name {
+            break
         }
+        end += 1
     }
-    Option.None
+    end
 }
 
 priv fn auth_home_dir() -> str needs { std.sys.Env } {
@@ -780,95 +989,66 @@ priv fn auth_io_error(kind: std.sys.IoKind) -> AuthError {
     AuthError.Io { message: kind.message() }
 }
 
-priv fn auth_open_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${path}.lock"), std.sys.OpenHow.ReadWriteCreateNoFollow, AUTH_FILE_MODE)?
-    let failure: Option<std.sys.IoError> = try {
-        let stat = std.sys.Fs.stat_fd(fd)?
-        if !(stat.kind is std.sys.FileKind.File) {
-            fail std.sys.io(std.sys.IoKind.Invalid, path)
-        }
-        if (stat.mode & AUTH_SHARED_MODE_BITS) != 0 {
-            std.sys.set_file_mode(fd, AUTH_FILE_MODE)?
-        }
-        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
-        Option.None
-    } catch {
-        error => Option.Some(error),
-    }
-    if failure is .Some(error) {
-        std.sys.Fs.close_quiet(move fd)
-        fail error.clone()
-    }
-    fd
+priv fn file_lock_stamp(path: str) -> std.sys.Stat needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let wall_ns = std.sys.Clock.wall().ns
+    let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: wall_ns - wall_ns % NANOS_PER_MILLI } }
+    std.sys.Fs.set_times(path, at, at)?
+    std.sys.Fs.stat(path)?
 }
 
-priv fn auth_with_lock<T>(path: str, change: () -> Result<T, AuthError> from { change }) -> Result<T, AuthError> needs { std.sys.Fs } {
+priv fn auth_target(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+}
+
+priv fn auth_lock(path: str, attempts: u64) -> Result<FileLock, AuthError> needs { std.sys.Fs, std.sys.Clock } {
     match auth_ensure_parent_dir(path) {
         Result.Err { error } => return Result.Err { error },
         Result.Ok { value: _ } => (),
     }
-    let fd = auth_open_lock(path) catch {
-        std.sys.IoError { kind, .. } => return Result.Err { error: auth_io_error(kind) },
+    match FileLock.acquire("${auth_target(path)}.lock", AUTH_LOCK_STALE_MS, attempts) {
+        Result.Ok { value } => Result.Ok { value },
+        Result.Err { error } => match error {
+            FileLockError.Busy => Result.Err { error: AuthError.Busy },
+            FileLockError.Io { message } => Result.Err { error: AuthError.Io { message } },
+        },
     }
-    defer std.sys.Fs.close_quiet(move fd)
-    change()
 }
 
-priv fn auth_ensure_parent_dir(path: str) -> Result<(), AuthError> needs { std.sys.Fs } {
-    let parent_result: Result<str, AuthError> = try {
-        let parent = std.path.parent(path)?
-        Result.Ok { value: parent }
-    } catch {
-        std.NotFound { .. } => Result.Err { error: AuthError.Io { message: "auth path has no parent directory" } },
-    }
-    let parent = match parent_result {
+priv fn auth_with_lock<T>(path: str, change: (view FileLock) -> Result<T, AuthError> from { change }) -> Result<T, AuthError> needs { std.sys.Fs, std.sys.Clock } {
+    let lock = match auth_lock(path, AUTH_LOCK_ATTEMPTS) {
         Result.Ok { value } => value,
         Result.Err { error } => return Result.Err { error },
     }
-    if parent.is_empty() {
-        return Result.Ok { value: () }
-    }
-    let exists = std.sys.Fs.exists(parent) catch {
-        std.sys.IoError { kind, .. } => return Result.Err { error: auth_io_error(kind) },
-    }
-    if exists {
-        return Result.Ok { value: () }
-    }
-    let ensure_result: Result<(), AuthError> = try {
-        std.sys.Fs.create_dir_mode(parent, AUTH_DIR_MODE)?
-        Result.Ok { value: () }
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is std.sys.IoKind.Exists {
-                Result.Ok { value: () }
-            } else if kind is std.sys.IoKind.NotFound {
-                auth_make_dir_all(parent)
-            } else {
-                Result.Err { error: auth_io_error(kind) }
-            }
-        },
-    }
-    ensure_result
+    let outcome = change(lock)
+    FileLock.release(move lock)
+    outcome
 }
 
-priv fn auth_make_dir_all(path: str) -> Result<(), AuthError> needs { std.sys.Fs } {
-    let result: Result<(), AuthError> = try {
-        std.sys.Fs.make_dir_all(path)?
-        Result.Ok { value: () }
-    } catch {
-        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
+priv fn auth_ensure_parent_dir(path: str) -> Result<(), AuthError> needs { std.sys.Fs } {
+    let missing = Vec.new<str>()
+    let current = path.clone()
+    for _ in 0..AUTH_DIR_DEPTH_MAX {
+        let parent = std.path.parent(current) ?? ""
+        if parent.is_empty() || parent == current || (std.sys.Fs.exists(parent) ?? false) {
+            break
+        }
+        missing.push(parent.clone())
+        current = parent
     }
-    result
+    missing.reverse()
+    for directory in missing {
+        let created = try std.sys.Fs.create_dir_mode(directory, AUTH_DIR_MODE)
+        if created is .Err(error) && !(error.kind is .Exists) {
+            return Result.Err { error: auth_io_error(error.kind) }
+        }
+    }
+    Result.Ok { value: () }
 }
 
-priv fn auth_read_text(path: str) -> Result<Option<str>, AuthError> needs { std.sys.Fs } {
-    let exists = std.sys.Fs.exists(path) catch {
-        std.sys.IoError { kind, .. } => return Result.Err { error: auth_io_error(kind) },
-    }
-    if !exists {
-        return Result.Ok { value: Option.None }
-    }
-    let bytes = std.sys.Fs.read_regular_bounded(path, AUTH_MAX_FILE_BYTES) catch {
+priv fn auth_read_text(path: str, bytes_max: u64) -> Result<Option<str>, AuthError> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, bytes_max) catch {
         std.sys.IoError { kind, .. } => {
             if kind is std.sys.IoKind.NotFound {
                 return Result.Ok { value: Option.None }
@@ -877,133 +1057,152 @@ priv fn auth_read_text(path: str) -> Result<Option<str>, AuthError> needs { std.
         },
     }
     let text = bytes.to_str() catch {
-        std.Malformed { .. } => return Result.Err { error: AuthError.Malformed { message: "auth.json is not valid UTF-8" } },
+        std.Malformed { .. } => return Result.Err { error: AuthError.Malformed { message: "the file is not valid UTF-8" } },
     }
     Result.Ok { value: Option.Some { value: text } }
 }
 
-priv fn auth_save_unlocked(path: str, record: view AuthRecord) -> Result<(), AuthError> needs { std.sys.Fs } {
-    let encoded = match auth_encode_record(record) {
-        Result.Ok { value } => value,
-        Result.Err { error } => return Result.Err { error },
-    }
-    auth_write_file(path, encoded)
-}
-
-priv fn auth_set_locked(path: str, credential: Credential) -> Result<(), AuthError> needs { std.sys.Fs } {
-    let record = match load_auth_at(path) {
-        Result.Ok { value } => value,
-        Result.Err { error } => return Result.Err { error },
-    }
-    let mut_record = record
-    AuthRecord.set(mut mut_record, credential)
-    auth_save_unlocked(path, mut_record)
-}
-
-priv fn auth_replace_locked(path: str, expected_refresh: str, credential: Credential) -> Result<bool, AuthError> needs { std.sys.Fs } {
-    let record = match load_auth_at(path) {
-        Result.Ok { value } => value,
-        Result.Err { error } => return Result.Err { error },
-    }
-    let unchanged = match AuthRecord.get(record, Credential.provider(credential)) {
-        Option.Some(stored) => Credential.is_oauth(stored) && Credential.refresh_value(stored) == expected_refresh,
-        Option.None => false,
-    }
-    if !unchanged {
-        return Result.Ok { value: false }
-    }
-    let changed = record
-    AuthRecord.set(mut changed, credential)
-    match auth_save_unlocked(path, changed) {
-        Result.Ok { value: _ } => Result.Ok { value: true },
+priv fn auth_record_of(move read: Result<Option<str>, AuthError>) -> Result<AuthRecord, AuthError> {
+    match move read {
+        Result.Ok { value: Option.None } => Result.Ok { value: AuthRecord.new() },
+        Result.Ok { value: Option.Some(text) } => auth_parse_record(text),
         Result.Err { error } => Result.Err { error },
     }
+}
+
+priv fn auth_stored_credential(move loaded: Result<AuthRecord, AuthError>, provider: str) -> Result<Option<Credential>, AuthError> {
+    let record = match move loaded {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    if record.invalid_providers.contains(provider) {
+        return Result.Err { error: AuthError.InvalidCredential { provider: provider.clone() } }
+    }
+    Result.Ok { value: AuthRecord.get(record, provider) }
+}
+
+priv fn auth_file_stamp(path: str) -> Option<(u64, i64)> needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat(path)
+    if found is .Ok(stat) { Option.Some((stat.len, stat.modified.ns)) } else { Option.None }
+}
+
+priv fn auth_is_json(text: str) -> bool {
+    match auth_validate_single_doc(auth_strip_bom(text).trim()) {
+        Result.Ok { value: _ } => true,
+        Result.Err { error: _ } => false,
+    }
+}
+
+priv fn auth_overwrite(fd: std.os.Fd, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let padded = text.clone()
+    padded.push(std.text.repeat(" ", std.sys.Fs.size(fd)?.saturating_sub(text.len())))
+    std.sys.Fs.write_all(fd, padded)?
+    std.sys.Fs.truncate(fd, text.len())?
 }
 
 priv fn auth_delete_locked(path: str, provider: str) -> Result<bool, AuthError> needs { std.sys.Fs } {
-    let record = match load_auth_at(path) {
+    let text = match auth_read_text(path, AUTH_MAX_FILE_BYTES) {
+        Result.Ok { value } => value ?? "",
+        Result.Err { error } => return Result.Err { error },
+    }
+    let record = match auth_parse_record(text) {
         Result.Ok { value } => value,
         Result.Err { error } => return Result.Err { error },
     }
-    let mut_record = record
-    let removed = AuthRecord.delete(mut mut_record, provider)
-    if !removed {
+    if AuthRecord.get(record, provider).is_none() && !record.invalid_providers.contains(provider) {
         return Result.Ok { value: false }
     }
-    match auth_save_unlocked(path, mut_record) {
+    match auth_write_entry(path, text, provider, Option.None) {
         Result.Ok { value: _ } => Result.Ok { value: true },
         Result.Err { error } => Result.Err { error },
     }
 }
 
-priv fn auth_write_file(path: str, content: str) -> Result<(), AuthError> needs { std.sys.Fs } {
-    let (pid, nonce) = std.sys.Fs.temp_seed(path)
-    let temp_path = "${path}.tmp.${pid}.${nonce}"
-    let os_path = std.path.OsPath.from_str(temp_path)
-    let open_result: Result<std.os.Fd, AuthError> = try {
-        let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.ReadWriteCreateNew, AUTH_FILE_MODE)?
-        Result.Ok { value: fd }
-    } catch {
-        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
+priv fn auth_with_kept_fields(credential: view Credential, stored: view Credential) -> Credential {
+    let extra = auth_copy_extra(credential)
+    for field in auth_copy_extra(stored) {
+        if auth_extra_raw(extra, field.name).is_none() {
+            extra.push(field.clone())
+        }
     }
-    let fd = match open_result {
-        Result.Ok { value } => value,
-        Result.Err { error } => return Result.Err { error },
-    }
-    let write_result: Result<(), AuthError> = try {
-        std.sys.Fs.write_all(fd, content)?
-        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
-        Result.Ok { value: () }
-    } catch {
-        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
-    }
-    match write_result {
-        Result.Ok { value: _ } => (),
-        Result.Err { error } => {
-            std.sys.Fs.close_quiet(move fd)
-            let _ = auth_remove_quiet(temp_path)
-            return Result.Err { error }
-        },
-    }
-    let close_result: Result<(), AuthError> = try {
-        std.sys.Fs.close(move fd)?
-        Result.Ok { value: () }
-    } catch {
-        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
-    }
-    match close_result {
-        Result.Ok { value: _ } => (),
-        Result.Err { error } => {
-            let _ = auth_remove_quiet(temp_path)
-            return Result.Err { error }
-        },
-    }
-    let rename_result: Result<(), AuthError> = try {
-        std.sys.Fs.rename(temp_path, path)?
-        Result.Ok { value: () }
-    } catch {
-        std.sys.IoError { kind, .. } => Result.Err { error: auth_io_error(kind) },
-    }
-    match rename_result {
-        Result.Ok { value: _ } => Result.Ok { value: () },
-        Result.Err { error } => {
-            let _ = auth_remove_quiet(temp_path)
-            Result.Err { error }
-        },
+    Credential.OAuth {
+        provider: Credential.provider(credential),
+        access: Credential.access_value(credential),
+        refresh: Credential.refresh_value(credential),
+        expires: Credential.expires_at(credential),
+        account: Credential.account_value(credential),
+        extra,
     }
 }
 
-priv fn auth_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
-    let removed: bool = try {
-        std.sys.Fs.remove(path)?
-        true
+priv fn auth_write_entry(path: str, text: str, provider: str, credential: Option<Credential>) -> Result<(), AuthError> needs { std.sys.Fs } {
+    let current = auth_strip_bom(text).trim()
+    let edited: Result<str, AuthError> = try {
+        Result.Ok { value: auth_edit_entry(if current.is_empty() { AUTH_EMPTY_TEXT } else { current }, provider, credential)? }
     } catch {
-        std.sys.IoError { kind, .. } => {
-            let _ = kind
-            false
-        },
+        std.json.Bad { .. } => Result.Err { error: AuthError.Malformed { message: "auth.json is not valid JSON" } },
+        std.Malformed { .. } => Result.Err { error: AuthError.Malformed { message: "auth.json is not valid UTF-8" } },
+        AuthError.Malformed { message } => Result.Err { error: AuthError.Malformed { message } },
+        other => Result.Err { error: other },
     }
-    removed
+    let encoded = match edited {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    write_in_place(path, encoded, AUTH_FILE_MODE) catch {
+        std.sys.IoError { kind, .. } => return Result.Err { error: auth_io_error(kind) },
+    }
+    Result.Ok { value: () }
+}
+
+priv fn auth_edit_entry(text: str, provider: str, credential: Option<Credential>) -> str fails { AuthError, std.json.Bad, std.Malformed } {
+    match auth_validate_single_doc(text) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error } => fail error,
+    }
+    let bytes: [u8] = text
+    let fields = std.json.Cursor.new(bytes)
+    if !(fields.kind()? is std.json.Kind.Object) {
+        fail AuthError.Malformed { message: "auth.json must be an object" }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let written = credential.is_none()
+    let finished = false
+    for _ in 0..=AUTH_MAX_CREDENTIALS {
+        let .Some(field) = fields.next_field()? else {
+            finished = true
+            break
+        }
+        let name = match auth_decode_key(field.key_raw) {
+            Result.Ok { value } => value,
+            Result.Err { error } => fail error,
+        }
+        if name != provider {
+            w.field_raw(name, std.bytes.to_str(field.value.raw()?)?)?
+        } else if !written {
+            if credential is .Some(changed) {
+                w.key(provider)
+                auth_write_credential(mut w, changed)?
+            }
+            written = true
+        }
+    }
+    if !finished {
+        fail AuthError.Malformed { message: "auth.json has too many providers" }
+    }
+    if !written {
+        if credential is .Some(added) {
+            w.key(provider)
+            auth_write_credential(mut w, added)?
+        }
+    }
+    w.end_object()
+    std.json.format_pretty(w.finish())?
+}
+
+priv fn auth_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
 }
 
 priv fn auth_strip_bom(text: str) -> str {
@@ -1028,6 +1227,7 @@ priv fn auth_parse_record(text: str) -> Result<AuthRecord, AuthError> {
     } catch {
         std.json.Bad { .. } => Result.Err { error: AuthError.Malformed { message: "auth.json is not valid JSON" } },
         std.Malformed { .. } => Result.Err { error: AuthError.Malformed { message: "auth.json is not valid UTF-8" } },
+        AuthError.Busy => Result.Err { error: AuthError.Busy },
         AuthError.Io { message, .. } => Result.Err { error: AuthError.Io { message } },
         AuthError.Malformed { message, .. } => Result.Err { error: AuthError.Malformed { message } },
         AuthError.InvalidCredential { provider, .. } => Result.Err { error: AuthError.InvalidCredential { provider } },
@@ -1079,8 +1279,16 @@ priv fn auth_decode_record_fields(text: str) -> AuthRecord fails { AuthError, st
                 if provider.is_empty() {
                     fail AuthError.Malformed { message: "auth.json has an empty provider id" }
                 }
-                let credential = auth_decode_credential(provider, field.value)?
-                AuthRecord.set(mut record, credential)
+                let credential: Option<Credential> = try {
+                    Option.Some(auth_decode_credential(provider, field.value)?)
+                } catch {
+                    _ => Option.None,
+                }
+                if credential is .Some(valid) {
+                    AuthRecord.set(mut record, valid)
+                } else {
+                    record.invalid_providers.push(provider)
+                }
             },
         }
         count += 1u64
@@ -1230,7 +1438,7 @@ priv fn auth_decode_oauth(
                 } else if name == "expires" {
                     match field.value.kind()? {
                         std.json.Kind.Number => {
-                            expires = Option.Some { value: field.value.as_u64()? }
+                            expires = Option.Some { value: std.num.clamp<f64>(field.value.as_f64()?, 1.0, AUTH_EXPIRES_MAX).to_u64() }
                         },
                         _ => fail AuthError.InvalidCredential { provider: provider.clone() },
                     }
@@ -1318,27 +1526,6 @@ priv fn auth_decode_env(
     entries
 }
 
-priv fn auth_encode_record(record: view AuthRecord) -> Result<str, AuthError> {
-    let encoded: Result<str, AuthError> = try {
-        Result.Ok { value: auth_encode_record_fields(record)? }
-    } catch {
-        std.json.Bad { .. } => Result.Err { error: AuthError.Malformed { message: "credential metadata is not valid JSON" } },
-    }
-    encoded
-}
-
-priv fn auth_encode_record_fields(record: view AuthRecord) -> str fails { std.json.Bad } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    for credential in record.credentials {
-        let provider = Credential.provider(credential)
-        w.key(provider)
-        auth_write_credential(mut w, credential)?
-    }
-    w.end_object()
-    w.finish()
-}
-
 priv fn auth_write_credential(mut w: std.json.Writer, credential: view Credential) fails { std.json.Bad } {
     w.begin_object()
     match credential {
@@ -1365,7 +1552,7 @@ priv fn auth_write_credential(mut w: std.json.Writer, credential: view Credentia
             w.field_str("refresh", refresh)
             w.field_u64("expires", expires)
             if !account.is_empty() {
-                w.field_str("account", account)
+                w.field_str("accountId", account)
             }
             for field in extra {
                 w.field_raw(field.name, field.value_json)?
@@ -1563,15 +1750,9 @@ priv fn auth_resolve_api_key(
     Option.None
 }
 
-priv fn auth_stored_key(stored: Option<Credential>) -> str {
+priv fn auth_stored_key(stored: Option<Credential>) -> str needs { std.sys.Env } {
     match stored {
-        Option.Some(credential) => {
-            if Credential.is_oauth(credential) {
-                ""
-            } else {
-                Credential.key_value(credential).trim()
-            }
-        },
+        Option.Some(credential) => Credential.resolved_key(credential),
         Option.None => "",
     }
 }
@@ -1985,6 +2166,7 @@ priv fn auth_refresh_response_credential(
         Result.Ok { value: auth_decode_refresh_text(previous, text, now_ms)? }
     } catch {
         std.json.Bad { .. } => Result.Err { error: AuthError.Malformed { message: "OAuth refresh response is not valid JSON" } },
+        AuthError.Busy => Result.Err { error: AuthError.Busy },
         AuthError.Io { message, .. } => Result.Err { error: AuthError.Io { message } },
         AuthError.Malformed { message, .. } => Result.Err { error: AuthError.Malformed { message } },
         AuthError.InvalidCredential { provider, .. } => Result.Err { error: AuthError.InvalidCredential { provider } },
@@ -2115,4 +2297,48 @@ priv fn auth_set_extra_raw(mut fields: Vec<AuthJsonField>, name: str, value_json
         index += 1u64
     }
     fields.push(AuthJsonField { name: name.clone(), value_json: value_json.clone() })
+}
+
+priv struct KeyCase {
+    config: str
+    expected: str
+}
+
+priv const KEY_CASES: [KeyCase; 22] = [
+    KeyCase { config: "sk-plain", expected: "sk-plain" },
+    KeyCase { config: "$$KEY_TEST", expected: "from-env" },
+    KeyCase { config: "$${KEY_TEST}", expected: "from-env" },
+    KeyCase { config: "a-$${KEY_TEST}-b", expected: "a-from-env-b" },
+    KeyCase { config: "$$KEY_TEST-b", expected: "from-env-b" },
+    KeyCase { config: "$$KEY_TEST$$KEY_TEST", expected: "from-envfrom-env" },
+    KeyCase { config: "$$KEY_OWN", expected: "from-credential" },
+    KeyCase { config: "$${KEY_OWN}/$${KEY_TEST}", expected: "from-credential/from-env" },
+    KeyCase { config: "$$$$KEY_TEST", expected: "$$KEY_TEST" },
+    KeyCase { config: "$$!not-a-command", expected: "!not-a-command" },
+    KeyCase { config: "a!b", expected: "a!b" },
+    KeyCase { config: "$$", expected: "$$" },
+    KeyCase { config: "cost$$", expected: "cost$$" },
+    KeyCase { config: "$$1", expected: "$$1" },
+    KeyCase { config: "$${KEY_TEST", expected: "$${KEY_TEST" },
+    KeyCase { config: "$${}", expected: "$${}" },
+    KeyCase { config: "$${not-a-name}", expected: "$${not-a-name}" },
+    KeyCase { config: "$${not-$$KEY_TEST}", expected: "$${not-$$KEY_TEST}" },
+    KeyCase { config: "$$KEY_MISSING", expected: "" },
+    KeyCase { config: "a-$${KEY_MISSING}-b", expected: "" },
+    KeyCase { config: "$$KEY_EMPTY", expected: "" },
+    KeyCase { config: "!echo KEY_TEST", expected: "" },
+]
+
+test "a stored key resolves like the TypeScript pi and a command key gives nothing" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("KEY_TEST", "from-env")
+        std.sys.Env.Test.set("KEY_OWN", "not-used")
+        std.sys.Env.Test.set("KEY_EMPTY", "")
+        let env: Vec<AuthEnvEntry> = [AuthEnvEntry { name: "KEY_OWN", value: "from-credential" }]
+        for entry in KEY_CASES {
+            let credential = Credential.ApiKey { provider: "openai", key: entry.config.clone(), env: env.clone(), extra: [] }
+            assert (entry.config.clone(), Credential.resolved_key(credential)) == (entry.config.clone(), entry.expected.clone())
+        }
+        assert Credential.resolved_key(Credential.oauth("openai", "$$KEY_TEST", "r", 1, "")) == ""
+    }
 }

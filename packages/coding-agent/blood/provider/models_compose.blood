@@ -1,0 +1,538 @@
+namespace pi_provider
+
+priv const CONFIG_CONTEXT_WINDOW: u64 = 128_000
+priv const CONFIG_MAX_TOKENS: u64 = 16_384
+priv const DEFAULT_CHAT_API: str = "openai-completions"
+priv const IMAGE_APIS: [str; 3] = ["openrouter-images", "openrouter-chat-images", "pi-image"]
+priv const CLASSIFIER_APIS: [str; 5] = ["typesafe-system-one", "cloudflare-workers-ai-system-one", "openai-decisions", "pi-decision", "llama-cpp-classify"]
+
+priv struct ComposedModel {
+    spec: ModelSpec = ModelSpec {}
+    api_name: str = ""
+}
+
+priv struct ComposedProvider {
+    models: Vec<ComposedModel> = Vec.new<ComposedModel>()
+    error: str = ""
+}
+
+priv struct DefinedModel {
+    kind: str = ""
+    id: str = ""
+}
+
+priv fn config_api_from_name(name: str) -> ProviderApi {
+    let api = provider_api_from_name(name)
+    if api != ProviderApi.Faux && provider_api_name(api) == name { api } else { ProviderApi.Unsupported }
+}
+
+priv fn api_kind(api: str) -> str {
+    if config_api_from_name(api) != ProviderApi.Unsupported {
+        return "chat"
+    }
+    for name in IMAGE_APIS {
+        if name == api {
+            return "image"
+        }
+    }
+    for name in CLASSIFIER_APIS {
+        if name == api {
+            return "classifier"
+        }
+    }
+    ""
+}
+
+priv fn api_kind_problem(provider: str, id: str, kind: str, api: str) -> str {
+    let known = api_kind(api)
+    if known.is_empty() || known == kind {
+        return ""
+    }
+    let article: str = if known == "image" { "an image" } else { "a ${known}" }
+    let advice: str = if known == "chat" { "Remove \"type\" or set it to \"chat\"" } else { "Set \"type\": \"${known}\"" }
+    "Provider ${provider}, model ${id}: \"${api}\" is ${article} API. ${advice}."
+}
+
+priv fn catalog_composed_models(provider: str) -> Vec<ComposedModel> {
+    let models: Vec<ComposedModel> = []
+    for model in provider_catalog_models(provider) {
+        models.push(ComposedModel { spec: model_spec_from_catalog(model), api_name: model.api.clone() })
+    }
+    models
+}
+
+priv fn model_entry_kind(tree: view JsonTree, entry: u64) -> str {
+    json_member_text(tree, entry, "type") ?? "chat"
+}
+
+priv fn provider_entry_is_empty(tree: view JsonTree, node: u64) -> bool {
+    for name in ["baseUrl", "headers", "compat", "apiKey", "oauth", "authHeader"] {
+        if json_member(tree, node, name).is_some() {
+            return false
+        }
+    }
+    for name in ["models", "modelOverrides", "imageModelOverrides", "classifierModelOverrides"] {
+        if json_member(tree, node, name) is .Some(member) && !tree.nodes[member].children.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn default_model_index(models: Vec<ComposedModel>, id: str, api: str) -> Option<u64> {
+    for index in 0..models.len() {
+        if models[index].spec.id == id {
+            return Option.Some(index)
+        }
+    }
+    for wanted in [api.clone(), DEFAULT_CHAT_API.clone()] {
+        for index in 0..models.len() {
+            if !wanted.is_empty() && models[index].api_name == wanted {
+                return Option.Some(index)
+            }
+        }
+    }
+    if models.is_empty() { Option.None } else { Option.Some(0) }
+}
+
+priv fn accepts_images(tree: view JsonTree, input: u64) -> bool {
+    for item in tree.nodes[input].children {
+        if json_text(tree, item) == "image" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn chat_model_from_entry(tree: view JsonTree, provider: str, node: u64, entry: u64, models: Vec<ComposedModel>) -> Result<ComposedModel, str> {
+    let id: str = json_member_text(tree, entry, "id") ?? ""
+    let own_api: str = json_member_text(tree, entry, "api") ?? (json_member_text(tree, node, "api") ?? "")
+    let known = default_model_index(models, id, own_api)
+    let api: str = own_api.clone()
+    let base_url: str = json_member_text(tree, entry, "baseUrl") ?? (json_member_text(tree, node, "baseUrl") ?? "")
+    if known is .Some(index) {
+        if api.is_empty() {
+            api = models[index].api_name.clone()
+        }
+        if base_url.is_empty() {
+            base_url = models[index].spec.base_url.clone()
+        }
+    }
+    if api.is_empty() {
+        return Result.Err("Provider ${provider}, model ${id}: no \"api\" specified. Set at provider or model level.")
+    }
+    let problem = api_kind_problem(provider, id, "chat", api)
+    if !problem.is_empty() {
+        return Result.Err(problem)
+    }
+    if base_url.is_empty() {
+        return Result.Err("Provider ${provider}: \"baseUrl\" is required when defining custom models.")
+    }
+    let spec = ModelSpec {
+        name: json_member_text(tree, entry, "name") ?? id.clone(),
+        id,
+        provider: provider.clone(),
+        api: config_api_from_name(api),
+        base_url,
+        context_window: CONFIG_CONTEXT_WINDOW,
+        max_output_tokens: CONFIG_MAX_TOKENS,
+        supports_reasoning: false,
+        supports_images: false,
+    }
+    apply_model_fields(tree, entry, mut spec)
+    Result.Ok(ComposedModel { spec, api_name: api })
+}
+
+priv fn apply_model_fields(tree: view JsonTree, entry: u64, mut spec: ModelSpec) {
+    spec.name = json_member_text(tree, entry, "name") ?? spec.name.clone()
+    if json_member(tree, entry, "reasoning") is .Some(value) {
+        spec.supports_reasoning = tree.nodes[value].kind == JsonKind.True
+    }
+    if json_member(tree, entry, "input") is .Some(input) {
+        spec.supports_images = accepts_images(tree, input)
+    }
+    if json_member_number(tree, entry, "contextWindow") is .Some(value) {
+        spec.context_window = value.to_u64()
+    }
+    if json_member_number(tree, entry, "maxTokens") is .Some(value) {
+        spec.max_output_tokens = value.to_u64()
+    }
+    if json_member(tree, entry, "cost") is .Some(cost) {
+        spec.input_cost_per_million = json_member_number(tree, cost, "input") ?? spec.input_cost_per_million
+        spec.output_cost_per_million = json_member_number(tree, cost, "output") ?? spec.output_cost_per_million
+    }
+}
+
+priv fn other_model_problem(tree: view JsonTree, provider: str, node: u64, entry: u64, kind: str, defined: Vec<DefinedModel>) -> str {
+    let id: str = json_member_text(tree, entry, "id") ?? ""
+    let is_known = CATALOG_OTHER_MODELS.contains("\n${provider}/${kind}/${id}\n")
+    for model in defined {
+        is_known = is_known || (model.kind == kind && model.id == id)
+    }
+    let api: str = json_member_text(tree, entry, "api") ?? ""
+    if api.is_empty() && !is_known {
+        return "Provider ${provider}, model ${id}: no \"api\" specified. Set it on the ${kind} model."
+    }
+    let problem = api_kind_problem(provider, id, kind, api)
+    if !problem.is_empty() {
+        return problem
+    }
+    let has_base = json_member(tree, entry, "baseUrl").is_some() || json_member(tree, node, "baseUrl").is_some()
+    if has_base || is_known { "" } else { "Provider ${provider}, model ${id}: no \"baseUrl\" specified. Set it on the model or the provider." }
+}
+
+/// Models of a provider after its models.json entry is applied, or why the entry cannot be used.
+priv fn models_compose(config: view ModelsConfig, provider: str) -> ComposedProvider {
+    let models = catalog_composed_models(provider)
+    let node = models_provider(config, provider) ?? return ComposedProvider { models }
+    let tree: view JsonTree = config.tree
+    let base_url: str = json_member_text(tree, node, "baseUrl") ?? ""
+    let is_radius = json_member(tree, node, "oauth").is_some()
+    if is_radius && base_url.is_empty() {
+        return ComposedProvider { models, error: "Provider ${provider}: \"baseUrl\" is required when \"oauth\" is set." }
+    }
+    if provider_entry_is_empty(tree, node) {
+        return ComposedProvider { models, error: "Provider ${provider}: must specify \"baseUrl\", \"headers\", \"compat\", \"modelOverrides\", \"imageModelOverrides\", \"classifierModelOverrides\", or \"models\"." }
+    }
+    let composed: Vec<ComposedModel> = models.clone()
+    if !base_url.is_empty() && !is_radius {
+        for model in mut composed {
+            model.spec.base_url = base_url.clone()
+        }
+    }
+    let defined: Vec<DefinedModel> = []
+    if json_member(tree, node, "models") is .Some(entries) {
+        for entry in tree.nodes[entries].children {
+            let kind = model_entry_kind(tree, entry)
+            if kind != "chat" {
+                let problem = other_model_problem(tree, provider, node, entry, kind, defined)
+                if !problem.is_empty() {
+                    return ComposedProvider { models, error: problem }
+                }
+                defined.push(DefinedModel { kind, id: json_member_text(tree, entry, "id") ?? "" })
+                continue
+            }
+            match chat_model_from_entry(tree, provider, node, entry, composed) {
+                Result.Err(problem) => return ComposedProvider { models, error: problem },
+                Result.Ok(model) => {
+                    let replaced = false
+                    for index in 0..composed.len() {
+                        if !replaced && composed[index].spec.id == model.spec.id {
+                            composed[index] = model.clone()
+                            replaced = true
+                        }
+                    }
+                    if !replaced {
+                        composed.push(model)
+                    }
+                },
+            }
+        }
+    }
+    if json_member(tree, node, "modelOverrides") is .Some(overrides) {
+        for model in mut composed {
+            if json_member(tree, overrides, model.spec.id) is .Some(entry) {
+                apply_model_fields(tree, entry, mut model.spec)
+            }
+        }
+    }
+    ComposedProvider { models: composed }
+}
+
+/// Entry of a provider that can be used. A faulty one leaves the built-in provider as it is.
+priv fn models_usable_provider(config: view ModelsConfig, provider: str) -> Option<u64> {
+    let node = models_provider(config, provider) ?? return Option.None
+    if models_compose(config, provider).error.is_empty() { Option.Some(node) } else { Option.None }
+}
+
+/// Everything wrong with models.json, ready to show. Empty when there is nothing to report.
+pub fn models_config_error() -> str needs { std.sys.Env, std.sys.Fs } {
+    models_config_problems(load_models_config())
+}
+
+priv fn models_config_problems(config: view ModelsConfig) -> str {
+    let problems: Vec<str> = []
+    if !config.error.is_empty() {
+        problems.push(config.error.clone())
+    }
+    let ids = models_ordered_provider_ids(config)
+    for id in ids {
+        let error: str = models_compose(config, id).error
+        if !error.is_empty() {
+            problems.push("Provider \"${id}\": ${error}")
+        }
+    }
+    for id in ids {
+        for notice in models_unsupported_values(config, id) {
+            problems.push("Provider \"${id}\": ${notice}")
+        }
+    }
+    std.text.join(problems, "\n\n")
+}
+
+priv fn models_ordered_provider_ids(config: view ModelsConfig) -> Vec<str> {
+    let configured = models_provider_ids(config)
+    let ids: Vec<str> = []
+    for profile in provider_profiles() {
+        if configured.contains(profile.id) {
+            ids.push(profile.id.clone())
+        }
+    }
+    for id in configured {
+        if !ids.contains(id) {
+            ids.push(id.clone())
+        }
+    }
+    ids
+}
+
+priv fn models_unsupported_values(config: view ModelsConfig, provider: str) -> Vec<str> {
+    let node = models_provider(config, provider) ?? return []
+    let notices: Vec<str> = []
+    if (json_member_text(config.tree, node, "apiKey") ?? "").starts_with("!") {
+        notices.push("\"apiKey\" is a \"!command\". ${COMMAND_VALUE_ADVICE}")
+    }
+    if json_member(config.tree, node, "oauth").is_some() {
+        notices.push("\"oauth\": \"radius\" sign-in is not supported by this version of pi. Set \"apiKey\" instead.")
+    }
+    notices
+}
+
+priv fn models_chat_entry(config: view ModelsConfig, node: u64, id: str) -> Option<u64> {
+    let entries = json_member(config.tree, node, "models") ?? return Option.None
+    let found: Option<u64> = Option.None
+    for entry in config.tree.nodes[entries].children {
+        if model_entry_kind(config.tree, entry) == "chat" && (json_member_text(config.tree, entry, "id") ?? "") == id {
+            found = Option.Some(entry)
+        }
+    }
+    found
+}
+
+priv fn models_override_entry(config: view ModelsConfig, node: u64, id: str) -> Option<u64> {
+    let overrides = json_member(config.tree, node, "modelOverrides") ?? return Option.None
+    json_member(config.tree, overrides, id)
+}
+
+/// Traits of a model whose provider models.json changes. `None` leaves the catalog's traits in place.
+priv fn models_traits(config: view ModelsConfig, provider: str, id: str) -> Option<ModelTraits> {
+    let node = models_usable_provider(config, provider) ?? return Option.None
+    let entry = models_chat_entry(config, node, id)
+    let traits = if entry.is_some() { ModelTraits {} } else { catalog_model_traits(provider, id) }
+    try {
+        if json_member(config.tree, node, "compat") is .Some(compat) {
+            merge_compat_traits(mut traits, std.json.Cursor.new(json_raw(config.tree, compat)))?
+        }
+        for source in [entry, models_override_entry(config, node, id)] {
+            if source is .Some(fields) {
+                merge_entry_traits(mut traits, config.tree, fields)?
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    Option.Some(traits)
+}
+
+priv fn merge_entry_traits(mut traits: ModelTraits, tree: view JsonTree, entry: u64) fails { std.json.Bad } {
+    if json_member(tree, entry, "thinkingLevelMap") is .Some(map) {
+        merge_level_map(mut traits, std.json.Cursor.new(json_raw(tree, map)))?
+    }
+    if json_member(tree, entry, "compat") is .Some(compat) {
+        merge_compat_traits(mut traits, std.json.Cursor.new(json_raw(tree, compat)))?
+    }
+    if json_member(tree, entry, "samplingParams") is .Some(params) {
+        traits.sampling_json = merged_json_fields(traits.sampling_json, json_raw(tree, params))?
+    }
+    if json_member(tree, entry, "samplingParamsByThinkingLevel") is .Some(levels) {
+        for level in THINKING_LEVELS {
+            let params = json_member(tree, levels, ThinkingLevel.name(level)) ?? continue
+            let known: str = ""
+            for item in traits.level_sampling {
+                if item.level == level {
+                    known = item.fields_json.clone()
+                }
+            }
+            traits.level_sampling.retain { item => item.level != level }
+            traits.level_sampling.push(LevelSampling { level, fields_json: merged_json_fields(known, json_raw(tree, params))? })
+        }
+    }
+}
+
+priv fn merged_json_fields(base: str, extra: str) -> str fails { std.json.Bad } {
+    if base.is_empty() || extra.is_empty() {
+        return if extra.is_empty() { base.clone() } else { extra.clone() }
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(base.len() + extra.len())
+    let replaced = std.json.Cursor.new(extra)
+    w.begin_object()
+    let fields = std.json.Cursor.new(base)
+    while fields.next_field()? is .Some(field) {
+        let name: str = field.key_str()?
+        if replaced.get_field(name)?.is_none() {
+            w.field_raw(name, std.text.from_utf8_lossy(field.value.raw()?))?
+        }
+    }
+    let added = std.json.Cursor.new(extra)
+    while added.next_field()? is .Some(field) {
+        w.field_raw(field.key_str()?, std.text.from_utf8_lossy(field.value.raw()?))?
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Merge the model's own sampling parameters over the fields of an OpenAI request.
+priv fn with_sampling(config: view ProviderConfig, request: view ProviderRequest, move payload: str) -> str fails { std.json.Bad } {
+    let traits = config.model_traits()
+    if traits.sampling_json.is_empty() && traits.level_sampling.is_empty() {
+        return payload
+    }
+    let level = config.clamp_level(request.thinking_level ?? ThinkingLevel.Off)
+    let params: str = traits.sampling_json.clone()
+    for item in traits.level_sampling {
+        if item.level == level {
+            params = merged_json_fields(params, item.fields_json)?
+        }
+    }
+    merged_json_fields(payload, params)?
+}
+
+/// A model of a provider as models.json leaves it. `None` when neither the catalog nor the file lists it.
+pub fn configured_model(provider: str, id: str) -> Option<ModelSpec> needs { std.sys.Env, std.sys.Fs } {
+    models_model(load_models_config(), provider, id)
+}
+
+priv fn models_model(config: view ModelsConfig, provider: str, id: str) -> Option<ModelSpec> {
+    for model in models_compose(config, provider).models {
+        if model.spec.id == id {
+            return Option.Some(model.spec.clone())
+        }
+    }
+    Option.None
+}
+
+/// Resolve a model name like `resolve_model_reference`, with the models of models.json included.
+pub fn resolve_configured_model(reference: str, preferred_provider: str) -> Option<ModelSpec> needs { std.sys.Env, std.sys.Fs } {
+    models_resolve(load_models_config(), reference, preferred_provider)
+}
+
+priv fn models_resolve(config: view ModelsConfig, reference: str, preferred_provider: str) -> Option<ModelSpec> {
+    let requested: str = reference.trim()
+    let ids = models_ordered_provider_ids(config)
+    if requested.is_empty() || ids.is_empty() {
+        return resolve_model_reference(requested, preferred_provider)
+    }
+    for id in ids {
+        if !requested.starts_with("${id}/") {
+            continue
+        }
+        let model_id: str = requested[id.len() + 1..].clone()
+        if models_model(config, id, model_id) is .Some(found) {
+            return Option.Some(found)
+        }
+        let siblings = models_compose(config, id).models
+        if provider_profile(id).is_none() && !siblings.is_empty() && !model_id.is_empty() {
+            return Option.Some(ModelSpec { id: model_id.clone(), name: model_id, ..siblings[0].spec.clone() })
+        }
+    }
+    let preferred: str = preferred_provider.trim()
+    if ids.contains(preferred) && models_model(config, preferred, requested) is .Some(found) {
+        return Option.Some(found)
+    }
+    if catalog_model_by_id(requested).is_none() {
+        for id in ids {
+            if models_model(config, id, requested) is .Some(found) {
+                return Option.Some(found)
+            }
+        }
+    }
+    let found = resolve_model_reference(requested, preferred) ?? return Option.None
+    Option.Some(models_model(config, found.provider, found.id) ?? found)
+}
+
+/// First model of a provider, with the models of models.json included.
+pub fn default_configured_model(provider: str) -> Option<ModelSpec> needs { std.sys.Env, std.sys.Fs } {
+    models_default_model(load_models_config(), provider)
+}
+
+priv fn models_default_model(config: view ModelsConfig, provider: str) -> Option<ModelSpec> {
+    if models_provider(config, provider).is_some() {
+        let models = models_compose(config, provider).models
+        if !models.is_empty() {
+            return Option.Some(models[0].spec.clone())
+        }
+    }
+    default_model_for_provider(provider)
+}
+
+priv fn models_unknown_api(config: view ModelsConfig, provider: str, id: str) -> Option<str> {
+    if models_provider(config, provider).is_none() {
+        return Option.None
+    }
+    for model in models_compose(config, provider).models {
+        if model.spec.id == id && model.spec.api == ProviderApi.Unsupported {
+            return Option.Some(model.api_name.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn models_api_key(config: view ModelsConfig, provider: str) -> Option<str> {
+    let node = models_usable_provider(config, provider) ?? return Option.None
+    json_member_text(config.tree, node, "apiKey")
+}
+
+priv fn models_sets_base_url(config: view ModelsConfig, provider: str, id: str) -> bool {
+    let node = models_usable_provider(config, provider) ?? return false
+    if json_member(config.tree, node, "baseUrl").is_some() {
+        return true
+    }
+    let entry = models_chat_entry(config, node, id) ?? return false
+    json_member(config.tree, entry, "baseUrl").is_some()
+}
+
+priv fn append_config_headers(mut headers: Vec<AuthHeader>, tree: view JsonTree, owner: Option<u64>, description: str, env: Vec<AuthEnvEntry>) -> str needs { std.sys.Env } {
+    let node = owner ?? return ""
+    let fields = json_member(tree, node, "headers") ?? return ""
+    for index in 0..tree.nodes[fields].keys.len() {
+        let name: str = tree.nodes[fields].keys[index].clone()
+        let value = resolve_config_value(json_text(tree, tree.nodes[fields].children[index]), env)
+        match value {
+            ConfigValue.Resolved(text) => headers.push(AuthHeader { name, value: text.clone() }),
+            _ => return config_value_problem(value, "${description} header \"${name}\""),
+        }
+    }
+    ""
+}
+
+/// Set the headers that models.json adds to a request. Answers what kept a header from being resolved.
+priv fn models_apply_headers(config: view ModelsConfig, mut c: ProviderConfig, uses_oauth: bool) -> str needs { std.sys.Env } {
+    let provider: str = c.provider_id.clone()
+    let node = models_usable_provider(config, provider) ?? return ""
+    let tree: view JsonTree = config.tree
+    let headers: Vec<AuthHeader> = []
+    let failure: str = if uses_oauth { "OAuth auth derivation failed for ${provider}" } else { "API key auth failed for provider ${provider}" }
+    let problem = append_config_headers(mut headers, tree, Option.Some(node), "provider \"${provider}\"", c.auth_env)
+    if !problem.is_empty() {
+        return "${failure}: ${problem}"
+    }
+    if json_member(tree, node, "authHeader") is .Some(value) && tree.nodes[value].kind == JsonKind.True {
+        let key: str = c.effective_api_key()
+        if key.is_empty() {
+            return "${failure}: authHeader requires a resolved API key"
+        }
+        headers.push(AuthHeader { name: "Authorization", value: "Bearer ${key}" })
+    }
+    for header in c.model_traits().headers {
+        headers.push(header.clone())
+    }
+    let model_id: str = c.model.id.clone()
+    for source in [models_chat_entry(config, node, model_id), models_override_entry(config, node, model_id)] {
+        problem = append_config_headers(mut headers, tree, source, "model \"${provider}/${model_id}\"", c.auth_env)
+        if !problem.is_empty() {
+            return problem
+        }
+    }
+    c.extra_headers = headers
+    ""
+}

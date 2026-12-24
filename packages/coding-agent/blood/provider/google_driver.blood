@@ -63,6 +63,7 @@ priv struct GoogleStreamState {
     has_finish_reason: bool = false
     prompt_block_error: str = ""
     emitted: bool = false
+    reply: ReplyDetails = ReplyDetails {}
 }
 
 priv struct GoogleInteractionState {
@@ -76,6 +77,8 @@ priv struct GoogleInteractionState {
     status: str = ""
     has_completed: bool = false
     emitted: bool = false
+    reply: ReplyDetails = ReplyDetails {}
+    step_blocks: Map<u64, u64> = Map.new<u64, u64>()
 }
 
 /// Stream one Google Generative AI Gemini response over the `streamGenerateContent` SSE endpoint.
@@ -93,12 +96,16 @@ pub fn google_generative_stream(
     } else {
         GoogleAuth.ApiKey { key: api_key }
     }
-    let payload: str = google_encode_generative_request(model_id, request, config.model.supports_images) catch {
+    let plan: GooglePlan = google_plan(config, request)
+    if !plan.error.is_empty() {
+        return google_failure_result(plan.error, on_event)
+    }
+    let payload: str = google_encode_generative_request(config, request, plan) catch {
         std.json.Bad { .. } => {
             return google_failure_result("Failed to encode Google Gemini request JSON", on_event)
         },
     }
-    let base_request: http.ClientRequest = google_build_request(endpoint, auth, move payload, request.timeout_ms) catch {
+    let base_request: http.ClientRequest = google_build_request(config, request.session_id, endpoint, auth, move payload, request.timeout_ms) catch {
         error => {
             let _ = error
             return google_failure_result("Invalid Google Gemini request headers", on_event)
@@ -108,6 +115,7 @@ pub fn google_generative_stream(
     google_stream_with_request(
         base_request,
         GoogleProtocol.Generative,
+        new_reply(config, request, ""),
         config.model.input_cost_per_million,
         config.model.output_cost_per_million,
         max_attempts,
@@ -153,12 +161,16 @@ pub fn google_vertex_stream(
         model_id: model_id.clone(),
     }
     let endpoint: str = google_vertex_endpoint(target)
-    let payload: str = google_encode_generative_request(model_id, request, config.model.supports_images) catch {
+    let plan: GooglePlan = google_plan(config, request)
+    if !plan.error.is_empty() {
+        return google_failure_result(plan.error, on_event)
+    }
+    let payload: str = google_encode_generative_request(config, request, plan) catch {
         std.json.Bad { .. } => {
             return google_failure_result("Failed to encode Google Vertex request JSON", on_event)
         },
     }
-    let base_request: http.ClientRequest = google_build_request(endpoint, auth, move payload, request.timeout_ms) catch {
+    let base_request: http.ClientRequest = google_build_request(config, request.session_id, endpoint, auth, move payload, request.timeout_ms) catch {
         error => {
             let _ = error
             return google_failure_result("Invalid Google Vertex request headers", on_event)
@@ -168,6 +180,7 @@ pub fn google_vertex_stream(
     google_stream_with_request(
         base_request,
         GoogleProtocol.Generative,
+        new_reply(config, request, ""),
         config.model.input_cost_per_million,
         config.model.output_cost_per_million,
         max_attempts,
@@ -195,12 +208,16 @@ pub fn google_interactions_stream(
         },
         _ => (),
     }
-    let payload: str = google_encode_interactions_request(model_id, request, config.model.supports_images) catch {
+    let plan: GooglePlan = google_plan(config, request)
+    if !plan.error.is_empty() {
+        return google_failure_result(plan.error, on_event)
+    }
+    let payload: str = google_encode_interactions_request(config, request, plan) catch {
         std.json.Bad { .. } => {
             return google_failure_result("Failed to encode Google Interactions request JSON", on_event)
         },
     }
-    let base_request: http.ClientRequest = google_build_request(endpoint, auth, move payload, request.timeout_ms) catch {
+    let base_request: http.ClientRequest = google_build_request(config, request.session_id, endpoint, auth, move payload, request.timeout_ms) catch {
         error => {
             let _ = error
             return google_failure_result("Invalid Google Interactions request headers", on_event)
@@ -210,6 +227,7 @@ pub fn google_interactions_stream(
     google_stream_with_request(
         base_request,
         GoogleProtocol.Interactions,
+        new_reply(config, request, ""),
         config.model.input_cost_per_million,
         config.model.output_cost_per_million,
         max_attempts,
@@ -484,7 +502,7 @@ priv fn google_end_content(mut w: std.json.Writer) {
     w.end_object()
 }
 
-priv fn google_write_function_call_part(mut w: std.json.Writer, call: view ProviderToolCall) fails { std.json.Bad } {
+priv fn google_write_function_call_part(mut w: std.json.Writer, call: view ProviderToolCall, signature: str) fails { std.json.Bad } {
     w.begin_object()
     w.key("functionCall")
     w.begin_object()
@@ -494,6 +512,9 @@ priv fn google_write_function_call_part(mut w: std.json.Writer, call: view Provi
         w.field_str("id", call.id)
     }
     w.end_object()
+    if !signature.is_empty() {
+        w.field_str("thoughtSignature", signature)
+    }
     w.end_object()
 }
 
@@ -549,27 +570,29 @@ priv fn google_write_model_content(mut w: std.json.Writer, message: view Provide
         google_write_text_part(mut w, message.content)
     }
     for call in message.tool_calls {
-        google_write_function_call_part(mut w, call)?
+        google_write_function_call_part(mut w, call, "")?
     }
     google_end_content(mut w)
 }
 
 priv fn google_write_contents(
     mut w: std.json.Writer,
-    model_id: str,
+    config: view ProviderConfig,
     request: view ProviderRequest,
-    accepts_images: bool,
 ) fails { std.json.Bad } {
-    let nests_tool_images: bool = google_nests_tool_images(model_id)
+    let accepts_images: bool = config.model.supports_images
+    let nests_tool_images: bool = google_nests_tool_images(google_effective_model_id(config.model.id))
     let function_turn_open: bool = false
     w.key("contents")
     w.begin_array()
     for message in request.messages {
-        let skipped: bool = message.role == ProviderRole.System
-            || (message.role == ProviderRole.Assistant
-                && message.thinking.is_empty()
-                && message.content.is_empty()
-                && message.tool_calls.is_empty())
+        let is_reply: bool = message.role == ProviderRole.Assistant
+        let pieces: Option<Vec<ReplyPiece>> = if is_reply { reply_pieces(message) } else { Option.None }
+        let is_blank: bool = match pieces {
+            Option.Some(known) => !google_reply_is_sent(config, message, known),
+            Option.None => is_reply && message.thinking.is_empty() && message.content.is_empty() && message.tool_calls.is_empty(),
+        }
+        let skipped: bool = message.role == ProviderRole.System || is_blank
         if skipped {
             continue
         }
@@ -580,7 +603,10 @@ priv fn google_write_contents(
         match message.role {
             ProviderRole.System => (),
             ProviderRole.User => google_write_user_content(mut w, message, accepts_images),
-            ProviderRole.Assistant => google_write_model_content(mut w, message)?,
+            ProviderRole.Assistant => match pieces {
+                Option.Some(known) => google_write_reply(mut w, config, message, known)?,
+                Option.None => google_write_model_content(mut w, message)?,
+            },
             ProviderRole.Tool => {
                 if !function_turn_open {
                     google_begin_content(mut w, "user")
@@ -606,9 +632,9 @@ priv fn google_write_contents(
 }
 
 priv fn google_encode_generative_request(
-    model_id: str,
+    config: view ProviderConfig,
     request: view ProviderRequest,
-    accepts_images: bool,
+    plan: view GooglePlan,
 ) -> str fails { std.json.Bad } {
     let system: str = google_system_instruction(request)
     let w: std.json.Writer = request_json_writer(request)
@@ -624,28 +650,8 @@ priv fn google_encode_generative_request(
         w.end_array()
         w.end_object()
     }
-    google_write_contents(mut w, model_id, request, accepts_images)?
-    match google_effective_max_tokens(request) {
-        Option.Some(max_tokens) => {
-            w.key("generationConfig")
-            w.begin_object()
-            w.field_u64("maxOutputTokens", max_tokens)
-            match request.temperature {
-                Option.Some(temperature) => w.field_f64("temperature", temperature),
-                Option.None => (),
-            }
-            w.end_object()
-        },
-        Option.None => match request.temperature {
-            Option.Some(temperature) => {
-                w.key("generationConfig")
-                w.begin_object()
-                w.field_f64("temperature", temperature)
-                w.end_object()
-            },
-            Option.None => (),
-        },
-    }
+    google_write_contents(mut w, config, request)?
+    google_write_generation_config(mut w, request, plan)
     if request.tools.len() > 0u64 {
         w.key("tools")
         w.begin_array()
@@ -678,9 +684,10 @@ priv fn google_write_interaction_image(mut w: std.json.Writer, image: view Provi
 
 priv fn google_write_interaction_steps(
     mut w: std.json.Writer,
+    config: view ProviderConfig,
     request: view ProviderRequest,
-    accepts_images: bool,
 ) fails { std.json.Bad } {
+    let accepts_images: bool = config.model.supports_images
     for message in request.messages {
         match message.role {
             ProviderRole.System => (),
@@ -700,6 +707,10 @@ priv fn google_write_interaction_steps(
                 w.end_object()
             },
             ProviderRole.Assistant => {
+                if reply_pieces(message) is .Some(pieces) {
+                    google_write_interaction_reply(mut w, config, message, pieces)?
+                    continue
+                }
                 if !message.thinking.trim().is_empty() {
                     w.begin_object()
                     w.field_str("type", "thought")
@@ -725,19 +736,9 @@ priv fn google_write_interaction_steps(
                     w.end_object()
                 }
                 if message.tool_calls.len() > 0u64 {
-                    w.begin_object()
-                    w.field_str("type", "thought")
-                    w.field_str("signature", GOOGLE_SKIP_THOUGHT_SIGNATURE)
-                    w.end_object()
+                    google_write_skip_signature(mut w)
                     for call in message.tool_calls {
-                        let args: str = google_valid_json_object(call.arguments_json)
-                        w.begin_object()
-                        w.field_str("type", "function_call")
-                        w.field_str("id", call.id)
-                        w.field_str("name", call.name)
-                        w.key("arguments")
-                        w.raw(args)?
-                        w.end_object()
+                        google_write_interaction_call(mut w, call)?
                     }
                 }
             },
@@ -769,14 +770,14 @@ priv fn google_write_interaction_steps(
 }
 
 priv fn google_encode_interactions_request(
-    model_id: str,
+    config: view ProviderConfig,
     request: view ProviderRequest,
-    accepts_images: bool,
+    plan: view GooglePlan,
 ) -> str fails { std.json.Bad } {
     let system: str = google_system_instruction(request)
     let w: std.json.Writer = request_json_writer(request)
     w.begin_object()
-    w.field_str("model", model_id)
+    w.field_str("model", google_effective_model_id(config.model.id))
     w.field_bool("store", false)
     w.field_bool("stream", true)
     if !system.trim().is_empty() {
@@ -784,7 +785,7 @@ priv fn google_encode_interactions_request(
     }
     w.key("input")
     w.begin_array()
-    google_write_interaction_steps(mut w, request, accepts_images)?
+    google_write_interaction_steps(mut w, config, request)?
     w.end_array()
     if request.tools.len() > 0u64 {
         w.key("tools")
@@ -801,20 +802,14 @@ priv fn google_encode_interactions_request(
         }
         w.end_array()
     }
-    match google_effective_max_tokens(request) {
-        Option.Some(max_tokens) => {
-            w.key("generation_config")
-            w.begin_object()
-            w.field_u64("max_output_tokens", max_tokens)
-            w.end_object()
-        },
-        Option.None => (),
-    }
+    google_write_interaction_config(mut w, plan)
     w.end_object()
     w.finish()
 }
 
 priv fn google_build_request(
+    config: view ProviderConfig,
+    session_id: str,
     endpoint: str,
     auth: GoogleAuth,
     move payload: str,
@@ -830,14 +825,16 @@ priv fn google_build_request(
     let request: http.ClientRequest = http.ClientRequest.post(endpoint)
     let request: http.ClientRequest = request.with_timeout(timeout)
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request_with_identity(move request, config, session_id)?
     let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
     let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
     let request: http.ClientRequest = request_with_json_payload(move request, move payload)
-    match auth {
+    let request: http.ClientRequest = match auth {
         GoogleAuth.None => request,
         GoogleAuth.ApiKey { key } => request.with_header("x-goog-api-key", key)?,
         GoogleAuth.Bearer { token } => request.with_bearer(token)?,
     }
+    request_with_extra_headers(move request, config)?
 }
 
 priv fn google_stream_config() -> http.StreamConfig {
@@ -1313,8 +1310,14 @@ priv fn google_apply_generative_part(
         Option.Some(value) => value,
         Option.None => false,
     }
+    let signature: str = part.str_or("thoughtSignature", "")?
     match part.opt_str("text")? {
         Option.Some(text) => {
+            let block: u64 = continue_reply_block(mut state.reply.blocks, if thought { ReplyBlockKind.Thinking } else { ReplyBlockKind.Text })
+            grow_reply_block(mut state.reply.blocks, block, text.len())
+            if !signature.is_empty() {
+                state.reply.blocks[block].signature = signature.clone()
+            }
             if !text.is_empty() {
                 if thought {
                     state.thinking.push(text)
@@ -1356,6 +1359,7 @@ priv fn google_apply_generative_part(
                     name: name.clone(),
                     arguments_json: args_json.clone(),
                 })
+                state.reply.blocks.push(ReplyBlock { kind: ReplyBlockKind.ToolCall, signature })
                 state.emitted = true
                 if !on_event(ProviderEvent.ToolCallDelta {
                     index,
@@ -1416,6 +1420,9 @@ priv fn google_handle_generative_chunk_inner(
             _ => (),
         },
         Option.None => (),
+    }
+    if state.reply.response_id.is_empty() {
+        state.reply.response_id = cursor.str_or("responseId", "")?
     }
     match cursor.opt_field("candidates")? {
         Option.Some(candidates) => match candidates.kind()? {
@@ -1535,6 +1542,14 @@ priv fn google_register_interaction_step(
         return false
     }
     state.step_kinds.insert(index, kind)
+    let reply_kind: ReplyBlockKind = if kind == GOOGLE_STEP_THOUGHT {
+        ReplyBlockKind.Thinking
+    } else if kind == GOOGLE_STEP_FUNCTION_CALL {
+        ReplyBlockKind.ToolCall
+    } else {
+        ReplyBlockKind.Text
+    }
+    state.step_blocks.insert(index, open_reply_block(mut state.reply.blocks, reply_kind))
     if kind == GOOGLE_STEP_FUNCTION_CALL {
         state.step_tool_slots.insert(index, tool_slot)
     }
@@ -1560,6 +1575,7 @@ priv fn google_handle_interaction_step_start(
         if !google_register_interaction_step(mut state, index, GOOGLE_STEP_THOUGHT, 0u64) {
             return GoogleDispatch.Error { message: "Too many concurrent Google interaction steps" }
         }
+        state.reply.blocks[state.reply.blocks.len() - 1u64].signature = google_cursor_str(step_cursor, "signature")?
         return GoogleDispatch.Continue
     }
     if step_type == "model_output" {
@@ -1622,11 +1638,17 @@ priv fn google_handle_interaction_step_delta(
         Option.Some(value) => value,
         Option.None => return GoogleDispatch.Continue,
     }
+    let block: u64 = state.step_blocks.lookup(index) ?? return GoogleDispatch.Continue
     let delta_type: str = google_cursor_str(delta, "type")?
+    if delta_type == "thought_signature" && kind == GOOGLE_STEP_THOUGHT {
+        state.reply.blocks[block].signature.push(google_cursor_str(delta, "signature")?)
+        return GoogleDispatch.Continue
+    }
     if delta_type == "text" && kind == GOOGLE_STEP_MODEL_OUTPUT {
         let text: str = google_cursor_str(delta, "text")?
         if !text.is_empty() {
             state.text.push(text)
+            grow_reply_block(mut state.reply.blocks, block, text.len())
             state.emitted = true
             if !on_event(ProviderEvent.TextDelta { text: text }) {
                 return GoogleDispatch.CallbackStopped
@@ -1643,6 +1665,7 @@ priv fn google_handle_interaction_step_delta(
                         let text: str = google_cursor_str(content_cursor, "text")?
                         if !text.is_empty() {
                             state.thinking.push(text)
+                            grow_reply_block(mut state.reply.blocks, block, text.len())
                             state.emitted = true
                             if !on_event(ProviderEvent.ThinkingDelta { text: text }) {
                                 return GoogleDispatch.CallbackStopped
@@ -1686,6 +1709,7 @@ priv fn google_handle_interaction_step_stop(
     cursor: std.json.Cursor,
 ) -> GoogleDispatch fails { std.json.Bad } {
     let index: u64 = google_cursor_u64(cursor, "index")?
+    let _ = state.step_blocks.shift_remove(index)
     match state.step_kinds.shift_remove(index) {
         Option.Some(kind) => {
             if kind == GOOGLE_STEP_FUNCTION_CALL {
@@ -1722,6 +1746,7 @@ priv fn google_handle_interaction_completed(
         _ => return GoogleDispatch.Error { message: "Interaction is not a JSON object" },
     }
     state.status = google_cursor_str(interaction_cursor, "status")?
+    state.reply.response_id = google_cursor_str(interaction_cursor, "id")?
     match interaction_cursor.opt_field("usage")? {
         Option.Some(usage_cursor) => match usage_cursor.kind()? {
             std.json.Kind.Object => {
@@ -1868,7 +1893,7 @@ priv fn google_finish_generative_attempt(
     status_code: u16,
 ) -> GoogleAttempt {
     let emitted: bool = state.emitted
-    let GoogleStreamState { text, thinking, tool_calls, usage, .. } = move state
+    let GoogleStreamState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = google_finalize_tool_calls(tool_calls)
     GoogleAttempt {
         emitted,
@@ -1883,6 +1908,7 @@ priv fn google_finish_generative_attempt(
             retryable,
             status_code,
             attempts: 1u64,
+            reply,
         },
     }
 }
@@ -1896,7 +1922,7 @@ priv fn google_finish_interaction_attempt(
     status_code: u16,
 ) -> GoogleAttempt {
     let emitted: bool = state.emitted
-    let GoogleInteractionState { text, thinking, tool_calls, usage, .. } = move state
+    let GoogleInteractionState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = google_finalize_tool_calls(tool_calls)
     GoogleAttempt {
         emitted,
@@ -1911,6 +1937,7 @@ priv fn google_finish_interaction_attempt(
             retryable,
             status_code,
             attempts: 1u64,
+            reply,
         },
     }
 }
@@ -1981,13 +2008,14 @@ priv fn google_open_stream(
 
 priv fn google_read_generative_sse(
     status_code: u16,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> GoogleAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let state: GoogleStreamState = GoogleStreamState {}
+    let state: GoogleStreamState = GoogleStreamState { reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
     loop {
@@ -2185,13 +2213,14 @@ priv fn google_read_generative_sse(
 
 priv fn google_read_interactions_sse(
     status_code: u16,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> GoogleAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let state: GoogleInteractionState = GoogleInteractionState {}
+    let state: GoogleInteractionState = GoogleInteractionState { reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
     loop {
@@ -2378,6 +2407,7 @@ priv fn google_read_interactions_sse(
 priv fn google_run_attempt(
     base_request: http.ClientRequest,
     protocol: GoogleProtocol,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
@@ -2431,6 +2461,7 @@ priv fn google_run_attempt(
     match protocol {
         GoogleProtocol.Generative => google_read_generative_sse(
             status_code,
+            reply,
             input_cost_per_million,
             output_cost_per_million,
             mut stream,
@@ -2439,6 +2470,7 @@ priv fn google_run_attempt(
         ),
         GoogleProtocol.Interactions => google_read_interactions_sse(
             status_code,
+            reply,
             input_cost_per_million,
             output_cost_per_million,
             mut stream,
@@ -2451,6 +2483,7 @@ priv fn google_run_attempt(
 priv fn google_stream_with_request(
     base_request: http.ClientRequest,
     protocol: GoogleProtocol,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     max_attempts: u64,
@@ -2470,6 +2503,7 @@ priv fn google_stream_with_request(
         let outcome: GoogleAttempt = google_run_attempt(
             base_request,
             protocol,
+            reply,
             input_cost_per_million,
             output_cost_per_million,
             cancel,

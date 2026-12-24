@@ -13,13 +13,16 @@ Full coding-agent-style application built on the pure-Blood alternate-screen TUI
 - `resources` (`pi_agent_resources`) - context files, skills, prompt templates, themes and project trust.
 - `login` (`pi_agent_login`) - API key, browser and device sign-in, token renewal and logout.
 - `mcp` (`pi_agent_mcp`) - MCP servers over stdio and streamable HTTP.
+- `settings` (`pi_agent_settings`) - `settings.json` for the user and the project, with defaults, migrations and locked saving.
+- `export` (`pi_agent_export`) - HTML pages, session sharing and bug reports.
+- `assets` (`pi_agent_assets`) - the HTML export files and the changelog, embedded in the binary.
 - `app` (`pi_coding_agent`) - TUI event loop integration: polling stdin, provider streaming, tool approval and execution loop, host clipboard/URL actions, native input/exit-restore hooks, write logging, session save/resume, and the `pi_coding_agent.main` entry point.
 
 The Blood workspace manifest is `packages/workspace.blood`; external Blood dependencies are locked in `packages/package.lock`.
 
 ## Provider configuration
 
-Defaults to the deterministic faux provider with no network access or credentials. Set `PI_CODING_PROVIDER` to a catalog profile such as `openai`, `anthropic`, `google`, `mistral`, `google-vertex`, `google-ai-ultra`, `openai-codex`, `openrouter`, `amazon-bedrock`, `radius`, or the combined `openai-compatible` endpoint. Provider credentials resolve from provider environment variables (for example `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `RADIUS_API_KEY`) and the Blood auth store at `$PI_BLOOD_AGENT_DIR/auth.json` (default `~/.pi-coding-agent/auth.json`).
+Defaults to the deterministic faux provider with no network access or credentials. Set `PI_CODING_PROVIDER` to a catalog profile such as `openai`, `anthropic`, `google`, `mistral`, `google-vertex`, `google-ai-ultra`, `openai-codex`, `openrouter`, `amazon-bedrock`, `radius`, or the combined `openai-compatible` endpoint. Provider credentials resolve from provider environment variables (for example `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `RADIUS_API_KEY`) and `auth.json` in the agent folder (default `~/.pi/agent/auth.json`), which is shared with the TypeScript pi.
 
 | Variable | Meaning |
 | --- | --- |
@@ -29,10 +32,11 @@ Defaults to the deterministic faux provider with no network access or credential
 | `OPENAI_BASE_URL` | OpenAI / OpenAI-compatible base URL (default `https://api.openai.com/v1`) |
 | `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `MISTRAL_BASE_URL`, `PI_CODING_BASE_URL` | Provider-specific or universal base URL overrides |
 | `OPENAI_API_KEY` | Bearer token for OpenAI / OpenAI-compatible requests |
-| `PI_BLOOD_AGENT_DIR` | Blood config root for `auth.json` and cached discovered models. Defaults to `~/.pi-coding-agent`. A folder inside `.pi` is refused and the default is used. `PI_CODING_AGENT_DIR` is ignored |
+| `PI_CODING_AGENT_DIR` | Agent folder for `auth.json`, `settings.json`, `trust.json`, `mcp.json`, `keybindings.json`, sessions and cached discovered models. Defaults to `~/.pi/agent`, as in the TypeScript pi |
 | `PI_CODING_API` | Optional API dialect override (`openai-responses`, `anthropic-messages`, `pi-messages`, ...) |
 | `PI_CODING_WORKSPACE` | Workspace root used for file tools and session storage (default `.`) |
-| `PI_CODING_SESSION_DIR` | Session directory override (default `<workspace>/.pi-coding-sessions`) |
+| `PI_CODING_SESSION_DIR` | Session directory override for this app only. Wins over the two TypeScript options below |
+| `PI_CODING_AGENT_SESSION_DIR` | Session directory, as in the TypeScript pi. Wins over the `sessionDir` setting. Default: `<agent folder>/sessions/--<workspace path with dashes>--` |
 | `PI_CODING_SESSION_FORMAT` | Format for new sessions: `binary` (default) or `jsonl` |
 | `PI_CODING_AUTO_APPROVE` | Enable tool auto-approval (`1`/`true`/`on`) |
 | `PI_CODING_SHOW_THINKING` | Show thinking sections (`1`/`true`/`on`, default on) |
@@ -41,7 +45,7 @@ Defaults to the deterministic faux provider with no network access or credential
 | `PI_CODING_MAX_RETRIES` / `PI_PROVIDER_MAX_RETRIES` | Retry count override |
 | `PI_TUI_WRITE_LOG` | Optional file path or directory for terminal write logging |
 
-Requests select the transport from the resolved model API: OpenAI-compatible sends `stream: true` with `stream_options.include_usage`; each other driver serializes its native request and parses native SSE/EventStream events, assembling text, thinking, tool calls, usage, and terminal reasons. Retryable failures retry before any output event is emitted. `/models` lists the catalog plus discovered models; `/models refresh` fetches `<baseUrl>/models` (or the provider-specific endpoint), caches the result under `$PI_BLOOD_AGENT_DIR/models-cache/`, and falls back to that cache when refresh fails.
+Requests select the transport from the resolved model API: OpenAI-compatible sends `stream: true` with `stream_options.include_usage`; each other driver serializes its native request and parses native SSE/EventStream events, assembling text, thinking, tool calls, usage, and terminal reasons. Retryable failures retry before any output event is emitted. `/models` lists the catalog plus discovered models; `/models refresh` fetches `<baseUrl>/models` (or the provider-specific endpoint), caches the result under `models-cache/` in the agent folder, and falls back to that cache when refresh fails.
 
 ## Tools and approval
 
@@ -52,7 +56,7 @@ Requests select the transport from the resolved model API: OpenAI-compatible sen
 
 ## Session persistence
 
-Sessions are stored under `<workspace>/.pi-coding-sessions/` as append-only binary logs (`<id>.pi-session`), so a save writes only new entries. When the binary file cannot be created, or `PI_CODING_SESSION_FORMAT=jsonl` is set, the app writes JSONL (`<id>.pi-session.jsonl`) instead. Both formats can be opened whichever is the default. Older `.json` session files are left untouched but are not listed. Each saved session includes messages, thinking, tool calls/results, workspace/model metadata, timestamps, token totals, and cost. The `/sessions` overlay lists and resumes saved sessions; `/new` and `/clear` start fresh sessions. `/tree` switches branch or goes back to an earlier prompt, `/fork` starts a new session from an earlier prompt, `/clone` continues in a copy, and `/export [path]` and `/import <path>` write and read JSONL files. An open session is locked: a second app can read it but not write it.
+Sessions are stored in the TypeScript pi's sessions folder as append-only binary logs (`<id>.pi-session`), so a save writes only new entries. A file is created once the session has a message or a name. When the binary file cannot be created, or `PI_CODING_SESSION_FORMAT=jsonl` is set, the app writes JSON lines (`<id>.pi-session-lines`) instead. Both formats can be opened whichever is the default. The TypeScript pi does not list either of them. Its own `.jsonl` sessions are listed by `/resume` and open as copies; the original files are never changed. Sessions saved earlier in `<workspace>/.pi-coding-sessions/` are not listed unless `PI_CODING_SESSION_DIR` points to that folder. Each saved session includes messages, thinking, tool calls/results, workspace/model metadata, timestamps, token totals, and cost. `/resume` lists, searches, renames and deletes sessions, `/name` names the open one and `/session` shows its details; `/new` and `/clear` start fresh sessions. `/tree` switches branch or goes back to an earlier prompt, `/fork` starts a new session from an earlier prompt, and `/clone` continues in a copy. `/export [path]` writes an HTML page, or a JSONL file for the TypeScript pi when the path ends in `.jsonl`. It never replaces a saved session. `/import <path>` opens a JSONL session as a copy. `/share` uploads the session after you confirm, and `/bug` prepares a report and sends nothing before the final choice. An open session is locked: a second app can read it but not write it.
 
 ## Build and run
 

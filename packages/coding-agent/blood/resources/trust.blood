@@ -2,8 +2,8 @@ namespace pi_agent_resources
 
 priv const TRUST_FILE_NAME: str = "trust.json"
 priv const TRUST_LOCK_ATTEMPTS_MAX: u64 = 10
-priv const TRUST_LOCK_DELAY_NS: i64 = 20_000_000
-priv const TRUST_LOCK_STALE_NS: i64 = 10_000_000_000
+priv const TRUST_LOCK_STALE_MS: u64 = 10_000
+priv const TRUST_FILE_MODE: u32 = 0o666
 priv const TRUST_REQUIRING_ENTRIES: [str; 8] = [
     "settings.json", "mcp.json", "extensions", "skills", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md",
 ]
@@ -137,14 +137,11 @@ pub fn read_trust_decision(
     if path_kind(path) is .Missing {
         return .None
     }
-    lock_trust_file(path)?
-    let read = try read_trust_file(path)
-    unlock_trust_file(path)?
-    let entries = read?
+    let entries = with_trust_lock(path, { => try read_trust_file(path) })?
     for directory in ancestors(canonical_path(resolve_locations(cwd, "", "").cwd)) {
         for entry in entries {
-            if entry.path == directory && entry.decision is .Some(trusted) {
-                return .Some(TrustEntry { path: directory.clone(), trusted })
+            if std.path.normalize(entry.path) == directory && entry.decision is .Some(trusted) {
+                return .Some(TrustEntry { path: entry.path.clone(), trusted })
             }
         }
     }
@@ -159,10 +156,7 @@ pub fn save_trust_decisions(
     std.sys.Fs.make_dir_all(parent_directory(path)) catch {
         std.sys.IoError { kind, .. } => fail trust_failure("could not create the agent folder: ${kind.message()}", path),
     }
-    lock_trust_file(path)?
-    let written = try update_trust_file(path, updates)
-    unlock_trust_file(path)?
-    written?
+    with_trust_lock(path, { => try update_trust_file(path, updates) })?
 }
 
 priv fn update_trust_file(
@@ -172,7 +166,7 @@ priv fn update_trust_file(
     let entries = if path_kind(path) is .Missing { Vec.new<TrustUpdate>() } else { read_trust_file(path)? }
     for update in updates {
         let key = canonical_path(resolve_locations(update.path, "", "").cwd)
-        entries.retain { entry => entry.path != key }
+        entries.retain { entry => std.path.normalize(entry.path) != key }
         if update.decision is .Some(_) {
             entries.push(TrustUpdate { path: key, decision: update.decision })
         }
@@ -189,7 +183,10 @@ priv fn update_trust_file(
         })
     }
     out.push_str(if entries.len() == 0 { "}\n" } else { "\n}\n" })
-    std.sys.Fs.write(canonical_path(path), std.bytes.Bytes.into_vec(move out)) catch {
+    let text = out.to_str() catch {
+        std.Malformed { .. } => fail trust_failure("could not write trust store: a path is not valid UTF-8", path),
+    }
+    pi_provider.write_in_place(path, text, TRUST_FILE_MODE) catch {
         std.sys.IoError { kind, .. } => fail trust_failure("could not write trust store: ${kind.message()}", path),
     }
 }
@@ -232,46 +229,16 @@ priv fn trust_failure(message: str, path: str) -> ResourceDiagnostic {
     ResourceDiagnostic { severity: .Error, kind: .ProjectTrust, message: message.clone(), path: path.clone() }
 }
 
-priv fn lock_trust_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { ResourceDiagnostic } {
-    let lock_path = "${path}.lock"
-    for attempt in 0..TRUST_LOCK_ATTEMPTS_MAX {
-        let created = try std.sys.Fs.create_dir(lock_path)
-        match created {
-            .Ok(_) => return,
-            .Err(error) => {
-                if !(error.kind is .Exists) {
-                    fail trust_failure("could not lock trust store: ${error.kind.message()}", path)
-                }
-            }
-        }
-        if is_stale_lock(lock_path) {
-            std.sys.Fs.remove(lock_path) catch {
-                std.sys.IoError { kind, .. } => {
-                    if !(kind is .NotFound) {
-                        fail trust_failure("could not remove a stale trust store lock: ${kind.message()}", path)
-                    }
-                }
-            }
-            continue
-        }
-        std.sys.Clock.sleep(std.time.Duration { ns: TRUST_LOCK_DELAY_NS })
-    }
-    fail trust_failure("trust store is locked by another process", path)
-}
-
-priv fn is_stale_lock(lock_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let stat = std.sys.Fs.stat(lock_path) catch {
-        std.sys.IoError { .. } => return false,
-    }
-    std.sys.Clock.wall().ns - stat.modified.ns > TRUST_LOCK_STALE_NS
-}
-
-priv fn unlock_trust_file(path: str) needs { std.sys.Fs } fails { ResourceDiagnostic } {
-    std.sys.Fs.remove("${path}.lock") catch {
-        std.sys.IoError { kind, .. } => {
-            if !(kind is .NotFound) {
-                fail trust_failure("could not unlock trust store: ${kind.message()}", path)
-            }
-        }
+priv fn with_trust_lock<T>(path: str, change: () -> Result<T, ResourceDiagnostic> from { change }) -> T needs { std.sys.Fs, std.sys.Clock } fails { ResourceDiagnostic } {
+    match move pi_provider.FileLock.acquire("${path}.lock", TRUST_LOCK_STALE_MS, TRUST_LOCK_ATTEMPTS_MAX) {
+        .Ok(lock) => {
+            let outcome = change()
+            pi_provider.FileLock.release(move lock)
+            outcome?
+        },
+        .Err(error) => match error {
+            .Busy => fail trust_failure("trust store is locked by another process", path),
+            .Io { message } => fail trust_failure("could not lock trust store: ${message}", path),
+        },
     }
 }

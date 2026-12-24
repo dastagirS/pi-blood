@@ -1,0 +1,384 @@
+namespace pi_provider
+
+priv const COLLATION_PUNCTUATION: str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+priv const COLLATION_LETTER_BASE: u64 = 100
+priv const DATED_SUFFIX_BYTES: u64 = 9
+
+/// What a trailing `:level` in a model reference means when the whole text names no model.
+@derive(Eq, Copy)
+pub enum ThinkingSuffix { Literal, Strict, Lenient }
+
+pub struct ModelReference {
+    pub text: str = ""
+    pub provider: str = ""
+    pub suffix: ThinkingSuffix = ThinkingSuffix.Strict
+    pub fuzzy: bool = true
+}
+
+/// Models a reference names, as indexes into the searched list. More than one means it is ambiguous.
+@derive(Eq)
+pub struct ModelMatch {
+    pub indexes: Vec<u64> = Vec.new<u64>()
+    pub usable_count: u64 = 0
+    pub thinking_level: Option<ThinkingLevel> = Option.None
+    pub warning: str = ""
+}
+
+@derive(Eq)
+pub struct ScopedModel {
+    pub model: ModelSpec = ModelSpec {}
+    pub thinking_level: Option<ThinkingLevel> = Option.None
+}
+
+@derive(Eq, Copy)
+pub enum ScopeWarningKind { NoMatch, InvalidThinkingLevel, Ambiguous }
+
+@derive(Eq)
+pub struct ScopeWarning {
+    pub kind: ScopeWarningKind = ScopeWarningKind.NoMatch
+    pub message: str = ""
+    pub pattern: str = ""
+}
+
+pub struct ModelScope {
+    pub models: Vec<ScopedModel> = Vec.new<ScopedModel>()
+    pub warnings: Vec<ScopeWarning> = Vec.new<ScopeWarning>()
+}
+
+priv struct ProviderPrefix {
+    provider: str
+    model_text: str
+}
+
+/// Find the models a reference names. `usable` lists providers with credentials, or none when all are usable.
+pub fn match_model_reference(reference: view ModelReference, models: Vec<ModelSpec>, usable: Option<Vec<str>>) -> Option<ModelMatch> {
+    let pool: Vec<u64> = []
+    let wanted: str = std.text.lower(reference.provider)
+    for index in 0..models.len() {
+        if wanted.is_empty() || std.text.lower(models[index].provider) == wanted {
+            pool.push(index)
+        }
+    }
+    let text: str = reference.text.trim()
+    let removed: Vec<str> = []
+    for _ in 0..reference.text.len() + 1 {
+        if text.is_empty() {
+            return Option.None
+        }
+        if match_reference_text(text, models, pool, reference.fuzzy, usable) is .Some(found) {
+            return Option.Some(apply_removed_suffixes(found, text, removed))
+        }
+        let colon: u64 = last_colon(text) ?? return Option.None
+        let suffix: str = text[colon + 1..].clone()
+        let known = ThinkingLevel.from_name(suffix).is_some()
+        if reference.suffix is .Literal || (!known && reference.suffix is .Strict) {
+            return Option.None
+        }
+        removed.push(suffix)
+        text = text[0..colon].clone()
+    }
+    Option.None
+}
+
+/// Exact `provider/id` or bare id lookup, without thinking levels or partial names.
+pub fn find_exact_model(text: str, models: Vec<ModelSpec>) -> Option<u64> {
+    let reference = ModelReference { text: text.clone(), suffix: ThinkingSuffix.Literal, fuzzy: false }
+    let found = match_model_reference(reference, models, Option.None) ?? return Option.None
+    if found.indexes.len() == 1 { Option.Some(found.indexes[0]) } else { Option.None }
+}
+
+/// Resolve scope patterns such as `anthropic/*:high` to models with optional thinking levels.
+pub fn resolve_model_scope(patterns: Vec<str>, models: Vec<ModelSpec>) -> ModelScope {
+    let scope = ModelScope {}
+    for pattern in patterns {
+        let is_glob = pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
+        let found: Option<ModelMatch> = if is_glob {
+            match_scope_glob(pattern, models)
+        } else {
+            match_model_reference(ModelReference { text: pattern.clone(), suffix: ThinkingSuffix.Lenient }, models, Option.None)
+        }
+        let .Some(matched) = found else {
+            scope.warnings.push(ScopeWarning { message: "No models match pattern \"${pattern}\"", pattern: pattern.clone() })
+            continue
+        }
+        if !matched.warning.is_empty() {
+            scope.warnings.push(ScopeWarning { kind: ScopeWarningKind.InvalidThinkingLevel, message: matched.warning.clone(), pattern: pattern.clone() })
+        }
+        if matched.usable_count > 1 {
+            scope.warnings.push(ScopeWarning {
+                kind: ScopeWarningKind.Ambiguous,
+                message: "Pattern \"${pattern}\" matches several providers: ${std.text.join(sorted_providers(models, matched.indexes), ", ")}. Use provider/id to choose one.",
+                pattern: pattern.clone(),
+            })
+        }
+        for index in matched.indexes {
+            add_scoped_model(mut scope.models, models[index], matched.thinking_level)
+        }
+    }
+    scope
+}
+
+/// Compare model ids in the order the TypeScript pi sorts them.
+pub fn compare_model_ids(left: str, right: str) -> Ordering {
+    let shared = std.num.min<u64>(left.len(), right.len())
+    for index in 0..shared {
+        let order = collation_rank(left.byte(index)).cmp(collation_rank(right.byte(index)))
+        if order != Ordering.Equal {
+            return order
+        }
+    }
+    if left.len() != right.len() {
+        return left.len().cmp(right.len())
+    }
+    for index in 0..shared {
+        if left.byte(index) != right.byte(index) {
+            return right.byte(index).cmp(left.byte(index))
+        }
+    }
+    Ordering.Equal
+}
+
+priv fn collation_rank(byte: u8) -> u64 {
+    for index in 0..COLLATION_PUNCTUATION.len() {
+        if COLLATION_PUNCTUATION.byte(index) == byte {
+            return index
+        }
+    }
+    COLLATION_LETTER_BASE + (if byte >= 'A' && byte <= 'Z' { byte + 32 } else { byte }).to_u64()
+}
+
+priv fn last_colon(text: str) -> Option<u64> {
+    let at = text.len()
+    while at > 0 {
+        at -= 1
+        if text.byte(at) == ':' {
+            return Option.Some(at)
+        }
+    }
+    Option.None
+}
+
+priv fn apply_removed_suffixes(found: ModelMatch, matched_text: str, removed: Vec<str>) -> ModelMatch {
+    let result = found.clone()
+    let text: str = matched_text.clone()
+    let index = removed.len()
+    while index > 0 {
+        index -= 1
+        text = "${text}:${removed[index]}"
+        if ThinkingLevel.from_name(removed[index]) is .Some(level) {
+            result.thinking_level = if result.warning.is_empty() { Option.Some(level) } else { Option.None }
+        } else {
+            result.thinking_level = Option.None
+            result.warning = "Invalid thinking level \"${removed[index]}\" in pattern \"${text}\". Using default instead."
+        }
+    }
+    result
+}
+
+priv fn provider_is_usable(usable: Option<Vec<str>>, provider: str) -> bool {
+    match usable {
+        Option.Some(providers) => providers.contains(provider),
+        Option.None => true,
+    }
+}
+
+priv fn split_provider_prefix(text: str, models: Vec<ModelSpec>, pool: Vec<u64>) -> Option<ProviderPrefix> {
+    let lower: str = std.text.lower(text)
+    let best: Option<ProviderPrefix> = Option.None
+    let best_bytes: u64 = 0
+    for index in pool {
+        let provider: str = models[index].provider.clone()
+        let prefix: str = std.text.lower(provider.trim())
+        if prefix.is_empty() || provider.len() <= best_bytes || !lower.trim().starts_with(prefix) {
+            continue
+        }
+        let slash: u64 = lower.find_from("/", prefix.len()) ?? continue
+        let model_text: str = text[slash + 1..].trim()
+        if lower[0..slash].trim() != prefix || model_text.is_empty() {
+            continue
+        }
+        best_bytes = provider.len()
+        best = Option.Some(ProviderPrefix { provider, model_text })
+    }
+    best
+}
+
+priv fn partial_matches(text: str, models: Vec<ModelSpec>, pool: Vec<u64>) -> Vec<u64> {
+    let lower: str = std.text.lower(text)
+    let found: Vec<u64> = []
+    for index in pool {
+        if std.text.lower(models[index].id).contains(lower) || std.text.lower(models[index].name).contains(lower) {
+            found.push(index)
+        }
+    }
+    found
+}
+
+priv fn is_model_alias(id: str) -> bool {
+    if id.ends_with("-latest") || id.len() < DATED_SUFFIX_BYTES || id.byte(id.len() - DATED_SUFFIX_BYTES) != '-' {
+        return true
+    }
+    for at in id.len() - DATED_SUFFIX_BYTES + 1..id.len() {
+        if id.byte(at) < '0' || id.byte(at) > '9' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn best_partial_match(models: Vec<ModelSpec>, found: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = Option.None
+    for index in found {
+        let .Some(current) = best else {
+            best = Option.Some(index)
+            continue
+        }
+        let alias = is_model_alias(models[index].id)
+        let current_alias = is_model_alias(models[current].id)
+        if (alias && !current_alias) || (alias == current_alias && compare_model_ids(models[index].id, models[current].id) == Ordering.Greater) {
+            best = Option.Some(index)
+        }
+    }
+    best
+}
+
+priv fn spans_providers(models: Vec<ModelSpec>, indexes: Vec<u64>) -> bool {
+    for index in indexes {
+        if models[index].provider != models[indexes[0]].provider {
+            return true
+        }
+    }
+    false
+}
+
+priv fn single_match(index: u64) -> Option<ModelMatch> {
+    Option.Some(ModelMatch { indexes: [index], usable_count: 1 })
+}
+
+priv fn match_reference_text(
+    text: str,
+    models: Vec<ModelSpec>,
+    pool: Vec<u64>,
+    fuzzy: bool,
+    usable: Option<Vec<str>>,
+) -> Option<ModelMatch> {
+    let lower: str = std.text.lower(text)
+    let raw: Vec<u64> = []
+    for index in pool {
+        if std.text.lower(models[index].id) == lower {
+            raw.push(index)
+        }
+    }
+    let named: Option<u64> = named_provider_match(text, models, pool, raw, fuzzy)
+    let candidates: Vec<u64> = []
+    if named is .Some(index) {
+        candidates.push(index)
+    }
+    let usable_others: Vec<u64> = []
+    for index in raw {
+        if named != Option.Some(index) {
+            candidates.push(index)
+            if provider_is_usable(usable, models[index].provider) {
+                usable_others.push(index)
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return if fuzzy { match_partial_text(text, models, pool, usable) } else { Option.None }
+    }
+    if !spans_providers(models, candidates) {
+        return single_match(candidates[0])
+    }
+    if named is .Some(index) && (provider_is_usable(usable, models[index].provider) || usable_others.is_empty()) {
+        return single_match(index)
+    }
+    if usable_others.len() == 1 {
+        return single_match(usable_others[0])
+    }
+    Option.Some(ModelMatch { indexes: candidates, usable_count: usable_others.len() })
+}
+
+priv fn named_provider_match(text: str, models: Vec<ModelSpec>, pool: Vec<u64>, raw: Vec<u64>, fuzzy: bool) -> Option<u64> {
+    let split = split_provider_prefix(text, models, pool) ?? return Option.None
+    let own: Vec<u64> = []
+    for index in pool {
+        if models[index].provider == split.provider {
+            if std.text.eq_ignore_ascii_case(models[index].id, split.model_text) {
+                return Option.Some(index)
+            }
+            own.push(index)
+        }
+    }
+    for index in raw {
+        if models[index].provider == split.provider {
+            return Option.Some(index)
+        }
+    }
+    if fuzzy { best_partial_match(models, partial_matches(split.model_text, models, own)) } else { Option.None }
+}
+
+priv fn match_partial_text(text: str, models: Vec<ModelSpec>, pool: Vec<u64>, usable: Option<Vec<str>>) -> Option<ModelMatch> {
+    let found = partial_matches(text, models, pool)
+    let usable_found: Vec<u64> = []
+    if !found.is_empty() && spans_providers(models, found) {
+        for index in found {
+            if provider_is_usable(usable, models[index].provider) {
+                usable_found.push(index)
+            }
+        }
+    }
+    let has_usable = !usable_found.is_empty()
+    let choices: Vec<u64> = if has_usable { usable_found } else { found }
+    let best = best_partial_match(models, choices) ?? return Option.None
+    let tied: Vec<u64> = []
+    for index in choices {
+        if models[index].id == models[best].id {
+            tied.push(index)
+        }
+    }
+    if !spans_providers(models, tied) {
+        return single_match(best)
+    }
+    let usable_count = if has_usable { tied.len() } else { 0 }
+    Option.Some(ModelMatch { indexes: tied, usable_count })
+}
+
+priv fn match_scope_glob(pattern: str, models: Vec<ModelSpec>) -> Option<ModelMatch> {
+    let glob: str = pattern.clone()
+    let level: Option<ThinkingLevel> = Option.None
+    if last_colon(pattern) is .Some(colon) && ThinkingLevel.from_name(pattern[colon + 1..].clone()) is .Some(suffix) {
+        glob = pattern[0..colon].clone()
+        level = Option.Some(suffix)
+    }
+    let exact = match_model_reference(ModelReference { text: glob.clone(), suffix: ThinkingSuffix.Literal, fuzzy: false }, models, Option.None)
+    if exact is .Some(found) {
+        return Option.Some(ModelMatch { indexes: found.indexes.clone(), usable_count: found.usable_count, thinking_level: level })
+    }
+    let indexes: Vec<u64> = []
+    for index in 0..models.len() {
+        if glob_matches("${models[index].provider}/${models[index].id}", glob) || glob_matches(models[index].id, glob) {
+            indexes.push(index)
+        }
+    }
+    if indexes.is_empty() { Option.None } else { Option.Some(ModelMatch { indexes, usable_count: 1, thinking_level: level }) }
+}
+
+priv fn add_scoped_model(mut scoped: Vec<ScopedModel>, model: ModelSpec, thinking_level: Option<ThinkingLevel>) {
+    for known in scoped {
+        if known.model.provider == model.provider && known.model.id == model.id {
+            return
+        }
+    }
+    scoped.push(ScopedModel { model: model.clone(), thinking_level })
+}
+
+priv fn sorted_providers(models: Vec<ModelSpec>, indexes: Vec<u64>) -> Vec<str> {
+    let providers: Vec<str> = []
+    for index in indexes {
+        if !providers.contains(models[index].provider) {
+            providers.push(models[index].provider.clone())
+        }
+    }
+    providers.sort_by { left, right => compare_model_ids(left, right) }
+    providers
+}

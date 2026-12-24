@@ -6,6 +6,7 @@ priv const anthropic_VERSION: str = "2023-06-01"
 priv const anthropic_SIGN_IN_TOKEN_MARK: str = "sk-ant-oat"
 priv const anthropic_OAUTH_BETA: str = "oauth-2025-04-20"
 priv const anthropic_CLAUDE_CODE_BETA: str = "claude-code-20250219"
+priv const anthropic_BROWSER_HEADER: str = "anthropic-dangerous-direct-browser-access"
 priv const anthropic_CLAUDE_CODE_APP: str = "cli"
 priv const anthropic_CLAUDE_CODE_SYSTEM: str = "You are Claude Code, Anthropic's official CLI for Claude."
 priv const anthropic_SIGN_IN_HOST: str = "api.anthropic.com"
@@ -43,6 +44,7 @@ priv struct AnthropicBlock {
     index: u64 = 0
     kind: AnthropicBlockKind = AnthropicBlockKind.Other
     tool_slot: u64 = 0
+    reply_index: u64 = 0
 }
 
 priv struct AnthropicStreamState {
@@ -58,6 +60,7 @@ priv struct AnthropicStreamState {
     saw_message_stop: bool = false
     emitted: bool = false
     own_tool_names: Vec<str> = Vec.new<str>()
+    reply: ReplyDetails = ReplyDetails {}
 }
 
 priv enum AnthropicDispatch {
@@ -122,11 +125,12 @@ priv fn anthropic_stream_at(
             own_tool_names.push(tool.name.clone())
         }
     }
-    let max_tokens: u64 = anthropic_effective_max_tokens(config, request)
+    let plan: AnthropicPlan = anthropic_plan(config, request)
+    let reply: ReplyDetails = new_reply(config, request, if plan.thinking is .Managed { effort } { effort } else { "" })
     let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
     let max_attempts: u64 = max_retries_capped + 1u64
 
-    let payload: str = anthropic_encode_request(config.model.id, request, max_tokens, config.model.supports_images, claude_code) catch {
+    let payload: str = anthropic_encode_request(config, request, plan, claude_code) catch {
         std.json.Bad { .. } => {
             let message: str = "Failed to encode Anthropic request JSON"
             let _ = on_event(ProviderEvent.Error {
@@ -145,7 +149,7 @@ priv fn anthropic_stream_at(
         },
     }
 
-    let base_request: http.ClientRequest = anthropic_build_request(config, request.messages, endpoint, api_key, claude_code, move payload, request.timeout_ms) catch {
+    let base_request: http.ClientRequest = anthropic_build_request(config, request.messages, request.session_id, plan.betas, endpoint, api_key, claude_code, move payload, request.timeout_ms) catch {
         error => {
             let _ = error
             let message: str = "Invalid Anthropic request headers"
@@ -178,6 +182,7 @@ priv fn anthropic_stream_at(
         let outcome: AnthropicAttempt = anthropic_run_attempt(
             base_request,
             own_tool_names,
+            reply,
             config.model.input_cost_per_million,
             config.model.output_cost_per_million,
             cancel,
@@ -424,10 +429,12 @@ priv fn anthropic_write_tool_run(
 
 priv fn anthropic_write_conversation_message(
     mut w: std.json.Writer,
+    config: view ProviderConfig,
     message: view ProviderMessage,
-    accepts_images: bool,
+    plan: view AnthropicPlan,
     claude_code: bool,
 ) fails { std.json.Bad } {
+    let accepts_images: bool = config.model.supports_images
     match message.role {
         ProviderRole.System => (),
         ProviderRole.User => {
@@ -446,6 +453,10 @@ priv fn anthropic_write_conversation_message(
             }
         },
         ProviderRole.Assistant => {
+            if reply_pieces(message) is .Some(pieces) {
+                anthropic_write_reply(mut w, config, message, pieces, plan, claude_code)?
+                return
+            }
             if !message.content.trim().is_empty() || message.tool_calls.len() > 0u64 {
                 w.begin_object()
                 w.field_str("role", "assistant")
@@ -488,13 +499,13 @@ priv fn anthropic_write_cached_text(mut w: std.json.Writer, text: str) {
 }
 
 priv fn anthropic_encode_request(
-    configured_model_id: str,
+    config: view ProviderConfig,
     request: view ProviderRequest,
-    max_tokens: u64,
-    accepts_images: bool,
+    plan: view AnthropicPlan,
     claude_code: bool,
 ) -> str fails { std.json.Bad } {
-    let trimmed_model: str = configured_model_id.trim()
+    let accepts_images: bool = config.model.supports_images
+    let trimmed_model: str = config.model.id.trim()
     let model_id: str = if trimmed_model.is_empty() { anthropic_DEFAULT_MODEL_ID.clone() } else { trimmed_model }
     let system_text: str = request.system_prompt.clone()
     for message in request.messages {
@@ -513,7 +524,7 @@ priv fn anthropic_encode_request(
     let w: std.json.Writer = request_json_writer(request)
     w.begin_object()
     w.field_str("model", model_id)
-    w.field_u64("max_tokens", max_tokens)
+    w.field_u64("max_tokens", plan.max_tokens)
     w.field_bool("stream", true)
     if claude_code {
         w.key("system")
@@ -536,15 +547,19 @@ priv fn anthropic_encode_request(
             index = run_end
         }
         while index < run_end {
-            anthropic_write_conversation_message(mut w, request.messages[index], accepts_images, claude_code)?
+            anthropic_write_conversation_message(mut w, config, request.messages[index], plan, claude_code)?
             index += 1u64
         }
     }
+    if plan.thinking is .Managed { effort } {
+        anthropic_write_effort_marker(mut w, effort)
+    }
     w.end_array()
     match request.temperature {
-        Option.Some { value } => w.field_f64("temperature", value),
+        Option.Some { value } => if plan.sends_temperature { w.field_f64("temperature", value) },
         Option.None => (),
     }
+    anthropic_write_thinking(mut w, plan.thinking)
     if request.tools.len() > 0u64 {
         w.key("tools")
         w.begin_array()
@@ -574,6 +589,8 @@ priv fn anthropic_with_key(move request: http.ClientRequest, api_key: str, beare
 priv fn anthropic_build_request(
     config: view ProviderConfig,
     messages: view Vec<ProviderMessage>,
+    session_id: str,
+    betas: Vec<str>,
     endpoint: str,
     api_key: str,
     claude_code: bool,
@@ -590,6 +607,8 @@ priv fn anthropic_build_request(
     let request: http.ClientRequest = http.ClientRequest.post(endpoint)
     let request: http.ClientRequest = request.with_timeout(timeout)
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request_with_identity(move request, config, if claude_code { "" } else { session_id })?
+    let request: http.ClientRequest = request.with_header(anthropic_BROWSER_HEADER, "true")?
     let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
     let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
     let request: http.ClientRequest = request.with_header("anthropic-version", anthropic_VERSION)?
@@ -598,10 +617,20 @@ priv fn anthropic_build_request(
     } else {
         request_with_auth_headers(move request, config)?
     }
+    let features: Vec<str> = []
     if claude_code {
-        request = request.with_header("x-app", anthropic_CLAUDE_CODE_APP)?.with_header("anthropic-beta", "${anthropic_CLAUDE_CODE_BETA},${anthropic_OAUTH_BETA}")?
+        request = request.with_header(USER_AGENT_HEADER, CLAUDE_CODE_USER_AGENT)?.with_header("x-app", anthropic_CLAUDE_CODE_APP)?
+        features.push(anthropic_CLAUDE_CODE_BETA.clone())
+        features.push(anthropic_OAUTH_BETA.clone())
+    }
+    for beta in betas {
+        features.push(beta.clone())
+    }
+    if !features.is_empty() {
+        request = request.with_header("anthropic-beta", std.text.join(features, ","))?
     }
     let request: http.ClientRequest = request_with_copilot_headers(move request, config, messages)?
+    let request: http.ClientRequest = request_with_extra_headers(move request, config)?
     request_with_json_payload(move request, move payload)
 }
 
@@ -988,20 +1017,27 @@ priv fn anthropic_handle_sse_data_inner(
         state.saw_message_start = true
         match cursor.opt_field("message")? {
             Option.Some { value: message_cursor } => match message_cursor.kind()? {
-                std.json.Kind.Object => match message_cursor.opt_field("usage")? {
-                    Option.Some { value: usage_cursor } => match usage_cursor.kind()? {
-                        std.json.Kind.Object => {
-                            let updated: TokenUsage = anthropic_parse_usage(
-                                usage_cursor,
-                                state.usage,
-                                input_cost_per_million,
-                                output_cost_per_million,
-                            )?
-                            state.usage = updated
+                std.json.Kind.Object => {
+                    state.reply.response_id = message_cursor.str_or("id", "")?
+                    let answered_by: str = message_cursor.str_or("model", "")?
+                    if answered_by != state.reply.model {
+                        state.reply.response_model = answered_by
+                    }
+                    match message_cursor.opt_field("usage")? {
+                        Option.Some { value: usage_cursor } => match usage_cursor.kind()? {
+                            std.json.Kind.Object => {
+                                let updated: TokenUsage = anthropic_parse_usage(
+                                    usage_cursor,
+                                    state.usage,
+                                    input_cost_per_million,
+                                    output_cost_per_million,
+                                )?
+                                state.usage = updated
+                            },
+                            _ => (),
                         },
-                        _ => (),
-                    },
-                    Option.None => (),
+                        Option.None => (),
+                    }
                 },
                 _ => (),
             },
@@ -1035,6 +1071,7 @@ priv fn anthropic_handle_sse_data_inner(
         let initial_thinking: str = ""
         let tool_id: str = ""
         let tool_name: str = ""
+        let reply_block: ReplyBlock = ReplyBlock {}
         if block_type == "text" {
             kind = AnthropicBlockKind.Text
             match block_cursor.opt_str("text")? {
@@ -1047,9 +1084,12 @@ priv fn anthropic_handle_sse_data_inner(
                 Option.Some { value } => initial_thinking = value,
                 Option.None => (),
             }
+            reply_block.signature = block_cursor.str_or("signature", "")?
         } else if block_type == "redacted_thinking" {
             kind = AnthropicBlockKind.Thinking
             initial_thinking = "[Reasoning redacted]"
+            reply_block.signature = block_cursor.str_or("data", "")?
+            reply_block.redacted = true
         } else if block_type == "tool_use" {
             kind = AnthropicBlockKind.ToolUse
             if state.tool_calls.len() >= MAX_TOOL_CALLS {
@@ -1074,7 +1114,16 @@ priv fn anthropic_handle_sse_data_inner(
                 return AnthropicDispatch.Error { message: "Anthropic performed an unsupported mid-output model fallback", retryable: false }
             }
         }
-        state.blocks.push(AnthropicBlock { index, kind, tool_slot })
+        state.blocks.push(AnthropicBlock { index, kind, tool_slot, reply_index: state.reply.blocks.len() })
+        if kind != AnthropicBlockKind.Other {
+            reply_block.kind = match kind {
+                AnthropicBlockKind.Thinking => ReplyBlockKind.Thinking,
+                AnthropicBlockKind.ToolUse => ReplyBlockKind.ToolCall,
+                _ => ReplyBlockKind.Text,
+            }
+            reply_block.length = initial_text.len() + initial_thinking.len()
+            state.reply.blocks.push(reply_block)
+        }
         if kind == AnthropicBlockKind.Text {
             if !initial_text.is_empty() {
                 state.text.push(initial_text)
@@ -1145,6 +1194,7 @@ priv fn anthropic_handle_sse_data_inner(
                 match anthropic_find_block(state, index) {
                     Option.Some { value: block } => if block.kind == AnthropicBlockKind.Text {
                         state.text.push(text_value)
+                        grow_reply_block(mut state.reply.blocks, block.reply_index, text_value.len())
                         let dispatch: AnthropicDispatch = anthropic_emit_event(
                             mut state,
                             ProviderEvent.TextDelta { text: text_value },
@@ -1167,6 +1217,7 @@ priv fn anthropic_handle_sse_data_inner(
                 match anthropic_find_block(state, index) {
                     Option.Some { value: block } => if block.kind == AnthropicBlockKind.Thinking {
                         state.thinking.push(thinking_value)
+                        grow_reply_block(mut state.reply.blocks, block.reply_index, thinking_value.len())
                         let dispatch: AnthropicDispatch = anthropic_emit_event(
                             mut state,
                             ProviderEvent.ThinkingDelta { text: thinking_value },
@@ -1179,6 +1230,10 @@ priv fn anthropic_handle_sse_data_inner(
                     },
                     Option.None => (),
                 }
+            }
+        } else if delta_type == "signature_delta" {
+            if anthropic_find_block(state, index) is .Some(block) && block.kind == AnthropicBlockKind.Thinking {
+                state.reply.blocks[block.reply_index].signature.push(delta_cursor.str_or("signature", "")?)
             }
         } else if delta_type == "input_json_delta" {
             let partial_json: str = match delta_cursor.opt_str("partial_json")? {
@@ -1335,7 +1390,7 @@ priv fn anthropic_finish_state_attempt(
     status_code: u16,
 ) -> AnthropicAttempt {
     let emitted: bool = state.emitted
-    let AnthropicStreamState { text, thinking, tool_calls, usage, .. } = move state
+    let AnthropicStreamState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = anthropic_finalize_tool_calls(tool_calls)
     AnthropicAttempt {
         emitted,
@@ -1350,6 +1405,7 @@ priv fn anthropic_finish_state_attempt(
             retryable,
             status_code,
             attempts: 1u64,
+            reply,
         },
     }
 }
@@ -1421,13 +1477,14 @@ priv fn anthropic_open_stream(
 priv fn anthropic_read_sse(
     status_code: u16,
     own_tool_names: Vec<str>,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> AnthropicAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let state: AnthropicStreamState = AnthropicStreamState { own_tool_names: own_tool_names.clone() }
+    let state: AnthropicStreamState = AnthropicStreamState { own_tool_names: own_tool_names.clone(), reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
     loop {
@@ -1530,6 +1587,7 @@ priv fn anthropic_read_sse(
 priv fn anthropic_run_attempt(
     base_request: http.ClientRequest,
     own_tool_names: Vec<str>,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
@@ -1580,5 +1638,5 @@ priv fn anthropic_run_attempt(
             },
         }
     }
-    anthropic_read_sse(status_code, own_tool_names, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+    anthropic_read_sse(status_code, own_tool_names, reply, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
 }

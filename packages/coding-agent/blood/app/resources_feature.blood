@@ -3,46 +3,27 @@ namespace pi_coding_agent
 priv const TRUST_REQUEST_ID: str = "resources:trust"
 priv const SKILL_REQUEST_ID: str = "resources:skill"
 priv const SKILL_COMMAND_NAME: str = "skill:"
-priv const TRUST_ANSWER: str = "trust"
-priv const TRUST_SESSION_ANSWER: str = "session"
-priv const TRUST_DENY_ANSWER: str = "deny"
 priv const MAX_SHOWN_DIAGNOSTICS: u64 = 5
-priv const SHARED_AGENT_DIR: str = ".pi/agent"
 priv const OUTSIDE_SKILL_NOTE: str = "\n\nThe skill folder is outside the workspace. The read and list tools cannot open files in it; use run_command with an absolute path if you need one."
-
-priv struct ResourceFolders {
-    own: Option<str>
-    shared: str
-    home: str
-}
 
 pub struct ResourcesFeature {
     pub project_trusted: bool = false,
     pub loaded: pi_agent_resources.Resources = pi_agent_resources.Resources {},
     pub prompt_sections: str = "",
     pub session_trust: Option<bool> = Option.None,
+    pub implicitly_trusted: bool = false,
     pub trust_question_pending: bool = false,
+    pub trust_options: Vec<pi_agent_resources.TrustOption> = Vec.new<pi_agent_resources.TrustOption>(),
+    pub trust_problem: Option<pi_agent_resources.ResourceDiagnostic> = Option.None,
     pub reported: Vec<pi_agent_resources.ResourceDiagnostic> = Vec.new<pi_agent_resources.ResourceDiagnostic>(),
 }
 
 pub fn resources_commands() -> Vec<pi_coding_ui.UiCommand> {
     [
         pi_coding_ui.UiCommand { name: "skills", description: "Choose a skill to use" },
-        pi_coding_ui.UiCommand { name: "reload", description: "Reload skills, prompt templates, themes and context files" },
-        pi_coding_ui.UiCommand { name: "trust", description: "Show or change trust for this project" },
+        pi_coding_ui.UiCommand { name: "reload", description: "Reload settings, skills, prompts, themes, and context files" },
+        pi_coding_ui.UiCommand { name: "trust", description: "Save project trust decision for future sessions" },
     ]
-}
-
-priv fn resource_folders() -> ResourceFolders needs { std.sys.Env, std.sys.Fs } {
-    let own = pi_provider.auth_dir()
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.len() == 0 {
-        return ResourceFolders { own: .Some(own), shared: "", home }
-    }
-    let shared = std.path.join(home, SHARED_AGENT_DIR)
-    let is_shared = is_inside(std.path.normalize(own), std.path.normalize(shared))
-        || is_inside(resolved_path(own), resolved_path(shared))
-    ResourceFolders { own: if is_shared { .None } else { .Some(own) }, shared, home }
 }
 
 priv fn is_inside(path: str, directory: str) -> bool {
@@ -55,53 +36,102 @@ priv fn resolved_path(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn saved_project_trust(
-    agent_dir: str,
-    workspace: str,
-) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } fails { pi_agent_resources.ResourceDiagnostic } {
-    if pi_agent_resources.read_trust_decision(agent_dir, workspace)? is .Some(entry) {
-        .Some(entry.trusted)
-    } else {
-        .None
+pub fn CodingApp.resolve_trust(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    app.resources_feature.trust_problem = .None
+    let trust = pi_agent_resources.resolve_project_trust(pi_agent_resources.ProjectTrustRequest {
+        cwd: app.config.workspace_root.clone(),
+        agent_dir: pi_provider.auth_dir(),
+        home_dir: std.sys.Env.var("HOME") ?? "",
+        override_decision: app.resources_feature.session_trust,
+        default_trust: match app.setting_text("defaultProjectTrust") ?? "" {
+            "always" => .Always,
+            "never" => .Never,
+            _ => .Ask,
+        },
+    }) catch {
+        diagnostic => {
+            app.resources_feature.trust_problem = .Some(diagnostic)
+            pi_agent_resources.ProjectTrust.Untrusted
+        }
+    }
+    app.resources_feature.project_trusted = trust == .Trusted
+    app.resources_feature.trust_question_pending = trust == .NeedsPrompt
+}
+
+pub fn CodingApp.note_implicit_trust(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env } {
+    app.resources_feature.implicitly_trusted = app.resources_feature.project_trusted && !app.has_protected_files()
+}
+
+priv fn CodingApp.has_protected_files(app: view CodingApp) -> bool needs { std.sys.Fs, std.sys.Env } {
+    pi_agent_resources.trust_requiring_resources(app.config.workspace_root, std.sys.Env.var("HOME") ?? "").len() > 0
+}
+
+priv fn CodingApp.save_implicit_trust(mut app: CodingApp) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !app.resources_feature.implicitly_trusted || !app.has_protected_files() {
+        return false
+    }
+    app.resources_feature.session_trust = .Some(true)
+    let agent_dir = pi_provider.auth_dir()
+    let workspace = app.config.workspace_root.clone()
+    let saved: Result<bool, pi_agent_resources.ResourceDiagnostic> = try {
+        if pi_agent_resources.read_trust_decision(agent_dir, workspace)?.is_some() {
+            .Ok(false)
+        } else {
+            pi_agent_resources.save_trust_decisions(agent_dir, [pi_agent_resources.TrustUpdate { path: workspace, decision: .Some(true) }])?
+            .Ok(true)
+        }
+    } catch {
+        diagnostic => .Err(diagnostic),
+    }
+    match saved {
+        .Ok(written) => {
+            app.resources_feature.implicitly_trusted = false
+            app.resources_feature.session_trust = .None
+            written
+        },
+        .Err(diagnostic) => {
+            app.ui.add_error_message("Could not save project trust after reload: ${diagnostic.message} (${diagnostic.path})")
+            false
+        },
     }
 }
 
-pub fn CodingApp.load_app_resources(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let folders = resource_folders()
-    let workspace = resolved_path(app.config.workspace_root)
-    let trust_problem: Option<pi_agent_resources.ResourceDiagnostic> = .None
-    let decision = app.resources_feature.session_trust
-    if decision is .None && folders.own is .Some(own) {
-        decision = saved_project_trust(own, workspace) catch {
-            diagnostic => {
-                trust_problem = .Some(diagnostic)
-                .Some(false)
-            }
-        }
+priv fn CodingApp.settings_paths(app: view CodingApp, scope: pi_agent_settings.SettingsScope) -> pi_agent_resources.ResourcePaths {
+    let settings: view pi_agent_settings.Settings = app.settings_feature.settings
+    pi_agent_resources.ResourcePaths {
+        skills: settings.texts(scope, "skills"),
+        prompts: settings.texts(scope, "prompts"),
+        themes: settings.texts(scope, "themes"),
     }
-    let trusted = decision == .Some(true)
-    app.resources_feature.project_trusted = trusted
-    app.resources_feature.trust_question_pending = decision is .None
-        && pi_agent_resources.trust_requiring_resources(workspace, folders.home).len() > 0
+}
+
+pub fn CodingApp.load_app_resources(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env } {
+    let workspace = resolved_path(app.config.workspace_root)
     let loaded = pi_agent_resources.load_resources(pi_agent_resources.ResourceOptions {
         cwd: workspace.clone(),
-        agent_dir: folders.own ?? "",
-        home_dir: folders.home,
-        shared_user_dir: folders.shared,
-        project_trusted: trusted,
+        agent_dir: pi_provider.auth_dir(),
+        home_dir: std.sys.Env.var("HOME") ?? "",
+        project_trusted: app.resources_feature.project_trusted,
+        project_settings: app.settings_paths(.Project),
+        user_settings: app.settings_paths(.Global),
     })
-    if trust_problem is .Some(problem) {
+    if app.resources_feature.trust_problem is .Some(problem) {
         loaded.diagnostics.push(problem.clone())
     }
     let commands = ui_commands()
-    add_resource_commands(mut loaded, mut commands)
+    add_resource_commands(mut loaded, mut commands, app.setting_flag("enableSkillCommands"))
     app.resources_feature.prompt_sections = pi_agent_resources.build_prompt_sections(loaded, .Some(.Command), workspace)
     app.resources_feature.loaded = loaded
     app.ui.set_slash_commands(commands)
     app.report_resource_diagnostics()
+    app.apply_theme_setting()
 }
 
-priv fn add_resource_commands(mut loaded: pi_agent_resources.Resources, mut commands: Vec<pi_coding_ui.UiCommand>) {
+priv fn add_resource_commands(
+    mut loaded: pi_agent_resources.Resources,
+    mut commands: Vec<pi_coding_ui.UiCommand>,
+    lists_skills: bool,
+) {
     let taken = Set.new<str>()
     taken.insert("exit")
     for command in commands {
@@ -110,11 +140,13 @@ priv fn add_resource_commands(mut loaded: pi_agent_resources.Resources, mut comm
     for skill in loaded.skills {
         let name = "${SKILL_COMMAND_NAME}${skill.name}"
         taken.insert(name.clone())
-        commands.push(pi_coding_ui.UiCommand {
-            name,
-            description: skill.description.clone(),
-            argument_hint: "[request]",
-        })
+        if lists_skills {
+            commands.push(pi_coding_ui.UiCommand {
+                name,
+                description: skill.description.clone(),
+                argument_hint: "[request]",
+            })
+        }
     }
     for template in loaded.prompt_templates {
         if taken.contains(template.name) {
@@ -168,47 +200,44 @@ priv fn CodingApp.ask_pending_trust(mut app: CodingApp) needs { std.sys.Fs } {
     if app.resources_feature.trust_question_pending
         && !app.busy
         && app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None {
-        app.show_trust_picker("Load .pi and .agents resources from ${resolved_path(app.config.workspace_root)}?")
+        app.show_trust_picker(
+            "Trust project folder?\n${resolved_path(app.config.workspace_root)}\n\nThis allows pi to load .pi settings and resources, install missing project packages, and execute project extensions.",
+            true,
+        )
     }
 }
 
-priv fn CodingApp.show_trust_picker(mut app: CodingApp, title: str) {
-    app.ui.show_picker(pi_coding_ui.UiPicker {
-        id: TRUST_REQUEST_ID,
-        title: title.clone(),
-        options: [
-            pi_coding_ui.UiPickerOption { value: TRUST_ANSWER, label: "Trust", description: "Load them now and next time" },
-            pi_coding_ui.UiPickerOption {
-                value: TRUST_SESSION_ANSWER,
-                label: "Trust for this session",
-                description: "Load them until the app closes",
-            },
-            pi_coding_ui.UiPickerOption { value: TRUST_DENY_ANSWER, label: "Do not trust", description: "Keep them off" },
-        ],
-    })
+priv fn CodingApp.show_trust_picker(mut app: CodingApp, title: str, offers_session_only: bool) needs { std.sys.Fs } {
+    let choices = pi_agent_resources.project_trust_options(app.config.workspace_root, offers_session_only)
+    let options = Vec.with_capacity<pi_coding_ui.UiPickerOption>(choices.len())
+    for i in 0..choices.len() {
+        options.push(pi_coding_ui.UiPickerOption { value: "${i}", label: choices[i].label.clone() })
+    }
+    app.resources_feature.trust_options = choices
+    app.ui.show_picker(pi_coding_ui.UiPicker { id: TRUST_REQUEST_ID, title: title.clone(), options })
 }
 
-priv fn CodingApp.apply_trust_answer(mut app: CodingApp, answer: str, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let trusted = answer != TRUST_DENY_ANSWER
-    app.resources_feature.session_trust = .Some(trusted)
-    if answer != TRUST_SESSION_ANSWER {
-        if resource_folders().own is .Some(own) {
-            let update = pi_agent_resources.TrustUpdate {
-                path: resolved_path(app.config.workspace_root),
-                decision: .Some(trusted),
-            }
-            let saved = try pi_agent_resources.save_trust_decisions(own, [update])
-            if saved is .Err(diagnostic) {
-                app.ui.add_error_message("Trust was not saved and applies to this session only: ${diagnostic.message} (${diagnostic.path})")
-            } else {
-                app.resources_feature.session_trust = .None
-            }
+priv fn CodingApp.apply_trust_answer(mut app: CodingApp, answer: str, at_start: bool, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let index = std.num.parse_u64(answer) ?? std.u64.MAX
+    if index >= app.resources_feature.trust_options.len() {
+        return
+    }
+    let choice = app.resources_feature.trust_options[index].clone()
+    app.resources_feature.session_trust = .Some(choice.trusted)
+    if choice.updates.len() > 0 {
+        let saved = try pi_agent_resources.save_trust_decisions(pi_provider.auth_dir(), choice.updates)
+        if saved is .Err(diagnostic) {
+            app.ui.add_error_message("Trust was not saved and applies to this session only: ${diagnostic.message} (${diagnostic.path})")
         } else {
-            app.ui.add_error_message("Trust was not saved and applies to this session only: ${pi_provider.BLOOD_AGENT_DIR_ENV} points into ~/.pi/agent, which this app only reads")
+            app.resources_feature.session_trust = .None
         }
     }
+    app.load_settings()
+    if at_start && app.session.messages.len() == 0 {
+        app.apply_start_settings()
+    }
     app.load_app_resources()
-    app.ui.flash(if trusted { "Project trusted" } else { "Project not trusted" }, now_ms)
+    app.ui.flash(if choice.trusted { "Project trusted" } else { "Project not trusted" }, now_ms)
 }
 
 pub fn CodingApp.start_resources(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
@@ -229,21 +258,24 @@ pub fn CodingApp.run_resources_command(mut app: CodingApp, name: str, argument: 
     match name {
         "reload" => {
             app.resources_feature.reported.clear()
+            app.settings_feature.reported.clear()
+            let saved_trust = app.save_implicit_trust()
+            app.query_terminal_colors()
+            app.load_settings()
             app.load_app_resources()
+            app.reload_info()
+            app.report_models_error()
             app.ask_pending_trust()
             let loaded: view pi_agent_resources.Resources = app.resources_feature.loaded
             app.ui.flash(
-                "Reloaded ${loaded.skills.len()} skills, ${loaded.prompt_templates.len()} templates, ${loaded.themes.len()} themes, ${loaded.context_files.len()} context files",
+                "Reloaded ${loaded.skills.len()} skills, ${loaded.prompt_templates.len()} templates, ${loaded.themes.len()} themes, ${loaded.context_files.len()} context files${if saved_trust { "; saved project trust" } else { "" }}",
                 now_ms,
             )
             true
         },
         "trust" => {
-            app.show_trust_picker(if app.resources_feature.project_trusted {
-                "Project trust: trusted"
-            } else {
-                "Project trust: not trusted"
-            })
+            let state = if app.resources_feature.project_trusted { "trusted" } else { "untrusted" }
+            app.show_trust_picker("Project trust\n${resolved_path(app.config.workspace_root)}\n\nCurrent session: ${state}", false)
             true
         },
         "skills" => {
@@ -322,7 +354,7 @@ pub fn CodingApp.answer_resources_request(mut app: CodingApp, request_id: str, a
         let was_pending = app.resources_feature.trust_question_pending
         app.resources_feature.trust_question_pending = false
         if answer is .Some(value) {
-            app.apply_trust_answer(value, now_ms)
+            app.apply_trust_answer(value, was_pending, now_ms)
         } else if was_pending {
             app.ui.flash("Project resources stay off. Type /trust to change this", now_ms)
         }

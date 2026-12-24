@@ -1,0 +1,83 @@
+namespace pi_provider
+
+priv fn cache_key_of(config: view ProviderConfig, session_id: str, keeps_long: bool) -> str fails { std.json.Bad } {
+    let request = ProviderRequest { session_id: session_id.clone() }
+    let body: str = match config.api {
+        ProviderApi.OpenAiCompletions => {
+            let plan = openai_plan(config, request)
+            plan.cache_key = openai_cache_key(config, session_id, keeps_long)
+            openai_encode_request(config, request, plan)?
+        },
+        ProviderApi.OpenAiCodexResponses => {
+            let plan = codex_plan(config, request)
+            plan.cache_key = clamped_session_id(session_id)
+            codex_encode_request(config, request, plan)?
+        },
+        _ => openai_responses_encode_request(config, request, responses_plan(config, request, "sk-k"))?,
+    }
+    std.json.Cursor.new(body).str_or("prompt_cache_key", "-")?
+}
+
+priv fn cache_key_length(config: view ProviderConfig, keeps_long: bool) -> str fails { std.json.Bad } {
+    let session: str = ""
+    for _ in 0..70 {
+        session.push("é")
+    }
+    let key = cache_key_of(config, session, keeps_long)?
+    if key == "-" { key } else { "${key.len() / 2}" }
+}
+
+test "each provider gets the prompt cache key the typescript pi sends" {
+    for row in [
+        "openai/gpt-6.2-sol 64 64", "azure/gpt-6.2-sol 64 64", "azure/deepseek-v4-pro - -", "openai-codex/gpt-6.2-sol 64 64",
+        "github-copilot/gpt-6.1-sol 64 64", "github-copilot/gemini-4-carbon - 64", "xai/grok-4.7 64 64", "opencode/gpt-5.4-nano 64 64",
+        "deepseek/deepseek-v4-pro - 64", "openrouter/moonshotai/kimi-k2.7-code - 64", "together/moonshotai/Kimi-K3 - -",
+        "nvidia/minimaxai/minimax-m3.1-flash - -", "fireworks/accounts/fireworks/models/kimi-k3 - -", "baseten/zai-org/GLM-5.3 - -",
+    ] {
+        let parts = row.split(" ")
+        let slash: u64 = parts[0].find("/")?
+        let provider: str = parts[0][0..slash].clone()
+        let model: str = parts[0][slash + 1..].clone()
+        let config = thinking_test_config(provider, model)?
+        assert "${parts[0]} ${cache_key_length(config, false)?} ${cache_key_length(config, true)?}" == row
+    }
+}
+
+test "the prompt cache key follows the model's mode and needs a session" {
+    for case in [("enabled", "s", "s"), ("disabled", "-", "-"), ("auto", "-", "s")] {
+        let config = thinking_test_config("deepseek", "deepseek-v4-pro")?
+        config.traits = Option.Some(ModelTraits { prompt_cache_key_mode: case.0.clone(), ..config.model_traits() })
+        assert cache_key_of(config, "s", false)? == case.1 && cache_key_of(config, "s", true)? == case.2
+        assert cache_key_of(config, "", true)? == "-"
+    }
+    let own = thinking_test_config("openai", "gpt-6.2-sol")?
+    own.traits = Option.Some(ModelTraits { prompt_cache_key_mode: "disabled", ..own.model_traits() })
+    assert cache_key_of(own, "s", true)? == "-"
+    own.api = ProviderApi.OpenAiCompletions
+    own.traits = Option.None
+    assert cache_key_of(own, "s", false)? == "s"
+}
+
+test "the drivers put the session id into the request they send" {
+    provide { LoginWireHost } {
+        let request = ProviderRequest { session_id: "session-1", ..login_wire_request() }
+        for api in [ProviderApi.OpenAiResponses, ProviderApi.OpenAiCompletions, ProviderApi.OpenAiCodexResponses] {
+            for retention in ["", "long"] {
+                std.sys.Env.Test.set(CACHE_RETENTION_ENV, retention)
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+                defer std.sys.Net.close_quiet(move listener)
+                let config = image_test_config(api, "custom", "m", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+                if api == ProviderApi.OpenAiCodexResponses {
+                    config.api_key = IDENTITY_JWT.clone()
+                }
+                scope {
+                    let server = fork { login_wire_echo(listener, "") }
+                    let _ = stream_provider(config, request, Option.None, { _ => true })
+                    let received = std.tasks.Task.join_ok(move server)
+                    assert received.starts_with("POST ")
+                    assert received.contains("\"prompt_cache_key\":\"session-1\"") == (api != ProviderApi.OpenAiCompletions || retention == "long")
+                }
+            }
+        }
+    }
+}

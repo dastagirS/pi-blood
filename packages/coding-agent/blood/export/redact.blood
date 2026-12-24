@@ -1,0 +1,236 @@
+namespace pi_agent_export
+
+pub const REDACTED: str = "<redacted>"
+
+priv const SENSITIVE_WORDS: [str; 10] = ["apikey", "api-key", "api_key", "secret", "token", "password", "passwd", "credential", "authorization", "cookie"]
+priv const NESTED_SCHEMES_MAX: u64 = 8
+
+pub fn is_sensitive_key(key: str) -> bool {
+    let words = std.bytes.Bytes.with_capacity(key.len() + 8)
+    let previous: u8 = 0
+    for index in 0..key.len() {
+        let byte = key.byte(index)
+        let follows_word = std.text.is_ascii_lower(previous) || (previous >= '0' && previous <= '9')
+        if follows_word && byte >= 'A' && byte <= 'Z' {
+            words.push_byte('_')
+        }
+        words.push_byte(std.text.ascii_lower(byte))
+        previous = byte
+    }
+    let text = words.to_str() ?? ""
+    for word in SENSITIVE_WORDS {
+        if has_whole_word(text, word) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_whole_word(text: str, word: str) -> bool {
+    let from: u64 = 0
+    while from + word.len() <= text.len() {
+        let .Some(start) = std.text.find_sub_in(text, from, text.len(), word) else {
+            return false
+        }
+        let end = start + word.len()
+        if (start == 0 || is_word_separator(text.byte(start - 1))) && (end == text.len() || is_word_separator(text.byte(end))) {
+            return true
+        }
+        from = start + 1
+    }
+    false
+}
+
+priv fn is_word_separator(byte: u8) -> bool {
+    byte == '-' || byte == '_'
+}
+
+priv fn scheme_length(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let byte = std.text.ascii_lower(text.byte(at))
+        let is_letter = std.text.is_ascii_lower(byte)
+        let is_other = (byte >= '0' && byte <= '9') || byte == '+' || byte == '-' || byte == '.'
+        if !is_letter && (at == from || !is_other) {
+            break
+        }
+        at += 1
+    }
+    if at > from && at < text.len() && text.byte(at) == ':' { at - from } else { 0 }
+}
+
+priv fn is_slash(byte: u8, special: bool) -> bool {
+    byte == '/' || (special && byte == '\\')
+}
+
+pub fn redact_url(value: str) -> str {
+    let start = value.len() - std.text.trim_start_view(value).len()
+    let scheme_len: u64 = 0
+    for _ in 0..NESTED_SCHEMES_MAX {
+        scheme_len = scheme_length(value, start)
+        if scheme_len == 0 {
+            return value.clone()
+        }
+        let next = start + scheme_len + 1
+        let nested = scheme_length(value, next)
+        if nested == 0 || !value[next + nested + 1..].starts_with("//") {
+            break
+        }
+        start = next
+    }
+    let scheme = std.text.ascii_lower_str(value[start..start + scheme_len].clone())
+    let special = match scheme {
+        "http" | "https" | "ws" | "wss" | "ftp" => true,
+        _ => false,
+    }
+    let authority = start + scheme_len + 1
+    let slashes: u64 = 0
+    while authority < value.len() && is_slash(value.byte(authority), special) && (special || slashes < 2) {
+        authority += 1
+        slashes += 1
+    }
+    let has_authority = special || slashes == 2
+    let path = authority
+    let host = authority
+    while has_authority && path < value.len() {
+        let byte = value.byte(path)
+        if is_slash(byte, special) || byte == '?' || byte == '#' {
+            break
+        }
+        path += 1
+        if byte == '@' {
+            host = path
+        }
+    }
+    let end = std.text.trim_end_view(value).len()
+    let fragment = std.text.find_byte_in(value, path, end, '#')
+    let query = std.text.find_byte_in(value, path, fragment, '?')
+    let cleaned_query: Option<str> = if query < fragment { redact_query(value[query + 1..fragment]) } else { Option.None }
+    if host == authority && cleaned_query.is_none() {
+        return value.clone()
+    }
+    let out = "${value[0..start]}${scheme}:"
+    if has_authority {
+        out.push("//")
+        let host_text = value[host..path].clone()
+        out.push(if special { std.text.ascii_lower_str(host_text) } else { host_text })
+        if special && path == query {
+            out.push("/")
+        }
+    }
+    out.push(value[path..query])
+    if cleaned_query is .Some(text) {
+        out.push("?")
+        out.push(text)
+    } else {
+        out.push(value[query..fragment])
+    }
+    out.push(value[fragment..end])
+    out
+}
+
+priv fn redact_query(query: str) -> Option<str> {
+    let out = ""
+    let changed = false
+    let seen = Vec.new<str>()
+    for pair in std.text.split(query, "&") {
+        if pair.len() == 0 {
+            continue
+        }
+        let equals = std.text.find_byte_in(pair, 0, pair.len(), '=')
+        let key = ""
+        std.enc.push_percent_decode_form_lossy(mut key, pair[0..equals])
+        let value = ""
+        if is_sensitive_key(key) {
+            changed = true
+            if seen.contains(key) {
+                continue
+            }
+            seen.push(key.clone())
+            value = REDACTED.clone()
+        } else if equals < pair.len() {
+            std.enc.push_percent_decode_form_lossy(mut value, pair[equals + 1..])
+        }
+        if out.len() > 0 {
+            out.push("&")
+        }
+        std.enc.push_percent(mut out, key, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, value, .Form)
+    }
+    if changed { .Some(out) } else { .None }
+}
+
+priv fn is_json_space(byte: u8) -> bool {
+    byte == ' ' || byte == '\n' || byte == '\r' || byte == '\t'
+}
+
+priv fn skip_json_space(source: [u8], from: u64) -> u64 {
+    let at = from
+    while at < source.len && is_json_space(source[at]) {
+        at += 1
+    }
+    at
+}
+
+priv fn json_string_end(source: [u8], from: u64) -> u64 {
+    let at = from + 1
+    while at < source.len && source[at] != '"' {
+        at += if source[at] == '\\' { 2 } else { 1 }
+    }
+    at + 1
+}
+
+priv fn json_value_end(source: [u8], from: u64) -> u64 fails { std.json.Bad } {
+    let first = source[from]
+    if first == '"' || first == '{' || first == '[' {
+        return from + std.json.Cursor.new(source[from..]).raw()?.len
+    }
+    let at = from
+    while at < source.len && source[at] != ',' && source[at] != '}' && source[at] != ']' && !is_json_space(source[at]) {
+        at += 1
+    }
+    at
+}
+
+pub fn redact_json(source: str) -> str fails { std.json.Bad } {
+    let bytes: [u8] = std.bytes.of_str(source)
+    let checked = std.json.Cursor.new(bytes)
+    checked.skip_value()?
+    let out = std.json.Writer.with_capacity(source.len())
+    let text = std.bytes.Bytes.with_capacity(source.len())
+    let at = skip_json_space(bytes, 0)
+    let end = checked.offset()
+    while at < end {
+        let byte = bytes[at]
+        if is_json_space(byte) {
+            at += 1
+            continue
+        }
+        if byte != '"' {
+            text.push_byte(byte)
+            at += 1
+            continue
+        }
+        let string_end = json_string_end(bytes, at)
+        let decoded = std.json.Cursor.new(bytes[at..string_end]).as_str()?
+        let next = skip_json_space(bytes, string_end)
+        let is_key = next < end && bytes[next] == ':'
+        out.clear()
+        out.str(if is_key { decoded } else { redact_url(decoded) })
+        text.push_bytes(out.view_of())
+        at = next
+        if !is_key {
+            continue
+        }
+        text.push_byte(':')
+        at = skip_json_space(bytes, next + 1)
+        if is_sensitive_key(decoded) && bytes[at] != 'n' {
+            out.clear()
+            out.str(REDACTED)
+            text.push_bytes(out.view_of())
+            at = json_value_end(bytes, at)?
+        }
+    }
+    text.to_str() ?? ""
+}

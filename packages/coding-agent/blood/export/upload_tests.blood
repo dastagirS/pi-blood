@@ -1,0 +1,177 @@
+namespace pi_agent_export
+
+priv const UPLOAD_TEST_ROUNDS: u64 = 4_000
+priv const UPLOAD_TEST_PAUSE_NS: i64 = 500_000
+
+bundle UploadTestHost = {
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Empty,
+    http.LiteralLookup
+}
+
+priv struct MockGateway {
+    listener: std.os.Fd
+    peers: Vec<std.os.Fd>
+    origin: str
+    received: std.bytes.Bytes
+    reply: str
+    answered: bool
+}
+
+priv fn open_gateway(status: str, body: str) -> MockGateway needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    MockGateway {
+        listener,
+        peers: Vec.new_linear<std.os.Fd>(),
+        origin: "http://127.0.0.1:${port}",
+        received: std.bytes.Bytes.new(),
+        reply: "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}",
+        answered: false,
+    }
+}
+
+priv fn close_gateway(move server: MockGateway) needs { std.sys.Net } {
+    let MockGateway { listener, peers, .. } = move server
+    std.sys.Net.close_quiet(move listener)
+    Vec.drain_with<std.os.Fd>(move peers, { move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+priv fn request_is_whole(received: view std.bytes.Bytes) -> bool {
+    let text = std.text.from_utf8_lossy(received.view_of())
+    let .Some(head_end) = std.text.find_sub_in(text, 0, text.len(), "\r\n\r\n") else {
+        return false
+    }
+    for line in std.text.split(text[0..head_end].clone(), "\r\n") {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            let length = std.num.parse_u64(lower["content-length:".len()..].trim()) ?? 0
+            return received.len() >= (std.bytes.rfind(received.view_of()[0..std.num.min(received.len(), head_end + 4)], b"\r\n\r\n") ?? 0) + 4 + length
+        }
+    }
+    true
+}
+
+priv fn pump_gateway(mut server: MockGateway) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.accept_nonblocking(server.listener)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match move accepted {
+        Option.Some(fd) => {
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            server.peers.push_linear(move fd)
+        },
+        Option.None => (),
+    }
+    let peers = std.mem.replace<Vec<std.os.Fd>>(mut server.peers, Vec.new_linear<std.os.Fd>())
+    Vec.drain_with<std.os.Fd>(move peers, { move fd =>
+        read_peer(mut server, fd)
+        server.peers.push_linear(move fd)
+    })
+}
+
+priv fn read_peer(mut server: MockGateway, fd: view std.os.Fd) needs { std.sys.Net } {
+    let count: u64 = try {
+        std.sys.Net.recv_upto(fd, mut server.received, 1_048_576)?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    if count > 0 && !server.answered && !server.reply.is_empty() && request_is_whole(server.received) {
+        server.answered = true
+        std.sys.Net.send(fd, server.reply) ?? ()
+    }
+}
+
+priv fn drive_upload(mut upload: Upload, mut server: MockGateway) -> UploadProgress needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for _ in 0..UPLOAD_TEST_ROUNDS {
+        let progress = upload.poll()
+        if !(progress is .Pending) {
+            return progress
+        }
+        pump_gateway(mut server)
+        std.sys.Clock.sleep(std.time.Duration { ns: UPLOAD_TEST_PAUSE_NS })
+    }
+    UploadProgress.Failed { reason: "test ran out of rounds" }
+}
+
+priv struct UploadNotStarted { reason: str }
+
+priv fn started(move result: Result<Upload, str>) -> Upload fails { UploadNotStarted } {
+    match move result {
+        Result.Ok(upload) => upload,
+        Result.Err(reason) => fail UploadNotStarted { reason },
+    }
+}
+
+test "upload sends the whole body with its token and returns the reply" {
+    provide { UploadTestHost } {
+        let server = open_gateway("201 Created", "{\"ok\":true}")?
+        defer close_gateway(move server)
+        let body = std.text.repeat("0123456789abcdef", 131_072)
+        let upload = started(Upload.start(UploadRequest { url: "${server.origin}/v1/artifacts?visibility=organization", token: "test-token", content_type: "application/x-ndjson", body: std.bytes.of_str(body) }))?
+        assert upload.is_active()
+        match drive_upload(mut upload, mut server) {
+            UploadProgress.Replied { reply } => {
+                assert reply.status == 201
+                assert reply.body == "{\"ok\":true}"
+            },
+            _ => assert false,
+        }
+        assert !upload.is_active()
+        let request = std.text.from_utf8_lossy(server.received.view_of())
+        assert request.starts_with("POST /v1/artifacts?visibility=organization HTTP/1.1\r\n")
+        let head = std.text.ascii_lower_str(request[0..1_000].clone())
+        assert head.contains("authorization: bearer test-token\r\n")
+        assert head.contains("content-type: application/x-ndjson\r\n")
+        assert request.ends_with(body)
+    }
+}
+
+test "upload without a token sends no authorization header" {
+    provide { UploadTestHost } {
+        let server = open_gateway("500 Internal Server Error", "nope")?
+        defer close_gateway(move server)
+        let upload = started(Upload.start(UploadRequest { url: "${server.origin}/v1/bug-reports", content_type: "text/plain", body: b"x" }))?
+        match drive_upload(mut upload, mut server) {
+            UploadProgress.Replied { reply } => assert reply.status == 500 && reply.body == "nope",
+            _ => assert false,
+        }
+        assert !std.text.ascii_lower_str(std.text.from_utf8_lossy(server.received.view_of())).contains("authorization")
+    }
+}
+
+test "upload reports a refused connection" {
+    provide { UploadTestHost } {
+        let server = open_gateway("200 OK", "")?
+        let origin = server.origin.clone()
+        close_gateway(move server)
+        let other = open_gateway("200 OK", "")?
+        defer close_gateway(move other)
+        let upload = started(Upload.start(UploadRequest { url: "${origin}/x", content_type: "text/plain", body: b"x" }))?
+        match drive_upload(mut upload, mut other) {
+            UploadProgress.Failed { reason } => assert reason == "could not reach the server",
+            _ => assert false,
+        }
+        assert !upload.is_active()
+    }
+}
+
+test "a cancelled upload is over at once and can be cancelled again" {
+    provide { UploadTestHost } {
+        let server = open_gateway("200 OK", "")?
+        defer close_gateway(move server)
+        server.reply = ""
+        let upload = started(Upload.start(UploadRequest { url: "${server.origin}/x", content_type: "text/plain", body: b"x" }))?
+        assert upload.poll() is .Pending
+        upload.cancel()
+        assert !upload.is_active()
+        upload.cancel()
+        assert upload.poll() is .Failed { .. }
+    }
+}

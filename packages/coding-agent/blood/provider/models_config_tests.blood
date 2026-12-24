@@ -1,0 +1,128 @@
+namespace pi_provider
+
+bundle ModelsConfigHost = { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live }
+
+priv fn write_models_file(text: str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", "/home/me")
+    std.sys.Env.Test.set(BLOOD_AGENT_DIR_ENV, "/agent")
+    std.sys.Fs.make_dir_all("/agent")?
+    std.sys.write_text("/agent/models.json", text)?
+}
+
+test "json faults read like those of the typescript pi" {
+    for case in [
+        ("", "Unexpected end of JSON input"),
+        ("{", "Expected property name or '}' in JSON at position 1 (line 1 column 2)"),
+        ("{\"a\":1\n \"b\":2}", "Expected ',' or '}' after property value in JSON at position 8 (line 2 column 2)"),
+        ("{\"a\":1} x", "Unexpected non-whitespace character after JSON at position 8 (line 1 column 9)"),
+        ("[1 2]", "Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)"),
+        ("{\"a\": nope, \"bbbbbbbbbbbbbbbbbbbb\":1}", "Unexpected token 'o', \"{\"a\": nope, \"bbbb\"... is not valid JSON"),
+        ("{\"\u{e9}\u{1f600}\":1,}", "Expected double-quoted property name in JSON at position 9 (line 1 column 10)"),
+        ("[01]", "Unexpected number in JSON at position 2 (line 1 column 3)"),
+        ("undefined", "\"undefined\" is not valid JSON"),
+    ] {
+        let read = try { parse_json_tree(case.0.clone())? }
+        match read {
+            Result.Ok(_) => assert case.0 == "",
+            Result.Err(fault) => assert fault.message == case.1,
+        }
+    }
+}
+
+test "only line comments and trailing commas outside of strings are dropped" {
+    assert strip_json_comments("{\"u\":\"http://x,]\", // note ,]\n\"l\":[1, 2 , // two\n ],}") == "{\"u\":\"http://x,]\", \n\"l\":[1, 2  \n ]}"
+    assert strip_json_comments("/* a */ {}") == "/* a */ {}"
+    let tree = parse_json_tree("{\"b\":1,\"10\":2,\"9\":3,\"b\":4}")?
+    assert std.text.join(tree.nodes[0].keys, " ") == "9 10 b" && json_member_number(tree, 0, "b") == Option.Some(4.0)
+}
+
+test "a file that breaks the schema names every field and gives no providers" {
+    let config = parse_models_config("{\"providers\":{\"a/b\":{\"apiKey\":5,\"models\":[{\"id\":\"x\",\"contextWindow\":0,\"compat\":{\"maxTokensField\":\"no\"}},{\"type\":\"audio\"},{\"type\":\"image\",\"output\":[\"text\"]}]}}}", "/agent/models.json")
+    assert models_provider_ids(config) == []
+    assert config.error == "Invalid models.json schema:\n  - providers.a.b.apiKey: must be string\n  - providers.a~1b.models.0.contextWindow: must be > 0\n  - providers.a~1b.models.0.compat.maxTokensField: must be equal to constant\n  - providers.a~1b.models.0.compat.maxTokensField: must be equal to constant\n  - providers.a~1b.models.0.compat.maxTokensField: must match a schema in anyOf\n  - providers.a~1b.models.1.type: must be \"chat\", \"image\" or \"classifier\"\n  - providers.a~1b.models.2.id: must have required properties id\n  - providers.a~1b.models.2.output: must contain at least 1 valid item\n\nFile: /agent/models.json"
+}
+
+test "a missing file is fine and an unreadable one is reported" {
+    provide { ModelsConfigHost } {
+        std.sys.Env.Test.set(BLOOD_AGENT_DIR_ENV, "/agent")
+        assert models_config_error() == ""
+        std.sys.Fs.make_dir_all("/agent/models.json")?
+        assert models_config_error().starts_with("Failed to load models.json: ") && models_config_error().ends_with("\n\nFile: /agent/models.json")
+    }
+}
+
+test "definitions replace overrides merge and faulty providers are named" {
+    provide { ModelsConfigHost } {
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "k")
+        write_models_file("{\"providers\":{\"deepseek\":{\"baseUrl\":\"https://proxy.example\",\"compat\":{\"maxTokensField\":\"max_completion_tokens\"},\"models\":[{\"id\":\"deepseek-v4-pro\"},{\"id\":\"new\",\"input\":[\"text\",\"image\"]}],\"modelOverrides\":{\"new\":{\"maxTokens\":7}}},\"empty\":{},\"half\":{\"models\":[{\"id\":\"m\"}]}}}")?
+        assert models_config_error() == "Provider \"empty\": Provider empty: must specify \"baseUrl\", \"headers\", \"compat\", \"modelOverrides\", \"imageModelOverrides\", \"classifierModelOverrides\", or \"models\".\n\nProvider \"half\": Provider half, model m: no \"api\" specified. Set at provider or model level."
+        let replaced = configured_model("deepseek", "deepseek-v4-pro") ?? ModelSpec {}
+        assert replaced.name == "deepseek-v4-pro" && replaced.context_window == 128_000 && !replaced.supports_reasoning && replaced.api == ProviderApi.OpenAiCompletions
+        let added = configured_model("deepseek", "new") ?? ModelSpec {}
+        assert added.max_output_tokens == 7 && added.supports_images && added.base_url == "https://proxy.example"
+        let config = ProviderConfig {}
+        config.apply_model(added)
+        assert config.model_traits().max_tokens_field == "max_completion_tokens" && config.base_url == "https://proxy.example"
+        config.apply_model(model_spec_for_provider("openai", "gpt-6.2-sol") ?? ModelSpec {})
+        assert config.traits.is_none() && config.extra_headers == []
+        for provider in ["empty", "half", "unknown"] {
+            assert !provider_has_credentials(provider)
+        }
+    }
+}
+
+test "a stored key wins over models.json and that wins over the environment" {
+    provide { ModelsConfigHost } {
+        write_models_file("{\"providers\":{\"deepseek\":{\"apiKey\":\"pre-$${FILE_KEY}\",\"headers\":{\"X-Team\":\"$$FILE_KEY\"},\"authHeader\":true}}}")?
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "ambient")
+        std.sys.Env.Test.set("FILE_KEY", "file")
+        let model = model_spec_for_provider("deepseek", "deepseek-v4-pro") ?? ModelSpec {}
+        let config = ProviderConfig {}
+        config.apply_model(model.clone())
+        assert config.api_key == "pre-file"
+        assert config.extra_headers == [AuthHeader { name: "X-Team", value: "file" }, AuthHeader { name: "Authorization", value: "Bearer pre-file" }]
+        std.sys.Env.Test.unset("FILE_KEY")
+        config.apply_model(model.clone())
+        assert config.config_error == "API key auth failed for provider deepseek: Failed to resolve API key for provider \"deepseek\" from environment variable: FILE_KEY"
+        std.sys.Env.Test.set("FILE_KEY", "file")
+        assert set_auth_credential(Credential.api_key("deepseek", "stored")).is_ok()
+        config.apply_model(model)
+        assert config.api_key == "stored" && config.config_error == ""
+    }
+}
+
+test "a custom provider's settings reach the request" {
+    provide { LoginWireHost } {
+        write_models_file("{\"providers\":{\"own\":{\"baseUrl\":\"http://127.0.0.1:1/v1\",\"api\":\"openai-completions\",\"apiKey\":\"literal\",\"headers\":{\"User-Agent\":\"mine/1\",\"X-A\":\"p\"},\"models\":[{\"id\":\"m\",\"headers\":{\"x-a\":\"m\"},\"samplingParams\":{\"top_k\":3,\"stream\":true},\"compat\":{\"openRouterRouting\":{\"only\":[\"a\"]},\"vercelGatewayRouting\":{\"order\":[\"b\"]},\"vllmPriority\":2,\"supportsUsageInStreaming\":false}}]}}}")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = ProviderConfig {}
+        config.apply_model(resolve_configured_model("own/m", "") ?? ModelSpec {})
+        config.base_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+        scope {
+            let server = fork { login_wire_echo(listener, "") }
+            let _ = stream_provider(config, login_wire_request(), Option.None, { _ => true })
+            let received = std.tasks.Task.join_ok(move server)
+            assert received.starts_with("POST /v1/chat/completions HTTP/1.1\r\n") && received.contains("\r\nAuthorization: Bearer literal\r\n")
+            assert std.text.lower(received).split("\r\nuser-agent:").len() == 2 && received.contains("User-Agent: mine/1\r\n")
+            assert std.text.lower(received).split("\r\nx-a:").len() == 2 && std.text.lower(received).contains("\r\nx-a: m\r\n")
+            for part in ["\"top_k\":3", "\"provider\":{\"only\":[\"a\"]}", "\"providerOptions\":{\"gateway\":{\"order\":[\"b\"]}}", "\"priority\":2"] {
+                assert received.contains(part)
+            }
+            assert !received.contains("stream_options") && received.split("\"stream\"").len() == 2
+        }
+    }
+}
+
+test "the environment can start with a custom provider" {
+    provide { ModelsConfigHost } {
+        write_models_file("{\"providers\":{\"Own\":{\"baseUrl\":\"http://127.0.0.1:1\",\"api\":\"openai-completions\",\"apiKey\":\"k\",\"models\":[{\"id\":\"a\"},{\"id\":\"b\",\"contextWindow\":9}]}}}")?
+        std.sys.Env.Test.set("PI_CODING_PROVIDER", "own")
+        for case in [("", "a", 128_000u64), ("b", "b", 9u64), ("Own/b", "b", 9u64), ("unlisted", "unlisted", 128_000u64)] {
+            std.sys.Env.Test.set("PI_CODING_MODEL", case.0)
+            let config = ProviderConfig.from_env()
+            assert config.provider_id == "Own" && config.model.id == case.1 && config.model.context_window == case.2
+            assert config.api == ProviderApi.OpenAiCompletions && config.api_key == "k" && config.base_url == "http://127.0.0.1:1"
+        }
+    }
+}

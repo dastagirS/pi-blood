@@ -1,0 +1,128 @@
+namespace pi_agent_export
+
+priv const TLS_TEST_ROUNDS: u64 = 20_000
+priv const TLS_TEST_DAY_NS: i64 = 86_400_000_000_000
+
+priv enum TlsPeer {
+    Listening,
+    Greeting { handshake: tls.io.Handshake },
+    Open { stream: tls.io.Stream },
+    Done,
+}
+
+priv struct TlsUploadResult {
+    progress: UploadProgress
+    received: str
+}
+
+priv fn close_tls_peer(move peer: TlsPeer) needs { std.sys.Net } {
+    match move peer {
+        TlsPeer.Greeting { handshake } => handshake.close(),
+        TlsPeer.Open { stream } => stream.close(),
+        TlsPeer.Listening | TlsPeer.Done => (),
+    }
+}
+
+priv fn step_tls_peer(move peer: TlsPeer, listener: std.os.Fd, server: tls.TlsServer, mut received: std.bytes.Bytes, reply: str) -> TlsPeer needs { std.sys.Net } {
+    match move peer {
+        TlsPeer.Listening => {
+            let accepted: Option<std.os.Fd> = try {
+                Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match move accepted {
+                Option.Some(fd) => TlsPeer.Greeting { handshake: tls.io.Handshake.server_manual(server, move fd, [9u8; 32]) },
+                Option.None => TlsPeer.Listening,
+            }
+        },
+        TlsPeer.Greeting { handshake } => match (try handshake.advance()) {
+            Result.Ok(tls.io.Drive.Waiting { hs }) => TlsPeer.Greeting { handshake: hs },
+            Result.Ok(tls.io.Drive.Open { stream }) => TlsPeer.Open { stream },
+            Result.Err(_) => TlsPeer.Done,
+        },
+        TlsPeer.Open { stream } => {
+            let before = received.len()
+            let (after_read, _) = stream.read(mut received)
+            if received.len() == before || !request_is_whole(received) {
+                return TlsPeer.Open { stream: after_read }
+            }
+            let (after_write, _) = after_read.write(reply)
+            after_write.close()
+            TlsPeer.Done
+        },
+        TlsPeer.Done => TlsPeer.Done,
+    }
+}
+
+priv fn run_tls_upload(trusted: bool, certificate_name: str, body: str) -> TlsUploadResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.TlsRoots.TestControl, http.HostLookup }
+    fails { std.sys.IoError, UploadNotStarted, tls.CertWriteError, tls.ServerConfigError } {
+    let ca_key: [u8; 32] = [7; 32]
+    let leaf_key: [u8; 32] = [8; 32]
+    let now_ns = std.sys.Clock.wall().ns
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now_ns - TLS_TEST_DAY_NS },
+        not_after: std.time.Timestamp { ns: now_ns + TLS_TEST_DAY_NS },
+    }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "upload test", key: ca_key, serial: [1; 16], validity })?
+    let other = tls.cert_ca_p256(tls.CertAuthority { common_name: "other test", key: leaf_key, serial: [3; 16], validity })?
+    let leaf = tls.cert_leaf_p256(certificate_name, validity, ca, ca_key, leaf_key, [2; 16])?
+    std.sys.TlsRoots.Test.set_der([if trusted { ca.clone() } else { other }])
+    let server = tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [leaf], key: tls.ServerKey.p256(leaf_key)? }],
+        fallback: Option.Some(0),
+        alpn: ["http/1.1"],
+    })?
+    defer server.close()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let upload = started(Upload.start(UploadRequest { url: "https://127.0.0.1:${port}/v1/artifacts", token: "test-token", content_type: "application/x-ndjson", body: std.bytes.of_str(body) }))?
+    let received = std.bytes.Bytes.new()
+    let progress = UploadProgress.Failed { reason: "test ran out of rounds" }
+    let peer = TlsPeer.Listening
+    for _ in 0..TLS_TEST_ROUNDS {
+        let step = upload.poll()
+        if !(step is .Pending) {
+            progress = step
+            break
+        }
+        let current = std.mem.replace<TlsPeer>(mut peer, TlsPeer.Done)
+        let next = step_tls_peer(move current, listener, server, mut received, "HTTP/1.1 201 Created\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+        close_tls_peer(std.mem.replace<TlsPeer>(mut peer, move next))
+    }
+    close_tls_peer(move peer)
+    upload.cancel()
+    TlsUploadResult { progress, received: std.text.from_utf8_lossy(received.view_of()) }
+}
+
+test "https upload sends the whole body to a trusted server" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, http.LiteralLookup } {
+        let body = std.text.repeat("0123456789abcdef", 16_384)
+        let result = run_tls_upload(true, "127.0.0.1", body)?
+        match result.progress {
+            UploadProgress.Replied { reply } => {
+                assert reply.status == 201
+                assert reply.body == "{\"ok\":true}"
+            },
+            _ => assert false,
+        }
+        assert result.received.starts_with("POST /v1/artifacts HTTP/1.1\r\n")
+        assert std.text.ascii_lower_str(result.received[0..1_000].clone()).contains("authorization: bearer test-token\r\n")
+        assert result.received.ends_with(body)
+    }
+}
+
+test "https upload sends nothing to a server without a valid certificate" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, http.LiteralLookup } {
+        for refused in [run_tls_upload(false, "127.0.0.1", "secret")?, run_tls_upload(true, "other.example", "secret")?] {
+            match refused.progress {
+                UploadProgress.Failed { reason } => assert reason == "could not make a secure connection",
+                _ => assert false,
+            }
+            assert refused.received.is_empty()
+        }
+    }
+}

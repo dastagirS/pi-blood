@@ -1,0 +1,480 @@
+namespace pi_provider
+
+priv const JSON_CONTEXT_UNITS: u64 = 10
+priv const JSON_WIDE_LEAD_BYTE: u8 = 0xC4
+priv const JSON_REPLACEMENT: u32 = 0xFFFD
+priv const JSON_SPECIAL_TEXTS: [str; 4] = ["NaN", "Infinity", "undefined", "[object Object]"]
+priv const JSON_INTEGER_KEY_MAX: u64 = 4_294_967_294
+
+@derive(Copy, Eq)
+priv enum JsonKind { Object, Array, Text, Number, True, False, Null }
+
+@derive(Copy, Eq)
+priv enum JsonStep { Value, FirstValue, FirstKey, NextKey, AfterValue }
+
+priv struct JsonNode {
+    kind: JsonKind = JsonKind.Null
+    start: u64 = 0
+    end: u64 = 0
+    keys: Vec<str> = Vec.new<str>()
+    children: Vec<u64> = Vec.new<u64>()
+}
+
+priv struct JsonTree {
+    text: str = ""
+    nodes: Vec<JsonNode> = Vec.new<JsonNode>()
+}
+
+priv struct JsonFault {
+    message: str
+}
+
+priv fn json_is_line_end(bytes: [u8], at: u64) -> bool {
+    bytes[at] == '\n' || bytes[at] == '\r'
+        || (bytes[at] == 0xE2 && at + 2 < bytes.len() && bytes[at + 1] == 0x80 && (bytes[at + 2] == 0xA8 || bytes[at + 2] == 0xA9))
+}
+
+priv fn json_text_end(bytes: [u8], start: u64) -> Option<u64> {
+    let at = start + 1
+    while at < bytes.len() {
+        if bytes[at] == '"' {
+            return Option.Some(at + 1)
+        }
+        if bytes[at] == '\\' {
+            if at + 1 >= bytes.len() || json_is_line_end(bytes, at + 1) {
+                return Option.None
+            }
+            at += 1
+        }
+        at += 1
+    }
+    Option.None
+}
+
+priv fn json_script_space(bytes: [u8], at: u64) -> u64 {
+    let first = bytes[at]
+    if first == ' ' || (first >= 9 && first <= 13) {
+        return 1
+    }
+    if first == 0xC2 && at + 1 < bytes.len() && bytes[at + 1] == 0xA0 {
+        return 2
+    }
+    if at + 2 >= bytes.len() {
+        return 0
+    }
+    let second = bytes[at + 1]
+    let third = bytes[at + 2]
+    let is_space = (first == 0xEF && second == 0xBB && third == 0xBF)
+        || (first == 0xE1 && second == 0x9A && third == 0x80)
+        || (first == 0xE2 && second == 0x80 && ((third >= 0x80 && third <= 0x8A) || third == 0xA8 || third == 0xA9 || third == 0xAF))
+        || (first == 0xE2 && second == 0x81 && third == 0x9F)
+        || (first == 0xE3 && second == 0x80 && third == 0x80)
+    if is_space { 3 } else { 0 }
+}
+
+priv fn without_line_comments(text: str) -> str {
+    let bytes: [u8] = text
+    let kept: str = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] == '"' {
+            at = json_text_end(bytes, at) ?? at + 1
+        } else if bytes[at] == '/' && at + 1 < bytes.len() && bytes[at + 1] == '/' {
+            kept.push(text[copied..at])
+            at = std.bytes.find(bytes, at, bytes.len(), b"\n")
+            copied = at
+        } else {
+            at += 1
+        }
+    }
+    kept.push(text[copied..])
+    kept
+}
+
+/// Drop `//` comments and trailing commas outside of strings.
+priv fn strip_json_comments(source: str) -> str {
+    let text = without_line_comments(source)
+    let bytes: [u8] = text
+    let kept: str = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] == '"' {
+            at = json_text_end(bytes, at) ?? at + 1
+            continue
+        }
+        if bytes[at] != ',' {
+            at += 1
+            continue
+        }
+        let next = at + 1
+        while next < bytes.len() && json_script_space(bytes, next) > 0 {
+            next += json_script_space(bytes, next)
+        }
+        if next < bytes.len() && (bytes[next] == '}' || bytes[next] == ']') {
+            kept.push(text[copied..at])
+            copied = at + 1
+        }
+        at = next
+    }
+    kept.push(text[copied..])
+    kept
+}
+
+priv fn json_units(text: str) -> Vec<u32> {
+    let units: Vec<u32> = []
+    for character in text.chars() {
+        let value: u32 = character
+        if value >= 0x10000 {
+            units.push(0xD800 + ((value - 0x10000) >> 10))
+            units.push(0xDC00 + ((value - 0x10000) & 0x3FF))
+        } else {
+            units.push(value)
+        }
+    }
+    units
+}
+
+priv fn json_units_text(units: Vec<u32>, start: u64, end: u64) -> str {
+    let text: str = ""
+    let at = start
+    while at < end {
+        let unit = units[at]
+        let is_pair = unit >= 0xD800 && unit < 0xDC00 && at + 1 < end && units[at + 1] >= 0xDC00 && units[at + 1] < 0xE000
+        if is_pair {
+            std.text.push_char(mut text, std.text.Char(0x10000 + ((unit - 0xD800) << 10) + (units[at + 1] - 0xDC00)))
+            at += 2
+        } else {
+            std.text.push_char(mut text, std.text.Char(if unit >= 0xD800 && unit < 0xE000 { JSON_REPLACEMENT } else { unit }))
+            at += 1
+        }
+    }
+    text
+}
+
+priv fn json_place_fault(text: str, at: u64, message: str) -> JsonFault {
+    let units = json_units(text[0..at].clone())
+    let line: u64 = 1
+    let line_start: u64 = 0
+    for index in 0..units.len() {
+        let ends_line = units[index] == '\n' || (units[index] == '\r' && !(index + 1 < units.len() && units[index + 1] == '\n'))
+        if ends_line {
+            line += 1
+            line_start = index + 1
+        }
+    }
+    JsonFault { message: "${message} JSON at position ${units.len()} (line ${line} column ${units.len() - line_start + 1})" }
+}
+
+priv fn json_token_fault(text: str, at: u64) -> JsonFault {
+    for special in JSON_SPECIAL_TEXTS {
+        if text == special {
+            return JsonFault { message: "\"${text}\" is not valid JSON" }
+        }
+    }
+    if at >= text.len() {
+        return JsonFault { message: "Unexpected end of JSON input" }
+    }
+    let byte = text.byte(at)
+    if byte == '"' {
+        return json_place_fault(text, at, "Unexpected string in")
+    }
+    if byte == '-' || (byte >= '0' && byte <= '9') {
+        return json_place_fault(text, at, "Unexpected number in")
+    }
+    let units = json_units(text)
+    let place = json_units(text[0..at].clone()).len()
+    let token = json_units_text(units, place, place + 1)
+    let shown: str = if units.len() <= JSON_CONTEXT_UNITS * 2 {
+        "\"${text}\""
+    } else if place < JSON_CONTEXT_UNITS {
+        "\"${json_units_text(units, 0, place + JSON_CONTEXT_UNITS)}\"..."
+    } else if place < units.len() - JSON_CONTEXT_UNITS {
+        "...\"${json_units_text(units, place - JSON_CONTEXT_UNITS, place + JSON_CONTEXT_UNITS)}\"..."
+    } else {
+        "...\"${json_units_text(units, place - JSON_CONTEXT_UNITS, units.len())}\""
+    }
+    JsonFault { message: "Unexpected token '${token}', ${shown} is not valid JSON" }
+}
+
+priv fn json_skip_digits(bytes: [u8], start: u64) -> u64 {
+    let at = start
+    while at < bytes.len() && bytes[at] >= '0' && bytes[at] <= '9' {
+        at += 1
+    }
+    at
+}
+
+priv fn json_number_end(text: str, start: u64) -> u64 fails { JsonFault } {
+    let bytes: [u8] = text
+    let first = if bytes[start] == '-' { start + 1 } else { start }
+    let at = json_skip_digits(bytes, first)
+    if at == first {
+        fail json_place_fault(text, at, "No number after minus sign in")
+    }
+    if bytes[first] == '0' && at > first + 1 {
+        fail json_place_fault(text, first + 1, "Unexpected number in")
+    }
+    if at < bytes.len() && bytes[at] == '.' {
+        let fraction = at + 1
+        at = json_skip_digits(bytes, fraction)
+        if at == fraction {
+            fail json_place_fault(text, at, "Unterminated fractional number in")
+        }
+    }
+    if at < bytes.len() && (bytes[at] == 'e' || bytes[at] == 'E') {
+        let exponent = if at + 1 < bytes.len() && (bytes[at + 1] == '+' || bytes[at + 1] == '-') { at + 2 } else { at + 1 }
+        at = json_skip_digits(bytes, exponent)
+        if at == exponent {
+            fail json_place_fault(text, at, "Exponent part is missing a number in")
+        }
+    }
+    at
+}
+
+priv fn json_is_hex(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+}
+
+priv fn json_string_end(text: str, start: u64) -> u64 fails { JsonFault } {
+    let bytes: [u8] = text
+    let at = start + 1
+    while at < bytes.len() {
+        let byte = bytes[at]
+        if byte == '"' {
+            return at + 1
+        }
+        if byte < ' ' {
+            fail json_place_fault(text, at, "Bad control character in string literal in")
+        }
+        if byte != '\\' {
+            at += 1
+            continue
+        }
+        at += 1
+        if at >= bytes.len() {
+            fail json_token_fault(text, at)
+        }
+        if bytes[at] == 'u' {
+            for _ in 0..4 {
+                at += 1
+                if at >= bytes.len() || !json_is_hex(bytes[at]) {
+                    fail json_place_fault(text, at, "Bad Unicode escape in")
+                }
+            }
+        } else if bytes[at] >= JSON_WIDE_LEAD_BYTE {
+            fail json_token_fault(text, at)
+        } else if bytes[at] >= 0x80 || !"\"\\/bfnrt".contains(text[at..at + 1]) {
+            fail json_place_fault(text, at, "Bad escaped character in")
+        }
+        at += 1
+    }
+    fail json_place_fault(text, at, "Unterminated string in")
+}
+
+priv fn json_word_end(text: str, start: u64, word: str) -> u64 fails { JsonFault } {
+    for offset in 0..word.len() {
+        if start + offset >= text.len() || text.byte(start + offset) != word.byte(offset) {
+            fail json_token_fault(text, start + offset)
+        }
+    }
+    start + word.len()
+}
+
+priv fn json_integer_key(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 || (key.byte(0) == '0' && key.len() > 1) {
+        return Option.None
+    }
+    for index in 0..key.len() {
+        if key.byte(index) < '0' || key.byte(index) > '9' {
+            return Option.None
+        }
+    }
+    let value: u64 = config_parse_u64(key) ?? return Option.None
+    if value <= JSON_INTEGER_KEY_MAX { Option.Some(value) } else { Option.None }
+}
+
+priv fn json_order_keys(mut node: JsonNode) {
+    let numbered: Vec<(u64, u64)> = []
+    for index in 0..node.keys.len() {
+        if json_integer_key(node.keys[index]) is .Some(value) {
+            numbered.push((value, index))
+        }
+    }
+    if numbered.is_empty() {
+        return
+    }
+    numbered.sort_by { left, right => left.0.cmp(right.0) }
+    let keys: Vec<str> = []
+    let children: Vec<u64> = []
+    for entry in numbered {
+        keys.push(node.keys[entry.1].clone())
+        children.push(node.children[entry.1])
+    }
+    for index in 0..node.keys.len() {
+        if json_integer_key(node.keys[index]).is_none() {
+            keys.push(node.keys[index].clone())
+            children.push(node.children[index])
+        }
+    }
+    node.keys = keys
+    node.children = children
+}
+
+priv fn json_attach(mut tree: JsonTree, open: Vec<u64>, key: str, child: u64) {
+    if open.is_empty() {
+        return
+    }
+    let parent = open[open.len() - 1]
+    if tree.nodes[parent].kind == JsonKind.Object {
+        for index in 0..tree.nodes[parent].keys.len() {
+            if tree.nodes[parent].keys[index] == key {
+                tree.nodes[parent].children[index] = child
+                return
+            }
+        }
+        tree.nodes[parent].keys.push(key.clone())
+    }
+    tree.nodes[parent].children.push(child)
+}
+
+/// Read JSON into a tree. Faults carry the message that JavaScript's `JSON.parse` gives.
+priv fn parse_json_tree(move source: str) -> JsonTree fails { JsonFault } {
+    let text: str = source
+    let tree = JsonTree {}
+    let open: Vec<u64> = []
+    let key: str = ""
+    let step = JsonStep.Value
+    let at: u64 = 0
+    for _ in 0..text.len() * 2 + 2 {
+        while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t' || text.byte(at) == '\n' || text.byte(at) == '\r') {
+            at += 1
+        }
+        let byte: u8 = if at < text.len() { text.byte(at) } else { 0 }
+        let closes = !open.is_empty() && match step {
+            JsonStep.FirstValue => byte == ']',
+            JsonStep.FirstKey => byte == '}',
+            JsonStep.AfterValue => byte == (if tree.nodes[open[open.len() - 1]].kind == JsonKind.Object { '}' } else { ']' }),
+            _ => false,
+        }
+        if closes {
+            at += 1
+            let closed = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            tree.nodes[closed].end = at
+            json_order_keys(mut tree.nodes[closed])
+            step = JsonStep.AfterValue
+            continue
+        }
+        match step {
+            JsonStep.FirstKey | JsonStep.NextKey => {
+                if byte != '"' {
+                    fail json_place_fault(text, at, if step == JsonStep.FirstKey { "Expected property name or '}' in" } else { "Expected double-quoted property name in" })
+                }
+                let end = json_string_end(text, at)?
+                key = json_decoded(text[at..end])
+                at = end
+                while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t' || text.byte(at) == '\n' || text.byte(at) == '\r') {
+                    at += 1
+                }
+                if at >= text.len() || text.byte(at) != ':' {
+                    fail json_place_fault(text, at, "Expected ':' after property name in")
+                }
+                at += 1
+                step = JsonStep.Value
+            },
+            JsonStep.AfterValue => {
+                if open.is_empty() {
+                    if at < text.len() {
+                        fail json_place_fault(text, at, "Unexpected non-whitespace character after")
+                    }
+                    tree.text = text
+                    return tree
+                }
+                let in_object = tree.nodes[open[open.len() - 1]].kind == JsonKind.Object
+                if byte != ',' {
+                    fail json_place_fault(text, at, if in_object { "Expected ',' or '}' after property value in" } else { "Expected ',' or ']' after array element in" })
+                }
+                at += 1
+                step = if in_object { JsonStep.NextKey } else { JsonStep.Value }
+            },
+            JsonStep.Value | JsonStep.FirstValue => {
+                let kind = match byte {
+                    '{' => JsonKind.Object,
+                    '[' => JsonKind.Array,
+                    '"' => JsonKind.Text,
+                    't' => JsonKind.True,
+                    'f' => JsonKind.False,
+                    'n' => JsonKind.Null,
+                    _ => {
+                        if byte != '-' && (byte < '0' || byte > '9') {
+                            fail json_token_fault(text, at)
+                        }
+                        JsonKind.Number
+                    },
+                }
+                let end = match kind {
+                    JsonKind.Object | JsonKind.Array => at + 1,
+                    JsonKind.Text => json_string_end(text, at)?,
+                    JsonKind.Number => json_number_end(text, at)?,
+                    JsonKind.True => json_word_end(text, at, "true")?,
+                    JsonKind.False => json_word_end(text, at, "false")?,
+                    JsonKind.Null => json_word_end(text, at, "null")?,
+                }
+                let child = tree.nodes.len()
+                tree.nodes.push(JsonNode { kind, start: at, end })
+                json_attach(mut tree, open, key, child)
+                at = end
+                step = match kind {
+                    JsonKind.Object => JsonStep.FirstKey,
+                    JsonKind.Array => JsonStep.FirstValue,
+                    _ => JsonStep.AfterValue,
+                }
+                if kind == JsonKind.Object || kind == JsonKind.Array {
+                    open.push(child)
+                }
+            },
+        }
+    }
+    fail json_token_fault(text, text.len())
+}
+
+priv fn json_decoded(quoted: str) -> str {
+    std.json.decode<str>(quoted) catch { std.json.Bad { .. } => quoted[1..quoted.len() - 1].clone() }
+}
+
+priv fn json_member(tree: view JsonTree, node: u64, key: str) -> Option<u64> {
+    for index in 0..tree.nodes[node].keys.len() {
+        if tree.nodes[node].keys[index] == key {
+            return Option.Some(tree.nodes[node].children[index])
+        }
+    }
+    Option.None
+}
+
+priv fn json_raw(tree: view JsonTree, node: u64) -> str {
+    tree.text[tree.nodes[node].start..tree.nodes[node].end].clone()
+}
+
+priv fn json_text(tree: view JsonTree, node: u64) -> str {
+    if tree.nodes[node].kind == JsonKind.Text { json_decoded(json_raw(tree, node)) } else { "" }
+}
+
+priv fn json_member_text(tree: view JsonTree, node: u64, key: str) -> Option<str> {
+    let member = json_member(tree, node, key) ?? return Option.None
+    Option.Some(json_text(tree, member))
+}
+
+priv fn json_number(tree: view JsonTree, node: u64) -> Option<f64> {
+    if tree.nodes[node].kind != JsonKind.Number {
+        return Option.None
+    }
+    let value = std.num.parse_f64(json_raw(tree, node)) catch { std.Malformed { .. } => return Option.None }
+    if value - value == 0.0 { Option.Some(value) } else { Option.None }
+}
+
+priv fn json_member_number(tree: view JsonTree, node: u64, key: str) -> Option<f64> {
+    let member = json_member(tree, node, key) ?? return Option.None
+    json_number(tree, member)
+}

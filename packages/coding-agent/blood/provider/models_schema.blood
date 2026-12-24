@@ -1,0 +1,197 @@
+namespace pi_provider
+
+priv const SCHEMA_ERRORS_MAX: u64 = 8
+priv const SCHEMA_ROOT: u64 = 0
+priv const SCHEMA_STEPS_MAX: u64 = 4_000_000
+
+priv struct SchemaPlace {
+    schema: u64 = 0
+    value: u64 = 0
+    path: str = ""
+    context: u64 = 0
+}
+
+priv enum SchemaTask {
+    Visit(SchemaPlace),
+    Report { context: u64, line: str },
+    Choose { context: u64, choices: Vec<u64>, line: str },
+}
+
+priv fn schema_line(path: str, message: str) -> str {
+    let shown: str = (if path.starts_with("/") { path[1..].clone() } else { path.clone() }).replace("/", ".")
+    "  - ${if shown.is_empty() { "root" } else { shown }}: ${message}"
+}
+
+priv fn schema_number(schemas: view JsonTree, schema: u64, name: str) -> Option<u64> {
+    let limit: f64 = json_member_number(schemas, schema, name) ?? return Option.None
+    Option.Some(limit.to_u64())
+}
+
+priv fn schema_type_matches(values: view JsonTree, value: u64, wanted: str) -> bool {
+    match values.nodes[value].kind {
+        JsonKind.Object => wanted == "object",
+        JsonKind.Array => wanted == "array",
+        JsonKind.Text => wanted == "string",
+        JsonKind.True | JsonKind.False => wanted == "boolean",
+        JsonKind.Null => wanted == "null",
+        JsonKind.Number => {
+            let number: f64 = json_number(values, value) ?? return false
+            wanted == "number" || (wanted == "integer" && std.f64.trunc(number) == number)
+        },
+    }
+}
+
+priv fn schema_matches_any_key(key: str) -> bool {
+    !key.contains("\n") && !key.contains("\r") && !key.contains("\u{2028}") && !key.contains("\u{2029}")
+}
+
+priv fn schema_add(mut contexts: Vec<Vec<str>>, context: u64, line: str) {
+    if contexts[context].len() < SCHEMA_ERRORS_MAX {
+        contexts[context].push(line.clone())
+    }
+}
+
+priv fn schema_object_tasks(schemas: view JsonTree, values: view JsonTree, place: view SchemaPlace, mut contexts: Vec<Vec<str>>, mut next: Vec<SchemaTask>) {
+    if json_member(schemas, place.schema, "required") is .Some(required) {
+        let missing: Vec<str> = []
+        for name in schemas.nodes[required].children {
+            let key = json_text(schemas, name)
+            if json_member(values, place.value, key).is_none() {
+                missing.push(key)
+            }
+        }
+        if !missing.is_empty() {
+            schema_add(mut contexts, place.context, schema_line("${place.path}/${missing[0]}", "must have required properties ${std.text.join(missing, ", ")}"))
+        }
+    }
+    if json_member(schemas, place.schema, "patternProperties") is .Some(patterns) {
+        for schema in schemas.nodes[patterns].children {
+            for index in 0..values.nodes[place.value].keys.len() {
+                let key: str = values.nodes[place.value].keys[index].clone()
+                if schema_matches_any_key(key) {
+                    next.push(SchemaTask.Visit(SchemaPlace { schema, value: values.nodes[place.value].children[index], path: "${place.path}/${key}", context: place.context }))
+                }
+            }
+        }
+    }
+    if json_member(schemas, place.schema, "properties") is .Some(properties) {
+        for index in 0..schemas.nodes[properties].keys.len() {
+            let key: str = schemas.nodes[properties].keys[index].clone()
+            if json_member(values, place.value, key) is .Some(value) {
+                next.push(SchemaTask.Visit(SchemaPlace { schema: schemas.nodes[properties].children[index], value, path: "${place.path}/${key}", context: place.context }))
+            }
+        }
+    }
+}
+
+priv fn schema_array_tasks(schemas: view JsonTree, values: view JsonTree, place: view SchemaPlace, mut contexts: Vec<Vec<str>>, mut next: Vec<SchemaTask>) {
+    let items: view Vec<u64> = values.nodes[place.value].children
+    if json_member(schemas, place.schema, "contains") is .Some(wanted) {
+        let expected = json_member_text(schemas, wanted, "const") ?? ""
+        let found = false
+        for item in values.nodes[place.value].children {
+            found = found || (values.nodes[item].kind == JsonKind.Text && json_text(values, item) == expected)
+        }
+        if !found {
+            schema_add(mut contexts, place.context, schema_line(place.path, "must contain at least 1 valid item"))
+        }
+    }
+    if json_member(schemas, place.schema, "items") is .Some(schema) {
+        for index in 0..items.len() {
+            next.push(SchemaTask.Visit(SchemaPlace { schema, value: items[index], path: "${place.path}/${index}", context: place.context }))
+        }
+    }
+    if schema_number(schemas, place.schema, "maxItems") is .Some(limit) && items.len() > limit {
+        next.push(SchemaTask.Report { context: place.context, line: schema_line(place.path, "must not have more than ${limit} items") })
+    }
+}
+
+priv fn schema_scalar_errors(schemas: view JsonTree, values: view JsonTree, place: view SchemaPlace, mut contexts: Vec<Vec<str>>) {
+    let is_text = values.nodes[place.value].kind == JsonKind.Text
+    let text = json_text(values, place.value)
+    if is_text && schema_number(schemas, place.schema, "minLength") is .Some(limit) && text.is_empty() {
+        schema_add(mut contexts, place.context, schema_line(place.path, "must not have fewer than ${limit} characters"))
+    }
+    if json_number(values, place.value) is .Some(number) {
+        if schema_number(schemas, place.schema, "exclusiveMinimum") is .Some(limit) && number <= limit.to_f64() {
+            schema_add(mut contexts, place.context, schema_line(place.path, "must be > ${limit}"))
+        }
+        if schema_number(schemas, place.schema, "maximum") is .Some(limit) && number > limit.to_f64() {
+            schema_add(mut contexts, place.context, schema_line(place.path, "must be <= ${limit}"))
+        }
+        if schema_number(schemas, place.schema, "minimum") is .Some(limit) && number < limit.to_f64() {
+            schema_add(mut contexts, place.context, schema_line(place.path, "must be >= ${limit}"))
+        }
+    }
+    if json_member_text(schemas, place.schema, "const") is .Some(expected) && !(is_text && text == expected) {
+        schema_add(mut contexts, place.context, schema_line(place.path, "must be equal to constant"))
+    }
+    if json_member(schemas, place.schema, "enum") is .Some(allowed) {
+        let known = false
+        for choice in schemas.nodes[allowed].children {
+            known = known || (is_text && json_text(schemas, choice) == text)
+        }
+        if !known {
+            schema_add(mut contexts, place.context, schema_line(place.path, "must be equal to one of the allowed values"))
+        }
+    }
+}
+
+/// Lines that name each field breaking the schema, worded and ordered as TypeBox does.
+priv fn schema_errors(schemas: view JsonTree, name: str, values: view JsonTree, value: u64, path: str) -> Vec<str> {
+    let contexts: Vec<Vec<str>> = [[]]
+    let schema = json_member(schemas, SCHEMA_ROOT, name) ?? return []
+    let tasks: Vec<SchemaTask> = [SchemaTask.Visit(SchemaPlace { schema, value, path: path.clone() })]
+    for _ in 0..SCHEMA_STEPS_MAX {
+        let task: SchemaTask = tasks.pop() catch { std.NotFound { .. } => break }
+        let next: Vec<SchemaTask> = []
+        match task {
+            SchemaTask.Report { context, line } => schema_add(mut contexts, context, line),
+            SchemaTask.Choose { context, choices, line } => {
+                let passed = false
+                for choice in choices {
+                    passed = passed || contexts[choice].is_empty()
+                }
+                if !passed {
+                    for choice in choices {
+                        for error in contexts[choice].clone() {
+                            schema_add(mut contexts, context, error)
+                        }
+                    }
+                    schema_add(mut contexts, context, line)
+                }
+            },
+            SchemaTask.Visit(place) => {
+                if json_member_text(schemas, place.schema, "$$ref") is .Some(target) {
+                    let shared = json_member(schemas, SCHEMA_ROOT, target) ?? continue
+                    next.push(SchemaTask.Visit(SchemaPlace { schema: shared, value: place.value, path: place.path.clone(), context: place.context }))
+                } else if json_member(schemas, place.schema, "anyOf") is .Some(options) {
+                    let choices: Vec<u64> = []
+                    for option in schemas.nodes[options].children {
+                        let context = contexts.len()
+                        contexts.push([])
+                        choices.push(context)
+                        next.push(SchemaTask.Visit(SchemaPlace { schema: option, value: place.value, path: place.path.clone(), context }))
+                    }
+                    next.push(SchemaTask.Choose { context: place.context, choices, line: schema_line(place.path, "must match a schema in anyOf") })
+                } else {
+                    let wanted = json_member_text(schemas, place.schema, "type") ?? ""
+                    if !wanted.is_empty() && !schema_type_matches(values, place.value, wanted) {
+                        schema_add(mut contexts, place.context, schema_line(place.path, "must be ${wanted}"))
+                    }
+                    match values.nodes[place.value].kind {
+                        JsonKind.Object => schema_object_tasks(schemas, values, place, mut contexts, mut next),
+                        JsonKind.Array => schema_array_tasks(schemas, values, place, mut contexts, mut next),
+                        _ => (),
+                    }
+                    schema_scalar_errors(schemas, values, place, mut contexts)
+                }
+            },
+        }
+        next.reverse()
+        for added in move next {
+            tasks.push(added)
+        }
+    }
+    contexts[0].clone()
+}

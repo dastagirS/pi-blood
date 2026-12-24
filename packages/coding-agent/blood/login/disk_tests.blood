@@ -1,8 +1,9 @@
 namespace pi_agent_login
 
 priv const LOCK_HOLD_NS: i64 = 300_000_000
+priv const TYPESCRIPT_STALE_NS: i64 = 10_000_000_000
 
-priv fn disk_modes(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn disk_modes(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let path = "${root}/agent/auth.json"
     let entry = pi_provider.AuthEnvEntry { name: KEY_INPUT_ID, value: "sk-SECRET" }
     if save_api_key_at(path, "openai", "api-key", [entry]).is_err() {
@@ -11,8 +12,8 @@ priv fn disk_modes(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
     if (std.sys.Fs.stat(path)?.mode & 0o777) != 0o600 {
         return "auth.json is not private"
     }
-    if (std.sys.Fs.stat("${path}.lock")?.mode & 0o777) != 0o600 {
-        return "the credential lock is not private"
+    if std.sys.Fs.exists("${path}.lock")? {
+        return "the credential lock was left behind"
     }
     if (std.sys.Fs.stat("${root}/agent")?.mode & 0o777) != 0o700 {
         return "the agent folder is not private"
@@ -43,13 +44,16 @@ priv fn disk_refreshes(root: str) -> str
     if !third.cancel() {
         return "a waiting refresh could not be cancelled"
     }
-    if (std.sys.Fs.stat("${path}.xai.refresh.lock")?.mode & 0o777) != 0o600 {
-        return "the refresh lock is not private"
+    if !std.sys.Fs.exists("${path}.lock")? {
+        return "the refresh does not hold the credential lock"
     }
     drive(mut first, mut server, 1)
     drive(mut second, mut server, 2)
     if first.phase != LoginPhase.Succeeded || second.phase != LoginPhase.Succeeded {
         return "a refresh failed"
+    }
+    if std.sys.Fs.exists("${path}.lock")? {
+        return "the credential lock was left behind"
     }
     if server.requests.len() != 1 { "the token was refreshed twice" } else { "" }
 }
@@ -82,20 +86,35 @@ test "only one refresh runs at a time and a waiting one can be cancelled" {
 }
 
 priv fn log_out_while_locked(path: str, marker: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    try {
-        std.sys.Fs.with_lock("${path}.lock", std.os.FlockMode.Exclusive, { =>
-            std.sys.write_text(marker, "locked")?
-            std.sys.Clock.sleep(std.time.Duration { ns: LOCK_HOLD_NS })
-            std.sys.write_text(path, "{}")?
-        })?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+    match move pi_provider.try_lock_auth_at(path) {
+        Result.Ok(lock) => {
+            let wrote: bool = try {
+                std.sys.write_text(marker, "locked")?
+                std.sys.Clock.sleep(std.time.Duration { ns: LOCK_HOLD_NS })
+                std.sys.write_text(path, "{}")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            pi_provider.FileLock.release(move lock)
+            wrote
+        },
+        Result.Err(_) => false,
+    }
+}
+
+priv fn poll_until_done(mut flow: LoginFlow)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } {
+    for _ in 0..MOCK_ROUNDS_MAX {
+        if flow.poll() != LoginPhase.Working {
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: MOCK_PAUSE_NS })
     }
 }
 
 priv fn disk_logout_race(root: str) -> str
-    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup }
     fails { std.sys.IoError, TestSetupFailed } {
     let path = "${root}/auth.json"
     let marker = "${root}/locked"
@@ -115,20 +134,23 @@ priv fn disk_logout_race(root: str) -> str
             std.sys.Clock.sleep(std.time.Duration { ns: MOCK_PAUSE_NS })
         }
         complete_flow(mut flow, pi_provider.Credential.oauth("xai", TEST_ACCESS, "rotated", NEVER_EXPIRES_MS, ""))
+        poll_until_done(mut flow)
         logged_out = std.tasks.Task.join_ok(move task)
     }
-    settle(mut flow)
     if !logged_out {
         return "the logout could not run"
     }
     if stored_logins_at(path) != Result.Ok([]) {
         return "the refresh undid the logout"
     }
+    if std.sys.Fs.exists("${path}.lock")? {
+        return "the credential lock was left behind"
+    }
     if flow.phase != LoginPhase.Failed || flow.error.kind != LoginErrorKind.Closed { "the refresh did not report the logout" } else { "" }
 }
 
 test "a refresh that waits for the credential lock cannot undo a logout" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
         let dir = std.r#test.TempDir.with_prefix("pi-login")?
         let root = dir.path().clone()
         let problem = try {
@@ -143,27 +165,70 @@ test "a refresh that waits for the credential lock cannot undo a logout" {
     }
 }
 
-priv fn disk_device_id(root: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+priv fn disk_device_id(root: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let dir = "${root}/nested/agent"
     let first = device_id_in(dir).unwrap_or("")
-    if !is_uuid(first) {
-        return "no device id was made"
-    }
-    if (std.sys.Fs.stat("${dir}/device-id")?.mode & 0o777) != 0o600 || (std.sys.Fs.stat(dir)?.mode & 0o777) != 0o700 {
-        return "the device id is not private"
+    if !is_uuid(first) || !std.sys.Fs.read_text("${dir}/settings.json")?.contains("\"deviceId\": \"${first}\"") {
+        return "no device id was stored"
     }
     if device_id_in(dir) != Result.Ok(first) {
         return "the device id changed"
     }
-    std.sys.write_text("${dir}/device-id", "not a uuid")?
-    if !is_uuid(device_id_in(dir).unwrap_or("")) { "a damaged device id was kept" } else { "" }
+    std.sys.write_text("${dir}/settings.json", "{ damaged")?
+    if device_id_in(dir).is_ok() || std.sys.Fs.read_text("${dir}/settings.json")? != "{ damaged" { "a damaged settings file was used" } else { "" }
 }
 
-test "the device id is stable and private" {
+test "the device id is stable and kept in settings.json" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("pi-login")?
         let root = dir.path().clone()
-        let outcome = try disk_device_id(root)
+        let outcome = disk_device_id(root) catch { _ => "a file could not be read" }
+        std.r#test.TempDir.close(move dir)?
+        assert outcome == ""
+    }
+}
+
+priv fn disk_lock_rules(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "${root}/a.lock"
+    let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: std.sys.Clock.wall().ns - TYPESCRIPT_STALE_NS * 2 } }
+    std.sys.Fs.create_dir_mode(path, 0o777)?
+    match move pi_provider.FileLock.try_acquire(path, 10_000) {
+        Result.Ok(lock) => {
+            pi_provider.FileLock.release(move lock)
+            return "a held lock was taken"
+        },
+        Result.Err(_) => (),
+    }
+    std.sys.Fs.set_times(path, old, old)?
+    match move pi_provider.FileLock.try_acquire(path, 10_000) {
+        Result.Ok(lock) => {
+            let held = lock.is_held()
+            std.sys.Fs.set_times(path, old, old) ?? ()
+            let lost = !lock.is_held()
+            pi_provider.FileLock.release(move lock)
+            if !held || !lost || !(std.sys.Fs.exists(path) ?? false) {
+                return "a lock taken over by another process was removed"
+            }
+        },
+        Result.Err(_) => return "a stale lock was not taken over",
+    }
+    std.sys.Fs.remove(path)?
+    std.sys.write_text(path, "")?
+    match move pi_provider.FileLock.try_acquire(path, 10_000) {
+        Result.Ok(lock) => {
+            pi_provider.FileLock.release(move lock)
+            return "a plain file was taken as a lock"
+        },
+        Result.Err(error) => if error is .Busy { return "a plain file looks like a held lock" },
+    }
+    if std.sys.Fs.exists(path)? { "" } else { "a plain file was removed" }
+}
+
+test "a lock folder is taken over only when stale and never removed for its new owner" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pi-login")?
+        let root = dir.path().clone()
+        let outcome = try disk_lock_rules(root)
         std.r#test.TempDir.close(move dir)?
         assert outcome == Result.Ok("")
     }

@@ -6,6 +6,26 @@ const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(scriptDirectory, "../../../..");
 const dataDirectory = join(repositoryRoot, "packages/ai/src/providers/data");
 const outputPath = join(scriptDirectory, "catalog_data.blood");
+const traitsPath = join(scriptDirectory, "catalog_traits.blood");
+const compatNames = [
+	"supportsReasoningEffort",
+	"maxTokensField",
+	"thinkingFormat",
+	"thinkingTokenBudgetField",
+	"requiresReasoningContentOnAssistantMessages",
+	"chatTemplateKwargs",
+	"chatTemplateArgs",
+	"forceAdaptiveThinking",
+	"supportsMidConvoEffort",
+	"supportsTemperature",
+	"supportsReasoningReplay",
+	"allowEmptySignature",
+	"thinkingConfig",
+	"sendSessionAffinityHeaders",
+	"sessionAffinityFormat",
+	"promptCacheKeyMode",
+	"supportsLongCacheRetention",
+];
 
 const providerProfiles = [
 	{
@@ -97,14 +117,6 @@ const providerProfiles = [
 		supportsOAuth: true,
 	},
 	{
-		id: "google-vertex",
-		name: "Google Vertex AI",
-		apiDefault: "google-vertex",
-		baseUrl: "https://{location}-aiplatform.googleapis.com",
-		envApiKey: "GOOGLE_CLOUD_API_KEY",
-		supportsOAuth: false,
-	},
-	{
 		id: "google",
 		name: "Google",
 		apiDefault: "google-generative-ai",
@@ -113,12 +125,12 @@ const providerProfiles = [
 		supportsOAuth: false,
 	},
 	{
-		id: "google-ai-ultra",
-		name: "Google AI Ultra plan",
-		apiDefault: "google-interactions",
-		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-		envApiKey: "",
-		supportsOAuth: true,
+		id: "google-vertex",
+		name: "Google Vertex AI",
+		apiDefault: "google-vertex",
+		baseUrl: "https://{location}-aiplatform.googleapis.com",
+		envApiKey: "GOOGLE_CLOUD_API_KEY",
+		supportsOAuth: false,
 	},
 	{
 		id: "groq",
@@ -153,19 +165,19 @@ const providerProfiles = [
 		supportsOAuth: true,
 	},
 	{
-		id: "minimax-cn",
-		name: "MiniMax CN",
-		apiDefault: "anthropic-messages",
-		baseUrl: "https://api.minimaxi.com/anthropic",
-		envApiKey: "MINIMAX_CN_API_KEY",
-		supportsOAuth: false,
-	},
-	{
 		id: "minimax",
 		name: "MiniMax",
 		apiDefault: "anthropic-messages",
 		baseUrl: "https://api.minimax.io/anthropic",
 		envApiKey: "MINIMAX_API_KEY",
+		supportsOAuth: false,
+	},
+	{
+		id: "minimax-cn",
+		name: "MiniMax CN",
+		apiDefault: "anthropic-messages",
+		baseUrl: "https://api.minimaxi.com/anthropic",
+		envApiKey: "MINIMAX_CN_API_KEY",
 		supportsOAuth: false,
 	},
 	{
@@ -177,18 +189,18 @@ const providerProfiles = [
 		supportsOAuth: false,
 	},
 	{
-		id: "moonshotai-cn",
-		name: "Moonshot AI CN",
-		apiDefault: "openai-completions",
-		baseUrl: "https://api.moonshot.cn/v1",
-		envApiKey: "MOONSHOT_API_KEY",
-		supportsOAuth: false,
-	},
-	{
 		id: "moonshotai",
 		name: "Moonshot AI",
 		apiDefault: "openai-completions",
 		baseUrl: "https://api.moonshot.ai/v1",
+		envApiKey: "MOONSHOT_API_KEY",
+		supportsOAuth: false,
+	},
+	{
+		id: "moonshotai-cn",
+		name: "Moonshot AI CN",
+		apiDefault: "openai-completions",
+		baseUrl: "https://api.moonshot.cn/v1",
 		envApiKey: "MOONSHOT_API_KEY",
 		supportsOAuth: false,
 	},
@@ -201,14 +213,6 @@ const providerProfiles = [
 		supportsOAuth: false,
 	},
 	{
-		id: "openai-codex",
-		name: "OpenAI Codex",
-		apiDefault: "openai-codex-responses",
-		baseUrl: "https://chatgpt.com/backend-api",
-		envApiKey: "",
-		supportsOAuth: true,
-	},
-	{
 		id: "openai",
 		name: "OpenAI",
 		apiDefault: "openai-responses",
@@ -217,12 +221,12 @@ const providerProfiles = [
 		supportsOAuth: true,
 	},
 	{
-		id: "opencode-go",
-		name: "OpenCode Go",
-		apiDefault: "openai-completions",
-		baseUrl: "https://opencode.ai/inference/go/openai/v1",
-		envApiKey: "OPENCODE_API_KEY",
-		supportsOAuth: false,
+		id: "openai-codex",
+		name: "OpenAI Codex",
+		apiDefault: "openai-codex-responses",
+		baseUrl: "https://chatgpt.com/backend-api",
+		envApiKey: "",
+		supportsOAuth: true,
 	},
 	{
 		id: "opencode",
@@ -233,12 +237,28 @@ const providerProfiles = [
 		supportsOAuth: false,
 	},
 	{
+		id: "opencode-go",
+		name: "OpenCode Go",
+		apiDefault: "openai-completions",
+		baseUrl: "https://opencode.ai/inference/go/openai/v1",
+		envApiKey: "OPENCODE_API_KEY",
+		supportsOAuth: false,
+	},
+	{
 		id: "openrouter",
 		name: "OpenRouter",
 		apiDefault: "openai-completions",
 		baseUrl: "https://openrouter.ai/api/v1",
 		envApiKey: "OPENROUTER_API_KEY",
 		supportsOAuth: true,
+	},
+	{
+		id: "qwen-token-plan",
+		name: "Qwen Token Plan Team",
+		apiDefault: "openai-completions",
+		baseUrl: "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+		envApiKey: "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+		supportsOAuth: false,
 	},
 	{
 		id: "qwen-token-plan-cn",
@@ -262,14 +282,6 @@ const providerProfiles = [
 		apiDefault: "openai-completions",
 		baseUrl: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
 		envApiKey: "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
-		supportsOAuth: false,
-	},
-	{
-		id: "qwen-token-plan",
-		name: "Qwen Token Plan Team",
-		apiDefault: "openai-completions",
-		baseUrl: "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
-		envApiKey: "QWEN_TOKEN_PLAN_TEAM_API_KEY",
 		supportsOAuth: false,
 	},
 	{
@@ -313,6 +325,14 @@ const providerProfiles = [
 		supportsOAuth: true,
 	},
 	{
+		id: "xiaomi",
+		name: "Xiaomi",
+		apiDefault: "openai-completions",
+		baseUrl: "https://api.xiaomimimo.com/v1",
+		envApiKey: "XIAOMI_API_KEY",
+		supportsOAuth: false,
+	},
+	{
 		id: "xiaomi-token-plan-ams",
 		name: "Xiaomi Token Plan AMS",
 		apiDefault: "openai-completions",
@@ -337,11 +357,11 @@ const providerProfiles = [
 		supportsOAuth: false,
 	},
 	{
-		id: "xiaomi",
-		name: "Xiaomi",
+		id: "zai",
+		name: "Z.AI",
 		apiDefault: "openai-completions",
-		baseUrl: "https://api.xiaomimimo.com/v1",
-		envApiKey: "XIAOMI_API_KEY",
+		baseUrl: "https://api.z.ai/api/coding/paas/v4",
+		envApiKey: "ZAI_API_KEY",
 		supportsOAuth: false,
 	},
 	{
@@ -353,12 +373,12 @@ const providerProfiles = [
 		supportsOAuth: false,
 	},
 	{
-		id: "zai",
-		name: "Z.AI",
-		apiDefault: "openai-completions",
-		baseUrl: "https://api.z.ai/api/coding/paas/v4",
-		envApiKey: "ZAI_API_KEY",
-		supportsOAuth: false,
+		id: "google-ai-ultra",
+		name: "Google AI Ultra plan",
+		apiDefault: "google-interactions",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		envApiKey: "",
+		supportsOAuth: true,
 	},
 ];
 
@@ -395,13 +415,18 @@ for (const profile of providerProfiles) {
 
 const chatModelsByProvider = new Map();
 const seenModels = new Set();
+const otherModels = [];
 let totalChatModels = 0;
 
 for (const fileName of readdirSync(dataDirectory).filter((name) => name.endsWith(".json")).sort()) {
 	const data = JSON.parse(readFileSync(join(dataDirectory, fileName), "utf8"));
 	for (const models of Object.values(data)) {
 		for (const model of Object.values(models)) {
-			if (model.type !== "chat") continue;
+			if (model.type !== "chat") {
+				if (/["\s]/.test(model.id)) throw new Error(`Unsupported model id ${model.provider}/${model.id}`);
+				otherModels.push(`${model.provider}/${model.type}/${model.id}`);
+				continue;
+			}
 			if (!profileIds.has(model.provider)) throw new Error(`Unknown provider ${model.provider} in ${fileName}`);
 			const key = `${model.provider}/${model.id}`;
 			if (seenModels.has(key)) throw new Error(`Duplicate chat model ${key}`);
@@ -563,6 +588,43 @@ lines.push("}");
 lines.push("");
 
 writeFileSync(outputPath, lines.join("\n"), "utf8");
+
+const traitIndexes = new Map();
+const traitLines = [];
+for (const models of chatModelsByProvider.values()) {
+	for (const model of models) {
+		const compat = Object.fromEntries(
+			compatNames.filter((name) => model.compat?.[name] !== undefined).map((name) => [name, model.compat[name]]),
+		);
+		const traits = JSON.stringify({
+			...(model.thinkingLevelMap && { thinkingLevelMap: model.thinkingLevelMap }),
+			...(Object.keys(compat).length > 0 && { compat }),
+			...(model.headers && { headers: model.headers }),
+		});
+		if (traits === "{}") continue;
+		if (traits.includes('"#')) throw new Error(`Traits of ${model.provider}/${model.id} end a raw string`);
+		if (/[\s=]/.test(model.id)) throw new Error(`Unsupported model id ${model.provider}/${model.id}`);
+		if (!traitIndexes.has(traits)) traitIndexes.set(traits, traitIndexes.size);
+		traitLines.push(`${model.provider}/${model.id}=${traitIndexes.get(traits)}`);
+	}
+}
+writeFileSync(
+	traitsPath,
+	[
+		"namespace pi_provider",
+		"",
+		`priv const CATALOG_TRAITS: [str; ${traitIndexes.size}] = [`,
+		...[...traitIndexes.keys()].map((traits) => `    r#"${traits}"#,`),
+		"]",
+		"",
+		`priv const CATALOG_TRAIT_INDEXES: str = r#"\n${traitLines.join("\n")}\n"#`,
+		"",
+		`priv const CATALOG_OTHER_MODELS: str = r#"\n${otherModels.join("\n")}\n"#`,
+		"",
+	].join("\n"),
+	"utf8",
+);
+console.log(`wrote ${traitIndexes.size} trait sets for ${traitLines.length} models to ${traitsPath}`);
 console.log(
 	`wrote ${providerProfiles.length} providers and ${totalChatModels} chat models to ${outputPath}`,
 );

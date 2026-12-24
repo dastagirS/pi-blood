@@ -1,0 +1,840 @@
+namespace pi_coding_agent
+
+priv const EXPORT_TEST_ROUNDS: u64 = 3_000
+priv const EXPORT_TEST_KEY: str = "radius-SECRET-key"
+priv const EXPORT_TEST_PAGE: str = "coding-agent/src/core/export-html"
+
+bundle ExportTestHost = {
+    std.sys.SystemFs,
+    std.sys.Env.Test,
+    std.sys.Clock.Live,
+    std.sys.Poll.Live,
+    std.sys.Stdio.Null,
+    std.sys.Tty.Live,
+    std.sys.SystemProcess,
+    std.sys.Net.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    http.LiteralLookup,
+    http.TlsNone,
+    tui_native.NativePlatform.Unavailable
+}
+
+priv struct ExportGateway {
+    listener: std.os.Fd
+    peers: Vec<std.os.Fd>
+    received: std.bytes.Bytes
+    reply: str
+    connections: u64
+    answered: bool
+}
+
+priv fn export_gateway(status: str, body: str) -> ExportGateway needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    ExportGateway {
+        listener,
+        peers: Vec.new_linear<std.os.Fd>(),
+        received: std.bytes.Bytes.new(),
+        reply: if status.is_empty() { "" } else { login_reply(status, body) },
+        connections: 0,
+        answered: false,
+    }
+}
+
+priv fn close_export_gateway(move gateway: ExportGateway) needs { std.sys.Net } {
+    let ExportGateway { listener, peers, .. } = move gateway
+    std.sys.Net.close_quiet(move listener)
+    Vec.drain_with<std.os.Fd>(move peers, { move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+priv fn export_origin(gateway: view ExportGateway) -> str needs { std.sys.Net } {
+    "http://127.0.0.1:${std.sys.Net.local_port(gateway.listener) ?? 0}"
+}
+
+priv fn read_export_peer(mut gateway: ExportGateway, fd: view std.os.Fd) needs { std.sys.Net } {
+    let count: u64 = try {
+        std.sys.Net.recv_upto(fd, mut gateway.received, 1_048_576)?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    if count > 0 && !gateway.answered && !gateway.reply.is_empty() && login_request_is_whole(gateway.received) {
+        gateway.answered = true
+        std.sys.Net.send(fd, gateway.reply) ?? ()
+    }
+}
+
+priv fn pump_export_gateway(mut gateway: ExportGateway) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.accept_nonblocking(gateway.listener)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match move accepted {
+        Option.Some(fd) => {
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            gateway.connections += 1
+            gateway.peers.push_linear(move fd)
+        },
+        Option.None => (),
+    }
+    let peers = std.mem.replace<Vec<std.os.Fd>>(mut gateway.peers, Vec.new_linear<std.os.Fd>())
+    Vec.drain_with<std.os.Fd>(move peers, { move fd =>
+        read_export_peer(mut gateway, fd)
+        gateway.peers.push_linear(move fd)
+    })
+}
+
+priv fn export_app(root: str, filled: bool) -> CodingApp needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } fails { std.sys.IoError, std.Malformed } {
+    for name in ["ws", "agent", "tmp"] {
+        std.sys.Fs.make_dir_all("${root}/${name}")?
+    }
+    std.sys.Env.Test.set("HOME", root)
+    std.sys.Env.Test.set("TMPDIR", "${root}/tmp")
+    std.sys.Env.Test.set(pi_provider.BLOOD_AGENT_DIR_ENV, "${root}/agent")
+    let config = pi_coding_core.AppConfig.default("${root}/ws")
+    config.session_id = "shared"
+    let app = CodingApp.new(pi_tui.Terminal.memory(200, 90), config, 1)
+    app.ui.screen.start(1)
+    app.export_feature.gh_program = "${root}/no-gh"
+    app.export_feature.share_gateway = "http://127.0.0.1:9"
+    app.assets.page_html = std.sys.Fs.read_text("${EXPORT_TEST_PAGE}/template.html")?
+    app.assets.page_css = std.sys.Fs.read_text("${EXPORT_TEST_PAGE}/template.css")?
+    app.assets.page_js = std.sys.Fs.read_text("${EXPORT_TEST_PAGE}/template.js")?
+    app.assets.marked_js = std.sys.Fs.read_text("${EXPORT_TEST_PAGE}/vendor/marked.min.js")?
+    app.assets.marked_cjk_js = std.sys.Fs.read_text("${EXPORT_TEST_PAGE}/vendor/marked-cjk-friendly.min.js")?
+    app.assets.highlight_js = std.sys.Fs.read_text("${EXPORT_TEST_PAGE}/vendor/highlight.min.js")?
+    if filled {
+        app.session.record_user_message("hello transcript-SECRET </script><script>alert(1)</script>", 2)
+        let _ = app.session.record_assistant_result(pi_provider.ProviderStreamResult { text: "hi there" }, 3)
+    }
+    app
+}
+
+priv fn store_radius_key() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let _ = pi_provider.set_auth_credential(pi_provider.Credential.api_key("radius", EXPORT_TEST_KEY)).is_ok()
+}
+
+priv fn fake_gh(root: str, status: str, create: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${root}/gh"
+    std.sys.write_text(path, "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '${root}/gh.log'\nif [ \"$$1\" = auth ]; then ${status}; fi\ncp \"$$4\" '${root}/gist.html'\n${create}\n")?
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.set_file_mode(file, 0o700)?
+    path
+}
+
+priv fn drive_export(mut app: CodingApp, mut gateway: ExportGateway) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    for _ in 0..EXPORT_TEST_ROUNDS {
+        app.poll_export(pi_tui.runtime_now_ms())
+        pump_export_gateway(mut gateway)
+        if app.export_feature.job == ExportJob.Idle {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn plain_text(drawn: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(drawn.len())
+    let at: u64 = 0
+    while at < drawn.len() {
+        let byte = drawn.byte(at)
+        at += 1
+        if byte == 0x1b && at < drawn.len() {
+            let is_command = drawn.byte(at) == ']' || drawn.byte(at) == '_'
+            at += 1
+            while at < drawn.len() {
+                let next = drawn.byte(at)
+                at += 1
+                if is_command && next == 0x1b {
+                    at += 1
+                    break
+                }
+                if (is_command && next == 0x07) || (!is_command && next >= '@' && next <= '~') {
+                    break
+                }
+            }
+        } else if byte > ' ' && byte != '`' {
+            out.push_byte(byte)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn export_said(mut app: CodingApp, text: str) -> bool needs { std.sys.Clock } {
+    plain_text(login_drawn(mut app)).contains(plain_text(text))
+}
+
+priv fn temp_is_empty(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("${root}/tmp")?.is_empty()
+}
+
+priv fn answer_bug(mut app: CodingApp, answers: [(str, str)]) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    for pair in answers {
+        app.answer_export_request(pair.0, Option.Some(pair.1.clone()), pi_tui.runtime_now_ms())
+    }
+}
+
+test "export writes the page by default and replaces an older one" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-export")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let page_path = "${root}/ws/pi-session-shared.html"
+        std.sys.write_text(page_path, "old")?
+        assert app.run_export_command("export", "", 5)
+        let page = std.sys.Fs.read_text(page_path)?
+        assert page.contains("<script id=\"session-data\" type=\"application/json\">")
+        assert !page.contains("alert(1)")
+        assert export_said(mut app, "Session exported to: `${page_path}`")
+        assert app.run_export_command("export", "\"a b.html\" rest", 6)
+        assert std.sys.Fs.exists("${root}/ws/a b.html")?
+        assert app.run_export_command("export", "new/dir/out.jsonl", 7)
+        assert std.sys.Fs.read_text("${root}/ws/new/dir/out.jsonl")?.starts_with("{\"type\":\"session\",\"version\":3,")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "export explains why it cannot write a page" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-export")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, false)?
+        assert app.run_export_command("export", "", 5)
+        assert export_said(mut app, "Failed to export session: Nothing to export yet - start a conversation first")
+        app.session.record_user_message("hello", 2)
+        app.assets = pi_agent_assets.AppAssets {}
+        assert app.run_export_command("export", "", 6)
+        assert export_said(mut app, "Failed to export session: The page template is missing from this build")
+        assert app.run_export_command("export", "none/out.html", 7)
+        assert !std.sys.Fs.exists("${root}/ws/pi-session-shared.html")?
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "share uploads to the gateway only after the command and cleans up" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-share")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let gateway = export_gateway("201 Created", "{\"artifact\":{\"canonical_url\":\"https://radius.example/a/1\"}}")?
+        defer close_export_gateway(move gateway)
+        app.export_feature.share_gateway = export_origin(gateway)
+        store_radius_key()
+        drive_export(mut app, mut gateway)
+        assert gateway.connections == 0
+        assert app.run_export_command("share", "", 5)
+        assert app.export_feature.job == ExportJob.ShareUpload
+        drive_export(mut app, mut gateway)
+        assert export_said(mut app, "Share URL: https://radius.example/a/1")
+        let request = std.text.from_utf8_lossy(gateway.received.view_of())
+        assert request.starts_with("POST /v1/artifacts?visibility=organization&title=Pi+session HTTP/1.1\r\n")
+        assert request.contains("Bearer ${EXPORT_TEST_KEY}")
+        assert request.contains("application/x-ndjson")
+        assert request.contains("\"customType\":\"pi.share\"")
+        assert temp_is_empty(root)?
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None
+        app.release_session()
+    }
+}
+
+test "share reports a gateway error and cleans up" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-share")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let gateway = export_gateway("403 Forbidden", "{\"error\":\"no seat\"}")?
+        defer close_export_gateway(move gateway)
+        app.export_feature.share_gateway = export_origin(gateway)
+        store_radius_key()
+        assert app.run_export_command("share", "", 5)
+        drive_export(mut app, mut gateway)
+        assert export_said(mut app, "Failed to upload Radius artifact: no seat")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "escape cancels a running share and cleans up" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-share")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let gateway = export_gateway("", "")?
+        defer close_export_gateway(move gateway)
+        app.export_feature.share_gateway = export_origin(gateway)
+        store_radius_key()
+        assert app.run_export_command("share", "", 5)
+        app.poll_export(6)
+        assert !temp_is_empty(root)?
+        login_press(mut app, ["\u{1b}"])
+        assert app.export_feature.job == ExportJob.Idle
+        assert !app.export_feature.upload.is_active()
+        assert export_said(mut app, "Share cancelled")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "share falls back to a private gist and shows both addresses" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-gist")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let gateway = export_gateway("200 OK", "{}")?
+        defer close_export_gateway(move gateway)
+        app.export_feature.share_gateway = export_origin(gateway)
+        app.export_feature.gh_program = fake_gh(root, "exit 0", "echo https://gist.github.com/me/abc123")?
+        assert app.run_export_command("share", "", 5)
+        drive_export(mut app, mut gateway)
+        assert export_said(mut app, "Share URL: https://pi.dev/session/#abc123")
+        assert export_said(mut app, "Gist: https://gist.github.com/me/abc123")
+        let calls = std.text.lines(std.sys.Fs.read_text("${root}/gh.log")?)
+        assert calls.len() == 2
+        assert calls[0] == "auth status"
+        assert calls[1].starts_with("gist create --public=false ${root}/tmp/pi-share-") && calls[1].ends_with("/session.html")
+        assert std.sys.Fs.read_text("${root}/gist.html")?.contains("<title>Session Export</title>")
+        assert gateway.connections == 0
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "gist sharing reports each failure and cleans up" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-gist")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let gateway = export_gateway("200 OK", "{}")?
+        defer close_export_gateway(move gateway)
+        assert app.run_export_command("share", "", 5)
+        assert export_said(mut app, "GitHub CLI (gh) is not installed. Install it from https://cli.github.com/")
+        assert temp_is_empty(root)?
+        app.export_feature.gh_program = fake_gh(root, "exit 1", "")?
+        assert app.run_export_command("share", "", 6)
+        drive_export(mut app, mut gateway)
+        assert export_said(mut app, "GitHub CLI is not logged in. Run 'gh auth login' first.")
+        assert temp_is_empty(root)?
+        app.export_feature.gh_program = fake_gh(root, "exit 0", "echo 'rate limited' >&2; exit 4")?
+        assert app.run_export_command("share", "", 7)
+        drive_export(mut app, mut gateway)
+        assert export_said(mut app, "Failed to create gist: rate limited")
+        assert temp_is_empty(root)?
+        app.export_feature.gh_program = fake_gh(root, "exit 0", "exit 0")?
+        assert app.run_export_command("share", "", 8)
+        drive_export(mut app, mut gateway)
+        assert export_said(mut app, "Failed to parse gist ID from gh output")
+        app.export_feature.gh_program = fake_gh(root, "sleep 30", "exit 0")?
+        assert app.run_export_command("share", "", 9)
+        app.poll_export(10)
+        login_press(mut app, ["\u{1b}"])
+        assert !app.export_feature.program.is_active()
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "bug report sends nothing before the final choice" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-bug")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let gateway = export_gateway("200 OK", "{\"ok\":true,\"bug_report\":{\"id\":\"R-77\"}}")?
+        defer close_export_gateway(move gateway)
+        std.sys.Env.Test.set("PI_RADIUS_GATEWAY", export_origin(gateway))
+        assert app.run_export_command("bug", "it broke", 5)
+        assert export_said(mut app, "not shared publicly")
+        assert export_said(mut app, "it broke")
+        answer_bug(mut app, [("export:bug-hint", "it broke"), ("export:bug-transcript", "no"), ("export:bug-summary", "no")])
+        drive_export(mut app, mut gateway)
+        assert gateway.connections == 0
+        assert app.export_feature.bug.files.is_empty()
+        assert export_said(mut app, "127.0.0.1")
+        app.answer_export_request("export:bug-delivery", Option.None, 6)
+        drive_export(mut app, mut gateway)
+        assert gateway.connections == 0
+        assert export_said(mut app, "Bug report cancelled")
+        answer_bug(mut app, [("export:bug-hint", "it broke"), ("export:bug-transcript", "no"), ("export:bug-summary", "no"), ("export:bug-delivery", "upload")])
+        drive_export(mut app, mut gateway)
+        assert gateway.connections == 1
+        assert export_said(mut app, "Bug report uploaded. Report ID: R-77")
+        let request = std.text.from_utf8_lossy(gateway.received.view_of())
+        assert request.starts_with("POST /v1/bug-reports HTTP/1.1\r\n")
+        assert request.contains("name=\"report.json\"; filename=\"report.json\"")
+        assert !request.contains("transcript-SECRET")
+        assert !std.text.ascii_lower_str(request).contains("authorization: bearer")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "bug report keeps the line breaks of a pasted description" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-bug")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        assert app.run_export_command("bug", "it broke:", 5)
+        login_press(mut app, [pi_tui.paste_input_sequence("\nfirst\nsecond"), "\r"])
+        let hint = app.export_feature.bug.hint.clone()
+        app.release_session()
+        assert hint == "it broke:\nfirst\nsecond"
+    }
+}
+
+test "a failed bug upload can be saved as a zip that unzip opens" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-bug")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let gateway = export_gateway("413 Payload Too Large", "{\"ok\":false,\"description\":\"too large\"}")?
+        defer close_export_gateway(move gateway)
+        std.sys.Env.Test.set("PI_RADIUS_GATEWAY", export_origin(gateway))
+        std.sys.Env.Test.set("PI_TEST_TOKEN", "environment-SECRET")
+        std.sys.write_text("${root}/agent/settings.json", "{\"theme\":\"dark\",\"apiKey\":\"settings-SECRET\"}")?
+        std.sys.write_text("${root}/agent/crashes.json", "[{\"timestamp\":\"t\",\"message\":\"crashed\"}]")?
+        assert app.run_export_command("bug", "", 5)
+        answer_bug(mut app, [("export:bug-hint", ""), ("export:bug-transcript", "yes"), ("export:bug-delivery", "upload")])
+        drive_export(mut app, mut gateway)
+        assert export_said(mut app, "too large")
+        assert std.sys.Fs.exists("${root}/agent/crashes.json")?
+        let path = "${root}/ws/${pi_agent_export.archive_name(app.export_feature.bug.id)}"
+        answer_bug(mut app, [("export:bug-fallback", "zip")])
+        assert export_said(mut app, "Bug report exported to: `${path}`")
+        assert !std.sys.Fs.exists("${root}/agent/crashes.json")?
+        let unzip = std.sys.command("unzip")
+        std.sys.arg(mut unzip, "-p")
+        std.sys.arg(mut unzip, path)
+        let text = std.sys.Process.run(unzip)?.stdout
+        assert text.contains("\"implementation\": \"blood\"")
+        assert text.contains("PI_TEST_TOKEN")
+        assert text.contains("crashed")
+        assert text.contains("hello transcript-SECRET")
+        assert !text.contains("settings-SECRET")
+        assert !text.contains("environment-SECRET")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "offline mode refuses the upload and still writes the zip" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-bug")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, false)?
+        let gateway = export_gateway("200 OK", "{}")?
+        defer close_export_gateway(move gateway)
+        std.sys.Env.Test.set("PI_RADIUS_GATEWAY", export_origin(gateway))
+        std.sys.Env.Test.set("PI_OFFLINE", "1")
+        answer_bug(mut app, [("export:bug-hint", ""), ("export:bug-transcript", "no"), ("export:bug-summary", "no"), ("export:bug-delivery", "upload")])
+        assert export_said(mut app, "Uploading bug reports requires online mode. Use Export as Zip instead.")
+        answer_bug(mut app, [("export:bug-hint", ""), ("export:bug-transcript", "no"), ("export:bug-summary", "no"), ("export:bug-delivery", "zip")])
+        drive_export(mut app, mut gateway)
+        assert gateway.connections == 0
+        assert export_said(mut app, "Bug report exported to: ")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "bug report attaches a written summary and keeps the transcript out" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-bug")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        answer_bug(mut app, [("export:bug-hint", "it broke"), ("export:bug-transcript", "no"), ("export:bug-summary", "yes"), ("export:bug-delivery", "zip")])
+        assert export_said(mut app, "Bug report exported to: ")
+        let archives = Vec.new<str>()
+        for entry in std.sys.Fs.list("${root}/ws")? {
+            if entry.name.ends_with(".zip") {
+                archives.push(entry.name.clone())
+            }
+        }
+        assert archives.len() == 1
+        let unzip = std.sys.command("unzip")
+        std.sys.arg(mut unzip, "-l")
+        std.sys.arg(mut unzip, "${root}/ws/${archives[0]}")
+        let listing = std.sys.Process.run(unzip)?.stdout
+        assert listing.contains("summary.md")
+        assert !listing.contains("session.jsonl")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "escape cancels a running bug upload" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-bug")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let gateway = export_gateway("", "")?
+        defer close_export_gateway(move gateway)
+        std.sys.Env.Test.set("PI_RADIUS_GATEWAY", export_origin(gateway))
+        answer_bug(mut app, [("export:bug-hint", ""), ("export:bug-transcript", "no"), ("export:bug-summary", "no"), ("export:bug-delivery", "upload")])
+        app.poll_export(6)
+        assert app.export_feature.job == ExportJob.BugUpload
+        login_press(mut app, ["\u{1b}"])
+        assert app.export_feature.job == ExportJob.Idle
+        assert !app.export_feature.upload.is_active()
+        assert app.export_feature.bug.files.is_empty()
+        assert export_said(mut app, "Bug report cancelled")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "closing the app during a share stops it and cleans up" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-share")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        app.export_feature.gh_program = fake_gh(root, "sleep 30", "exit 0")?
+        assert app.run_export_command("share", "", 5)
+        app.poll_export(6)
+        assert app.export_feature.program.is_active()
+        app.stop_export()
+        assert !app.export_feature.program.is_active()
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "export never replaces a saved session" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-export")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        app.persist_session()
+        let sessions = app.store.directory.clone()
+        let saved = "${sessions}/older.jsonl"
+        std.sys.write_text(saved, "older session")?
+        assert app.run_export_command("export", saved, 5)
+        assert std.sys.Fs.read_text(saved)? == "older session"
+        assert export_said(mut app, "is a saved session and is not replaced")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "share stops with a reason when the radius sign-in cannot be renewed" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-share")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let gateway = export_gateway("200 OK", "{}")?
+        defer close_export_gateway(move gateway)
+        let origin = export_origin(gateway)
+        std.sys.Env.Test.set("PI_RADIUS_GATEWAY", origin)
+        app.export_feature.share_gateway = origin
+        let expired = pi_provider.Credential.OAuth { provider: "radius", access: "old-SECRET", refresh: "refresh-SECRET", expires: 1, account: "", extra: [pi_provider.AuthJsonField { name: "gateway", value_json: "\"https://other.example\"" }] }
+        assert pi_provider.set_auth_credential(expired).is_ok()
+        assert app.run_export_command("share", "", 5)
+        assert app.export_feature.job == ExportJob.ShareRenewal
+        for _ in 0..EXPORT_TEST_ROUNDS {
+            app.poll_login(6)
+            app.poll_export(6)
+            if app.export_feature.job == ExportJob.Idle {
+                break
+            }
+        }
+        assert app.export_feature.job == ExportJob.Idle
+        assert export_said(mut app, "Failed to upload Radius artifact: the Radius sign-in could not be renewed.")
+        assert !export_said(mut app, "old-SECRET")
+        assert !export_said(mut app, "refresh-SECRET")
+        pump_export_gateway(mut gateway)
+        assert gateway.connections == 0
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+priv const EXPORT_PI_SESSION: str = "{\"type\":\"session\",\"version\":3,\"id\":\"from-pi\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/ws\"}\n{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"from pi\",\"timestamp\":1}}\n"
+
+priv fn is_page(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path)?).contains("<title>Session Export</title>")
+}
+
+priv fn refuses_export(mut app: CodingApp, target: str, protected: str) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { std.sys.IoError } {
+    let before = std.sys.Fs.read(protected)?
+    app.ui.clear_transcript()
+    let _ = app.run_export_command("export", "\"${target}\"", 5)
+    let said = export_said(mut app, "is a saved session and is not replaced")
+    let untouched = std.sys.Fs.read(protected)? == before
+    said && untouched && std.sys.Fs.read(target)? == before
+}
+
+test "page export never replaces a file in the sessions folder" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-guard")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        app.persist_session()
+        let sessions = app.store.directory.clone()
+        let saved = "${sessions}/other.pi-session"
+        std.sys.write_text(saved, "other session")?
+        assert refuses_export(mut app, saved, saved)?
+        assert refuses_export(mut app, "${sessions}/../${std.path.file_name_in(.Posix, sessions)?}/other.pi-session", saved)?
+        std.sys.Fs.symlink(sessions, "${root}/ws/folder-link")?
+        assert refuses_export(mut app, "${root}/ws/folder-link/other.pi-session", saved)?
+        std.sys.Fs.symlink(saved, "${root}/ws/file-link.html")?
+        assert refuses_export(mut app, "${root}/ws/file-link.html", saved)?
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "page export over a hard link leaves the saved session unchanged" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-guard")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        app.persist_session()
+        let saved = "${app.store.directory}/other.pi-session"
+        std.sys.write_text(saved, "other session")?
+        let link = "${root}/ws/hard-link.html"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(saved), std.path.OsPath.from_str(link))?
+        assert app.run_export_command("export", link, 5)
+        assert is_page(link)?
+        assert std.sys.Fs.read_text(saved)? == "other session"
+        app.release_session()
+    }
+}
+
+test "page export never replaces the pi file the session was opened from" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-guard")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, false)?
+        let source = "${root}/ws/original.html"
+        std.sys.write_text(source, EXPORT_PI_SESSION)?
+        let imported = app.store.import_pi(source, pi_coding_core.PiImportOptions {})?
+        assert app.switch_session(imported.id, 4)
+        assert app.session.messages.len() == 1
+        assert refuses_export(mut app, source, source)?
+        std.sys.Fs.symlink(source, "${root}/ws/link.html")?
+        assert refuses_export(mut app, "${root}/ws/link.html", source)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str("${root}/ws/hard.html"))?
+        assert refuses_export(mut app, "${root}/ws/hard.html", source)?
+        app.release_session()
+    }
+}
+
+test "page export still replaces any other file and follows its link" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-guard")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        let plain = "${root}/ws/plain.html"
+        std.sys.write_text(plain, "old")?
+        std.sys.Fs.symlink(plain, "${root}/ws/plain-link.html")?
+        assert app.run_export_command("export", "plain-link.html", 5)
+        assert is_page(plain)?
+        assert std.sys.Fs.lstat("${root}/ws/plain-link.html")?.kind is .Symlink
+        assert app.run_export_command("export", "missing/page.html", 6)
+        assert !std.sys.Fs.exists("${root}/ws/missing")?
+        app.release_session()
+    }
+}
+
+test "jsonl export over a hard link leaves the saved session unchanged" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-guard")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        app.persist_session()
+        let saved = "${app.store.directory}/other.pi-session"
+        std.sys.write_text(saved, "other session")?
+        let link = "${root}/ws/hard-link.jsonl"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(saved), std.path.OsPath.from_str(link))?
+        assert app.run_export_command("export", link, 5)
+        assert std.sys.Fs.read_text(link)?.starts_with("{\"type\":\"session\",\"version\":3,")
+        assert std.sys.Fs.read_text(saved)? == "other session"
+        app.release_session()
+    }
+}
+
+priv const EXPORT_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+priv fn rich_reply() -> pi_provider.ProviderStreamResult {
+    pi_provider.ProviderStreamResult {
+        text: "firstsecond",
+        thinking: "why",
+        tool_calls: [pi_provider.ProviderToolCall { id: "c1", name: "read", arguments_json: "{\"path\":\"a\"}" }],
+        stop_reason: pi_provider.StopReason.ToolCalls,
+        usage: pi_provider.TokenUsage { input_tokens: 5, output_tokens: 6 },
+        reply: pi_provider.ReplyDetails {
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "claude-x",
+            response_id: "msg_1",
+            blocks: [
+                pi_provider.ReplyBlock { kind: .Text, length: 5, signature: "sig-text" },
+                pi_provider.ReplyBlock { kind: .Thinking, length: 3, signature: "sig-think" },
+                pi_provider.ReplyBlock { kind: .ToolCall, signature: "sig-call" },
+                pi_provider.ReplyBlock { kind: .Text, length: 6 },
+            ],
+        },
+    }
+}
+
+priv struct RichSessionFailed { reason: str }
+
+priv fn add_rich_turns(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { RichSessionFailed, std.Malformed } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(EXPORT_PNG), .Standard)?
+    match app.add_session_image("image/png", bytes, 10) {
+        Result.Ok(image) => app.session.record_user_message_with_images("look at this", [image.clone()], 11),
+        Result.Err(reason) => fail RichSessionFailed { reason: reason.clone() },
+    }
+    let _ = app.session.record_assistant_result(rich_reply(), 12)
+    app.session.record_user_message("abandoned question", 13)
+    app.persist_session()
+    let abandoned = app.session.messages[app.session.messages.len() - 1].id
+    app.answer_session_request(TREE_REQUEST, Option.Some("${BACK_CHOICE}${pi_coding_core.session_id_hex(abandoned)}"), 15)
+    if app.session.messages[app.session.messages.len() - 1].id == abandoned {
+        fail RichSessionFailed { reason: "could not go back in the tree" }
+    }
+    app.session.record_user_message("kept question", 16)
+    app.persist_session()
+}
+
+priv fn page_session(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let page = std.sys.Fs.read_text(path)?
+    let start = std.text.find(page, "type=\"application/json\">")? + "type=\"application/json\">".len()
+    let end = std.text.find_from(page, "<", start)?
+    std.text.from_utf8(std.enc.base64_decode_vec(std.bytes.of_str(page[start..end]), .Standard)?)?
+}
+
+test "exports carry images branches and reply details" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-rich")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        add_rich_turns(mut app)?
+        assert app.run_export_command("export", "rich.html", 20)
+        assert app.run_export_command("export", "rich.jsonl", 21)
+        let page = page_session("${root}/ws/rich.html")?
+        let branch = std.sys.Fs.read_text("${root}/ws/rich.jsonl")?
+        let blocks = "[{\"type\":\"text\",\"text\":\"first\",\"textSignature\":\"sig-text\"},{\"type\":\"thinking\",\"thinking\":\"why\",\"thinkingSignature\":\"sig-think\"},{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\",\"arguments\":{\"path\":\"a\"},\"thoughtSignature\":\"sig-call\"},{\"type\":\"text\",\"text\":\"second\"}]"
+        let image = "{\"type\":\"image\",\"data\":\"${EXPORT_PNG}\",\"mimeType\":\"image/png\"}"
+        for text in [page.clone(), branch.clone()] {
+            assert text.contains(blocks)
+            assert text.contains(image)
+            assert text.contains("\"responseId\":\"msg_1\"")
+            assert text.contains("kept question")
+        }
+        assert page.contains("abandoned question")
+        assert !branch.contains("abandoned question")
+        assert !export_said(mut app, "sig-text")
+        assert !export_said(mut app, "sig-think")
+        assert !export_said(mut app, "sig-call")
+        let leaf = pi_coding_core.session_id_hex(app.session.leaf())
+        assert page.contains("\"leafId\":\"${leaf}\"")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "a shared session carries its images and reply details but no other branch" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-rich")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = export_app(root, true)?
+        add_rich_turns(mut app)?
+        let gateway = export_gateway("201 Created", "{\"artifact\":{\"canonical_url\":\"https://radius.example/a/2\"}}")?
+        defer close_export_gateway(move gateway)
+        app.export_feature.share_gateway = export_origin(gateway)
+        store_radius_key()
+        assert app.run_export_command("share", "", 22)
+        drive_export(mut app, mut gateway)
+        assert export_said(mut app, "Share URL: https://radius.example/a/2")
+        let request = std.text.from_utf8_lossy(gateway.received.view_of())
+        assert request.contains(EXPORT_PNG)
+        assert request.contains("\"thinkingSignature\":\"sig-think\"")
+        assert !request.contains("abandoned question")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+priv fn builtin_page_colors(name: str) -> str {
+    let themes = pi_agent_resources.builtin_themes()
+    if pi_agent_resources.find_theme(themes, name) is .Some(theme) { pi_agent_export.page_colors(theme).variables } else { "" }
+}
+
+test "page colours follow the light or dark half of a theme pair" {
+    provide { ResourcesTestHost } {
+        let dark = builtin_page_colors("dark")
+        let light = builtin_page_colors("light")
+        assert !dark.is_empty() && !light.is_empty() && dark != light
+        assert export_theme_colors(started_app("{\"theme\":\"light\"}")?).variables == light
+        for choice in [("", dark.clone()), ("15;0", dark.clone()), ("15;8", dark.clone()), ("0;15", light.clone()), ("0;default;7", light.clone())] {
+            std.sys.Env.Test.set("COLORFGBG", choice.0)
+            assert export_theme_colors(started_app("{\"theme\":\"light/dark\"}")?).variables == choice.1
+            assert export_theme_colors(started_app("{\"theme\":\" light / dark \"}")?).variables == choice.1
+        }
+    }
+}
+
+priv fn one_color_theme(name: str, color: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    w.key("colors")
+    w.begin_object()
+    for theme in pi_agent_resources.builtin_themes() {
+        if theme.name == "dark" {
+            for entry in theme.colors {
+                w.field_str(entry.token, color)
+            }
+        }
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+test "page colours come from a theme file named in a pair" {
+    provide { ResourcesTestHost } {
+        put_file("${TEST_AGENT_DIR}/themes/mine.json", one_color_theme("mine", "#010203"))?
+        let app = started_app("{\"theme\":\"gone/mine\"}")?
+        assert app.settings_feature.active_theme == "mine"
+        assert export_theme_colors(app).variables.starts_with("--accent: #010203;")
+    }
+}
+
+test "page colours are the dark ones for a missing theme and the system theme" {
+    provide { ResourcesTestHost } {
+        std.sys.Env.Test.set("COLORFGBG", "0;15")
+        for settings in ["{}", "{\"theme\":\"system\"}", "{\"theme\":\"gone\"}", "{\"theme\":\"gone/dark\"}", "{\"theme\":\"a/b/c\"}", "{\"theme\":\"/light\"}"] {
+            let app = started_app(settings)?
+            assert app.settings_feature.active_theme == "system"
+            assert export_theme_colors(app).variables == builtin_page_colors("dark")
+        }
+    }
+}

@@ -40,6 +40,7 @@ priv enum Stage {
     MetaKey,
     RefreshLock,
     Refresh,
+    Store,
     Finished,
 }
 
@@ -77,6 +78,8 @@ pub struct LoginFlow {
     priv retries: u64 = 0,
     priv retry_until_ns: u64 = 0,
     priv refreshing: bool = false,
+    priv in_background: bool = false,
+    priv renewed: Option<pi_provider.Credential> = Option.None,
     priv device_id: str = "",
     priv client_id: str = "",
     priv client_secret: str = "",
@@ -227,6 +230,7 @@ priv fn wipe_secrets(mut flow: LoginFlow) {
     std.text.zeroize(mut flow.copilot.access)
     std.text.zeroize(mut flow.callback.state)
     std.text.zeroize(mut flow.user_code)
+    flow.renewed = Option.None
     match move std.mem.replace<Option<HttpSpec>>(mut flow.queued, Option.None) {
         Option.Some(spec) => std.text.zeroize(mut spec.body),
         Option.None => (),
@@ -278,6 +282,12 @@ pub fn LoginFlow.poll(mut flow: LoginFlow) -> LoginPhase
     match move std.hot.try_box_take<FlowIo>(flow.handle) {
         Option.Some(io) => {
             step(mut flow, mut io)
+            if flow.refreshing && flow.phase == LoginPhase.Failed {
+                let _ = uses_newer_sign_in(mut flow, io)
+            }
+            if flow.in_background {
+                release_lock(mut io)
+            }
             restore_io(mut flow, move io)
         },
         Option.None => fail_flow(mut flow, login_error(LoginErrorKind.Internal, "The login is no longer active")),
@@ -288,12 +298,28 @@ pub fn LoginFlow.poll(mut flow: LoginFlow) -> LoginPhase
 
 pub fn LoginFlow.cancel(mut flow: LoginFlow) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    if flow.stage == Stage.Finished || (flow.refreshing && flow.stage != Stage.RefreshLock) {
+    if flow.stage == Stage.Finished {
+        return false
+    }
+    if flow.refreshing && flow.stage != Stage.RefreshLock {
+        move_to_background(mut flow)
         return false
     }
     finish_flow(mut flow, LoginPhase.Cancelled, "Login cancelled")
     settle(mut flow)
     true
+}
+
+priv fn move_to_background(mut flow: LoginFlow) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    flow.in_background = true
+    match move std.hot.try_box_take<FlowIo>(flow.handle) {
+        Option.Some(io) => {
+            release_lock(mut io)
+            restore_io(mut flow, move io)
+        },
+        Option.None => fail_flow(mut flow, login_error(LoginErrorKind.Internal, "The login is no longer active")),
+    }
+    settle(mut flow)
 }
 
 pub fn LoginFlow.submit_code(mut flow: LoginFlow, input: str) -> Option<LoginError> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Fs } {
@@ -336,6 +362,11 @@ priv fn step(mut flow: LoginFlow, mut io: FlowIo)
         step_refresh_lock(mut flow, mut io)
         return
     }
+    if flow.stage == Stage.Store {
+        step_store(mut flow, mut io)
+        return
+    }
+    keep_auth_lock(mut io)
     if flow.stage == Stage.Browser {
         match pump_callback(mut io, flow.callback) {
             CallbackResult.Granted { grant } => begin_exchange(mut flow, grant),
@@ -349,14 +380,29 @@ priv fn step(mut flow: LoginFlow, mut io: FlowIo)
         if now_ns < flow.not_before_ns {
             return
         }
+        if spends_refresh_token(flow) && io.lock.is_none() {
+            step_refresh_lock(mut flow, mut io)
+            if io.lock.is_none() || flow.stage == Stage.Finished {
+                return
+            }
+        }
         send_queued(mut flow, mut io)
         return
     }
     match pump_http(mut io) {
         HttpProgress.Pending => (),
         HttpProgress.Failed { error } => handle_network_failure(mut flow, error),
-        HttpProgress.Replied { reply } => handle_reply(mut flow, mut io, reply),
+        HttpProgress.Replied { reply } => {
+            handle_reply(mut flow, mut io, reply)
+            if flow.stage == Stage.Store {
+                step_store(mut flow, mut io)
+            }
+        },
     }
+}
+
+priv fn spends_refresh_token(flow: view LoginFlow) -> bool {
+    flow.refreshing && (flow.stage == Stage.Refresh || flow.stage == Stage.MetaKey || flow.stage == Stage.CopilotToken)
 }
 
 priv fn send_queued(mut flow: LoginFlow, mut io: FlowIo)
@@ -392,7 +438,7 @@ priv fn deadline_error(flow: LoginFlow) -> LoginError {
             login_error(LoginErrorKind.Expired, "The device code expired. Start the login again")
         },
         Stage.Browser => login_error(LoginErrorKind.TimedOut, "The sign-in was not completed in time"),
-        Stage.RefreshLock => login_error(LoginErrorKind.TimedOut, "Another process is still renewing this sign-in"),
+        Stage.RefreshLock | Stage.Store => login_error(LoginErrorKind.TimedOut, "Another pi is still using the credential file"),
         _ => login_error(LoginErrorKind.TimedOut, "The sign-in server did not answer in time"),
     }
 }
@@ -436,30 +482,16 @@ priv fn handle_reply(mut flow: LoginFlow, mut io: FlowIo, reply: HttpReply)
         Stage.CopilotModels => handle_copilot_models(mut flow, reply),
         Stage.CopilotPolicy => handle_copilot_policy(mut flow, reply),
         Stage.MetaKey => handle_meta_key(mut flow, reply),
-        Stage.Browser | Stage.RefreshLock | Stage.Finished => (),
+        Stage.Browser | Stage.RefreshLock | Stage.Store | Stage.Finished => (),
     }
 }
 
-priv fn complete_flow(mut flow: LoginFlow, credential: pi_provider.Credential) needs { std.sys.Fs } {
-    let saved: Result<bool, LoginError> = if flow.refreshing {
-        match pi_provider.replace_auth_credential_at(flow.auth_path, flow.secrets.refresh, credential) {
-            Result.Ok(replaced) => Result.Ok(replaced),
-            Result.Err(error) => Result.Err(storage_error(error)),
-        }
-    } else {
-        match save_credential(flow.auth_path, credential) {
-            Result.Ok(_) => Result.Ok(true),
-            Result.Err(error) => Result.Err(error),
-        }
-    }
-    match saved {
-        Result.Ok(stored) => if stored {
-            finish_flow(mut flow, LoginPhase.Succeeded, "Signed in to ${account_label(flow.account)}")
-        } else {
-            fail_flow(mut flow, login_error(LoginErrorKind.Closed, "This sign-in was replaced or removed while it was renewed"))
-        },
-        Result.Err(error) => fail_flow(mut flow, error),
-    }
+priv fn complete_flow(mut flow: LoginFlow, credential: pi_provider.Credential) needs { std.sys.Clock } {
+    flow.renewed = Option.Some(credential.clone())
+    flow.stage = Stage.Store
+    flow.phase = LoginPhase.Working
+    flow.message = "Storing the ${account_label(flow.account)} sign-in"
+    flow.deadline_ns = std.sys.Clock.now() + WORK_TIMEOUT_NS
 }
 
 /// Ends the flow even while a token is being renewed. The renewed token is lost, so poll first.

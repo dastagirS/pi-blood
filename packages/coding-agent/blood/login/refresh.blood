@@ -2,7 +2,6 @@ namespace pi_agent_login
 
 priv const KIMI_RETRIES_MAX: u64 = 3
 priv const KIMI_RETRY_BASE_NS: u64 = 1_000_000_000
-priv const LOCK_FILE_MODE: u32 = 0o600
 
 pub fn needs_refresh(provider: str) -> Result<bool, LoginError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     needs_refresh_at(pi_provider.auth_path(), provider)
@@ -38,73 +37,110 @@ priv fn start_refresh_against(options: LoginOptions, mock_origin: str) -> Result
     }
 }
 
-@derive(Copy, Eq)
-priv enum LockState {
-    Held,
-    Busy,
-    Broken,
-}
-
-priv fn try_refresh_lock(mut io: FlowIo, path: str) -> LockState needs { std.sys.Fs } {
-    if io.lock.is_none() {
-        let opened: Option<std.os.Fd> = try {
-            Option.Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNoFollow, LOCK_FILE_MODE)?)
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        match move opened {
-            Option.Some(fd) => match move std.mem.replace<Option<std.os.Fd>>(mut io.lock, Option.Some(move fd)) {
-                Option.Some(old) => std.sys.Fs.close_quiet(move old),
-                Option.None => (),
-            },
-            Option.None => return LockState.Broken,
-        }
-    }
-    match io.lock {
-        Option.Some(fd) => try {
-            std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
-            LockState.Held
-        } catch {
-            std.sys.IoError { kind, .. } => if kind is .WouldBlock { LockState.Busy } else { LockState.Broken },
+priv fn take_auth_lock(mut flow: LoginFlow, mut io: FlowIo) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match move pi_provider.try_lock_auth_at(flow.auth_path) {
+        Result.Ok(lock) => {
+            replace_lock(mut io, Option.Some(move lock))
+            true
         },
-        Option.None => LockState.Broken,
+        Result.Err(error) => {
+            if !(error is .Busy) {
+                fail_flow(mut flow, storage_error(error))
+            }
+            false
+        },
     }
 }
 
 priv fn step_refresh_lock(mut flow: LoginFlow, mut io: FlowIo) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let stored: Option<pi_provider.Credential> = match pi_provider.load_auth_credential_at(flow.auth_path, flow.provider) {
-        Result.Ok(value) => value,
-        Result.Err(error) => {
-            fail_flow(mut flow, storage_error(error))
-            return
-        },
-    }
-    if !is_oauth_credential(stored) {
-        fail_flow(mut flow, login_error(LoginErrorKind.NotConfigured, "There is no ${account_label(flow.account)} sign-in to renew"))
+    if !take_auth_lock(mut flow, mut io) {
         return
     }
-    match try_refresh_lock(mut io, "${flow.auth_path}.${flow.provider}.refresh.lock") {
-        LockState.Busy => return,
-        LockState.Broken => {
-            fail_flow(mut flow, login_error(LoginErrorKind.Storage, "Could not lock the credential file"))
-            return
-        },
-        LockState.Held => (),
-    }
-    match pi_provider.load_auth_credential_at(flow.auth_path, flow.provider) {
-        Result.Ok(current) => match current {
-            Option.Some(credential) => begin_refresh(mut flow, credential),
-            Option.None => fail_flow(mut flow, login_error(LoginErrorKind.NotConfigured, "There is no ${account_label(flow.account)} sign-in to renew")),
+    match stored_sign_in(flow, io) {
+        Result.Ok(current) => if current is .Some(credential) && pi_provider.Credential.is_oauth(credential) {
+            begin_refresh(mut flow, credential)
+        } else {
+            fail_flow(mut flow, login_error(LoginErrorKind.NotConfigured, "There is no ${account_label(flow.account)} sign-in to renew"))
         },
         Result.Err(error) => fail_flow(mut flow, storage_error(error)),
     }
 }
 
-priv fn is_oauth_credential(stored: Option<pi_provider.Credential>) -> bool {
-    match stored {
-        Option.Some(credential) => pi_provider.Credential.is_oauth(credential),
+priv fn keep_auth_lock(mut io: FlowIo) needs { std.sys.Fs, std.sys.Clock } {
+    let held = match move std.mem.replace<Option<pi_provider.FileLock>>(mut io.lock, Option.None) {
+        Option.Some(lock) => {
+            let is_ours = lock.keep_fresh()
+            replace_lock(mut io, Option.Some(move lock))
+            is_ours
+        },
+        Option.None => return,
+    }
+    if !held {
+        release_lock(mut io)
+    }
+}
+
+priv fn step_store(mut flow: LoginFlow, mut io: FlowIo) needs { std.sys.Fs, std.sys.Clock } {
+    let holds_lock = match io.lock {
+        Option.Some(lock) => lock.is_held(),
         Option.None => false,
     }
+    if !holds_lock {
+        release_lock(mut io)
+        if flow.refreshing && uses_newer_sign_in(mut flow, io) {
+            return
+        }
+        if !take_auth_lock(mut flow, mut io) {
+            return
+        }
+    }
+    let .Some(credential) = std.mem.replace<Option<pi_provider.Credential>>(mut flow.renewed, Option.None) else {
+        fail_flow(mut flow, login_error(LoginErrorKind.Internal, "There is no sign-in to store"))
+        return
+    }
+    match write_sign_in(flow, io, credential) {
+        Result.Ok(stored) => if stored {
+            finish_flow(mut flow, LoginPhase.Succeeded, "Signed in to ${account_label(flow.account)}")
+        } else if !uses_newer_sign_in(mut flow, io) {
+            fail_flow(mut flow, login_error(LoginErrorKind.Closed, "This sign-in was removed while it was renewed"))
+        },
+        Result.Err(error) => fail_flow(mut flow, error),
+    }
+}
+
+priv fn write_sign_in(flow: view LoginFlow, io: view FlowIo, credential: pi_provider.Credential) -> Result<bool, LoginError> needs { std.sys.Fs } {
+    let .Some(lock) = io.lock else {
+        return Result.Ok(false)
+    }
+    if flow.refreshing {
+        return match pi_provider.replace_auth_credential_locked(flow.auth_path, lock, flow.secrets.refresh, credential) {
+            Result.Ok(replaced) => Result.Ok(replaced),
+            Result.Err(error) => Result.Err(storage_error(error)),
+        }
+    }
+    match pi_provider.set_auth_credential_locked(flow.auth_path, lock, credential) {
+        Result.Ok(_) => Result.Ok(true),
+        Result.Err(error) => Result.Err(storage_error(error)),
+    }
+}
+
+priv fn stored_sign_in(flow: view LoginFlow, io: view FlowIo) -> Result<Option<pi_provider.Credential>, pi_provider.AuthError> needs { std.sys.Fs } {
+    if io.lock is .Some(lock) && lock.is_held() {
+        return pi_provider.load_auth_credential_locked(flow.auth_path, lock, flow.provider)
+    }
+    pi_provider.load_auth_credential_at(flow.auth_path, flow.provider)
+}
+
+priv fn uses_newer_sign_in(mut flow: LoginFlow, io: view FlowIo) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let is_newer = match stored_sign_in(flow, io) {
+        Result.Ok(found) => if found is .Some(stored) { !pi_provider.oauth_needs_refresh(stored, now_unix_ms()) } else { false },
+        Result.Err(_) => false,
+    }
+    if is_newer {
+        flow.error = LoginError {}
+        finish_flow(mut flow, LoginPhase.Succeeded, "The ${account_label(flow.account)} sign-in is up to date")
+    }
+    is_newer
 }
 
 priv fn begin_refresh(mut flow: LoginFlow, credential: pi_provider.Credential) needs { std.sys.Clock, std.sys.Random } {
@@ -143,7 +179,9 @@ priv fn begin_refresh(mut flow: LoginFlow, credential: pi_provider.Credential) n
         },
         Account.GoogleUltra => {
             flow.secrets.dpop_scalar = json_text_or_empty(pi_provider.Credential.extra_raw(credential, "dpopKey").unwrap_or(""), "d")
-            flow.secrets.dpop_nonce = pi_provider.Credential.extra_string(credential, "dpopNonce").unwrap_or("")
+            if flow.secrets.dpop_nonce.is_empty() {
+                flow.secrets.dpop_nonce = pi_provider.Credential.extra_string(credential, "dpopNonce").unwrap_or("")
+            }
             flow.secrets.nonce = random_token(STATE_BYTES).unwrap_or("")
             if dpop_scalar(flow.secrets.dpop_scalar).is_none() || flow.secrets.nonce.is_empty() {
                 fail_flow(mut flow, sign_in_again(flow.account))

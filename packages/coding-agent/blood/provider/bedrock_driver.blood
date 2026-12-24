@@ -24,6 +24,7 @@ priv struct BedrockBlock {
     tool_index: u64 = 0u64
     redacted_emitted: bool = false
     closed: bool = false
+    reply_index: u64 = 0
 }
 
 priv struct BedrockStreamState {
@@ -36,6 +37,7 @@ priv struct BedrockStreamState {
     has_stop_reason: bool = false
     events_seen: u64 = 0u64
     emitted: bool = false
+    reply: ReplyDetails = ReplyDetails {}
 }
 
 priv enum BedrockDispatch {
@@ -127,7 +129,9 @@ pub fn bedrock_stream(
         Option.Some(mime_type) => return bedrock_failure_result("Unknown image type: ${mime_type}", on_event),
         Option.None => (),
     }
-    let payload: str = bedrock_encode_request(config.model, request) catch {
+    let env_region: str = config_auth_env(config, "AWS_REGION")
+    let plan: BedrockPlan = bedrock_plan(config, request, if env_region.is_empty() { config_auth_env(config, "AWS_DEFAULT_REGION") } else { env_region })
+    let payload: str = bedrock_encode_request(config, request, plan) catch {
         std.json.Bad { .. } => {
             return bedrock_failure_result("Failed to encode Amazon Bedrock request JSON", on_event)
         },
@@ -143,7 +147,7 @@ pub fn bedrock_stream(
             return bedrock_failure_result(message, on_event)
         },
     }
-    let built: BedrockBuild = bedrock_build_request(endpoint, aws_region, auth, move payload, request.timeout_ms)
+    let built: BedrockBuild = bedrock_build_request(config, endpoint, aws_region, auth, move payload, request.timeout_ms)
     let base_request: http.ClientRequest = match move built {
         BedrockBuild.Built { request: built_request } => built_request,
         BedrockBuild.Failed { message } => {
@@ -164,6 +168,7 @@ pub fn bedrock_stream(
         attempt += 1u64
         let outcome: BedrockAttempt = bedrock_run_attempt(
             base_request,
+            new_reply(config, request, ""),
             config.model.input_cost_per_million,
             config.model.output_cost_per_million,
             cancel,
@@ -454,7 +459,7 @@ priv fn bedrock_standard_endpoint_region(base_url: str) -> Option<str> {
     if trimmed.is_empty() {
         return Option.None
     }
-    let view: std.url.UrlView = try {
+    let view: std.url.View = try {
         std.url.parse_view(trimmed)?
     } catch {
         std.Malformed { .. } => return Option.None,
@@ -573,6 +578,7 @@ priv fn bedrock_endpoint(base_url: str, model_id: str, aws_region: str) -> str {
 }
 
 priv fn bedrock_build_request(
+    config: view ProviderConfig,
     endpoint: str,
     aws_region: str,
     auth: BedrockAuth,
@@ -582,7 +588,7 @@ priv fn bedrock_build_request(
     match auth {
         BedrockAuth.Bearer { token } => {
             let built: Result<http.ClientRequest, http.InvalidHeader> = try {
-                Result.Ok { value: bedrock_bearer_request(endpoint, move payload, timeout_ms, token)? }
+                Result.Ok { value: bedrock_with_extra_headers(bedrock_bearer_request(endpoint, move payload, timeout_ms, token)?, config)? }
             } catch {
                 error => Result.Err { error },
             }
@@ -611,7 +617,7 @@ priv fn bedrock_build_request(
             }
             let built: Result<http.ClientRequest, http.InvalidHeader> = try {
                 Result.Ok {
-                    value: bedrock_sigv4_request(endpoint, move payload, timeout_ms, signed, session_token)?,
+                    value: bedrock_with_extra_headers(bedrock_sigv4_request(endpoint, move payload, timeout_ms, signed, session_token)?, config)?,
                 }
             } catch {
                 error => Result.Err { error },
@@ -642,9 +648,19 @@ priv fn bedrock_prepare_request(
     let request: http.ClientRequest = http.ClientRequest.post(endpoint)
     let request: http.ClientRequest = request.with_timeout(timeout)
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request.with_header(USER_AGENT_HEADER, "pi/${PI_VERSION}")?
     let request: http.ClientRequest = request.with_header("Accept", bedrock_EVENTSTREAM_CONTENT_TYPE)?
     let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
     request_with_json_payload(move request, move payload)
+}
+
+priv fn bedrock_with_extra_headers(move http_request: http.ClientRequest, config: view ProviderConfig) -> http.ClientRequest fails { http.InvalidHeader } {
+    let headers: Vec<AuthHeader> = config.extra_headers.clone()
+    headers.retain { header =>
+        let name = std.text.lower(header.name)
+        !name.starts_with("x-amz-") && name != "authorization" && name != "host"
+    }
+    request_with_headers(move http_request, headers)?
 }
 
 priv fn bedrock_bearer_request(
@@ -674,7 +690,7 @@ priv fn bedrock_sigv4_request(
 }
 
 priv fn bedrock_sign_v4(input: view BedrockSignInput, payload: str) -> Option<BedrockSignedHeaders> needs { std.sys.Clock } {
-    let view: std.url.UrlView = try {
+    let view: std.url.View = try {
         std.url.parse_view(input.endpoint)?
     } catch {
         std.Malformed { .. } => return Option.None,
@@ -923,16 +939,21 @@ priv fn bedrock_write_tool_result(mut w: std.json.Writer, model: view ModelSpec,
 
 priv fn bedrock_write_assistant_message(
     mut w: std.json.Writer,
-    model: view ModelSpec,
+    config: view ProviderConfig,
     message: view ProviderMessage,
+    plan: view BedrockPlan,
 ) fails { std.json.Bad } {
+    if reply_pieces(message) is .Some(pieces) {
+        bedrock_write_reply(mut w, config, message, pieces, plan)?
+        return
+    }
     let has_text: bool = !message.content.trim().is_empty()
     let has_thinking: bool = !message.thinking.trim().is_empty()
     let has_calls: bool = message.tool_calls.len() > 0u64
     if !has_text && !has_thinking && !has_calls {
         return
     }
-    let is_claude: bool = bedrock_is_claude(model)
+    let is_claude: bool = bedrock_is_claude(config.model)
     w.begin_object()
     w.field_str("role", "assistant")
     w.key("content")
@@ -988,9 +1009,11 @@ priv fn bedrock_write_system(mut w: std.json.Writer, request: view ProviderReque
 
 priv fn bedrock_write_messages(
     mut w: std.json.Writer,
-    model: view ModelSpec,
+    config: view ProviderConfig,
     request: view ProviderRequest,
+    plan: view BedrockPlan,
 ) fails { std.json.Bad } {
+    let model: view ModelSpec = config.model
     let in_tool_group: bool = false
     let group_start: u64 = 0u64
     w.key("messages")
@@ -1025,7 +1048,7 @@ priv fn bedrock_write_messages(
                 w.end_array()
                 w.end_object()
             } else if message.role == ProviderRole.Assistant {
-                bedrock_write_assistant_message(mut w, model, message)?
+                bedrock_write_assistant_message(mut w, config, message, plan)?
             }
         }
     }
@@ -1062,10 +1085,9 @@ priv fn bedrock_write_tools(mut w: std.json.Writer, request: view ProviderReques
 
 priv fn bedrock_write_inference(
     mut w: std.json.Writer,
-    model: view ModelSpec,
+    max_tokens: Option<u64>,
     request: view ProviderRequest,
 ) {
-    let max_tokens: Option<u64> = bedrock_effective_max_tokens(model, request)
     let temperature: Option<f64> = request.temperature
     if max_tokens.is_none() && temperature.is_none() {
         return
@@ -1084,17 +1106,19 @@ priv fn bedrock_write_inference(
 }
 
 priv fn bedrock_encode_request(
-    model: view ModelSpec,
+    config: view ProviderConfig,
     request: view ProviderRequest,
+    plan: view BedrockPlan,
 ) -> str fails { std.json.Bad } {
     let w: std.json.Writer = request_json_writer(request)
     w.begin_object()
     bedrock_write_system(mut w, request)
-    bedrock_write_messages(mut w, model, request)?
+    bedrock_write_messages(mut w, config, request, plan)?
     if request.tools.len() > 0u64 {
         bedrock_write_tools(mut w, request)?
     }
-    bedrock_write_inference(mut w, model, request)
+    bedrock_write_inference(mut w, plan.max_tokens, request)
+    bedrock_write_thinking(mut w, plan)
     w.end_object()
     w.finish()
 }
@@ -1161,9 +1185,11 @@ priv fn bedrock_apply_reasoning_delta(
             if !text.is_empty() {
                 if state.blocks[index].kind == BedrockBlockKind.None {
                     state.blocks[index].kind = BedrockBlockKind.Thinking
+                    state.blocks[index].reply_index = open_reply_block(mut state.reply.blocks, ReplyBlockKind.Thinking)
                 }
                 if state.blocks[index].kind == BedrockBlockKind.Thinking {
                     state.thinking.push(text)
+                    grow_reply_block(mut state.reply.blocks, state.blocks[index].reply_index, text.len())
                     state.emitted = true
                     if !on_event(ProviderEvent.ThinkingDelta { text }) {
                         return BedrockDispatch.CallbackStopped
@@ -1173,16 +1199,34 @@ priv fn bedrock_apply_reasoning_delta(
         },
         Option.None => (),
     }
+    if reasoning.opt_str("signature")? is .Some(signature) && !signature.is_empty() {
+        if state.blocks[index].kind == BedrockBlockKind.None {
+            state.blocks[index].kind = BedrockBlockKind.Thinking
+            state.blocks[index].reply_index = open_reply_block(mut state.reply.blocks, ReplyBlockKind.Thinking)
+        }
+        let reply_index: u64 = state.blocks[index].reply_index
+        if state.blocks[index].kind == BedrockBlockKind.Thinking && !state.reply.blocks[reply_index].redacted {
+            state.reply.blocks[reply_index].signature.push(signature)
+        }
+    }
     match reasoning.opt_str("redactedContent")? {
         Option.Some(redacted) => {
             if !redacted.is_empty() {
                 if state.blocks[index].kind == BedrockBlockKind.None {
                     state.blocks[index].kind = BedrockBlockKind.Thinking
+                    state.blocks[index].reply_index = open_reply_block(mut state.reply.blocks, ReplyBlockKind.Thinking)
+                }
+                let reply_index: u64 = state.blocks[index].reply_index
+                if state.blocks[index].kind == BedrockBlockKind.Thinking {
+                    let known: str = if state.reply.blocks[reply_index].redacted { state.reply.blocks[reply_index].signature.clone() } else { "" }
+                    state.reply.blocks[reply_index].redacted = true
+                    state.reply.blocks[reply_index].signature = bedrock_join_base64(known, redacted)
                 }
                 if state.blocks[index].kind == BedrockBlockKind.Thinking && !state.blocks[index].redacted_emitted {
                     state.blocks[index].redacted_emitted = true
                     let placeholder: str = bedrock_REDACTED_THINKING.clone()
                     state.thinking.push(placeholder)
+                    grow_reply_block(mut state.reply.blocks, reply_index, placeholder.len())
                     state.emitted = true
                     if !on_event(ProviderEvent.ThinkingDelta { text: placeholder }) {
                         return BedrockDispatch.CallbackStopped
@@ -1206,9 +1250,11 @@ priv fn bedrock_apply_delta(
             if !text.is_empty() {
                 if state.blocks[index].kind == BedrockBlockKind.None {
                     state.blocks[index].kind = BedrockBlockKind.Text
+                    state.blocks[index].reply_index = open_reply_block(mut state.reply.blocks, ReplyBlockKind.Text)
                 }
                 if state.blocks[index].kind == BedrockBlockKind.Text {
                     state.text.push(text)
+                    grow_reply_block(mut state.reply.blocks, state.blocks[index].reply_index, text.len())
                     state.emitted = true
                     if !on_event(ProviderEvent.TextDelta { text }) {
                         return BedrockDispatch.CallbackStopped
@@ -1309,6 +1355,7 @@ priv fn bedrock_handle_event(
                             })
                             state.blocks[index].kind = BedrockBlockKind.ToolUse
                             state.blocks[index].tool_index = tool_index
+                            state.blocks[index].reply_index = open_reply_block(mut state.reply.blocks, ReplyBlockKind.ToolCall)
                             state.blocks[index].closed = false
                             state.emitted = true
                             if !on_event(ProviderEvent.ToolCallDelta {
@@ -1847,7 +1894,7 @@ priv fn bedrock_finish_state_attempt(
     status_code: u16,
 ) -> BedrockAttempt {
     let emitted: bool = state.emitted
-    let BedrockStreamState { text, thinking, tool_calls, usage, .. } = move state
+    let BedrockStreamState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = bedrock_finalize_tool_calls(tool_calls)
     BedrockAttempt {
         emitted,
@@ -1862,6 +1909,7 @@ priv fn bedrock_finish_state_attempt(
             retryable,
             status_code,
             attempts: 1u64,
+            reply,
         },
     }
 }
@@ -2075,13 +2123,14 @@ priv fn bedrock_stream_config() -> http.StreamConfig {
 
 priv fn bedrock_read_event_stream(
     status_code: u16,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> BedrockAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let state: BedrockStreamState = BedrockStreamState {}
+    let state: BedrockStreamState = BedrockStreamState { reply: reply.clone() }
     let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         if bedrock_cancel_requested(cancel) {
@@ -2164,6 +2213,7 @@ priv fn bedrock_read_event_stream(
 
 priv fn bedrock_run_attempt(
     base_request: http.ClientRequest,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
@@ -2221,6 +2271,7 @@ priv fn bedrock_run_attempt(
     }
     bedrock_read_event_stream(
         status_code,
+        reply,
         input_cost_per_million,
         output_cost_per_million,
         mut stream,

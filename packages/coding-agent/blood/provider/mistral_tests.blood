@@ -1,0 +1,93 @@
+namespace pi_provider
+
+priv fn mistral_test_stream(events: Vec<str>) -> (ProviderStreamResult, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let body: str = ""
+    for event in events {
+        body.push("data: ${event}\n\n")
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let config = image_test_config(ProviderApi.MistralConversations, "mistral", "m", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/proxy/")
+    let request = ProviderRequest { session_id: "session-1", ..login_wire_request() }
+    scope {
+        let server = fork { login_wire_echo(listener, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}") }
+        let result = stream_provider(config, request, Option.None, { _ => true })
+        (result, std.tasks.Task.join_ok(move server))
+    }
+}
+
+test "the mistral address keeps the path of the base url" {
+    for case in [
+        ("https://api.mistral.ai", "https://api.mistral.ai/v1/chat/completions"),
+        ("https://h.example/a/b//", "https://h.example/a/b/v1/chat/completions"),
+        ("https://h.example/v1", "https://h.example/v1/v1/chat/completions"),
+        ("https://h.example/p?x=1#f", "https://h.example/p/v1/chat/completions"),
+        ("", "https://api.mistral.ai/v1/chat/completions"),
+    ] {
+        assert mistral_endpoint(case.0) == case.1
+    }
+}
+
+test "mistral call ids have nine letters or digits and stay apart" {
+    let ids = MistralCallIds {}
+    assert mistral_call_id(mut ids, "abcdefghi") == "abcdefghi"
+    let clash = mistral_call_id(mut ids, "a-b-c-d-e-f-g-h-i")
+    assert clash.len() == 9 && clash != "abcdefghi" && mistral_call_id(mut ids, "a-b-c-d-e-f-g-h-i") == clash
+    assert mistral_call_id(mut ids, "call_1").len() == 9
+}
+
+test "an unanswered mistral tool call gets a result before the next turn" {
+    let request = ProviderRequest { messages: [
+        ProviderMessage { role: ProviderRole.Assistant, tool_calls: [ProviderToolCall { id: "aaaaaaaaa", name: "read" }, ProviderToolCall { id: "bbbbbbbbb", name: "bash" }] },
+        ProviderMessage { role: ProviderRole.Tool, tool_call_id: "bbbbbbbbb", tool_name: "bash", content: "ok" },
+        ProviderMessage { content: "Next" },
+    ] }
+    let body = mistral_encode_request(encode_test_config("m", false), request, MistralPlan {})?
+    assert image_test_in_order(body, ["\"tool_call_id\":\"bbbbbbbbb\"", "\"tool_call_id\":\"aaaaaaaaa\",\"content\":[{\"type\":\"text\",\"text\":\"[tool error] No result provided\"}]", "Next"])
+}
+
+test "a mistral model without a level map asks for prompt mode" {
+    let config = thinking_test_config("mistral", "mistral-medium-latest")?
+    config.traits = Option.Some(ModelTraits {})
+    for case in [(ThinkingLevel.High, true), (ThinkingLevel.Off, false)] {
+        let body = thinking_test_body(config, ProviderRequest { thinking_level: Option.Some(case.0) })?
+        assert body.contains("\"prompt_mode\":\"reasoning\"") == case.1 && !body.contains("reasoning_effort")
+    }
+}
+
+test "a mistral stream gives text thinking calls and usage" {
+    provide { LoginWireHost } {
+        let answer = mistral_test_stream([
+            r#"{"id":"cmpl-1","choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"Plan"}]}]}}]}"#,
+            r#"{"id":"cmpl-2","choices":[{"delta":{"content":""}}]}"#,
+            r#"{"choices":[{"delta":{"content":"Hi"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"abcdefghi","index":0,"function":{"name":"read","arguments":"{\"a\":"}},{"id":"null","index":1,"function":{"name":"bash","arguments":{"x":1}}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"","arguments":"1}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":3}}}"#,
+            "[DONE]",
+        ])?
+        let result = answer.0
+        assert result.status == ProviderStatus.Ok && result.stop_reason == StopReason.ToolCalls && result.reply.response_id == "cmpl-1"
+        assert result.thinking == "Plan" && result.text == "Hi" && result.reply.blocks.len() == 4
+        assert result.tool_calls[0] == ProviderToolCall { id: "abcdefghi", name: "read", arguments_json: "{\"a\":1}" }
+        assert result.tool_calls[1] == ProviderToolCall { id: "toolcall1", name: "bash", arguments_json: "{\"x\":1}" }
+        assert result.usage.input_tokens == 10 && result.usage.cache_read_tokens == 3 && result.usage.output_tokens == 4
+        assert answer.1.starts_with("POST /proxy/v1/chat/completions HTTP/1.1\r\n") && answer.1.contains("\r\nx-affinity: session-1\r\n")
+        assert answer.1.contains("\"prompt_cache_key\":\"session-1\"")
+    }
+}
+
+test "broken mistral streams end with the message of the typescript pi" {
+    provide { LoginWireHost } {
+        for case in [
+            ("[DONE]", "Mistral stream ended without a finish reason"),
+            ("{}", "Invalid Mistral streaming event"),
+            ("{broken", "Expected property name or '}' in JSON at position 1 (line 1 column 2)"),
+            (r#"{"choices":[{"delta":{},"finish_reason":"content_filter"}]}"#, "Provider stopped with: content_filter"),
+        ] {
+            let result = mistral_test_stream([case.0.clone()])?.0
+            assert result.status == ProviderStatus.Failed && result.error_message == case.1
+        }
+    }
+}

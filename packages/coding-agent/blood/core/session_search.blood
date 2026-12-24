@@ -1,0 +1,181 @@
+namespace pi_coding_core
+
+priv const TIER_TEXT: f64 = 1_000_000.0
+priv const TIER_FUZZY: f64 = 2_000_000.0
+priv const PATTERN_PREFIX: str = "re:"
+priv const EMPTY_PATTERN: str = "Empty regex"
+priv const SLOW_PATTERN: str = "This pattern is too slow for long sessions. Try smaller repeat counts."
+priv const PATTERN_COST_REPEATS: u64 = 16
+priv const PATTERN_WINDOW_BYTES: u64 = 8_192
+priv const PATTERN_NS_MAX: u64 = 50_000_000
+priv const PATTERN_NS_PER_BYTE_MAX: u64 = 20
+
+priv struct SearchToken {
+    is_phrase: bool
+    value: str
+}
+
+pub struct SessionQuery {
+    pub problem: str = ""
+    priv tokens: Vec<SearchToken> = Vec.new<SearchToken>()
+    priv matcher: Option<regex.Matcher> = Option.None
+    priv pattern_scores: Vec<Option<f64>> = Vec.new<Option<f64>>()
+}
+
+priv fn single_spaced(text: str) -> str {
+    std.text.join(std.text.split_whitespace(std.text.lower(text)), " ")
+}
+
+priv fn parse_pattern(pattern: str) -> SessionQuery {
+    if pattern.len() == 0 {
+        return SessionQuery { problem: EMPTY_PATTERN }
+    }
+    let compiled: Result<regex.Matcher, str> = try {
+        Result.Ok(regex.Matcher.compile("(?i)${pattern}", regex.CompileOptions { budget: .Runtime })?)
+    } catch {
+        regex.Refused { why, .. } => Result.Err("Invalid regex: ${why}"),
+    }
+    match move compiled {
+        Result.Ok(matcher) => if is_small_pattern(pattern) {
+            SessionQuery { matcher: .Some(matcher) }
+        } else {
+            SessionQuery { problem: SLOW_PATTERN }
+        },
+        Result.Err(problem) => SessionQuery { problem },
+    }
+}
+
+priv fn is_small_pattern(pattern: str) -> bool {
+    try {
+        let _ = regex.parse_unicode("(?:${pattern}){${PATTERN_COST_REPEATS}}")?
+        true
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+priv fn plain_tokens(text: str) -> Vec<SearchToken> {
+    let tokens = Vec.new<SearchToken>()
+    for word in std.text.split_whitespace(text) {
+        tokens.push(SearchToken { is_phrase: false, value: std.text.lower(word) })
+    }
+    tokens
+}
+
+pub fn parse_session_query(query: str) -> SessionQuery {
+    let trimmed = query.trim()
+    if trimmed.starts_with(PATTERN_PREFIX) {
+        return parse_pattern(trimmed[PATTERN_PREFIX.len()..].trim())
+    }
+    let parts = std.text.split(trimmed, "\"")
+    if parts.len() % 2 == 0 {
+        return SessionQuery { tokens: plain_tokens(trimmed) }
+    }
+    let tokens = Vec.new<SearchToken>()
+    for index in 0..parts.len() {
+        if index % 2 == 0 {
+            tokens.append_move(plain_tokens(parts[index]))
+        } else {
+            let phrase = single_spaced(parts[index])
+            if phrase.len() > 0 {
+                tokens.push(SearchToken { is_phrase: true, value: phrase })
+            }
+        }
+    }
+    SessionQuery { tokens }
+}
+
+pub fn SessionQuery.is_empty(query: view SessionQuery) -> bool {
+    query.problem.len() == 0 && query.tokens.is_empty() && query.matcher.is_none()
+}
+
+priv fn token_score(listing: view SessionListing, text: str, token: view SearchToken) -> Option<f64> {
+    let name = if token.is_phrase { single_spaced(listing.name) } else { std.text.lower(listing.name) }
+    if name.contains(token.value) {
+        return .Some(tui_fuzzy.fuzzy_match(token.value, name).score)
+    }
+    let cwd = if token.is_phrase { single_spaced(listing.cwd) } else { std.text.lower(listing.cwd) }
+    if std.text.lower(listing.id).contains(token.value) || cwd.contains(token.value) || text.contains(token.value) {
+        return .Some(TIER_TEXT)
+    }
+    if token.is_phrase {
+        return .None
+    }
+    let best: Option<f64> = .None
+    for field in [listing.name.clone(), listing.cwd.clone()] {
+        let found = tui_fuzzy.fuzzy_match(token.value, field)
+        if found.matches && (best is .None || found.score < (best ?? 0.0)) {
+            best = .Some(found.score)
+        }
+    }
+    if best is .Some(score) { .Some(TIER_FUZZY + score) } else { .None }
+}
+
+priv fn pattern_matches(matcher: view regex.Matcher, text: str) -> Option<bool> needs { std.sys.Clock } {
+    if text.len() > PATTERN_WINDOW_BYTES {
+        let started = std.sys.Clock.now()
+        let at: u64 = 0
+        while at < text.len() {
+            let end = std.text.floor_char_boundary(text, std.num.min(at + PATTERN_WINDOW_BYTES, text.len()))
+            let window: view str = text[at..end]
+            let _ = regex.is_match(matcher, window)
+            if std.sys.Clock.now() - started > PATTERN_NS_MAX + end * PATTERN_NS_PER_BYTE_MAX {
+                return .None
+            }
+            at = end
+        }
+    }
+    .Some(regex.is_match(matcher, text))
+}
+
+priv fn pattern_score(matcher: view regex.Matcher, scan: view SessionScan) -> Result<Option<f64>, str> needs { std.sys.Clock } {
+    let listing: view SessionListing = scan.listing
+    if listing.name.len() > 0 && regex.is_match(matcher, listing.name) {
+        return Result.Ok(.Some(0.0))
+    }
+    let .Some(in_text) = pattern_matches(matcher, scan.raw_text) else {
+        return Result.Err(SLOW_PATTERN.clone())
+    }
+    if in_text || regex.is_match(matcher, listing.id) || regex.is_match(matcher, listing.cwd) {
+        return Result.Ok(.Some(TIER_TEXT))
+    }
+    Result.Ok(.None)
+}
+
+pub fn SessionQuery.step(mut query: SessionQuery, scans: [SessionScan], time_ns_max: u64) needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    while query.has_pattern_work(scans.len()) && scans[query.pattern_scores.len()].is_done {
+        let holder: view Option<regex.Matcher> = query.matcher
+        let .Some(matcher) = holder else {
+            return
+        }
+        match pattern_score(matcher, scans[query.pattern_scores.len()]) {
+            Result.Ok(score) => query.pattern_scores.push(score),
+            Result.Err(problem) => query.problem = problem.clone(),
+        }
+        if std.sys.Clock.now() - started >= time_ns_max {
+            return
+        }
+    }
+}
+
+pub fn SessionQuery.has_pattern_work(query: view SessionQuery, scan_count: u64) -> bool {
+    query.problem.len() == 0 && query.matcher.is_some() && query.pattern_scores.len() < scan_count
+}
+
+pub fn SessionQuery.score(query: view SessionQuery, index: u64, listing: view SessionListing, text: str) -> Option<f64> {
+    if query.problem.len() > 0 {
+        return .None
+    }
+    if query.matcher.is_some() {
+        return if index < query.pattern_scores.len() { query.pattern_scores[index] } else { .None }
+    }
+    let total = 0.0
+    for token in query.tokens {
+        let .Some(score) = token_score(listing, text, token) else {
+            return .None
+        }
+        total += score
+    }
+    .Some(total)
+}

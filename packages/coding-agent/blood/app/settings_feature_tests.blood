@@ -1,0 +1,141 @@
+namespace pi_coding_agent
+
+priv const SETTINGS_TEST_FILE: str = "/home/me/.pi/agent/settings.json"
+priv const SETTINGS_TEST_PROJECT: str = "/home/me/work/app/.pi/settings.json"
+
+priv fn started_app(settings: str) -> CodingApp needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/me/work/app")?
+    put_file(SETTINGS_TEST_FILE, settings)?
+    let app = resources_app()
+    app.start_settings(1)
+    app.start_resources(1)
+    app
+}
+
+test "settings apply at start" {
+    provide { ResourcesTestHost } {
+        assert resources_app().show_thinking
+        std.sys.Env.Test.set("OPENAI_API_KEY", "k")
+        let model = pi_provider.default_model_for_provider("openai") ?? pi_provider.faux_model()
+        let app = started_app("{\"defaultProvider\":\"openai\",\"defaultModel\":\"${model.id}\",\"defaultThinkingLevel\":\"high\",\"hideThinkingBlock\":true,\"retry\":{\"maxRetries\":5},\"compaction\":{\"enabled\":false,\"keepRecentTokens\":9},\"terminal\":{\"showImages\":false}}")?
+        assert app.config.provider.provider_id == "openai" && app.config.provider.model.id == model.id
+        assert app.session.model.id == model.id && pi_provider.ThinkingLevel.name(app.current_thinking_level()) == "high"
+        assert !app.show_thinking && app.config.provider.max_retries == 5
+        assert !app.compaction_options().enabled && app.compaction_options().keep_recent_tokens == 9
+        assert app.compaction_options().reserve_tokens == 16_384
+        assert app.ui.screen.image_state.overrides.images == Option.Some(tui_terminal.ImageProtocol.None)
+    }
+}
+
+test "the environment wins over saved settings" {
+    provide { ResourcesTestHost } {
+        std.sys.Env.Test.set("PI_CODING_PROVIDER", "faux")
+        std.sys.Env.Test.set("PI_CODING_SHOW_THINKING", "1")
+        std.sys.Env.Test.set("PI_PROVIDER_MAX_RETRIES", "1")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "k")
+        let app = started_app("{\"defaultProvider\":\"openai\",\"defaultModel\":\"gpt-5\",\"hideThinkingBlock\":true,\"retry\":{\"enabled\":false}}")?
+        assert app.config.provider.provider_id == "faux" && app.show_thinking && app.config.provider.max_retries == 2
+    }
+}
+
+test "a saved model without a login is reported and the current model stays" {
+    provide { ResourcesTestHost } {
+        let app = started_app("{\"defaultProvider\":\"openai\",\"defaultModel\":\"gpt-5\"}")?
+        assert app.config.provider.provider_id == "faux"
+        assert drawn_text(mut app).contains("Could not restore model openai/gpt-5")
+    }
+}
+
+test "a model's own limits and level win over the general ones" {
+    provide { ResourcesTestHost } {
+        let model = pi_provider.faux_model()
+        let name = "${model.provider}/${model.id}"
+        let app = started_app("{\"defaultThinkingLevel\":\"low\",\"modelThinkingLevels\":{\"${name}\":\"xhigh\"},\"compaction\":{\"reserveTokens\":5,\"modelOverrides\":{\"${name}\":{\"reserveTokens\":7}}}}")?
+        assert app.setting_text("modelThinkingLevels.${name}") == Option.Some("xhigh") && app.current_thinking_level() != app.config.provider.clamp_level(pi_provider.ThinkingLevel.Low) && app.compaction_options().reserve_tokens == 7
+    }
+}
+
+test "reload applies changed settings and keeps the model" {
+    provide { ResourcesTestHost } {
+        let app = started_app("{\"theme\":\"dark\"}")?
+        let before = app.config.provider.model.id.clone()
+        put_file(SETTINGS_TEST_FILE, "{\"hideThinkingBlock\":true,\"enableSkillCommands\":false,\"defaultModel\":\"other\",\"defaultProvider\":\"faux\"}")?
+        app.submit_prompt("/reload", 2)
+        assert !app.show_thinking && app.config.provider.model.id == before
+        assert app.setting_json("enableSkillCommands") == Option.Some("false")
+    }
+}
+
+test "project settings apply only after trust and cannot trust themselves" {
+    provide { ResourcesTestHost } {
+        put_file(SETTINGS_TEST_PROJECT, "{\"hideThinkingBlock\":true,\"defaultProjectTrust\":\"always\"}")?
+        let app = started_app("{}")?
+        assert app.show_thinking && app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Picker
+        assert choose(mut app, .Some(0)) == Option.Some("0")
+        assert !app.show_thinking
+    }
+}
+
+test "defaultProjectTrust decides without a question" {
+    provide { ResourcesTestHost } {
+        for choice in [("always", true), ("never", false)] {
+            put_file(SETTINGS_TEST_PROJECT, "{\"hideThinkingBlock\":true}")?
+            let app = started_app("{\"defaultProjectTrust\":\"${choice.0}\"}")?
+            assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None
+            assert app.resources_feature.project_trusted == choice.1 && app.show_thinking != choice.1
+        }
+    }
+}
+
+test "the chosen theme colours the screen and a missing one is reported" {
+    provide { ResourcesTestHost } {
+        let plain = started_app("{}")?
+        let dark = started_app("{\"theme\":\"dark\"}")?
+        let light = started_app("{\"theme\":\"light\"}")?
+        let pair = started_app("{\"theme\":\"light/dark\"}")?
+        let default_colors = drawn_text(mut plain)
+        let dark_colors = drawn_text(mut dark)
+        assert dark_colors != default_colors && drawn_text(mut light) != dark_colors
+        assert drawn_text(mut pair) == dark_colors
+        let missing = started_app("{\"theme\":\"gone\"}")?
+        assert drawn_text(mut missing).contains("Theme not found: gone")
+        assert theme_name("light/dark", true) == "light" && theme_name("a/b/c", true) == "system"
+    }
+}
+
+test "saving a setting keeps other fields and a damaged file is reported once" {
+    provide { ResourcesTestHost } {
+        let app = started_app("{\"future\":1}")?
+        assert app.save_setting("compaction.enabled", .Some("false")).is_ok()
+        assert std.sys.Fs.read_text(SETTINGS_TEST_FILE)? == "{\n  \"future\": 1,\n  \"compaction\": {\n    \"enabled\": false\n  }\n}"
+        put_file(SETTINGS_TEST_FILE, "{ damaged")?
+        let damaged = resources_app()
+        damaged.start_settings(1)
+        damaged.start_resources(1)
+        assert damaged.save_setting("theme", .Some("\"dark\"")).is_err()
+        assert std.sys.Fs.read_text(SETTINGS_TEST_FILE)? == "{ damaged"
+        assert std.text.split(drawn_text(mut damaged), "Invalid settings file").len() == 2
+    }
+}
+
+test "the system theme follows the colors the terminal reports" {
+    provide { ResourcesTestHost } {
+        let app = started_app("{\"theme\":\"light/dark\"}")?
+        assert app.settings_feature.active_theme == "dark"
+        let replies = ColorReplies {}
+        assert !take_color_reply(mut replies, "a") && !take_color_reply(mut replies, "\u{1b}[?62;4c") && replies.device_reply_count == 1
+        assert take_color_reply(mut replies, "\u{1b}]10;rgb:0000/0000/0000\u{07}") && take_color_reply(mut replies, "\u{1b}]11;rgb:ffff/ffff/ffff\u{1b}\\")
+        assert take_color_reply(mut replies, "\u{1b}]4;1;rgb:ff/00/00\u{07}") && replies.reply_count == 3
+        keep_reported_colors(replies, mut app.settings_feature.terminal_colors)
+        assert app.settings_feature.terminal_colors.palette is .None
+        keep_reported_colors(ColorReplies {}, mut app.settings_feature.terminal_colors)
+        app.apply_theme_setting()
+        assert app.settings_feature.active_theme == "light"
+
+        let silent = started_app("{}")?
+        let palette_colors = drawn_text(mut silent)
+        silent.settings_feature.terminal_colors = app.settings_feature.terminal_colors.clone()
+        silent.apply_theme_setting()
+        assert silent.settings_feature.active_theme == "system" && drawn_text(mut silent) != palette_colors
+    }
+}

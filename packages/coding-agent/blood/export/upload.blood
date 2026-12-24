@@ -1,0 +1,257 @@
+namespace pi_agent_export
+
+priv const REPLY_BYTES_MAX: u64 = 1_048_576
+priv const REPLY_HEAD_BYTES_MAX: u64 = 65_536
+priv const REPLY_READ_BYTES: u64 = 65_536
+priv const UPLOAD_ROUNDS_MAX: u64 = 4
+priv const UPLOAD_ROUND_WAIT_NS: u64 = 2_000_000
+priv const CONNECT_TIMEOUT_MS: u64 = 30_000
+priv const UPLOAD_TIMEOUT_MS: u64 = 600_000
+
+pub struct UploadRequest {
+    pub url: str = ""
+    pub token: str = ""
+    pub content_type: str = ""
+    pub body: Vec<u8> = Vec.new<u8>()
+}
+
+pub struct UploadReply {
+    pub status: u16 = 0
+    pub body: str = ""
+}
+
+pub enum UploadProgress {
+    Pending,
+    Replied { reply: UploadReply },
+    Failed { reason: str },
+}
+
+@derive(Copy)
+pub struct Upload {
+    priv handle: u64 = 0
+}
+
+pub fn Upload.idle() -> Upload {
+    Upload {}
+}
+
+priv struct UploadIo {
+    core: http.ClientReactorCore,
+    ticket: Option<http.ReactorTicket>,
+    body: Option<http.BodyHandle>,
+    status: u16,
+    received: std.bytes.Bytes,
+}
+
+priv fn upload_failure(error: http.ClientError) -> str {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => "the server did not answer in time",
+            http.RequestError.Dns { host, .. } => "could not find ${host}",
+            http.RequestError.Tls { .. } => "could not make a secure connection",
+            http.RequestError.Insecure => "the server must use HTTPS",
+            _ => "could not reach the server",
+        },
+        http.ClientError.Response { .. } => "the server sent a reply that could not be read",
+    }
+}
+
+priv fn upload_request(move request: UploadRequest) -> http.ClientRequest fails { http.InvalidHeader } {
+    let UploadRequest { url, token, content_type, body } = request
+    let out = http.ClientRequest.post(url).with_timeout(http.ClientTimeout {
+        connect_ms: CONNECT_TIMEOUT_MS,
+        headers_ms: UPLOAD_TIMEOUT_MS,
+        total_ms: UPLOAD_TIMEOUT_MS,
+        idle_ms: UPLOAD_TIMEOUT_MS,
+    })
+    if !token.is_empty() {
+        out = out.with_bearer(token)?
+    }
+    out = out.with_header("Content-Type", content_type)?
+    out.with_bytes_body(move body)
+}
+
+pub fn Upload.start(move request: UploadRequest) -> Result<Upload, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let secure = request.url.starts_with("https://")
+    let config = http.ClientReactorConfig.default()
+        .with_allow_http(!secure)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(0)
+        .with_max_head_bytes(REPLY_HEAD_BYTES_MAX)
+        .with_max_stream_body_bytes(Option.Some(REPLY_BYTES_MAX))
+    let roots: Option<tls.TrustStore> = if secure {
+        try { Option.Some(tls.TrustStore.system()?) } catch { _ => return Result.Err("could not load the system's trusted certificates") }
+    } else {
+        Option.None
+    }
+    let prepared: Result<http.PreparedOpen, str> = try {
+        Result.Ok(config.resolve_request(upload_request(move request)?, move roots)?)
+    } catch {
+        http.ClientError.Request { method, url, kind } => Result.Err(upload_failure(http.ClientError.Request { method, url, kind })),
+        _ => Result.Err("the request could not be prepared"),
+    }
+    match move prepared {
+        Result.Err(reason) => Result.Err(reason),
+        Result.Ok(open) => {
+            let opened: Option<http.ClientReactorCore> = try {
+                Option.Some(http.ClientReactorCore.open(config)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match move opened {
+                Option.None => {
+                    http.PreparedOpen.zeroize(move open)
+                    Result.Err("could not open a network connection")
+                },
+                Option.Some(core) => {
+                    let ticket = core.submit_open(move open, std.sys.Clock.now())
+                    let io = UploadIo { core, ticket: Option.Some(ticket), body: Option.None, status: 0, received: std.bytes.Bytes.new() }
+                    match move std.hot.try_box_new<UploadIo>(move io) {
+                        Result.Ok(handle) => Result.Ok(Upload { handle }),
+                        Result.Err(back) => {
+                            close_upload_io(move back)
+                            Result.Err("could not start the upload")
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn close_reply(mut io: UploadIo) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move std.mem.replace<Option<http.BodyHandle>>(mut io.body, Option.None) {
+        Option.Some(handle) => {
+            let _ = io.core.submit_close(move handle, true, std.sys.Clock.now())
+        },
+        Option.None => (),
+    }
+}
+
+priv fn close_upload_io(move io: UploadIo) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if io.ticket is .Some(ticket) {
+        let _ = io.core.submit_cancel(ticket, std.sys.Clock.now())
+    }
+    close_reply(mut io)
+    let events = io.core.take_events()
+    Vec.drain_with<http.ReactorEvent>(move events, { move event =>
+        match event {
+            http.ReactorEvent.Opened { response, .. } => {
+                let (_, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move response)
+                let _ = io.core.submit_close(move handle, true, std.sys.Clock.now())
+            },
+            http.ReactorEvent.OpenFailed { .. } | http.ReactorEvent.ReadDone { .. } | http.ReactorEvent.ReadFailed { .. } | http.ReactorEvent.Closed { .. } => (),
+        }
+    })
+    let UploadIo { core, body, .. } = move io
+    match move body {
+        Option.Some(handle) => {
+            let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle)
+        },
+        Option.None => (),
+    }
+    http.ClientReactorCore.shutdown(move core)
+}
+
+pub fn Upload.is_active(upload: view Upload) -> bool {
+    upload.handle != 0
+}
+
+pub fn Upload.cancel(mut upload: Upload) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move std.hot.try_box_take<UploadIo>(upload.handle) {
+        Option.Some(io) => close_upload_io(move io),
+        Option.None => (),
+    }
+    upload.handle = 0
+}
+
+pub fn Upload.poll(mut upload: Upload) -> UploadProgress needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move std.hot.try_box_take<UploadIo>(upload.handle) {
+        Option.None => UploadProgress.Failed { reason: "the upload is no longer active" },
+        Option.Some(io) => {
+            let progress = pump_upload(mut io)
+            if !(progress is .Pending) {
+                close_upload_io(move io)
+                upload.handle = 0
+                return progress
+            }
+            match move std.hot.try_box_put<UploadIo>(upload.handle, move io) {
+                Option.None => progress,
+                Option.Some(back) => {
+                    close_upload_io(move back)
+                    upload.handle = 0
+                    UploadProgress.Failed { reason: "the upload could not be continued" }
+                },
+            }
+        },
+    }
+}
+
+priv fn pump_upload(mut io: UploadIo) -> UploadProgress needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for _ in 0..UPLOAD_ROUNDS_MAX {
+        if !io.core.has_events() {
+            let _ = io.core.poll_once(Option.Some(UPLOAD_ROUND_WAIT_NS)) catch {
+                std.sys.IoError { .. } => return UploadProgress.Failed { reason: "could not wait for the server" },
+            }
+        }
+        let progress = take_upload_events(mut io)
+        if !(progress is .Pending) {
+            return progress
+        }
+    }
+    UploadProgress.Pending
+}
+
+priv fn take_upload_events(mut io: UploadIo) -> UploadProgress needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let events = io.core.take_events()
+    let reason = ""
+    let finished = false
+    let wants_read = false
+    Vec.drain_with<http.ReactorEvent>(move events, { move event =>
+        match event {
+            http.ReactorEvent.Opened { response, .. } => {
+                let (status, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move response)
+                io.status = status
+                io.ticket = Option.None
+                close_reply(mut io)
+                match move std.mem.replace<Option<http.BodyHandle>>(mut io.body, Option.Some(move handle)) {
+                    Option.Some(old) => {
+                        let _ = io.core.submit_close(move old, true, std.sys.Clock.now())
+                    },
+                    Option.None => (),
+                }
+                wants_read = true
+            },
+            http.ReactorEvent.OpenFailed { err, .. } => {
+                io.ticket = Option.None
+                reason = upload_failure(err)
+            },
+            http.ReactorEvent.ReadFailed { err, .. } => reason = upload_failure(err),
+            http.ReactorEvent.ReadDone { chunk, .. } => {
+                io.received.push_bytes(chunk.data)
+                if chunk.done { finished = true } else { wants_read = true }
+            },
+            http.ReactorEvent.Closed { .. } => (),
+        }
+    })
+    if !reason.is_empty() {
+        return UploadProgress.Failed { reason }
+    }
+    if io.received.len() > REPLY_BYTES_MAX {
+        return UploadProgress.Failed { reason: "the server sent too much data" }
+    }
+    if finished {
+        return UploadProgress.Replied { reply: UploadReply { status: io.status, body: io.received.to_str() ?? "" } }
+    }
+    if wants_read {
+        let accepted: bool = match io.body {
+            Option.Some(handle) => io.core.submit_read(handle, REPLY_READ_BYTES, std.sys.Clock.now()).is_ok(),
+            Option.None => false,
+        }
+        if !accepted {
+            return UploadProgress.Failed { reason: "could not read the server's reply" }
+        }
+    }
+    UploadProgress.Pending
+}

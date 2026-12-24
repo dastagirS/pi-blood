@@ -20,6 +20,7 @@ export function exitWithOwner(ownerPid) {
 
 export function createServer(options = {}) {
 	const cancelled = [];
+	let clientInfo;
 	const pages = [
 		[tool("echo", { annotations: { readOnlyHint: true, title: "Echo" } }), tool("a-b"), tool("a_b")],
 		[tool("bare", { description: undefined, inputSchema: {} }), tool("bad", { inputSchema: { type: "object", properties: { $x: { type: "string" } } } })],
@@ -30,7 +31,7 @@ export function createServer(options = {}) {
 		const args = params.arguments ?? {};
 		switch (params.name) {
 			case "echo":
-				return text(JSON.stringify(args));
+				return text(JSON.stringify(args.special === "client" ? clientInfo : args));
 			case "a-b":
 				return text("dash");
 			case "a_b":
@@ -86,6 +87,7 @@ export function createServer(options = {}) {
 	async function result(method, params, io) {
 		switch (method) {
 			case "initialize":
+				clientInfo = params.clientInfo;
 				return {
 					protocolVersion: options.version ?? params.protocolVersion,
 					capabilities: { tools: { listChanged: true }, resources: {} },

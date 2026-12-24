@@ -18,6 +18,7 @@ priv struct OpenAiResponsesSlot {
     streamed_arguments: bool = false
     streamed_text: bool = false
     streamed_thinking: bool = false
+    reply_index: u64 = 0
 }
 
 priv struct OpenAiResponsesStreamState {
@@ -28,6 +29,7 @@ priv struct OpenAiResponsesStreamState {
     stop_reason: StopReason = StopReason.Stop
     saw_terminal: bool = false
     emitted: bool = false
+    reply: ReplyDetails = ReplyDetails {}
 }
 
 priv enum OpenAiResponsesDispatch {
@@ -56,12 +58,11 @@ pub fn openai_responses_stream(
     let api_key: str = config.effective_api_key()
     let endpoint: str = openai_responses_endpoint(config.base_url)
     let azure: bool = openai_responses_is_azure(config.base_url)
-    let max_output_tokens: Option<u64> = openai_responses_effective_max_output_tokens(config, request)
-    let temperature: Option<f64> = openai_responses_effective_temperature(config, request)
+    let plan: ResponsesPlan = responses_plan(config, request, api_key)
     let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
     let max_attempts: u64 = max_retries_capped + 1u64
 
-    let payload: str = openai_responses_encode_request(config.model.id, request, max_output_tokens, temperature, config.model.supports_images) catch {
+    let payload: str = openai_responses_encode_request(config, request, plan) catch {
         std.json.Bad { .. } => {
             let message: str = "Failed to encode OpenAI Responses request JSON"
             let _ = on_event(ProviderEvent.Error {
@@ -80,7 +81,7 @@ pub fn openai_responses_stream(
         },
     }
 
-    let base_request: http.ClientRequest = openai_responses_build_request(config, request.messages, endpoint, api_key, azure, move payload, request.timeout_ms) catch {
+    let base_request: http.ClientRequest = openai_responses_build_request(config, request.messages, request.session_id, endpoint, api_key, azure, move payload, request.timeout_ms) catch {
         error => {
             let _ = error
             let message: str = "Invalid OpenAI Responses request headers"
@@ -112,6 +113,7 @@ pub fn openai_responses_stream(
         attempt += 1u64
         let outcome: OpenAiResponsesAttempt = openai_responses_run_attempt(
             base_request,
+            new_reply(config, request, plan.marker),
             config.model.input_cost_per_million,
             config.model.output_cost_per_million,
             cancel,
@@ -321,33 +323,45 @@ priv fn openai_responses_write_input_message(
 }
 
 priv fn openai_responses_encode_request(
-    configured_model_id: str,
+    config: view ProviderConfig,
     request: view ProviderRequest,
-    max_output_tokens: Option<u64>,
-    temperature: Option<f64>,
-    accepts_images: bool,
+    plan: view ResponsesPlan,
 ) -> str fails { std.json.Bad } {
-    let trimmed_model: str = configured_model_id.trim()
+    let accepts_images: bool = config.model.supports_images
+    let trimmed_model: str = config.model.id.trim()
     let model_id: str = if trimmed_model.is_empty() { DEFAULT_OPENAI_MODEL_ID.clone() } else { trimmed_model }
     let w: std.json.Writer = request_json_writer(request)
     w.begin_object()
     w.field_str("model", model_id)
     w.field_bool("stream", true)
     w.field_bool("store", false)
+    if !plan.cache_key.is_empty() {
+        w.field_str(PROMPT_CACHE_KEY_FIELD, plan.cache_key)
+    }
     if !request.system_prompt.trim().is_empty() {
         w.field_str("instructions", request.system_prompt)
     }
     w.key("input")
     w.begin_array()
-    for message in request.messages {
-        openai_responses_write_input_message(mut w, message, accepts_images)
+    let effort: str = ""
+    for index in 0u64..request.messages.len() {
+        let message: view ProviderMessage = request.messages[index]
+        if reply_pieces(message) is .Some(pieces) {
+            if responses_reply_is_sent(config, message, pieces) {
+                responses_write_marker(mut w, plan, mut effort, responses_reply_level(config, message))
+            }
+            responses_write_reply(mut w, config, message, pieces, index)?
+        } else {
+            openai_responses_write_input_message(mut w, message, accepts_images)
+        }
     }
+    responses_write_marker(mut w, plan, mut effort, plan.marker)
     w.end_array()
-    match max_output_tokens {
+    match plan.max_tokens {
         Option.Some(value) => w.field_u64("max_output_tokens", value),
         Option.None => (),
     }
-    match temperature {
+    match plan.temperature {
         Option.Some(value) => w.field_f64("temperature", value),
         Option.None => (),
     }
@@ -359,13 +373,21 @@ priv fn openai_responses_encode_request(
         }
         w.end_array()
     }
+    responses_write_reasoning(mut w, plan.effort, plan.summarizes)
+    if plan.includes_encrypted {
+        w.key("include")
+        w.begin_array()
+        w.str(RESPONSES_ENCRYPTED_REASONING)
+        w.end_array()
+    }
     w.end_object()
-    w.finish()
+    with_sampling(config, request, w.finish())?
 }
 
 priv fn openai_responses_build_request(
     config: view ProviderConfig,
     messages: view Vec<ProviderMessage>,
+    session_id: str,
     endpoint: str,
     api_key: str,
     azure: bool,
@@ -382,6 +404,7 @@ priv fn openai_responses_build_request(
     let request: http.ClientRequest = http.ClientRequest.post(endpoint)
     let request: http.ClientRequest = request.with_timeout(timeout)
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request_with_identity(move request, config, session_id)?
     let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
     let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
     let request: http.ClientRequest = request_with_json_payload(move request, move payload)
@@ -880,6 +903,13 @@ priv fn openai_responses_prepare_slot(
     if state.slots[index].used && state.slots[index].kind != kind {
         return false
     }
+    if !state.slots[index].used {
+        state.slots[index].reply_index = open_reply_block(mut state.reply.blocks, match kind {
+            OpenAiResponsesSlotKind.Text => ReplyBlockKind.Text,
+            OpenAiResponsesSlotKind.Thinking => ReplyBlockKind.Thinking,
+            OpenAiResponsesSlotKind.ToolCall => ReplyBlockKind.ToolCall,
+        })
+    }
     state.slots[index].used = true
     state.slots[index].kind = kind
     true
@@ -1017,6 +1047,7 @@ priv fn openai_responses_apply_text_delta(
     }
     state.slots[index].streamed_text = true
     state.text.push(delta)
+    grow_reply_block(mut state.reply.blocks, state.slots[index].reply_index, delta.len())
     state.emitted = true
     if !on_event(ProviderEvent.TextDelta { text: delta.clone() }) {
         return OpenAiResponsesDispatch.CallbackStopped
@@ -1038,6 +1069,7 @@ priv fn openai_responses_apply_thinking_delta(
     }
     state.slots[index].streamed_thinking = true
     state.thinking.push(delta)
+    grow_reply_block(mut state.reply.blocks, state.slots[index].reply_index, delta.len())
     state.emitted = true
     if !on_event(ProviderEvent.ThinkingDelta { text: delta.clone() }) {
         return OpenAiResponsesDispatch.CallbackStopped
@@ -1062,6 +1094,7 @@ priv fn openai_responses_apply_final_text(
     }
     state.slots[index].streamed_text = true
     state.text.push(final_text)
+    grow_reply_block(mut state.reply.blocks, state.slots[index].reply_index, final_text.len())
     state.emitted = true
     if !on_event(ProviderEvent.TextDelta { text: final_text.clone() }) {
         return OpenAiResponsesDispatch.CallbackStopped
@@ -1086,6 +1119,7 @@ priv fn openai_responses_apply_final_thinking(
     }
     state.slots[index].streamed_thinking = true
     state.thinking.push(final_thinking)
+    grow_reply_block(mut state.reply.blocks, state.slots[index].reply_index, final_thinking.len())
     state.emitted = true
     if !on_event(ProviderEvent.ThinkingDelta { text: final_thinking.clone() }) {
         return OpenAiResponsesDispatch.CallbackStopped
@@ -1284,6 +1318,7 @@ priv fn openai_responses_apply_terminal(
         _ => return OpenAiResponsesDispatch.Error { message: "Responses terminal event is missing a response object" },
     }
     state.saw_terminal = true
+    responses_finish_reply(mut state.reply, response)?
     match response.opt_field("usage")? {
         Option.Some(usage_cursor) => match usage_cursor.kind()? {
             std.json.Kind.Object => {
@@ -1380,6 +1415,9 @@ priv fn openai_responses_handle_sse_data_inner(
             Option.None => (),
         }
     }
+    if event_type == "response.created" && cursor.opt_field("response")? is .Some(response) {
+        responses_finish_reply(mut state.reply, response)?
+    }
     if event_type == "response.created" || event_type == "response.in_progress" || event_type == "response.queued" {
         return OpenAiResponsesDispatch.Continue
     }
@@ -1387,7 +1425,12 @@ priv fn openai_responses_handle_sse_data_inner(
         return openai_responses_handle_item_added(mut state, cursor, on_event)?
     }
     if event_type == "response.output_item.done" {
-        return openai_responses_handle_item_done(mut state, cursor, on_event)?
+        let dispatch: OpenAiResponsesDispatch = openai_responses_handle_item_done(mut state, cursor, on_event)?
+        let index: u64 = openai_responses_output_index(cursor)?
+        if openai_responses_event_item(cursor)? is .Some(item) && index < state.slots.len() && state.slots[index].used {
+            state.reply.blocks[state.slots[index].reply_index].signature = responses_item_signature(item)?
+        }
+        return dispatch
     }
     if event_type == "response.output_text.delta" || event_type == "response.refusal.delta" {
         let index: u64 = openai_responses_output_index(cursor)?
@@ -1547,7 +1590,7 @@ priv fn openai_responses_finish_state_attempt(
     status_code: u16,
 ) -> OpenAiResponsesAttempt {
     let emitted: bool = state.emitted
-    let OpenAiResponsesStreamState { text, thinking, slots, usage, .. } = move state
+    let OpenAiResponsesStreamState { text, thinking, slots, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = openai_responses_finalize_tool_calls(slots)
     OpenAiResponsesAttempt {
         emitted,
@@ -1562,6 +1605,7 @@ priv fn openai_responses_finish_state_attempt(
             retryable,
             status_code,
             attempts: 1u64,
+            reply,
         },
     }
 }
@@ -1632,13 +1676,14 @@ priv fn openai_responses_open_stream(
 
 priv fn openai_responses_read_sse(
     status_code: u16,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> OpenAiResponsesAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let state: OpenAiResponsesStreamState = OpenAiResponsesStreamState {}
+    let state: OpenAiResponsesStreamState = OpenAiResponsesStreamState { reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
     loop {
@@ -1750,6 +1795,7 @@ priv fn openai_responses_read_sse(
 
 priv fn openai_responses_run_attempt(
     base_request: http.ClientRequest,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
@@ -1800,5 +1846,5 @@ priv fn openai_responses_run_attempt(
             },
         }
     }
-    openai_responses_read_sse(status_code, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+    openai_responses_read_sse(status_code, reply, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
 }

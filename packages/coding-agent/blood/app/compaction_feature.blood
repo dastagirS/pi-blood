@@ -1,6 +1,7 @@
 namespace pi_coding_agent
 
 priv const COMPACT_COMMAND: str = "compact"
+priv const BLOCKED_IMAGE_NOTE: str = "Image reading is disabled."
 
 pub struct CompactionFeature {
     pub usage: Option<pi_agent_compaction.ReportedUsage> = Option.None,
@@ -55,7 +56,7 @@ pub fn CodingApp.answer_compaction_request(mut app: CodingApp, request_id: str, 
 
 pub fn CodingApp.compact_before_request(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let context_window = app.config.provider.model.context_window
-    if !pi_agent_compaction.should_compact(app.context_tokens(), context_window, compaction_settings(context_window)) {
+    if !pi_agent_compaction.should_compact(app.context_tokens(), context_window, fitted_compaction(app.compaction_options(), context_window)) {
         return
     }
     let prompt_id = last_prompt_id(app.session)
@@ -96,22 +97,36 @@ pub fn CodingApp.finish_provider_round(mut app: CodingApp, result: view pi_provi
 pub fn CodingApp.build_turn_request(mut app: CodingApp) -> pi_provider.ProviderRequest needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let messages = Vec.with_capacity<pi_provider.ProviderMessage>(app.session.messages.len() + 1)
     let first_index = push_summary(mut messages, app.session)
+    let blocks_images = app.setting_flag("images.blockImages")
     for index in first_index..app.session.messages.len() {
-        let images = if app.session.messages[index].images.is_empty() {
+        if !app.session.messages[index].is_sent() {
+            continue
+        }
+        let has_blocked_images = blocks_images && !app.session.messages[index].images.is_empty()
+        let images = if has_blocked_images || app.session.messages[index].images.is_empty() {
             Vec.new<pi_provider.ProviderImage>()
         } else {
             let message = app.session.messages[index].clone()
             app.message_images(message)
         }
-        messages.push(provider_message(app.session.messages[index], move images))
+        let message = provider_message(app.session.messages[index], move images)
+        if has_blocked_images {
+            if message.content.len() > 0 {
+                message.content.push("\n")
+            }
+            message.content.push(BLOCKED_IMAGE_NOTE)
+        }
+        messages.push(message)
     }
     let tools = app.turn_tools()
     let system_prompt = app.effective_system_prompt()
-    pi_provider.build_request_owned(app.config.provider, move messages, move tools, move system_prompt)
+    let request = pi_provider.build_request_owned(app.config.provider, move messages, move tools, move system_prompt)
+    app.add_thinking(mut request)
+    request
 }
 
-priv fn compaction_settings(context_window: u64) -> pi_agent_compaction.CompactionSettings {
-    let settings = pi_agent_compaction.CompactionSettings {}
+priv fn fitted_compaction(options: pi_agent_compaction.CompactionSettings, context_window: u64) -> pi_agent_compaction.CompactionSettings {
+    let settings = options
     if context_window > 0 {
         settings.reserve_tokens = std.num.min<u64>(settings.reserve_tokens, context_window / 2)
         settings.keep_recent_tokens = std.num.min<u64>(
@@ -126,7 +141,7 @@ priv fn last_prompt_id(session: view pi_coding_core.AgentSession) -> u64 {
     let index = session.messages.len()
     while index > 0 {
         index -= 1
-        if session.messages[index].role is .User {
+        if session.messages[index].is_prompt() {
             return session.messages[index].id
         }
     }
@@ -167,6 +182,7 @@ priv fn provider_message(
         tool_calls: message.tool_calls.clone(),
         is_error: message.is_error,
         images,
+        reply: message.reply.clone(),
     }
 }
 
@@ -174,14 +190,20 @@ priv fn push_messages_without_image_data(
     mut messages: Vec<pi_provider.ProviderMessage>,
     session: view pi_coding_core.AgentSession,
     first_index: u64,
-) {
+) -> Vec<u64> {
+    let indexes = Vec.new<u64>()
     for index in first_index..session.messages.len() {
+        if session.messages[index].is_omitted {
+            continue
+        }
         let images = Vec.new<pi_provider.ProviderImage>()
         for _ in 0..session.messages[index].images.len() {
             images.push(pi_provider.ProviderImage {})
         }
         messages.push(provider_message(session.messages[index], move images))
+        indexes.push(index)
     }
+    indexes
 }
 
 priv fn CodingApp.context_tokens(app: view CodingApp) -> u64 {
@@ -189,13 +211,13 @@ priv fn CodingApp.context_tokens(app: view CodingApp) -> u64 {
     if app.compaction_feature.usage is .Some(report) {
         let index = report.message_index
         if index < app.session.messages.len() && app.session.messages[index - 1].id == app.compaction_feature.usage_parent_id {
-            push_messages_without_image_data(mut messages, app.session, index)
+            let _ = push_messages_without_image_data(mut messages, app.session, index)
             let shifted = pi_agent_compaction.ReportedUsage { context_tokens: report.context_tokens, message_index: 0 }
             return pi_agent_compaction.estimate_context_tokens(messages, Option.Some(shifted), 0).tokens
         }
     }
     let first_index = push_summary(mut messages, app.session)
-    push_messages_without_image_data(mut messages, app.session, first_index)
+    let _ = push_messages_without_image_data(mut messages, app.session, first_index)
     let prefix_tokens = pi_agent_compaction.estimate_prefix_tokens(app.effective_system_prompt(), app.turn_tools())
     pi_agent_compaction.estimate_context_tokens(messages, Option.None, prefix_tokens).tokens
 }
@@ -214,8 +236,8 @@ priv fn CodingApp.compact_session(mut app: CodingApp, instructions: str) -> Comp
     let messages = Vec.with_capacity<pi_provider.ProviderMessage>(app.session.messages.len() + 1)
     let first_index = push_summary(mut messages, app.session)
     let summary_count = messages.len()
-    push_messages_without_image_data(mut messages, app.session, first_index)
-    let settings = compaction_settings(app.config.provider.model.context_window)
+    let indexes = push_messages_without_image_data(mut messages, app.session, first_index)
+    let settings = fitted_compaction(app.compaction_options(), app.config.provider.model.context_window)
     let .Some(plan) = pi_agent_compaction.prepare_compaction(messages, settings) else {
         return CompactionOutcome.NothingToCompact
     }
@@ -231,7 +253,7 @@ priv fn CodingApp.compact_session(mut app: CodingApp, instructions: str) -> Comp
             return CompactionOutcome.Failed
         },
     }
-    let first_kept_id = app.session.messages[first_index + plan.first_kept_index - summary_count].id
+    let first_kept_id = app.session.messages[indexes[plan.first_kept_index - summary_count]].id
     app.session.record_compaction(summary, first_kept_id, tokens_before, pi_tui.runtime_now_ms())
     app.session.total_input_tokens += usage.input_tokens
     app.session.total_output_tokens += usage.output_tokens

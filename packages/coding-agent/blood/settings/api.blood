@@ -1,0 +1,232 @@
+namespace pi_agent_settings
+
+pub const SETTINGS_FILE_NAME: str = "settings.json"
+
+priv const PROJECT_SETTINGS_PATH: str = ".pi/settings.json"
+priv const SETTINGS_MAX_BYTES: u64 = 4_194_304
+priv const SETTINGS_FILE_MODE: u32 = 0o666
+priv const SETTINGS_LOCK_STALE_MS: u64 = 10_000
+priv const SETTINGS_LOCK_ATTEMPTS: u64 = 10
+priv const BYTE_ORDER_MARK: str = "\u{feff}"
+priv const MODEL_OVERRIDES_PREFIX: str = "compaction.modelOverrides."
+priv const MODEL_LEVELS_NAME: str = "modelThinkingLevels"
+priv const RECORD_SETTINGS: [str; 2] = [MODEL_LEVELS_NAME, "extensionChangelogVersions"]
+priv const OVERRIDE_FIELDS: [str; 2] = [".reserveTokens", ".keepRecentTokens"]
+
+@derive(Eq)
+pub struct SettingsProblem {
+    pub path: str
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub enum SettingsScope {
+    Global,
+    Project,
+}
+
+pub struct Settings {
+    pub problems: Vec<SettingsProblem> = Vec.new<SettingsProblem>()
+    priv global: std.json.Value = std.json.Value.Null
+    priv project: std.json.Value = std.json.Value.Null
+    priv effective: std.json.Value = std.json.Value.Null
+}
+
+pub fn Settings.new() -> Settings {
+    Settings {}
+}
+
+pub fn Settings.read(mut settings: Settings, agent_dir: str) needs { std.sys.Fs } {
+    settings.problems.clear()
+    settings.read_file(std.path.join(agent_dir, SETTINGS_FILE_NAME), .Global)
+}
+
+pub fn Settings.read_project(mut settings: Settings, workspace: str, trusted: bool) needs { std.sys.Fs } {
+    if trusted {
+        settings.read_file(std.path.join(workspace, PROJECT_SETTINGS_PATH), .Project)
+        return
+    }
+    settings.project = std.json.Value.Null
+    settings.merge_scopes()
+}
+
+priv fn Settings.read_file(mut settings: Settings, path: str, scope: SettingsScope) needs { std.sys.Fs } {
+    match parsed_settings(pi_provider.read_settled_json(path, "${path}.lock", SETTINGS_MAX_BYTES)) {
+        .Ok(value) => {
+            let loaded = value.clone()
+            match scope {
+                .Global => settings.global = loaded,
+                .Project => settings.project = loaded,
+            }
+        },
+        .Err(message) => settings.problems.push(SettingsProblem { path: path.clone(), message: message.clone() }),
+    }
+    settings.merge_scopes()
+}
+
+priv fn Settings.merge_scopes(mut settings: Settings) {
+    let effective = merged(settings.global, settings.project)
+    let base = field_of(settings.global, "defaultTools")
+    let changes = field_of(settings.project, "defaultTools")
+    if base is .List { items } && changes is .List { items: added } && only_tool_modifiers(changes) {
+        let writer = std.json.Writer.new()
+        writer.begin_array()
+        for i in 0..items.len() {
+            writer.value(items.get(i))
+        }
+        for i in 0..added.len() {
+            writer.value(added.get(i))
+        }
+        writer.end_array()
+        effective = with_field(effective, "defaultTools", .Some(std.json.Value.parse(writer.finish()) ?? changes.clone()))
+    }
+    settings.effective = effective
+}
+
+priv fn only_tool_modifiers(tools: std.json.Value) -> bool {
+    for i in 0..tools.len() {
+        let name = if tools.at_view(i) is .Some(entry) { entry.as_str() ?? "" } else { "" }
+        if !name.starts_with("+") && !name.starts_with("-") {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Settings.value_json(settings: view Settings, name: str) -> Option<str> {
+    let path = setting_path(name)
+    let is_global_only = false
+    for global_name in GLOBAL_ONLY_SETTINGS {
+        is_global_only = is_global_only || global_name == path[0]
+    }
+    let found = value_at(if is_global_only { settings.global } else { settings.effective }, path)
+    let fallback = value_at(std.json.Value.parse(DEFAULT_SETTINGS_JSON) ?? std.json.Value.Null, path)
+    if !is_allowed_choice(name, found) {
+        found = std.json.Value.Null
+    }
+    let value = merged(fallback, found)
+    if value.is_null() { .None } else { .Some(value.encode()) }
+}
+
+priv fn is_allowed_choice(name: str, value: std.json.Value) -> bool {
+    for choices in SETTING_CHOICES {
+        if choices.name == name {
+            return choices.values.split(" ").contains(value.encode())
+        }
+    }
+    true
+}
+
+pub fn Settings.texts(settings: view Settings, scope: SettingsScope, name: str) -> Vec<str> {
+    let list = field_of(match scope { .Global => settings.global, .Project => settings.project }, name)
+    let texts = Vec.new<str>()
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(entry) && entry.as_str() is .Some(text) {
+            texts.push(text)
+        }
+    }
+    texts
+}
+
+pub fn Settings.save(
+    mut settings: Settings,
+    agent_dir: str,
+    name: str,
+    value_json: Option<str>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let replacement: Option<std.json.Value> = .None
+    if value_json is .Some(text) {
+        replacement = .Some(std.json.Value.parse(text) catch {
+            _ => return .Err("Setting ${name} was not saved: the value is not valid JSON"),
+        })
+    }
+    let path = std.path.join(agent_dir, SETTINGS_FILE_NAME)
+    if save_field(path, setting_path(name), replacement) is .Err(message) {
+        return .Err("Setting ${name} was not saved in ${path}: ${message}")
+    }
+    settings.global = edited(settings.global, setting_path(name), replacement)
+    settings.merge_scopes()
+    .Ok(())
+}
+
+priv fn edited(settings: std.json.Value, path: Vec<str>, replacement: Option<std.json.Value>) -> std.json.Value {
+    let changed = with_value_at(settings, path, replacement)
+    let levels = field_of(changed, MODEL_LEVELS_NAME)
+    if path[0] == MODEL_LEVELS_NAME && levels.is_object() && levels.len() == 0 {
+        return with_field(changed, MODEL_LEVELS_NAME, .None)
+    }
+    changed
+}
+
+priv fn save_field(path: str, names: Vec<str>, replacement: Option<std.json.Value>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message()),
+    }
+    match move pi_provider.FileLock.acquire("${path}.lock", SETTINGS_LOCK_STALE_MS, SETTINGS_LOCK_ATTEMPTS) {
+        .Ok(lock) => {
+            let outcome = write_field(path, lock, names, replacement)
+            pi_provider.FileLock.release(move lock)
+            outcome
+        },
+        .Err(error) => match error {
+            .Busy => .Err("another pi is using the file. Try again in a moment"),
+            .Io { message } => .Err(message.clone()),
+        },
+    }
+}
+
+priv fn write_field(path: str, lock: view pi_provider.FileLock, names: Vec<str>, replacement: Option<std.json.Value>) -> Result<(), str> needs { std.sys.Fs } {
+    let current = match parsed_settings(pi_provider.read_locked_json(path, lock, SETTINGS_MAX_BYTES)) {
+        .Ok(value) => value.clone(),
+        .Err(message) => return .Err("the file is damaged and was left as it is. ${message}"),
+    }
+    let text = std.json.format_pretty(edited(current, names, replacement).encode()) catch {
+        _ => return .Err("the settings could not be written as JSON"),
+    }
+    pi_provider.write_in_place(path, text, SETTINGS_FILE_MODE) catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message()),
+    }
+    .Ok(())
+}
+
+priv fn parsed_settings(read: Result<Option<str>, pi_provider.AuthError>) -> Result<std.json.Value, str> {
+    let content: str = match read {
+        .Ok(found) => found ?? "",
+        .Err(error) => return .Err(match error {
+            .Io { message } => message.clone(),
+            .Malformed { message } => message.clone(),
+            _ => "the file could not be read",
+        }),
+    }
+    if content.is_empty() {
+        return .Ok(with_field(std.json.Value.Null, "", .None))
+    }
+    let start: u64 = if content.starts_with(BYTE_ORDER_MARK) { BYTE_ORDER_MARK.len() } else { 0 }
+    let json = content[start..].clone()
+    let value = std.json.Value.parse(json) catch {
+        bad => return .Err(bad.format_in(std.bytes.of_str(json))),
+    }
+    if value.is_object() { .Ok(migrated(value)) } else { .Err("expected a JSON object") }
+}
+
+priv fn setting_path(name: str) -> Vec<str> {
+    for record in RECORD_SETTINGS {
+        if name.starts_with("${record}.") {
+            return [record.clone(), name[record.len() + 1..].clone()]
+        }
+    }
+    if name.starts_with(MODEL_OVERRIDES_PREFIX) {
+        let path: Vec<str> = ["compaction", "modelOverrides"]
+        let model = name[MODEL_OVERRIDES_PREFIX.len()..].clone()
+        for field in OVERRIDE_FIELDS {
+            if model.ends_with(field) {
+                path.push(model[..model.len() - field.len()].clone())
+                path.push(field[1..].clone())
+                return path
+            }
+        }
+        path.push(model)
+        return path
+    }
+    name.split(".")
+}

@@ -1,7 +1,8 @@
 namespace pi_coding_core
 
 priv const BINARY_SUFFIX: str = ".pi-session"
-priv const JSONL_SUFFIX: str = ".pi-session.jsonl"
+priv const JSONL_SUFFIX: str = ".pi-session-lines"
+priv const OLD_JSONL_SUFFIX: str = ".pi-session.jsonl"
 
 pub struct SessionSummary {
     pub id: str = ""
@@ -14,6 +15,7 @@ pub struct SessionSummary {
 
 pub struct SessionStore {
     pub directory: str = ""
+    pub root: str = ""
     pub format: SessionFormat = SessionFormat.Binary
 }
 
@@ -58,6 +60,10 @@ priv fn store_locate(store: view SessionStore, id: str) -> Option<SessionFile> n
     let jsonl_path = session_path(store.directory, valid_id, SessionFormat.Jsonl)
     if is_regular_file(jsonl_path)? {
         return .Some(SessionFile { id: valid_id, path: jsonl_path, format: SessionFormat.Jsonl })
+    }
+    let old_path = std.path.join(store.directory, "${valid_id}${OLD_JSONL_SUFFIX}")
+    if is_regular_file(old_path)? {
+        return .Some(SessionFile { id: valid_id, path: old_path, format: SessionFormat.Jsonl })
     }
     .None
 }
@@ -221,16 +227,14 @@ pub fn SessionStore.list(store: view SessionStore) -> Vec<SessionSummary> needs 
 }
 
 priv fn session_file_from_name(directory: str, name: str) -> Option<SessionFile> {
-    let format = if name.ends_with(JSONL_SUFFIX) {
-        SessionFormat.Jsonl
+    let (format, suffix_length): (SessionFormat, u64) = if name.ends_with(JSONL_SUFFIX) {
+        (SessionFormat.Jsonl, JSONL_SUFFIX.len())
+    } else if name.ends_with(OLD_JSONL_SUFFIX) {
+        (SessionFormat.Jsonl, OLD_JSONL_SUFFIX.len())
     } else if name.ends_with(BINARY_SUFFIX) {
-        SessionFormat.Binary
+        (SessionFormat.Binary, BINARY_SUFFIX.len())
     } else {
         return .None
-    }
-    let suffix_length = match format {
-        SessionFormat.Binary => BINARY_SUFFIX.len(),
-        SessionFormat.Jsonl => JSONL_SUFFIX.len(),
     }
     let .Some(id) = sanitize_session_id(name[0..name.len() - suffix_length].clone()) else {
         return .None
@@ -280,7 +284,11 @@ priv fn convert_body(kind: u16, from: SessionFormat, to: SessionFormat, bytes: [
         same.push_bytes(bytes)
         return same
     }
-    if kind == KIND_META {
+    if kind == KIND_ENTRY || kind == KIND_ORIGIN {
+        let json = std.bytes.Bytes.with_capacity(bytes.len)
+        json.push_bytes(bytes)
+        json
+    } else if kind == KIND_META {
         encode_meta(to, decode_meta(from, bytes)?)
     } else if kind == KIND_MESSAGE {
         encode_message(to, decode_message(from, bytes)?)
@@ -360,6 +368,7 @@ priv fn copied_body(
         if frame.kind == KIND_META {
             let meta = decode_meta(source.format, source.body.view_of())?
             meta.id = copy.id.clone()
+            meta.parent_path = source.path.clone()
             Option.Some(encode_meta(format, meta))
         } else {
             Option.Some(convert_body(frame.kind, source.format, format, source.body.view_of())?)
@@ -393,6 +402,7 @@ priv fn copy_path(mut source: SessionReader, mut target: SessionWriter, id: str,
     let meta = reader_meta(mut source)?
     meta.title = reader_title(mut source)?
     meta.forked_from = meta.id.clone()
+    meta.parent_path = source.path.clone()
     meta.id = id.clone()
     meta.created_at_ms = now_ms
     writer_note(mut target, KIND_META, now_ms, encode_meta(format, meta))?
@@ -405,6 +415,7 @@ priv fn copy_path(mut source: SessionReader, mut target: SessionWriter, id: str,
     let members = Set.new<u64>()
     let images = Set.new<u64>()
     members.insert(0)
+    let origins = Vec.new<u64>()
     for index in path {
         let frame = source.frames[index]
         members.insert(frame.id)
@@ -418,6 +429,15 @@ priv fn copy_path(mut source: SessionReader, mut target: SessionWriter, id: str,
             }
         }
         copy_frame(mut copy, mut source, mut target, frame)?
+        if source.origins.lookup(frame.id) is .Some(origin) {
+            origins.push(origin)
+        }
+    }
+    for index in origins {
+        let origin = source.frames[index]
+        origin.leaf = leaf
+        origin.messages = target.reader.state.messages
+        copy_frame(mut copy, mut source, mut target, origin)?
     }
     let usage: Option<FrameRef> = .None
     for frame in source.frames {
@@ -454,21 +474,26 @@ pub fn SessionStore.clone_session(store: view SessionStore, id: str, new_id: str
     copy_path(mut source, mut target, new_id, leaf, now_ms)?
 }
 
-pub fn SessionStore.export_jsonl(store: view SessionStore, id: str, path: str) -> SessionCopyReport needs { std.sys.Fs } fails { SessionError } {
+pub fn SessionStore.copy_to(
+    store: view SessionStore,
+    target_store: view SessionStore,
+    id: str,
+    new_id: str,
+) -> SessionCopyReport needs { std.sys.Fs } fails { SessionError } {
     let source = store.open_reader(id)?
     defer SessionReader.close(move source)
-    if path_is_taken(path)? {
-        fail SessionError.AlreadyExists
-    }
-    let target = writer_create(path, SessionFormat.Jsonl)?
-    defer SessionWriter.close(move target)
-    copy_all(mut source, mut target, id)?
-}
-
-pub fn SessionStore.import_jsonl(store: view SessionStore, path: str, new_id: str) -> SessionCopyReport needs { std.sys.Fs } fails { SessionError } {
-    let source = open_session_file(path, SessionFormat.Jsonl)?
-    defer SessionReader.close(move source)
-    let target = store_create(store, new_id, store.format)?
+    let target = store_create(target_store, new_id, source.format)?
     defer SessionWriter.close(move target)
     copy_all(mut source, mut target, new_id)?
+}
+
+pub fn SessionStore.rename_session(store: view SessionStore, id: str, name: str, now_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    let writer = store.open_writer(id)?
+    defer SessionWriter.close(move writer)
+    writer.set_name(name, now_ms)?
+}
+
+pub fn SessionStore.check_unused(store: view SessionStore, id: str) needs { std.sys.Fs } fails { SessionError } {
+    let writer = store.open_writer(id)?
+    SessionWriter.close(move writer)
 }

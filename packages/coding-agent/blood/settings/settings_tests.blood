@@ -1,0 +1,151 @@
+namespace pi_agent_settings
+
+priv const AGENT: str = "/home/me/.pi/agent"
+priv const GLOBAL_FILE: str = "/home/me/.pi/agent/settings.json"
+priv const WORKSPACE: str = "/work"
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn loaded(global: str, project: str, trusted: bool) -> Settings needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(GLOBAL_FILE, global)?
+    put("${WORKSPACE}/.pi/settings.json", project)?
+    let settings = Settings {}
+    settings.read(AGENT)
+    settings.read_project(WORKSPACE, trusted)
+    settings
+}
+
+test "defaults apply when no file exists and nothing is created by reading" {
+    provide { std.sys.MemFs } {
+        let settings = Settings {}
+        settings.read(AGENT)
+        settings.read_project(WORKSPACE, true)
+        assert settings.problems.is_empty()
+        for pair in [
+            ("compaction.enabled", "true"), ("compaction.reserveTokens", "16384"), ("compaction.keepRecentTokens", "20000"),
+            ("retry.maxRetries", "3"), ("retry.provider.maxRetryDelayMs", "60000"), ("hideThinkingBlock", "false"),
+            ("defaultProjectTrust", "\"ask\""), ("terminal.imageWidthCells", "60"), ("cacheWarming", "\"idle\""),
+            ("steeringMode", "\"one-at-a-time\""), ("markdown.codeBlockIndent", "\"  \""),
+        ] {
+            assert (settings.value_json(pair.0) ?? "") == pair.1
+        }
+        assert settings.value_json("theme").is_none() && settings.value_json("defaultModel").is_none()
+        assert !std.sys.Fs.exists(AGENT)?
+    }
+}
+
+test "project settings win, nested objects merge and other values replace" {
+    provide { std.sys.MemFs } {
+        let settings = loaded(
+            "{\"theme\":\"a\",\"compaction\":{\"enabled\":false,\"reserveTokens\":1},\"enabledModels\":[\"x\",\"y\"],\"retry\":{\"provider\":{\"timeoutMs\":5}}}",
+            "{\"theme\":\"b\",\"compaction\":{\"reserveTokens\":2},\"enabledModels\":[\"z\"],\"retry\":{\"provider\":{\"maxRetries\":4}}}",
+            true,
+        )?
+        assert settings.value_json("theme") == Option.Some("\"b\"")
+        assert settings.value_json("compaction") == Option.Some("{\"enabled\":false,\"reserveTokens\":2,\"keepRecentTokens\":20000}")
+        assert settings.value_json("enabledModels") == Option.Some("[\"z\"]")
+        assert settings.value_json("retry.provider") == Option.Some("{\"maxRetryDelayMs\":60000,\"timeoutMs\":5,\"maxRetries\":4}")
+    }
+}
+
+test "tool modifiers in the project are added to the global list" {
+    provide { std.sys.MemFs } {
+        let modified = loaded("{\"defaultTools\":[\"read\"]}", "{\"defaultTools\":[\"+grep\",\"-bash\"]}", true)?
+        assert modified.value_json("defaultTools") == Option.Some("[\"read\",\"+grep\",\"-bash\"]")
+        let replaced = loaded("{\"defaultTools\":[\"read\"]}", "{\"defaultTools\":[\"edit\",\"-bash\"]}", true)?
+        assert replaced.value_json("defaultTools") == Option.Some("[\"edit\",\"-bash\"]")
+    }
+}
+
+test "an untrusted project's settings are not read" {
+    provide { std.sys.MemFs } {
+        let settings = loaded("{\"theme\":\"a\"}", "{ broken", false)?
+        assert settings.value_json("theme") == Option.Some("\"a\"") && settings.problems.is_empty()
+        put("${WORKSPACE}/.pi/settings.json", "{\"theme\":\"b\",\"skills\":[\"s\"]}")?
+        settings.read_project(WORKSPACE, true)
+        assert settings.value_json("theme") == Option.Some("\"b\"")
+        assert settings.texts(.Project, "skills") == ["s"]
+        settings.read_project(WORKSPACE, false)
+        assert settings.value_json("theme") == Option.Some("\"a\"") && settings.texts(.Project, "skills").is_empty()
+    }
+}
+
+test "a project cannot change global-only settings and unknown choices use the default" {
+    provide { std.sys.MemFs } {
+        let settings = loaded("{\"tuiMode\":\"odd\",\"theme\":null}", "{\"defaultProjectTrust\":\"always\",\"cacheWarming\":\"off\"}", true)?
+        assert settings.value_json("defaultProjectTrust") == Option.Some("\"ask\"")
+        assert settings.value_json("cacheWarming") == Option.Some("\"idle\"")
+        assert settings.value_json("tuiMode") == Option.Some("\"fullscreen\"")
+        assert settings.value_json("theme").is_none()
+    }
+}
+
+test "old settings are read in their new form" {
+    provide { std.sys.MemFs } {
+        let settings = loaded(
+            "{\"queueMode\":\"all\",\"websockets\":true,\"showCacheMissNotices\":true,\"notices\":{\"cacheWarming\":false},\"skills\":{\"enableSkillCommands\":false,\"customDirectories\":[\"d\"]},\"retry\":{\"maxDelayMs\":9}}",
+            "{}",
+            true,
+        )?
+        assert settings.value_json("steeringMode") == Option.Some("\"all\"") && settings.value_json("queueMode").is_none()
+        assert settings.value_json("transport") == Option.Some("\"websocket\"")
+        assert settings.value_json("notices") == Option.Some("{\"cacheMisses\":true,\"cacheWarming\":false,\"compactionCosts\":true,\"reasoningDrops\":true}")
+        assert settings.value_json("enableSkillCommands") == Option.Some("false")
+        assert settings.texts(.Global, "skills") == ["d"]
+        assert settings.value_json("retry.provider.maxRetryDelayMs") == Option.Some("9") && settings.value_json("retry.maxDelayMs").is_none()
+    }
+}
+
+test "saving changes only the named field and keeps what others wrote" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let settings = loaded("{\"theme\":\"a\",\"future\":{\"x\":[1.50]},\"compaction\":{\"enabled\":true,\"odd\":1}}", "{}", true)?
+        put(GLOBAL_FILE, "{\"theme\":\"theirs\",\"future\":{\"x\":[1.50]},\"compaction\":{\"enabled\":true,\"odd\":1}}")?
+        assert settings.save(AGENT, "compaction.enabled", .Some("false")).is_ok()
+        assert std.sys.Fs.read_text(GLOBAL_FILE)? == "{\n  \"theme\": \"theirs\",\n  \"future\": {\n    \"x\": [\n      1.50\n    ]\n  },\n  \"compaction\": {\n    \"enabled\": false,\n    \"odd\": 1\n  }\n}"
+        assert settings.value_json("compaction.enabled") == Option.Some("false")
+        assert settings.save(AGENT, "theme", .None).is_ok()
+        assert settings.value_json("theme").is_none() && !std.sys.Fs.read_text(GLOBAL_FILE)?.contains("theme")
+        assert !std.sys.Fs.exists("${GLOBAL_FILE}.lock")?
+    }
+}
+
+test "model names with dots are one key" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let settings = Settings {}
+        let level = "modelThinkingLevels.anthropic/claude-4.5"
+        let tokens = "compaction.modelOverrides.openai/gpt-5.1.reserveTokens"
+        assert settings.save(AGENT, level, .Some("\"high\"")).is_ok() && settings.save(AGENT, tokens, .Some("7")).is_ok()
+        assert settings.value_json(level) == Option.Some("\"high\"") && settings.value_json(tokens) == Option.Some("7")
+        assert std.sys.Fs.read_text(GLOBAL_FILE)?.contains("\"anthropic/claude-4.5\": \"high\"")
+        assert settings.save(AGENT, level, .None).is_ok()
+        assert !std.sys.Fs.read_text(GLOBAL_FILE)?.contains("modelThinkingLevels")
+    }
+}
+
+test "a damaged file is reported, never overwritten, and the last good values stay" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        for damaged in ["{ \"theme\": ", "[]", "null", " "] {
+            let settings = loaded("{\"theme\":\"good\"}", "{}", true)?
+            put(GLOBAL_FILE, damaged)?
+            settings.read(AGENT)
+            assert settings.problems.len() == 1 && settings.problems[0].path == GLOBAL_FILE
+            assert settings.value_json("theme") == Option.Some("\"good\"")
+            assert settings.save(AGENT, "theme", .Some("\"new\"")).is_err()
+            assert std.sys.Fs.read_text(GLOBAL_FILE)? == damaged
+            assert !std.sys.Fs.exists("${GLOBAL_FILE}.lock")?
+        }
+    }
+}
+
+test "a lock held by another pi stops a save and stays" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let settings = loaded("{}", "{}", true)?
+        std.sys.Fs.make_dir_all("${GLOBAL_FILE}.lock")?
+        assert settings.save(AGENT, "theme", .Some("\"new\"")).is_err()
+        assert std.sys.Fs.exists("${GLOBAL_FILE}.lock")? && std.sys.Fs.read_text(GLOBAL_FILE)? == "{}"
+        assert settings.save(AGENT, "theme", .Some("not json")).is_err()
+    }
+}

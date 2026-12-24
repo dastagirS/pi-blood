@@ -1,0 +1,254 @@
+namespace pi_provider
+
+priv const bedrock_INTERLEAVED_THINKING_BETA: str = "interleaved-thinking-2025-05-14"
+priv const bedrock_THINKING_BINDING_BETA: str = "thinking-binding-controls-2026-08-01"
+priv const bedrock_BINDING_MODELS: [str; 6] = ["opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5"]
+priv const bedrock_ADAPTIVE_ONLY_MODELS: [str; 2] = ["opus-4-6", "sonnet-4-6"]
+
+priv enum BedrockThinking {
+    Unset,
+    FlatEffort { effort: str },
+    NestedEffort { effort: str },
+    Adaptive { effort: str, binds_blocks: bool },
+    Budget { tokens: u64 },
+}
+
+priv struct BedrockPlan {
+    thinking: BedrockThinking = BedrockThinking.Unset
+    max_tokens: Option<u64> = Option.None
+    gov_cloud: bool = false
+    replays_reasoning: bool = true
+}
+
+priv fn bedrock_model_names(model: view ModelSpec) -> str {
+    let names: str = std.text.lower("${model.id} ${model.name}")
+    let dashed: str = ""
+    let after_separator = false
+    for c in names.chars() {
+        let separator = c == ' ' || c == '_' || c == '.' || c == ':' || c == '\t' || c == '\n'
+        if !separator {
+            std.text.push_char(mut dashed, c)
+        } else if !after_separator {
+            dashed.push("-")
+        }
+        after_separator = separator
+    }
+    "${names}\n${dashed}"
+}
+
+priv fn bedrock_names_any(names: str, parts: [str]) -> bool {
+    for part in parts {
+        if names.contains(part) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bedrock_plain_effort(level: ThinkingLevel) -> str {
+    match level {
+        ThinkingLevel.Minimal | ThinkingLevel.Low => "low",
+        ThinkingLevel.Medium => "medium",
+        _ => "high",
+    }
+}
+
+priv fn bedrock_claude_thinking(config: view ProviderConfig, request: view ProviderRequest, level: ThinkingLevel, mut plan: BedrockPlan) {
+    let names = bedrock_model_names(config.model)
+    let binds_blocks = bedrock_names_any(names, bedrock_BINDING_MODELS)
+    if !binds_blocks && !bedrock_names_any(names, bedrock_ADAPTIVE_ONLY_MODELS) {
+        let limit = request.max_output_tokens ?? 0
+        let allowance = thinking_allowance(config.model, request, if limit > 0 { limit } else { config.model.max_output_tokens }, level)
+        plan.max_tokens = Option.Some(allowance.max_tokens)
+        plan.thinking = BedrockThinking.Budget { tokens: allowance.budget }
+        return
+    }
+    let effort: str = if binds_blocks && level == ThinkingLevel.XHigh {
+        "xhigh"
+    } else {
+        match config.model_traits().level_value(level) {
+            LevelValue.Mapped(value) => value,
+            _ => bedrock_plain_effort(level),
+        }
+    }
+    plan.thinking = BedrockThinking.Adaptive { effort, binds_blocks: binds_blocks && !plan.gov_cloud }
+}
+
+priv fn bedrock_plan(config: view ProviderConfig, request: view ProviderRequest, aws_region: str) -> BedrockPlan {
+    let traits = config.model_traits()
+    let model_id: str = std.text.lower(config.model.id)
+    let plan = BedrockPlan {
+        max_tokens: bedrock_effective_max_tokens(config.model, request),
+        gov_cloud: std.text.lower(aws_region).starts_with("us-gov-") || model_id.starts_with("us-gov.") || model_id.starts_with("arn:aws-us-gov:"),
+        replays_reasoning: traits.supports_reasoning_replay,
+    }
+    let .Some(level) = requested_thinking_level(config, request) else { return plan }
+    plan.max_tokens = thinking_max_tokens(config, request)
+    let names = bedrock_model_names(config.model)
+    if bedrock_is_claude(config.model) {
+        if level != ThinkingLevel.Off {
+            bedrock_claude_thinking(config, request, level, mut plan)
+        }
+        return plan
+    }
+    if !names.contains("gpt-") {
+        if traits.level_value(level) is .Mapped(effort) {
+            plan.thinking = BedrockThinking.FlatEffort { effort: effort.clone() }
+        }
+        return plan
+    }
+    if level == ThinkingLevel.Off {
+        return plan
+    }
+    plan.thinking = if names.contains("gpt-oss") {
+        BedrockThinking.FlatEffort { effort: bedrock_plain_effort(level) }
+    } else {
+        BedrockThinking.NestedEffort {
+            effort: match traits.level_value(level) {
+                LevelValue.Mapped(value) => value,
+                _ => if level == ThinkingLevel.XHigh || level == ThinkingLevel.Max { ThinkingLevel.name(level) } else { bedrock_plain_effort(level) },
+            },
+        }
+    }
+    plan
+}
+
+priv fn bedrock_write_beta(mut w: std.json.Writer, beta: str) {
+    w.key("anthropic_beta")
+    w.begin_array()
+    w.str(beta)
+    w.end_array()
+}
+
+priv fn bedrock_write_effort(mut w: std.json.Writer, name: str, effort: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("effort", effort)
+    w.end_object()
+}
+
+priv fn bedrock_write_thinking(mut w: std.json.Writer, plan: view BedrockPlan) {
+    if plan.thinking is .Unset {
+        return
+    }
+    w.key("additionalModelRequestFields")
+    w.begin_object()
+    match plan.thinking {
+        BedrockThinking.Unset => (),
+        BedrockThinking.FlatEffort { effort } => w.field_str("reasoning_effort", effort),
+        BedrockThinking.NestedEffort { effort } => bedrock_write_effort(mut w, "reasoning", effort),
+        BedrockThinking.Adaptive { effort, binds_blocks } => {
+            w.key("thinking")
+            w.begin_object()
+            w.field_str("type", "adaptive")
+            if !plan.gov_cloud {
+                w.field_str("display", "summarized")
+            }
+            if binds_blocks {
+                w.key("block_binding")
+                w.begin_object()
+                w.field_str("prefix_mismatch_behavior", "drop_block")
+                w.end_object()
+            }
+            w.end_object()
+            bedrock_write_effort(mut w, "output_config", effort)
+            if binds_blocks {
+                bedrock_write_beta(mut w, bedrock_THINKING_BINDING_BETA)
+            }
+        },
+        BedrockThinking.Budget { tokens } => {
+            w.key("thinking")
+            w.begin_object()
+            w.field_str("type", "enabled")
+            w.field_u64("budget_tokens", tokens)
+            if !plan.gov_cloud {
+                w.field_str("display", "summarized")
+            }
+            w.end_object()
+            bedrock_write_beta(mut w, bedrock_INTERLEAVED_THINKING_BETA)
+        },
+    }
+    w.end_object()
+}
+
+priv fn bedrock_piece_is_sent(message: view ProviderMessage, piece: view ReplyPiece, replays_thinking: bool) -> bool {
+    match piece.kind {
+        ReplyBlockKind.ToolCall => true,
+        ReplyBlockKind.Text => !message.content[piece.start..piece.end].trim().is_empty(),
+        ReplyBlockKind.Thinking => replays_thinking && if piece.redacted {
+            !(std.enc.base64_decode_vec(piece.signature, std.enc.Base64.Standard) ?? []).is_empty()
+        } else {
+            !message.thinking[piece.start..piece.end].trim().is_empty()
+        },
+    }
+}
+
+priv fn bedrock_write_thinking_piece(mut w: std.json.Writer, piece: view ReplyPiece, text: str, is_claude: bool) {
+    let signed: bool = !piece.signature.trim().is_empty()
+    if is_claude && !signed {
+        bedrock_write_text_block(mut w, text)
+        return
+    }
+    w.begin_object()
+    w.key("reasoningContent")
+    w.begin_object()
+    if piece.redacted {
+        w.field_str("redactedContent", piece.signature)
+    } else {
+        w.key("reasoningText")
+        w.begin_object()
+        w.field_str("text", text)
+        if is_claude {
+            w.field_str("signature", piece.signature)
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn bedrock_write_reply(
+    mut w: std.json.Writer,
+    config: view ProviderConfig,
+    message: view ProviderMessage,
+    pieces: Vec<ReplyPiece>,
+    plan: view BedrockPlan,
+) fails { std.json.Bad } {
+    let replays_thinking: bool = plan.replays_reasoning && reply_from_model(config, message.reply)
+    let has_blocks = false
+    for piece in pieces {
+        has_blocks = has_blocks || bedrock_piece_is_sent(message, piece, replays_thinking)
+    }
+    if !has_blocks {
+        return
+    }
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    for piece in pieces {
+        if !bedrock_piece_is_sent(message, piece, replays_thinking) {
+            continue
+        }
+        match piece.kind {
+            ReplyBlockKind.ToolCall => bedrock_write_tool_use(mut w, message.tool_calls[piece.call_index])?,
+            ReplyBlockKind.Text => bedrock_write_text_block(mut w, message.content[piece.start..piece.end]),
+            ReplyBlockKind.Thinking => bedrock_write_thinking_piece(mut w, piece, message.thinking[piece.start..piece.end], bedrock_is_claude(config.model)),
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn bedrock_join_base64(payload: str, chunk: str) -> str {
+    if payload.is_empty() {
+        return chunk.clone()
+    }
+    if payload.len() % 4 == 0 && !payload.ends_with("=") {
+        return "${payload}${chunk}"
+    }
+    let bytes: Vec<u8> = std.enc.base64_decode_vec(payload, std.enc.Base64.Standard) ?? []
+    let more: Vec<u8> = std.enc.base64_decode_vec(chunk, std.enc.Base64.Standard) ?? []
+    bytes.push_bytes(more)
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}

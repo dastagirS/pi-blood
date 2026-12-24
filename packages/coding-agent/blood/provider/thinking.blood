@@ -1,0 +1,218 @@
+namespace pi_provider
+
+pub const DEFAULT_THINKING_LEVEL: str = "medium"
+
+priv const THINKING_LEVELS: [ThinkingLevel; 7] = [
+    ThinkingLevel.Off,
+    ThinkingLevel.Minimal,
+    ThinkingLevel.Low,
+    ThinkingLevel.Medium,
+    ThinkingLevel.High,
+    ThinkingLevel.XHigh,
+    ThinkingLevel.Max,
+]
+priv const MIN_ANSWER_TOKENS: u64 = 1_024
+priv const CONTEXT_SAFETY_TOKENS: u64 = 4_096
+priv const CONTEXT_SAFETY_PERCENT: u64 = 15
+priv const MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32_768
+priv const ESTIMATED_IMAGE_BYTES: u64 = 4_800
+priv const HALF_BYTES_PER_TOKEN: u64 = 7
+
+/// How much a model thinks before it answers.
+@derive(Eq, Copy, std.Json)
+pub enum ThinkingLevel { Off, Minimal, Low, Medium, High, XHigh, Max }
+
+/// Token budgets per level for models that take a budget. Unset levels use the defaults.
+@derive(Eq, Copy, std.Json)
+pub struct ThinkingBudgets {
+    pub minimal: Option<u64> = Option.None
+    pub low: Option<u64> = Option.None
+    pub medium: Option<u64> = Option.None
+    pub high: Option<u64> = Option.None
+}
+
+priv struct ThinkingAllowance {
+    max_tokens: u64 = 0
+    budget: u64 = 0
+}
+
+/// Name of a level in settings, sessions and commands.
+pub fn ThinkingLevel.name(level: ThinkingLevel) -> str {
+    match level {
+        ThinkingLevel.Off => "off",
+        ThinkingLevel.Minimal => "minimal",
+        ThinkingLevel.Low => "low",
+        ThinkingLevel.Medium => "medium",
+        ThinkingLevel.High => "high",
+        ThinkingLevel.XHigh => "xhigh",
+        ThinkingLevel.Max => "max",
+    }
+}
+
+/// Description of a level in the level selector.
+pub fn ThinkingLevel.description(level: ThinkingLevel) -> str {
+    match level {
+        ThinkingLevel.Off => "No reasoning",
+        ThinkingLevel.Minimal => "Very brief reasoning",
+        ThinkingLevel.Low => "Light reasoning",
+        ThinkingLevel.Medium => "Moderate reasoning",
+        ThinkingLevel.High => "Deep reasoning",
+        ThinkingLevel.XHigh => "Extra-high reasoning",
+        ThinkingLevel.Max => "Maximum reasoning",
+    }
+}
+
+/// Look up a level by its exact name.
+pub fn ThinkingLevel.from_name(name: str) -> Option<ThinkingLevel> {
+    for level in THINKING_LEVELS {
+        if ThinkingLevel.name(level) == name {
+            return Option.Some(level)
+        }
+    }
+    Option.None
+}
+
+/// Levels a model accepts, from least to most thinking.
+pub fn supported_thinking_levels(supports_reasoning: bool, traits: view ModelTraits) -> Vec<ThinkingLevel> {
+    if !supports_reasoning {
+        return [ThinkingLevel.Off]
+    }
+    let levels: Vec<ThinkingLevel> = []
+    for level in THINKING_LEVELS {
+        let offered = match traits.level_value(level) {
+            LevelValue.Hidden => false,
+            LevelValue.Mapped(_) => true,
+            LevelValue.Default => level != ThinkingLevel.XHigh && level != ThinkingLevel.Max,
+        }
+        if offered {
+            levels.push(level)
+        }
+    }
+    levels
+}
+
+/// Nearest level a model accepts: the next higher one, else the next lower one.
+pub fn clamp_thinking_level(supports_reasoning: bool, traits: view ModelTraits, level: ThinkingLevel) -> ThinkingLevel {
+    let levels = supported_thinking_levels(supports_reasoning, traits)
+    let below: Option<ThinkingLevel> = Option.None
+    let requested = thinking_level_rank(level)
+    for candidate in levels {
+        if thinking_level_rank(candidate) >= requested {
+            return candidate
+        }
+        below = Option.Some(candidate)
+    }
+    below ?? ThinkingLevel.Off
+}
+
+/// Levels accepted by the configured model.
+pub fn ProviderConfig.thinking_levels(config: view ProviderConfig) -> Vec<ThinkingLevel> {
+    supported_thinking_levels(config.model.supports_reasoning, config.model_traits())
+}
+
+/// Nearest level accepted by the configured model.
+pub fn ProviderConfig.clamp_level(config: view ProviderConfig, level: ThinkingLevel) -> ThinkingLevel {
+    clamp_thinking_level(config.model.supports_reasoning, config.model_traits(), level)
+}
+
+priv fn thinking_level_rank(level: ThinkingLevel) -> u64 {
+    match level {
+        ThinkingLevel.Off => 0,
+        ThinkingLevel.Minimal => 1,
+        ThinkingLevel.Low => 2,
+        ThinkingLevel.Medium => 3,
+        ThinkingLevel.High => 4,
+        ThinkingLevel.XHigh => 5,
+        ThinkingLevel.Max => 6,
+    }
+}
+
+priv fn clamp_requested_level(traits: view ModelTraits, level: ThinkingLevel) -> ThinkingLevel {
+    if level == ThinkingLevel.Off { level } else { clamp_thinking_level(true, traits, level) }
+}
+
+priv fn requested_thinking_level(config: view ProviderConfig, request: view ProviderRequest) -> Option<ThinkingLevel> {
+    if config.model.supports_reasoning { request.thinking_level } else { Option.None }
+}
+
+priv fn custom_thinking_budget(budgets: ThinkingBudgets, level: ThinkingLevel) -> Option<u64> {
+    match level {
+        ThinkingLevel.Off => Option.None,
+        ThinkingLevel.Minimal => budgets.minimal,
+        ThinkingLevel.Low => budgets.low,
+        ThinkingLevel.Medium => budgets.medium,
+        ThinkingLevel.High | ThinkingLevel.XHigh | ThinkingLevel.Max => budgets.high,
+    }
+}
+
+priv fn thinking_budget(budgets: ThinkingBudgets, level: ThinkingLevel) -> u64 {
+    custom_thinking_budget(budgets, level) ?? match level {
+        ThinkingLevel.Off => 0,
+        ThinkingLevel.Minimal => 1_024,
+        ThinkingLevel.Low => 2_048,
+        ThinkingLevel.Medium => 8_192,
+        ThinkingLevel.High | ThinkingLevel.XHigh | ThinkingLevel.Max => 16_384,
+    }
+}
+
+priv fn budget_with_answer_room(budget: u64, ceiling: u64) -> u64 {
+    std.num.min<u64>(budget, if ceiling > MIN_ANSWER_TOKENS { ceiling - MIN_ANSWER_TOKENS } else { 0 })
+}
+
+priv fn bytes_to_estimated_tokens(bytes: u64) -> u64 {
+    (bytes * 2 + HALF_BYTES_PER_TOKEN - 1) / HALF_BYTES_PER_TOKEN
+}
+
+priv fn estimated_request_tokens(request: view ProviderRequest) -> u64 {
+    let tokens = bytes_to_estimated_tokens(request.system_prompt.len())
+    for message in request.messages {
+        let bytes = message.content.len() + message.thinking.len() + message.images.len() * ESTIMATED_IMAGE_BYTES
+        for call in message.tool_calls {
+            bytes += call.name.len() + call.arguments_json.len()
+        }
+        tokens += bytes_to_estimated_tokens(bytes)
+    }
+    let tool_bytes: u64 = 0
+    for tool in request.tools {
+        tool_bytes += tool.name.len() + tool.description.len() + tool.parameters_json.len()
+    }
+    tokens + bytes_to_estimated_tokens(tool_bytes)
+}
+
+priv fn room_after(context_window: u64, used: u64) -> u64 {
+    if context_window > used { context_window - used } else { 0 }
+}
+
+priv fn fit_output_to_context(model: view ModelSpec, request: view ProviderRequest, max_tokens: u64) -> u64 {
+    if model.context_window == 0 {
+        return std.num.max<u64>(1, max_tokens)
+    }
+    let input = estimated_request_tokens(request)
+    let margin = std.num.max<u64>(CONTEXT_SAFETY_TOKENS, (input * CONTEXT_SAFETY_PERCENT + 99) / 100)
+    let room = room_after(model.context_window, input + margin)
+    if room < MIN_OUTPUT_WITH_RATIO_MARGIN {
+        room = std.num.min<u64>(MIN_OUTPUT_WITH_RATIO_MARGIN, room_after(model.context_window, input + CONTEXT_SAFETY_TOKENS))
+    }
+    std.num.min<u64>(max_tokens, std.num.max<u64>(1, room))
+}
+
+priv fn thinking_allowance(
+    model: view ModelSpec,
+    request: view ProviderRequest,
+    max_tokens: u64,
+    level: ThinkingLevel,
+) -> ThinkingAllowance {
+    let budget = thinking_budget(request.thinking_budgets, level)
+    let base = fit_output_to_context(model, request, max_tokens)
+    let model_limit = if model.max_output_tokens > 0 { model.max_output_tokens } else { max_tokens }
+    let raised = std.num.min<u64>(base + budget, model_limit)
+    let fitted = if raised <= budget { budget_with_answer_room(budget, raised) } else { budget }
+    let limit = fit_output_to_context(model, request, raised)
+    ThinkingAllowance { max_tokens: limit, budget: budget_with_answer_room(fitted, limit) }
+}
+
+priv fn thinking_max_tokens(config: view ProviderConfig, request: view ProviderRequest) -> Option<u64> {
+    let requested = request.max_output_tokens ?? config.max_output_tokens ?? 0
+    let limit = if requested > 0 { requested } else { config.model.max_output_tokens }
+    if limit == 0 { Option.None } else { Option.Some(fit_output_to_context(config.model, request, limit)) }
+}

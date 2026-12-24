@@ -1,0 +1,120 @@
+namespace pi_provider
+
+priv const AGENT_TLS_KEY: [u8; 32] = [8; 32]
+priv const AGENT_TLS_ROUNDS_MAX: u64 = 10_000
+
+bundle AgentTlsHost = {
+    std.sys.Env.Test,
+    std.sys.MemFs,
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Test,
+    std.tasks.PoolTasks,
+    http.LiteralLookup
+}
+
+priv enum AgentTlsPeer {
+    Greeting(tls.io.Handshake),
+    Open(tls.io.Stream),
+    Done,
+}
+
+priv fn close_agent_peer(move peer: AgentTlsPeer) needs { std.sys.Net } {
+    match move peer {
+        AgentTlsPeer.Greeting(handshake) => handshake.close(),
+        AgentTlsPeer.Open(stream) => stream.close(),
+        AgentTlsPeer.Done => (),
+    }
+}
+
+priv fn agent_tls_leaf(now_ns: i64) -> Vec<u8> needs { std.sys.TlsRoots.TestControl } fails { tls.CertWriteError } {
+    let ca_key: [u8; 32] = [7; 32]
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now_ns - 86_400_000_000_000 },
+        not_after: std.time.Timestamp { ns: now_ns + 86_400_000_000_000 },
+    }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "agent test", key: ca_key, serial: [1; 16], validity })?
+    let leaf = tls.cert_leaf_p256("127.0.0.1", validity, ca, ca_key, AGENT_TLS_KEY, [2; 16])?
+    std.sys.TlsRoots.Test.set_der([ca])
+    leaf
+}
+
+priv fn agent_tls_server(leaf: Vec<u8>) -> tls.TlsServer fails { tls.ServerConfigError } {
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [leaf.clone()], key: tls.ServerKey.p256(AGENT_TLS_KEY)? }],
+        fallback: Option.Some(0),
+        alpn: ["http/1.1"],
+    })?
+}
+
+priv fn serve_agent_tls(listener: std.os.Fd, leaf: Vec<u8>, bytes: u64, reply: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let server = agent_tls_server(leaf) catch { _ => return "" }
+    defer server.close()
+    if !image_test_wait(listener) {
+        return ""
+    }
+    let received = std.bytes.Bytes.new()
+    let accepted: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(fd) = move accepted else { return "" }
+    let peer = AgentTlsPeer.Greeting(tls.io.Handshake.server_manual(server, move fd, [9u8; 32]))
+    for _ in 0..AGENT_TLS_ROUNDS_MAX {
+        let current = std.mem.replace<AgentTlsPeer>(mut peer, AgentTlsPeer.Done)
+        let next = match move current {
+            AgentTlsPeer.Greeting(handshake) => match (try handshake.advance()) {
+                Result.Ok(tls.io.Drive.Waiting { hs }) => AgentTlsPeer.Greeting(hs),
+                Result.Ok(tls.io.Drive.Open { stream }) => AgentTlsPeer.Open(stream),
+                Result.Err(_) => AgentTlsPeer.Done,
+            },
+            AgentTlsPeer.Open(stream) => {
+                let (after_read, _) = stream.read(mut received)
+                let complete = if bytes == 0 { image_test_request_complete(received.view_of()) } else { received.len() >= bytes }
+                if complete {
+                    let (after_write, _) = after_read.write(reply)
+                    after_write.close()
+                    AgentTlsPeer.Done
+                } else {
+                    AgentTlsPeer.Open(after_read)
+                }
+            },
+            AgentTlsPeer.Done => AgentTlsPeer.Done,
+        }
+        let finished = next is .Done
+        close_agent_peer(std.mem.replace<AgentTlsPeer>(mut peer, move next))
+        if finished {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    close_agent_peer(move peer)
+    std.text.from_utf8_lossy(received.view_of())
+}
+
+test "a provider request over real tls carries exactly one user agent" {
+    provide { AgentTlsHost, http.tls.Live } {
+        let own = agent_provider_head()?
+        assert own.starts_with("POST /chat/completions HTTP/1.1\r\n")
+        assert std.text.lower(own).split("\r\nuser-agent:").len() == 2
+        assert own.contains("\r\nUser-Agent: ${pi_user_agent("")}\r\n")
+    }
+}
+
+priv fn agent_provider_head() -> str
+    needs { http.Tls, http.HostLookup, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots.TestControl, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.CertWriteError } {
+    let leaf = agent_tls_leaf(std.sys.Clock.wall().ns)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let config = image_test_config(ProviderApi.OpenAiCompletions, "openai", "m", "https://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+    scope {
+        let serving = fork { serve_agent_tls(listener, leaf, 0, "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") }
+        let _ = stream_provider(config, login_wire_request(), Option.None, { _ => true })
+        let received = std.tasks.Task.join_ok(move serving)
+        received[0..received.find("\r\n\r\n") ?? 0].clone()
+    }
+}

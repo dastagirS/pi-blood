@@ -1,0 +1,129 @@
+namespace pi_agent_settings
+
+priv const OPENS_WITH_OWN_LOCK_MAX: u64 = 1
+priv const OPENS_WITH_FOREIGN_LOCK_MAX: u64 = 1
+priv const WRITER_LOCK_CHECKS: u64 = 5
+priv const AUTH_FILE: str = "/home/me/.pi/agent/auth.json"
+priv const DAMAGED_TEXTS: [str; 3] = ["", "{ \"theme\": ", "{} {}"]
+
+priv shareable service FsCount {
+    fn opened()
+    fn take_opens() -> u64
+    fn checked() -> u64
+}
+
+priv layer FsCount.Live(): FsCount {
+    let opens: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let checks: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn opened() {
+        opens.with { mut count => count += 1 }
+    }
+
+    fn take_opens() -> u64 {
+        opens.with { mut count => std.mem.replace<u64>(mut count, 0) }
+    }
+
+    fn checked() -> u64 {
+        checks.with { mut count =>
+            count += 1
+            count
+        }
+    }
+}
+
+priv layer CountingFs: std.sys.Fs needs { std.sys.Fs, FsCount } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        FsCount.opened()
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv layer FinishingWriterFs(path: str, text: str): std.sys.Fs needs { std.sys.Fs, FsCount } {
+    fn exists(checked: str) -> bool fails { std.sys.IoError } {
+        if checked.ends_with(".lock") && FsCount.checked() == WRITER_LOCK_CHECKS {
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            std.sys.Fs.remove(checked)?
+        }
+        std.sys.Fs.exists(checked)?
+    }
+    ..
+}
+
+test "a save reads a damaged file once while it holds the lock" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, FsCount.Live } {
+        for damaged in DAMAGED_TEXTS {
+            put(GLOBAL_FILE, damaged)?
+            let settings = Settings {}
+            let _ = FsCount.take_opens()
+            provide { CountingFs } {
+                let _ = settings.save(AGENT, "theme", .None)
+            }
+            let opens = FsCount.take_opens()
+            assert opens <= OPENS_WITH_OWN_LOCK_MAX
+        }
+    }
+}
+
+test "a damaged file is not read again and again while another pi holds the lock" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, FsCount.Live } {
+        for damaged in DAMAGED_TEXTS {
+            for path in [GLOBAL_FILE, AUTH_FILE] {
+                put(path, damaged)?
+                std.sys.Fs.make_dir_all("${path}.lock")?
+            }
+            let settings = Settings {}
+            let _ = FsCount.take_opens()
+            provide { CountingFs } {
+                settings.read(AGENT)
+            }
+            assert FsCount.take_opens() <= OPENS_WITH_FOREIGN_LOCK_MAX
+            provide { CountingFs } {
+                let _ = pi_provider.load_auth_at(AUTH_FILE)
+            }
+            assert FsCount.take_opens() <= OPENS_WITH_FOREIGN_LOCK_MAX
+        }
+    }
+}
+
+test "a file that another pi is still writing is read when it is complete" {
+    provide { std.sys.MemFs, FsCount.Live } {
+        put(GLOBAL_FILE, "")?
+        std.sys.Fs.make_dir_all("${GLOBAL_FILE}.lock")?
+        let settings = Settings {}
+        provide { FinishingWriterFs(GLOBAL_FILE, "{\"theme\":\"theirs\"}") } {
+            settings.read(AGENT)
+        }
+        assert settings.problems.is_empty() && settings.value_json("theme") == Option.Some("\"theirs\"")
+    }
+}
+
+priv layer NextWriterFs(path: str, text: str): std.sys.Fs needs { std.sys.Fs, FsCount } {
+    fn exists(checked: str) -> bool fails { std.sys.IoError } {
+        if checked.ends_with(".lock") {
+            let check = FsCount.checked()
+            if check == 1 {
+                std.sys.Fs.write(path, std.bytes.of_str("{ \"theme\""))?
+                std.sys.Fs.remove(checked)?
+            }
+            if check == 2 {
+                std.sys.Fs.write(path, std.bytes.of_str(text))?
+            }
+        }
+        std.sys.Fs.exists(checked)?
+    }
+    ..
+}
+
+test "a second write that starts after the lock check is waited for too" {
+    provide { std.sys.MemFs, FsCount.Live } {
+        put(GLOBAL_FILE, "")?
+        std.sys.Fs.make_dir_all("${GLOBAL_FILE}.lock")?
+        let settings = Settings {}
+        provide { NextWriterFs(GLOBAL_FILE, "{\"theme\":\"theirs\"}") } {
+            settings.read(AGENT)
+        }
+        assert settings.problems.is_empty() && settings.value_json("theme") == Option.Some("\"theirs\"")
+    }
+}

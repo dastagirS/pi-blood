@@ -1,0 +1,138 @@
+namespace pi_provider
+
+/// Version of pi in the user agent, equal to the version in packages/coding-agent/package.json.
+pub const PI_VERSION: str = "1.11.0"
+
+/// Version of Blood named in the user agent.
+pub const BLOOD_VERSION: str = "0.0.22"
+priv const IDENTITY_NAME: str = "pi"
+priv const IDENTITY_URL: str = "https://pi.dev"
+priv const IDENTITY_CATEGORY: str = "cli-agent"
+priv const IDENTITY_CLIENT: str = "pi-coding-agent"
+priv const FIRST_PARTY_HOST: str = "pi.dev"
+priv const NVIDIA_HOST: str = "integrate.api.nvidia.com"
+priv const NVIDIA_INVOKE_ORIGIN: str = "Pi"
+priv const OPENCODE_HOST: str = "opencode.ai"
+priv const CLAUDE_CODE_USER_AGENT: str = "claude-cli/2.1.322"
+priv const USER_AGENT_HEADER: str = "User-Agent"
+priv const COPILOT_EDITOR_HEADERS: [(str, str); 4] = [
+    (USER_AGENT_HEADER, "GitHubCopilotChat/0.35.0"),
+    ("Editor-Version", "vscode/1.107.0"),
+    ("Editor-Plugin-Version", "copilot-chat/0.35.0"),
+    ("Copilot-Integration-Id", "vscode-chat"),
+]
+
+/// The user agent for a request to `base_url`. Only pi's own services also get the client name.
+pub fn pi_user_agent(base_url: str) -> str {
+    let platform = match std.os.target() {
+        std.os.Os.MacOs => "darwin",
+        std.os.Os.Linux => "linux",
+        std.os.Os.Windows => "win32",
+        std.os.Os.Wasm => "wasm",
+    }
+    let arch = match std.os.host_cpu() {
+        std.os.CpuArch.X86_64 => "x64",
+        std.os.CpuArch.Aarch64 => "arm64",
+    }
+    let host = url_host(base_url)
+    let client: str = if host == FIRST_PARTY_HOST || host.ends_with(".${FIRST_PARTY_HOST}") { " ${IDENTITY_CLIENT}" } else { "" }
+    "pi/${PI_VERSION} (${platform}; blood/${BLOOD_VERSION}; ${arch})${client}"
+}
+
+/// Headers that name pi to a provider: the user agent and the provider's own attribution fields.
+pub fn identity_headers(provider: str, base_url: str) -> Vec<AuthHeader> {
+    let headers: Vec<AuthHeader> = [AuthHeader { name: USER_AGENT_HEADER.clone(), value: pi_user_agent(base_url) }]
+    if openrouter_is_target(provider, base_url) {
+        let categories: Vec<str> = [IDENTITY_CATEGORY.clone()]
+        for header in openrouter_attribution_headers(IDENTITY_NAME, IDENTITY_URL, categories) {
+            if header.value is .Some(value) {
+                headers.push(AuthHeader { name: header.name.clone(), value: value.clone() })
+            }
+        }
+    } else if provider == "nvidia" || url_host(base_url) == NVIDIA_HOST {
+        headers.push(AuthHeader { name: "X-BILLING-INVOKE-ORIGIN", value: NVIDIA_INVOKE_ORIGIN.clone() })
+    } else if opencode_is_target(provider, base_url) {
+        headers.push(AuthHeader { name: "x-opencode-client", value: IDENTITY_NAME.clone() })
+    }
+    headers
+}
+
+priv fn url_host(url: str) -> str {
+    let parsed: std.url.View = std.url.parse_view(url) catch {
+        std.Malformed { .. } => return "",
+    }
+    std.text.lower(parsed.host)
+}
+
+priv fn opencode_is_target(provider: str, base_url: str) -> bool {
+    provider == "opencode" || provider == "opencode-go" || url_host(base_url) == OPENCODE_HOST
+}
+
+priv fn copilot_editor_headers() -> Vec<AuthHeader> {
+    [AuthHeader { name: entry.0.clone(), value: entry.1.clone() } for entry in COPILOT_EDITOR_HEADERS]
+}
+
+priv fn session_headers(config: view ProviderConfig, traits: view ModelTraits, session_id: str) -> Vec<str> {
+    let openrouter = openrouter_is_target(config.model.provider, config.base_url)
+    let format: str = if !traits.session_affinity_format.is_empty() {
+        traits.session_affinity_format.clone()
+    } else if openrouter {
+        "openrouter"
+    } else {
+        "openai"
+    }
+    let sends = traits.sends_session_affinity ?? openrouter
+    let names: Vec<str> = match config.api {
+        ProviderApi.OpenAiCompletions => if !sends {
+            []
+        } else if format == "openrouter" {
+            ["x-session-id"]
+        } else if format == "openai" {
+            ["session_id", "x-client-request-id", "x-session-affinity"]
+        } else {
+            ["x-client-request-id", "x-session-affinity"]
+        },
+        ProviderApi.OpenAiResponses => if format == "openrouter" {
+            ["x-session-id"]
+        } else if format == "openai" {
+            ["session-id", "x-client-request-id"]
+        } else {
+            ["x-client-request-id"]
+        },
+        ProviderApi.AnthropicMessages => if !sends || is_copilot(config) {
+            []
+        } else if format == "openrouter" {
+            ["x-session-id"]
+        } else {
+            ["x-session-affinity"]
+        },
+        ProviderApi.MistralConversations => ["x-affinity"],
+        _ => [],
+    }
+    if opencode_is_target(config.model.provider, config.base_url) {
+        names.push(COMPAT_OPENCODE_SESSION_HEADER.clone())
+    }
+    if session_id.is_empty() { [] } else { names }
+}
+
+priv fn request_with_headers(move http_request: http.ClientRequest, headers: Vec<AuthHeader>) -> http.ClientRequest fails { http.InvalidHeader } {
+    let request: http.ClientRequest = http_request
+    for header in headers {
+        request = request.with_header(header.name, header.value)?
+    }
+    request
+}
+
+priv fn request_with_identity(
+    move http_request: http.ClientRequest,
+    config: view ProviderConfig,
+    session_id: str,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let traits = config.model_traits()
+    let request: http.ClientRequest = request_with_headers(move http_request, identity_headers(config.model.provider, config.base_url))?
+    request = request_with_headers(move request, if traits.headers.is_empty() && is_copilot(config) { copilot_editor_headers() } else { traits.headers })?
+    for name in session_headers(config, traits, session_id) {
+        request = request.with_header(name, session_id)?
+    }
+    request
+}

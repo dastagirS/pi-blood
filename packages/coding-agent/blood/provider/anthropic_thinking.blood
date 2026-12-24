@@ -1,0 +1,197 @@
+namespace pi_provider
+
+priv const anthropic_INTERLEAVED_THINKING_BETA: str = "interleaved-thinking-2025-05-14"
+priv const anthropic_MID_CONVERSATION_BETA: str = "mid-conversation-output-config-2026-07-01"
+priv const anthropic_THINKING_BINDING_BETA: str = "thinking-binding-controls-2026-08-01"
+priv const anthropic_DEFAULT_EFFORT: str = "high"
+priv const anthropic_MANAGED_REQUEST_EFFORT: str = "low"
+
+priv enum AnthropicThinking {
+    Unset,
+    ModelDefault,
+    Disabled,
+    Adaptive { effort: str },
+    Managed { effort: str },
+    Budget { tokens: u64 },
+}
+
+priv struct AnthropicPlan {
+    thinking: AnthropicThinking = AnthropicThinking.Unset
+    max_tokens: u64 = 0
+    sends_temperature: bool = true
+    betas: Vec<str> = Vec.new<str>()
+    allows_empty_signature: bool = false
+}
+
+priv fn anthropic_effort(traits: view ModelTraits, level: ThinkingLevel) -> str {
+    match traits.level_value(level) {
+        LevelValue.Mapped(value) => value.clone(),
+        _ => match level {
+            ThinkingLevel.Minimal | ThinkingLevel.Low => "low",
+            ThinkingLevel.Medium => "medium",
+            _ => anthropic_DEFAULT_EFFORT.clone(),
+        },
+    }
+}
+
+priv fn anthropic_is_effort(level: str) -> bool {
+    level == "low" || level == "medium" || level == "high" || level == "xhigh" || level == "max"
+}
+
+priv fn anthropic_plan(config: view ProviderConfig, request: view ProviderRequest) -> AnthropicPlan {
+    let max_tokens: u64 = anthropic_effective_max_tokens(config, request)
+    let traits = config.model_traits()
+    let plan = AnthropicPlan { max_tokens, allows_empty_signature: traits.allows_empty_signature }
+    let .Some(level) = requested_thinking_level(config, request) else { return plan }
+    plan.max_tokens = fit_output_to_context(config.model, request, max_tokens)
+    plan.sends_temperature = level == ThinkingLevel.Off && traits.supports_temperature && !traits.mid_conversation_effort
+    if level == ThinkingLevel.Off {
+        plan.thinking = if !(traits.level_value(level) is .Hidden) {
+            AnthropicThinking.Disabled
+        } else if traits.mid_conversation_effort {
+            AnthropicThinking.Managed { effort: anthropic_DEFAULT_EFFORT.clone() }
+        } else {
+            AnthropicThinking.ModelDefault
+        }
+    } else if traits.force_adaptive_thinking {
+        let effort = anthropic_effort(traits, level)
+        plan.thinking = if traits.mid_conversation_effort {
+            AnthropicThinking.Managed { effort }
+        } else {
+            AnthropicThinking.Adaptive { effort }
+        }
+    } else {
+        let allowance = thinking_allowance(config.model, request, max_tokens, level)
+        plan.max_tokens = allowance.max_tokens
+        plan.thinking = if traits.mid_conversation_effort {
+            AnthropicThinking.Managed { effort: anthropic_DEFAULT_EFFORT.clone() }
+        } else {
+            AnthropicThinking.Budget { tokens: if allowance.budget == 0 { MIN_ANSWER_TOKENS } else { allowance.budget } }
+        }
+        plan.betas.push(anthropic_INTERLEAVED_THINKING_BETA.clone())
+    }
+    if traits.mid_conversation_effort {
+        plan.betas.push(anthropic_MID_CONVERSATION_BETA.clone())
+        plan.betas.push(anthropic_THINKING_BINDING_BETA.clone())
+    }
+    plan
+}
+
+priv fn anthropic_begin_thinking(mut w: std.json.Writer, kind: str) {
+    w.key("thinking")
+    w.begin_object()
+    w.field_str("type", kind)
+}
+
+priv fn anthropic_write_effort(mut w: std.json.Writer, effort: str) {
+    w.key("output_config")
+    w.begin_object()
+    w.field_str("effort", effort)
+    w.end_object()
+}
+
+priv fn anthropic_write_thinking(mut w: std.json.Writer, thinking: view AnthropicThinking) {
+    match thinking {
+        AnthropicThinking.Unset | AnthropicThinking.ModelDefault => (),
+        AnthropicThinking.Disabled => {
+            anthropic_begin_thinking(mut w, "disabled")
+            w.end_object()
+        },
+        AnthropicThinking.Adaptive { effort } => {
+            anthropic_begin_thinking(mut w, "adaptive")
+            w.field_str("display", "summarized")
+            w.end_object()
+            anthropic_write_effort(mut w, effort)
+        },
+        AnthropicThinking.Managed { .. } => {
+            anthropic_begin_thinking(mut w, "adaptive")
+            w.field_str("display", "summarized")
+            w.key("block_binding")
+            w.begin_object()
+            w.field_str("prefix_mismatch_behavior", "drop_block")
+            w.end_object()
+            w.end_object()
+            anthropic_write_effort(mut w, anthropic_MANAGED_REQUEST_EFFORT)
+        },
+        AnthropicThinking.Budget { tokens } => {
+            anthropic_begin_thinking(mut w, "enabled")
+            w.field_u64("budget_tokens", tokens)
+            w.field_str("display", "summarized")
+            w.end_object()
+        },
+    }
+}
+
+priv fn anthropic_write_effort_marker(mut w: std.json.Writer, effort: str) {
+    w.begin_object()
+    w.field_str("role", "system")
+    w.key("content")
+    w.begin_array()
+    w.end_array()
+    anthropic_write_effort(mut w, effort)
+    w.end_object()
+}
+
+priv fn anthropic_write_thinking_block(mut w: std.json.Writer, piece: view ReplyPiece, text: str, allows_empty_signature: bool) {
+    if !piece.redacted && piece.signature.trim().is_empty() && !allows_empty_signature {
+        image_write_text_block(mut w, "text", text)
+        return
+    }
+    w.begin_object()
+    if piece.redacted {
+        w.field_str("type", "redacted_thinking")
+        w.field_str("data", piece.signature)
+    } else {
+        w.field_str("type", "thinking")
+        w.field_str("thinking", text)
+        w.field_str("signature", if piece.signature.trim().is_empty() { "" } else { piece.signature })
+    }
+    w.end_object()
+}
+
+priv fn anthropic_piece_is_sent(message: view ProviderMessage, piece: view ReplyPiece, same_model: bool) -> bool {
+    match piece.kind {
+        ReplyBlockKind.ToolCall => true,
+        ReplyBlockKind.Text => !message.content[piece.start..piece.end].trim().is_empty(),
+        ReplyBlockKind.Thinking => same_model
+            && (piece.redacted || !piece.signature.trim().is_empty() || !message.thinking[piece.start..piece.end].trim().is_empty()),
+    }
+}
+
+priv fn anthropic_write_reply(
+    mut w: std.json.Writer,
+    config: view ProviderConfig,
+    message: view ProviderMessage,
+    pieces: Vec<ReplyPiece>,
+    plan: view AnthropicPlan,
+    claude_code: bool,
+) fails { std.json.Bad } {
+    let same_model: bool = reply_from_model(config, message.reply)
+    let has_blocks = false
+    for piece in pieces {
+        has_blocks = has_blocks || anthropic_piece_is_sent(message, piece, same_model)
+    }
+    if !has_blocks {
+        return
+    }
+    let level: str = message.reply.provider_thinking_level.clone()
+    if plan.thinking is .Managed { .. } && reply_from_provider(config, message.reply) && anthropic_is_effort(level) {
+        anthropic_write_effort_marker(mut w, level)
+    }
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    for piece in pieces {
+        if !anthropic_piece_is_sent(message, piece, same_model) {
+            continue
+        }
+        match piece.kind {
+            ReplyBlockKind.ToolCall => anthropic_write_tool_call(mut w, message.tool_calls[piece.call_index], claude_code)?,
+            ReplyBlockKind.Text => image_write_text_block(mut w, "text", message.content[piece.start..piece.end]),
+            ReplyBlockKind.Thinking => anthropic_write_thinking_block(mut w, piece, message.thinking[piece.start..piece.end], plan.allows_empty_signature),
+        }
+    }
+    w.end_array()
+    w.end_object()
+}

@@ -6,6 +6,8 @@ priv const MESSAGE_OUTPUT_IS_CONTENT: u8 = 4
 priv const MESSAGE_ERROR_IS_CONTENT: u8 = 8
 priv const MESSAGE_RESULT_IS_ERROR: u8 = 16
 priv const MESSAGE_HAS_EXIT_CODE: u8 = 32
+priv const MESSAGE_HAS_DETAILS: u8 = 64
+priv const MESSAGE_IS_CUSTOM: u8 = 128
 priv const ID_HEX_DIGITS: u64 = 16
 
 priv struct BodyReader { at: u64 = 0 }
@@ -107,8 +109,108 @@ priv fn role_from_code(code: u8) -> pi_provider.ProviderRole {
     }
 }
 
+priv fn stop_reason_code(reason: pi_provider.StopReason) -> u8 {
+    match reason {
+        pi_provider.StopReason.Stop => 0,
+        pi_provider.StopReason.Length => 1,
+        pi_provider.StopReason.ToolCalls => 2,
+        pi_provider.StopReason.ContentFilter => 3,
+        pi_provider.StopReason.Aborted => 4,
+        pi_provider.StopReason.Error => 5,
+    }
+}
+
+priv fn stop_reason_from_code(code: u8) -> pi_provider.StopReason {
+    match code {
+        1 => pi_provider.StopReason.Length,
+        2 => pi_provider.StopReason.ToolCalls,
+        3 => pi_provider.StopReason.ContentFilter,
+        4 => pi_provider.StopReason.Aborted,
+        5 => pi_provider.StopReason.Error,
+        _ => pi_provider.StopReason.Stop,
+    }
+}
+
+priv fn reply_block_code(kind: pi_provider.ReplyBlockKind) -> u8 {
+    match kind {
+        pi_provider.ReplyBlockKind.Text => 0,
+        pi_provider.ReplyBlockKind.Thinking => 1,
+        pi_provider.ReplyBlockKind.ToolCall => 2,
+    }
+}
+
+priv fn reply_block_from_code(code: u8) -> pi_provider.ReplyBlockKind {
+    match code {
+        1 => pi_provider.ReplyBlockKind.Thinking,
+        2 => pi_provider.ReplyBlockKind.ToolCall,
+        _ => pi_provider.ReplyBlockKind.Text,
+    }
+}
+
+priv fn has_reply_details(message: view ConversationMessage) -> bool {
+    message.reply != pi_provider.ReplyDetails {}
+        || message.usage != pi_provider.TokenUsage {}
+        || message.stop_reason != pi_provider.StopReason.Stop
+}
+
+priv fn push_reply_details(mut out: std.bytes.Bytes, message: view ConversationMessage) {
+    push_text(mut out, message.reply.api)
+    push_text(mut out, message.reply.provider)
+    push_text(mut out, message.reply.model)
+    push_text(mut out, message.reply.response_model)
+    push_text(mut out, message.reply.response_id)
+    push_text(mut out, message.reply.thinking_level)
+    push_text(mut out, message.reply.provider_thinking_level)
+    out.push_u32_le(message.reply.blocks.len().to_u32())
+    for block in message.reply.blocks {
+        out.push_byte(reply_block_code(block.kind))
+        out.push_byte(if block.redacted { 1 } else { 0 })
+        out.push_u64_le(block.length)
+        push_text(mut out, block.signature)
+    }
+    out.push_byte(stop_reason_code(message.stop_reason))
+    out.push_u64_le(message.usage.input_tokens)
+    out.push_u64_le(message.usage.output_tokens)
+    out.push_u64_le(message.usage.cache_read_tokens)
+    out.push_u64_le(message.usage.cache_write_tokens)
+    out.push_u64_le(finite_or_zero(message.usage.cost_usd).to_bits())
+}
+
+priv fn take_reply_details(mut r: BodyReader, bytes: [u8], mut message: ConversationMessage) fails { std.Malformed } {
+    message.reply.api = r.text(bytes)?
+    message.reply.provider = r.text(bytes)?
+    message.reply.model = r.text(bytes)?
+    message.reply.response_model = r.text(bytes)?
+    message.reply.response_id = r.text(bytes)?
+    message.reply.thinking_level = r.text(bytes)?
+    message.reply.provider_thinking_level = r.text(bytes)?
+    let block_count = r.u32(bytes)?
+    for _ in 0..block_count {
+        message.reply.blocks.push(pi_provider.ReplyBlock {
+            kind: reply_block_from_code(r.u8(bytes)?),
+            redacted: r.u8(bytes)? != 0,
+            length: r.u64(bytes)?,
+            signature: r.text(bytes)?,
+        })
+    }
+    message.stop_reason = stop_reason_from_code(r.u8(bytes)?)
+    message.usage = pi_provider.TokenUsage {
+        input_tokens: r.u64(bytes)?,
+        output_tokens: r.u64(bytes)?,
+        cache_read_tokens: r.u64(bytes)?,
+        cache_write_tokens: r.u64(bytes)?,
+        cost_usd: r.f64(bytes)?,
+    }
+}
+
 priv fn message_flags(message: view ConversationMessage) -> u8 {
     let flags: u8 = if message.is_error { MESSAGE_IS_ERROR } else { 0 }
+    if has_reply_details(message) {
+        flags |= MESSAGE_HAS_DETAILS
+    }
+    if message.custom_type.len() > 0 {
+        flags |= MESSAGE_IS_CUSTOM
+    }
     if message.error.len() > 0 && message.error == message.content {
         flags |= MESSAGE_ERROR_IS_CONTENT
     }
@@ -165,6 +267,13 @@ priv fn push_message(mut out: std.bytes.Bytes, message: view ConversationMessage
             out.push_u32_le(code.to_u32())
         }
     }
+    if flags & MESSAGE_HAS_DETAILS != 0 {
+        push_reply_details(mut out, message)
+    }
+    if flags & MESSAGE_IS_CUSTOM != 0 {
+        push_text(mut out, message.custom_type)
+        out.push_byte(if message.is_hidden { 1 } else { 0 })
+    }
 }
 
 priv fn take_message(bytes: [u8]) -> ConversationMessage fails { std.Malformed } {
@@ -212,6 +321,13 @@ priv fn take_message(bytes: [u8]) -> ConversationMessage fails { std.Malformed }
             result.exit_code = .Some(r.u32(bytes)?.to_i32())
         }
         message.tool_result = .Some(result)
+    }
+    if flags & MESSAGE_HAS_DETAILS != 0 {
+        take_reply_details(mut r, bytes, mut message)?
+    }
+    if flags & MESSAGE_IS_CUSTOM != 0 {
+        message.custom_type = r.text(bytes)?
+        message.is_hidden = r.u8(bytes)? != 0
     }
     message
 }
@@ -264,6 +380,17 @@ priv fn write_message(mut w: std.json.Writer, message: view ConversationMessage)
         w.field_u64("duration_ms", result.duration_ms)
         w.end_object()
     }
+    if has_reply_details(message) {
+        let usage = message.usage
+        usage.cost_usd = finite_or_zero(usage.cost_usd)
+        w.field<pi_provider.ReplyDetails>("reply", message.reply)
+        w.field<pi_provider.TokenUsage>("usage", usage)
+        w.field_u64("stop_reason", stop_reason_code(message.stop_reason).to_u64())
+    }
+    if message.custom_type.len() > 0 {
+        w.field_str("custom_type", message.custom_type)
+        w.field_bool("is_hidden", message.is_hidden)
+    }
     w.end_object()
 }
 
@@ -290,6 +417,8 @@ priv fn read_message(c: std.json.Cursor) -> ConversationMessage fails { std.json
         tool_name: c.str_or("tool_name", "")?,
         is_error: c.bool_or("is_error", false)?,
         error: c.str_or("error", "")?,
+        custom_type: c.str_or("custom_type", "")?,
+        is_hidden: c.bool_or("is_hidden", false)?,
     }
     let calls = c.field("tool_calls")?
     while calls.next_elem()? is .Some(call) {
@@ -311,6 +440,11 @@ priv fn read_message(c: std.json.Cursor) -> ConversationMessage fails { std.json
     }
     if c.opt_field("tool_result")? is .Some(result) {
         message.tool_result = .Some(read_tool_result(result, message.content)?)
+    }
+    if c.opt_field("reply")? is .Some(reply) {
+        message.reply = reply.decode<pi_provider.ReplyDetails>()?
+        message.usage = c.field("usage")?.decode<pi_provider.TokenUsage>()?
+        message.stop_reason = stop_reason_from_code(c.u64_or("stop_reason", 0)?.to_u8())
     }
     message
 }
@@ -337,6 +471,10 @@ priv fn decode_message(format: SessionFormat, bytes: [u8]) -> ConversationMessag
     }
 }
 
+priv fn has_origin(meta: view SessionMeta) -> bool {
+    meta.parent_path.len() > 0 || meta.source_path.len() > 0
+}
+
 priv fn encode_meta(format: SessionFormat, meta: view SessionMeta) -> std.bytes.Bytes {
     match format {
         SessionFormat.Binary => {
@@ -347,6 +485,12 @@ priv fn encode_meta(format: SessionFormat, meta: view SessionMeta) -> std.bytes.
             push_text(mut out, meta.workspace_root)
             push_text(mut out, meta.system_prompt)
             push_text(mut out, meta.forked_from)
+            if has_origin(meta) {
+                push_text(mut out, meta.parent_path)
+                push_text(mut out, meta.source_path)
+                out.push_u64_le(meta.source_bytes)
+                out.push_u64_le(meta.source_modified_ms)
+            }
             out
         },
         SessionFormat.Jsonl => {
@@ -358,6 +502,12 @@ priv fn encode_meta(format: SessionFormat, meta: view SessionMeta) -> std.bytes.
             w.field_str("system_prompt", meta.system_prompt)
             w.field_str("forked_from", meta.forked_from)
             w.field_u64("created_at_ms", meta.created_at_ms)
+            if has_origin(meta) {
+                w.field_str("parent_path", meta.parent_path)
+                w.field_str("source_path", meta.source_path)
+                w.field_u64("source_bytes", meta.source_bytes)
+                w.field_u64("source_modified_ms", meta.source_modified_ms)
+            }
             w.end_object()
             w.finish_bytes()
         },
@@ -368,7 +518,7 @@ priv fn decode_meta(format: SessionFormat, bytes: [u8]) -> SessionMeta fails { s
     match format {
         SessionFormat.Binary => {
             let r = BodyReader {}
-            SessionMeta {
+            let meta = SessionMeta {
                 created_at_ms: r.u64(bytes)?,
                 id: r.text(bytes)?,
                 title: r.text(bytes)?,
@@ -376,6 +526,13 @@ priv fn decode_meta(format: SessionFormat, bytes: [u8]) -> SessionMeta fails { s
                 system_prompt: r.text(bytes)?,
                 forked_from: r.text(bytes)?,
             }
+            if r.at < bytes.len {
+                meta.parent_path = r.text(bytes)?
+                meta.source_path = r.text(bytes)?
+                meta.source_bytes = r.u64(bytes)?
+                meta.source_modified_ms = r.u64(bytes)?
+            }
+            meta
         },
         SessionFormat.Jsonl => {
             let c = std.json.Cursor.new(bytes)
@@ -386,6 +543,10 @@ priv fn decode_meta(format: SessionFormat, bytes: [u8]) -> SessionMeta fails { s
                 system_prompt: c.str_or("system_prompt", "")?,
                 forked_from: c.str_or("forked_from", "")?,
                 created_at_ms: c.u64_or("created_at_ms", 0)?,
+                parent_path: c.str_or("parent_path", "")?,
+                source_path: c.str_or("source_path", "")?,
+                source_bytes: c.u64_or("source_bytes", 0)?,
+                source_modified_ms: c.u64_or("source_modified_ms", 0)?,
             }
         },
     }
@@ -514,10 +675,12 @@ priv fn decode_compaction(format: SessionFormat, bytes: [u8]) -> SessionCompacti
 priv fn encode_usage(format: SessionFormat, usage: SessionUsage) -> std.bytes.Bytes {
     match format {
         SessionFormat.Binary => {
-            let out = std.bytes.Bytes.with_capacity(24)
+            let out = std.bytes.Bytes.with_capacity(40)
             out.push_u64_le(usage.input_tokens)
             out.push_u64_le(usage.output_tokens)
             out.push_u64_le(usage.cost_usd.to_bits())
+            out.push_u64_le(usage.cache_read_tokens)
+            out.push_u64_le(usage.cache_write_tokens)
             out
         },
         SessionFormat.Jsonl => {
@@ -526,6 +689,8 @@ priv fn encode_usage(format: SessionFormat, usage: SessionUsage) -> std.bytes.By
             w.field_u64("input_tokens", usage.input_tokens)
             w.field_u64("output_tokens", usage.output_tokens)
             w.field_f64("cost_usd", usage.cost_usd)
+            w.field_u64("cache_read_tokens", usage.cache_read_tokens)
+            w.field_u64("cache_write_tokens", usage.cache_write_tokens)
             w.end_object()
             w.finish_bytes()
         },
@@ -536,7 +701,12 @@ priv fn decode_usage(format: SessionFormat, bytes: [u8]) -> SessionUsage fails {
     match format {
         SessionFormat.Binary => {
             let r = BodyReader {}
-            SessionUsage { input_tokens: r.u64(bytes)?, output_tokens: r.u64(bytes)?, cost_usd: r.f64(bytes)? }
+            let usage = SessionUsage { input_tokens: r.u64(bytes)?, output_tokens: r.u64(bytes)?, cost_usd: r.f64(bytes)? }
+            if r.at < bytes.len {
+                usage.cache_read_tokens = r.u64(bytes)?
+                usage.cache_write_tokens = r.u64(bytes)?
+            }
+            usage
         },
         SessionFormat.Jsonl => {
             let c = std.json.Cursor.new(bytes)
@@ -544,6 +714,8 @@ priv fn decode_usage(format: SessionFormat, bytes: [u8]) -> SessionUsage fails {
                 input_tokens: c.u64_or("input_tokens", 0)?,
                 output_tokens: c.u64_or("output_tokens", 0)?,
                 cost_usd: c.f64_or("cost_usd", 0.0)?,
+                cache_read_tokens: c.u64_or("cache_read_tokens", 0)?,
+                cache_write_tokens: c.u64_or("cache_write_tokens", 0)?,
             }
         },
     }

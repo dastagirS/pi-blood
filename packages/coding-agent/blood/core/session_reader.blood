@@ -17,6 +17,8 @@ priv struct FrameRef {
     head_length: u64
     body_length: u64
     body_sum: u32
+    model_at: u64 = 0
+    thinking_at: u64 = 0
 }
 
 priv struct BlobRef {
@@ -29,6 +31,7 @@ pub linear struct SessionReader {
     priv path: str
     priv format: SessionFormat
     priv size: u64
+    priv modified_ms: u64
     priv end: u64
     priv state: SessionState
     priv updated_at_ms: u64
@@ -39,6 +42,7 @@ pub linear struct SessionReader {
     priv scanned: u64
     priv frames: Vec<FrameRef>
     priv nodes: Map<u64, u64>
+    priv origins: Map<u64, u64>
     priv blobs: Vec<BlobRef>
     priv blob_ids: Map<u64, u64>
     priv damaged_regions: u64
@@ -61,6 +65,7 @@ priv fn reader_open(path: str, format: SessionFormat, how: std.sys.OpenHow) -> S
         path: path.clone(),
         format,
         size: 0,
+        modified_ms: 0,
         end: 0,
         state: SessionState {},
         updated_at_ms: 0,
@@ -71,6 +76,7 @@ priv fn reader_open(path: str, format: SessionFormat, how: std.sys.OpenHow) -> S
         scanned: 0,
         frames: [],
         nodes: Map.new(),
+        origins: Map.new(),
         blobs: [],
         blob_ids: Map.new(),
         damaged_regions: 0,
@@ -90,6 +96,7 @@ priv fn reader_measure(mut r: SessionReader) needs { std.sys.Fs } fails { Sessio
         fail SessionError.UnknownFormat
     }
     r.size = stat.len
+    r.modified_ms = std.num.max(stat.modified.ns / 1_000_000, 0).to_u64()
 }
 
 priv fn reader_start(mut r: SessionReader) needs { std.sys.Fs } fails { SessionError } {
@@ -238,19 +245,24 @@ priv fn reader_find_frame(mut r: SessionReader, from: u64) -> Option<(u64, Frame
 }
 
 priv fn reader_scan(mut r: SessionReader) needs { std.sys.Fs } fails { SessionError } {
+    while reader_scan_next(mut r)? {}
+}
+
+priv fn reader_scan_next(mut r: SessionReader) -> bool needs { std.sys.Fs } fails { SessionError } {
     let at = r.scanned
-    while at < r.size {
-        if reader_whole_frame(mut r, at)? is .Some(head) {
-            reader_record(mut r, at, head)
-            at = r.end
-        } else if reader_find_frame(mut r, at + 1)? is .Some(found) {
-            r.damaged_regions += 1
-            reader_record(mut r, found.0, found.1)
-            at = r.end
-        } else {
-            return
-        }
+    if at >= r.size {
+        return false
     }
+    if reader_whole_frame(mut r, at)? is .Some(head) {
+        reader_record(mut r, at, head)
+        return true
+    }
+    if reader_find_frame(mut r, at + 1)? is .Some(found) {
+        r.damaged_regions += 1
+        reader_record(mut r, found.0, found.1)
+        return true
+    }
+    false
 }
 
 priv fn reader_record(mut r: SessionReader, offset: u64, head: view FrameHead) {
@@ -266,12 +278,16 @@ priv fn reader_record(mut r: SessionReader, offset: u64, head: view FrameHead) {
         head_length: head.head_length,
         body_length: head.body_length,
         body_sum: head.body_sum,
+        model_at: head.state.model_at,
+        thinking_at: head.state.thinking_at,
     }
     if head.kind == KIND_BLOB {
         r.blob_ids.insert(head.id, r.blobs.len())
         r.blobs.push(BlobRef { frame, meta: head.blob.clone() })
     } else if head.flags & FLAG_NODE != 0 {
         r.nodes.insert(head.id, r.frames.len())
+    } else if head.kind == KIND_ORIGIN {
+        r.origins.insert(head.id, r.frames.len())
     }
     r.frames.push(frame)
     reader_adopt(mut r, head, offset)
@@ -336,6 +352,13 @@ priv fn reader_title(mut r: SessionReader) -> str needs { std.sys.Fs } fails { S
         return reader_meta(mut r)?.title
     }
     reader_text(mut r, r.state.title_at)?
+}
+
+priv fn reader_name(mut r: SessionReader) -> str needs { std.sys.Fs } fails { SessionError } {
+    if !reader_body_at(mut r, r.state.name_at)? {
+        return ""
+    }
+    std.json.Cursor.new(r.body.view_of()).str_or("name", "") catch { std.json.Bad { .. } => "" }
 }
 
 priv fn reader_text(mut r: SessionReader, offset: u64) -> str needs { std.sys.Fs } fails { SessionError } {
@@ -588,6 +611,63 @@ priv fn reader_indexed_tail(mut r: SessionReader, count: u64) -> Vec<SessionEntr
     entries
 }
 
+priv fn reader_edit_target(mut r: SessionReader, frame: FrameRef) -> Option<u64> needs { std.sys.Fs } fails { SessionError } {
+    reader_body(mut r, frame) catch {
+        SessionError.Damaged { .. } => return .None,
+        _ => ?,
+    }
+    let target = std.json.Cursor.new(r.body.view_of()).str_or("targetId", "") catch { std.json.Bad { .. } => return .None }
+    .Some(pi_node_id(target))
+}
+
+priv fn reader_apply_edit(mut r: SessionReader, frame: FrameRef, mut message: ConversationMessage) needs { std.sys.Fs } fails { SessionError } {
+    reader_body(mut r, frame)?
+    let c = std.json.Cursor.new(r.body.view_of())
+    let value = ConversationMessage {}
+    let is_omitted: bool = try {
+        if c.opt_field("replacementMessage")? is .Some(body) {
+            value = read_message(body)?
+            false
+        } else if c.opt_field("replacement")? is .Some(replacement) {
+            let extras = std.bytes.Bytes.new()
+            if !pi_take_reply(mut value, replacement.field("content")?, mut extras)? {
+                return
+            }
+            false
+        } else {
+            true
+        }
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    if is_omitted {
+        message.is_omitted = true
+        return
+    }
+    message.content = value.content.clone()
+    message.images = value.images.clone()
+    message.thinking = value.thinking.clone()
+    message.tool_calls = value.tool_calls.clone()
+    message.reply.blocks = value.reply.blocks.clone()
+}
+
+priv fn keep_from_message(mut session: AgentSession, path: [u64], r: view SessionReader) {
+    let count = session.compactions.len()
+    if count == 0 {
+        return
+    }
+    let wanted = session.compactions[count - 1].first_kept_id
+    let is_reached = false
+    for index in path {
+        let frame = r.frames[index]
+        is_reached = is_reached || frame.id == wanted
+        if is_reached && frame.kind == KIND_MESSAGE {
+            session.compactions[count - 1].first_kept_id = frame.id
+            return
+        }
+    }
+}
+
 pub fn SessionReader.session(mut r: SessionReader) -> AgentSession needs { std.sys.Fs } fails { SessionError } {
     let path = reader_path(mut r, r.state.leaf)?
     let meta = reader_meta(mut r)?
@@ -603,12 +683,28 @@ pub fn SessionReader.session(mut r: SessionReader) -> AgentSession needs { std.s
         total_input_tokens: usage.input_tokens,
         total_output_tokens: usage.output_tokens,
         total_cost_usd: usage.cost_usd,
+        total_cache_read_tokens: usage.cache_read_tokens,
+        total_cache_write_tokens: usage.cache_write_tokens,
+        name: reader_name(mut r)?,
         thinking_level: reader_text(mut r, r.state.thinking_at)?,
+    }
+    let edits = Map.new<u64, u64>()
+    for index in path {
+        if r.frames[index].flags & FLAG_EDIT != 0 {
+            if reader_edit_target(mut r, r.frames[index])? is .Some(target) {
+                edits.insert(target, index)
+            }
+        }
     }
     for index in path {
         let frame = r.frames[index]
         match move reader_entry_body(mut r, frame)? {
-            SessionEntryBody.Message(message) => session.messages.push(message),
+            SessionEntryBody.Message(message) => {
+                if edits.lookup(frame.id) is .Some(edit) {
+                    reader_apply_edit(mut r, r.frames[edit], mut message)?
+                }
+                session.messages.push(message)
+            },
             SessionEntryBody.Compaction(compaction) => {
                 compaction.message_count = session.messages.len()
                 session.compactions.push(compaction)
@@ -627,6 +723,7 @@ pub fn SessionReader.session(mut r: SessionReader) -> AgentSession needs { std.s
             SessionEntryBody.Unknown => (),
         }
     }
+    keep_from_message(mut session, path, r)
     session
 }
 

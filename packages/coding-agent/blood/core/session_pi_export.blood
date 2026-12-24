@@ -1,0 +1,746 @@
+namespace pi_coding_core
+
+priv const PI_FLUSH_BYTES: u64 = 1_048_576
+priv const PI_ANCESTORS_MAX: u64 = 4096
+priv const PI_FILE_MODE: u32 = 0o600
+priv const WALL_MS_MIN: u64 = 1_000_000_000_000
+priv const PI_LOST_IMAGE_TEXT: str = "[This image could not be read]"
+
+@derive(Copy, Eq)
+pub enum PiJsonlScope { AllEntries, CurrentBranch }
+
+pub struct PiJsonlReport {
+    pub leaf_id: str = ""
+    pub entries: u64 = 0
+    pub skipped: u64 = 0
+}
+
+priv struct PiModel {
+    offset: u64 = 0
+    api: str = ""
+    provider: str = ""
+    id: str = ""
+}
+
+priv struct PiNode {
+    written_id: str = ""
+    model: str = ""
+    chosen_model: str = ""
+    level: str = ""
+}
+
+priv struct PiExport {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    report: PiJsonlReport = PiJsonlReport {}
+    nodes: Map<u64, PiNode> = Map.new()
+    model: PiModel = PiModel {}
+}
+
+priv struct PiHead {
+    kind: str
+    id: str
+    parent: str
+    timestamp: str
+}
+
+priv fn pi_time(at_ms: u64) -> str {
+    let seconds = std.time.format_rfc3339(std.time.Timestamp { ns: (at_ms / 1000).to_i64() * 1_000_000_000 })
+    let millis = at_ms % 1000
+    let pad = if millis < 10 { "00" } else if millis < 100 { "0" } else { "" }
+    "${seconds[0..seconds.len() - 1]}.${pad}${millis}Z"
+}
+
+priv fn reader_wall_ms(r: view SessionReader, at_ms: u64) -> u64 {
+    if at_ms >= WALL_MS_MIN || r.modified_ms < WALL_MS_MIN {
+        return at_ms
+    }
+    if r.updated_at_ms >= WALL_MS_MIN || at_ms > r.updated_at_ms {
+        return r.modified_ms
+    }
+    r.modified_ms - (r.updated_at_ms - at_ms)
+}
+
+priv fn pi_push_raw(mut out: std.bytes.Bytes, json: [u8]) {
+    let start = out.len()
+    out.push_bytes(json)
+    let at = start
+    while at < out.len() {
+        at = std.bytes.find_byte2(out.view_of(), at, out.len(), '\n', '\r')
+        if at < out.len() {
+            out.set(at, ' ')
+        }
+    }
+}
+
+priv fn pi_push_str(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+    std.json.push_str(mut out, value)
+}
+
+priv fn pi_push_u64(mut out: std.bytes.Bytes, name: str, value: u64) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+    out.push_u64(value)
+}
+
+priv fn pi_push_fields(mut out: std.bytes.Bytes, object: std.json.Cursor, left_out: [str]) fails { std.json.Bad } {
+    let fields = object
+    while fields.next_field()? is .Some(field) {
+        let is_left_out = false
+        for name in left_out {
+            is_left_out = is_left_out || field.key_eq(name)
+        }
+        if is_left_out {
+            continue
+        }
+        out.push_str(",\"")
+        out.push_bytes(field.key_raw)
+        out.push_str("\":")
+        pi_push_raw(mut out, field.value.raw()?)
+    }
+}
+
+priv fn pi_push_head(mut out: std.bytes.Bytes, head: view PiHead) {
+    out.push_str("{\"type\":")
+    std.json.push_str(mut out, head.kind)
+    pi_push_str(mut out, "id", head.id)
+    if head.parent.len() == 0 {
+        out.push_str(",\"parentId\":null")
+    } else {
+        pi_push_str(mut out, "parentId", head.parent)
+    }
+    pi_push_str(mut out, "timestamp", head.timestamp)
+}
+
+priv fn pi_push_text_block(mut out: std.bytes.Bytes, text: str) {
+    out.push_str("{\"type\":\"text\"")
+    pi_push_str(mut out, "text", text)
+}
+
+priv fn pi_push_image(mut x: PiExport, mut r: SessionReader, image: view ImageRef) needs { std.sys.Fs } fails { SessionError } {
+    let index = r.blob_ids.lookup(image.blob_id)
+    let readable = if index is .Some(found) {
+        try {
+            reader_body(mut r, r.blobs[found].frame)?
+            true
+        } catch {
+            SessionError.Damaged { .. } => false,
+            _ => ?,
+        }
+    } else {
+        false
+    }
+    if !readable {
+        x.report.skipped += 1
+        pi_push_text_block(mut x.out, PI_LOST_IMAGE_TEXT)
+        return
+    }
+    x.out.push_str("{\"type\":\"image\",\"data\":")
+    match r.format {
+        SessionFormat.Binary => {
+            x.out.push_byte('"')
+            let start = x.out.len()
+            let length = std.enc.base64_encoded_len(r.body.len(), std.enc.Base64.Standard)
+            x.out.resize(start + length, 0)
+            let _ = std.enc.base64_encode_into(r.body.view_of(), std.enc.Base64.Standard, mut x.out.slice_mut(start, start + length))
+            x.out.push_byte('"')
+        },
+        SessionFormat.Jsonl => x.out.push_bytes(r.body.view_of()),
+    }
+    pi_push_str(mut x.out, "mimeType", image.mime_type)
+}
+
+priv fn pi_push_call(mut out: std.bytes.Bytes, call: view pi_provider.ProviderToolCall) {
+    out.push_str("{\"type\":\"toolCall\"")
+    pi_push_str(mut out, "id", call.id)
+    pi_push_str(mut out, "name", call.name)
+    let arguments = std.json.Cursor.new(call.arguments_json)
+    let is_object: bool = try {
+        let _ = arguments.raw()?
+        arguments.kind()? is std.json.Kind.Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if is_object {
+        out.push_str(",\"arguments\":")
+        pi_push_raw(mut out, call.arguments_json)
+    } else {
+        out.push_str(",\"arguments\":{}")
+        if call.arguments_json.trim_view().len() > 0 {
+            pi_push_str(mut out, "argumentsError", "Arguments are not a JSON object: ${call.arguments_json}")
+        }
+    }
+}
+
+priv fn reply_blocks(message: view ConversationMessage) -> Vec<pi_provider.ReplyBlock> {
+    let text_length: u64 = 0
+    let thinking_length: u64 = 0
+    let calls: u64 = 0
+    let is_whole = true
+    for block in message.reply.blocks {
+        match block.kind {
+            pi_provider.ReplyBlockKind.Text => {
+                text_length = text_length.wrapping_add(block.length)
+                is_whole = is_whole && text_length <= message.content.len() && message.content.is_char_boundary(text_length)
+            },
+            pi_provider.ReplyBlockKind.Thinking => {
+                thinking_length = thinking_length.wrapping_add(block.length)
+                is_whole = is_whole && thinking_length <= message.thinking.len() && message.thinking.is_char_boundary(thinking_length)
+            },
+            pi_provider.ReplyBlockKind.ToolCall => { calls += 1 },
+        }
+    }
+    if is_whole && text_length == message.content.len() && thinking_length == message.thinking.len() && calls == message.tool_calls.len() {
+        return message.reply.blocks.clone()
+    }
+    let blocks = Vec.new<pi_provider.ReplyBlock>()
+    if message.thinking.len() > 0 {
+        blocks.push(pi_provider.ReplyBlock { kind: .Thinking, length: message.thinking.len() })
+    }
+    if message.content.len() > 0 {
+        blocks.push(pi_provider.ReplyBlock { kind: .Text, length: message.content.len() })
+    }
+    for _ in message.tool_calls {
+        blocks.push(pi_provider.ReplyBlock { kind: .ToolCall })
+    }
+    blocks
+}
+
+priv fn pi_push_reply(mut out: std.bytes.Bytes, message: view ConversationMessage, extras: Option<std.json.Cursor>) fails { std.json.Bad } {
+    out.push_str(",\"content\":[")
+    let text_at: u64 = 0
+    let thinking_at: u64 = 0
+    let call_at: u64 = 0
+    let blocks = reply_blocks(message)
+    for index in 0..blocks.len() {
+        if index > 0 {
+            out.push_byte(',')
+        }
+        let block: view pi_provider.ReplyBlock = blocks[index]
+        let signature_name = match block.kind {
+            pi_provider.ReplyBlockKind.Text => {
+                let end = text_at + block.length
+                pi_push_text_block(mut out, message.content[text_at..end])
+                text_at = end
+                "textSignature"
+            },
+            pi_provider.ReplyBlockKind.Thinking => {
+                let end = thinking_at + block.length
+                out.push_str("{\"type\":\"thinking\"")
+                pi_push_str(mut out, "thinking", message.thinking[thinking_at..end])
+                thinking_at = end
+                "thinkingSignature"
+            },
+            pi_provider.ReplyBlockKind.ToolCall => {
+                pi_push_call(mut out, message.tool_calls[call_at])
+                call_at += 1
+                "thoughtSignature"
+            },
+        }
+        if block.signature.len() > 0 {
+            pi_push_str(mut out, signature_name, block.signature)
+        }
+        if block.redacted {
+            out.push_str(",\"redacted\":true")
+        }
+        if extras is .Some(list) {
+            pi_push_fields(mut out, list.index(index)?, [])?
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn pi_push_content(mut x: PiExport, mut r: SessionReader, message: view ConversationMessage) needs { std.sys.Fs } fails { SessionError } {
+    x.out.push_str(",\"content\":[")
+    if message.content.len() > 0 || message.images.is_empty() {
+        pi_push_text_block(mut x.out, message.content)
+        x.out.push_byte('}')
+    }
+    for index in 0..message.images.len() {
+        if index > 0 || message.content.len() > 0 {
+            x.out.push_byte(',')
+        }
+        pi_push_image(mut x, mut r, message.images[index])?
+        x.out.push_byte('}')
+    }
+    x.out.push_byte(']')
+}
+
+priv fn pi_push_layout(
+    mut x: PiExport,
+    mut r: SessionReader,
+    message: view ConversationMessage,
+    layout: std.json.Cursor,
+) needs { std.sys.Fs } fails { SessionError, std.json.Bad } {
+    if layout.kind()? is std.json.Kind.Str {
+        pi_push_str(mut x.out, "content", message.content)
+        return
+    }
+    x.out.push_str(",\"content\":[")
+    let text_at: u64 = 0
+    let image_at: u64 = 0
+    let is_first = true
+    let blocks = layout
+    while blocks.next_elem()? is .Some(block) {
+        if !is_first {
+            x.out.push_byte(',')
+        }
+        is_first = false
+        if block.opt_field("raw")? is .Some(raw) {
+            pi_push_raw(mut x.out, raw.raw()?)
+            continue
+        }
+        if block.opt_u64("text")? is .Some(length) {
+            let end = std.num.min(text_at + length, message.content.len())
+            pi_push_text_block(mut x.out, message.content[std.num.min(text_at, end)..end])
+            text_at = end + 1
+        } else if image_at < message.images.len() {
+            pi_push_image(mut x, mut r, message.images[image_at])?
+            image_at += 1
+        } else {
+            pi_push_text_block(mut x.out, PI_LOST_IMAGE_TEXT)
+            x.report.skipped += 1
+        }
+        if block.opt_field("extra")? is .Some(extra) {
+            pi_push_fields(mut x.out, extra, [])?
+        }
+        x.out.push_byte('}')
+    }
+    x.out.push_byte(']')
+}
+
+priv fn pi_stop_reason(message: view ConversationMessage) -> str {
+    if message.is_error {
+        return "error"
+    }
+    match message.stop_reason {
+        pi_provider.StopReason.Stop => if message.tool_calls.is_empty() { "stop" } else { "toolUse" },
+        pi_provider.StopReason.Length => "length",
+        pi_provider.StopReason.ToolCalls => "toolUse",
+        pi_provider.StopReason.ContentFilter => "error",
+        pi_provider.StopReason.Aborted => "aborted",
+        pi_provider.StopReason.Error => "error",
+    }
+}
+
+priv fn pi_push_usage(mut out: std.bytes.Bytes, usage: pi_provider.TokenUsage) {
+    out.push_str(",\"usage\":{\"input\":")
+    out.push_u64(usage.input_tokens)
+    pi_push_u64(mut out, "output", usage.output_tokens)
+    pi_push_u64(mut out, "cacheRead", usage.cache_read_tokens)
+    pi_push_u64(mut out, "cacheWrite", usage.cache_write_tokens)
+    pi_push_u64(mut out, "totalTokens", usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens)
+    out.push_str(",\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":")
+    let cost = std.json.Writer.new()
+    cost.f64(finite_or_zero(usage.cost_usd))
+    out.push_bytes(cost.view_of())
+    out.push_str("}}")
+}
+
+priv fn pi_push_assistant(mut x: PiExport, message: view ConversationMessage) {
+    x.out.push_str(",\"message\":{\"role\":\"assistant\"")
+    pi_push_reply(mut x.out, message, .None) catch { std.json.Bad { .. } => () }
+    let reply: view pi_provider.ReplyDetails = message.reply
+    pi_push_str(mut x.out, "api", if reply.api.len() > 0 { reply.api } else { x.model.api })
+    pi_push_str(mut x.out, "provider", if reply.provider.len() > 0 { reply.provider } else { x.model.provider })
+    pi_push_str(mut x.out, "model", if reply.model.len() > 0 { reply.model } else { x.model.id })
+    if reply.response_model.len() > 0 {
+        pi_push_str(mut x.out, "responseModel", reply.response_model)
+    }
+    if reply.response_id.len() > 0 {
+        pi_push_str(mut x.out, "responseId", reply.response_id)
+    }
+    if reply.thinking_level.len() > 0 {
+        pi_push_str(mut x.out, "thinkingLevel", reply.thinking_level)
+    }
+    if reply.provider_thinking_level.len() > 0 {
+        pi_push_str(mut x.out, "providerThinkingLevel", reply.provider_thinking_level)
+    }
+    pi_push_usage(mut x.out, message.usage)
+    pi_push_str(mut x.out, "stopReason", pi_stop_reason(message))
+    if message.error.len() > 0 {
+        pi_push_str(mut x.out, "errorMessage", message.error)
+    }
+}
+
+priv fn pi_push_message(mut x: PiExport, mut r: SessionReader, message: view ConversationMessage, mut head: PiHead, at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    if message.role is .System {
+        head.kind = "custom_message"
+        pi_push_head(mut x.out, head)
+        x.out.push_str(",\"customType\":\"pi.note\",\"display\":true")
+        pi_push_content(mut x, mut r, message)?
+        x.out.push_str("}\n")
+        return
+    }
+    pi_push_head(mut x.out, head)
+    match message.role {
+        pi_provider.ProviderRole.Assistant => pi_push_assistant(mut x, message),
+        pi_provider.ProviderRole.Tool => {
+            x.out.push_str(",\"message\":{\"role\":\"toolResult\"")
+            pi_push_str(mut x.out, "toolCallId", message.tool_call_id)
+            pi_push_str(mut x.out, "toolName", message.tool_name)
+            pi_push_content(mut x, mut r, message)?
+            if message.tool_result is .Some(result) {
+                if result.diff.len() > 0 {
+                    x.out.push_str(",\"details\":{\"diff\":")
+                    std.json.push_str(mut x.out, result.diff)
+                    x.out.push_byte('}')
+                }
+            }
+            x.out.push_str(if message.is_error { ",\"isError\":true" } else { ",\"isError\":false" })
+        },
+        _ => {
+            x.out.push_str(",\"message\":{\"role\":\"user\"")
+            pi_push_content(mut x, mut r, message)?
+        },
+    }
+    pi_push_u64(mut x.out, "timestamp", at_ms)
+    x.out.push_str("}}\n")
+}
+
+priv fn pi_push_original(
+    mut x: PiExport,
+    mut r: SessionReader,
+    message: Option<ConversationMessage>,
+    mut head: PiHead,
+    origin: view std.bytes.Bytes,
+) needs { std.sys.Fs } fails { SessionError, std.json.Bad } {
+    let c = std.json.Cursor.new(origin.view_of())
+    head.kind = c.str_or("type", head.kind)?
+    head.timestamp = c.str_or("timestamp", head.timestamp)?
+    pi_push_head(mut x.out, head)
+    if c.opt_field("entry")? is .Some(entry) {
+        pi_push_fields(mut x.out, entry, [])?
+    }
+    let details = c.opt_field("message")?
+    if details is .Some(fields) {
+        x.out.push_str(",\"message\":{\"role\":")
+        pi_push_raw(mut x.out, fields.field("role")?.raw()?)
+        pi_push_fields(mut x.out, fields, ["role"])?
+    }
+    if message is .Some(value) {
+        if c.opt_field("layout")? is .Some(layout) {
+            pi_push_layout(mut x, mut r, value, layout)?
+        } else if c.bool_or("reply", false)? {
+            pi_push_reply(mut x.out, value, c.opt_field("extras")?)?
+        }
+    }
+    x.out.push_str(if details.is_some() { "}}\n" } else { "}\n" })
+}
+
+priv fn reader_origin(mut r: SessionReader, id: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { SessionError } {
+    let .Some(index) = r.origins.lookup(id) else {
+        return .None
+    }
+    reader_body(mut r, r.frames[index]) catch {
+        SessionError.Damaged { .. } => return .None,
+        _ => ?,
+    }
+    .Some(std.mem.replace(mut r.body, std.bytes.Bytes.new()))
+}
+
+priv fn pi_written_id(origin: Option<std.bytes.Bytes>, id: u64) -> str {
+    let own = session_id_hex(id)
+    if origin is .Some(body) {
+        return std.json.Cursor.new(body.view_of()).str_or("id", own) catch { std.json.Bad { .. } => own }
+    }
+    own
+}
+
+priv fn pi_load_model(mut x: PiExport, mut r: SessionReader, offset: u64) needs { std.sys.Fs } fails { SessionError } {
+    if offset == x.model.offset || !reader_body_at(mut r, offset)? {
+        return
+    }
+    let model = decode_model(r.format, r.body.view_of()) catch {
+        std.Malformed { .. } => return,
+        std.json.Bad { .. } => return,
+    }
+    x.model = PiModel {
+        offset,
+        api: pi_provider.provider_api_name(model.api),
+        provider: model.provider.clone(),
+        id: model.id.clone(),
+    }
+}
+
+priv fn pi_push_choices(
+    mut x: PiExport,
+    mut r: SessionReader,
+    mut node: PiNode,
+    before: u64,
+    model_at: u64,
+    thinking_at: u64,
+    at_ms: u64,
+) needs { std.sys.Fs } fails { SessionError } {
+    let timestamp = pi_time(at_ms)
+    if model_at != 0 {
+        pi_load_model(mut x, mut r, model_at)?
+        let chosen = "${x.model.provider}/${x.model.id}"
+        if chosen != node.model && chosen != node.chosen_model {
+            let id = "${session_id_hex(before)}-model"
+            pi_push_head(mut x.out, PiHead { kind: "model_change", id: id.clone(), parent: node.written_id.clone(), timestamp: timestamp.clone() })
+            pi_push_str(mut x.out, "provider", x.model.provider)
+            pi_push_str(mut x.out, "modelId", x.model.id)
+            x.out.push_str("}\n")
+            x.report.entries += 1
+            node.written_id = id
+            node.model = chosen.clone()
+        }
+        node.chosen_model = chosen
+    }
+    if thinking_at != 0 {
+        let level = reader_text(mut r, thinking_at)?
+        if level.len() > 0 && level != node.level {
+            let id = "${session_id_hex(before)}-thinking"
+            pi_push_head(mut x.out, PiHead { kind: "thinking_level_change", id: id.clone(), parent: node.written_id.clone(), timestamp })
+            pi_push_str(mut x.out, "thinkingLevel", level)
+            x.out.push_str("}\n")
+            x.report.entries += 1
+            node.written_id = id
+            node.level = level
+        }
+    }
+}
+
+priv fn pi_push_compaction(mut x: PiExport, compaction: view SessionCompaction, head: view PiHead) {
+    let kept = if x.nodes.lookup(compaction.first_kept_id) is .Some(node) { node.written_id.clone() } else { "" }
+    pi_push_head(mut x.out, head)
+    pi_push_str(mut x.out, "summary", compaction.summary)
+    pi_push_str(mut x.out, "firstKeptEntryId", if kept.len() > 0 { kept } else { head.id })
+    pi_push_u64(mut x.out, "tokensBefore", compaction.tokens_before)
+    x.out.push_str("}\n")
+}
+
+priv fn pi_push_kept(mut x: PiExport, mut r: SessionReader, frame: FrameRef, mut head: PiHead, mut node: PiNode) needs { std.sys.Fs } fails { SessionError, std.json.Bad } {
+    reader_body(mut r, frame)?
+    let body = std.mem.replace(mut r.body, std.bytes.Bytes.new())
+    let c = std.json.Cursor.new(body.view_of())
+    head.kind = c.field("type")?.as_str()?
+    head.timestamp = c.str_or("timestamp", head.timestamp)?
+    if head.kind == "model_change" {
+        node.model = "${c.str_or("provider", "")?}/${c.str_or("modelId", "")?}"
+    } else if head.kind == "thinking_level_change" {
+        node.level = c.str_or("thinkingLevel", "")?
+    }
+    pi_push_head(mut x.out, head)
+    if c.opt_field("replacementLayout")? is .Some(layout) {
+        let replaced = read_message(c.field("replacementMessage")?)?
+        pi_push_str(mut x.out, "targetId", c.str_or("targetId", "")?)
+        x.out.push_str(",\"replacement\":{")
+        let content_at = x.out.len()
+        pi_push_layout(mut x, mut r, replaced, layout)?
+        x.out.set(content_at, ' ')
+        x.out.push_byte('}')
+    } else {
+        pi_push_fields(mut x.out, c, ["type", "timestamp"])?
+    }
+    x.out.push_str("}\n")
+}
+
+priv fn pi_push_node(mut x: PiExport, mut r: SessionReader, frame: FrameRef, move parent: PiNode) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let at_ms = reader_wall_ms(r, frame.at_ms)
+    let start = x.out.len()
+    let entries = x.report.entries
+    let node = parent.clone()
+    pi_push_choices(mut x, mut r, mut node, frame.id, frame.model_at, frame.thinking_at, at_ms)?
+    let origin = reader_origin(mut r, frame.id)?
+    let id = pi_written_id(origin, frame.id)
+    let head = PiHead { kind: "message", id: id.clone(), parent: node.written_id.clone(), timestamp: pi_time(at_ms) }
+    let written: bool = try {
+        if frame.kind == KIND_ENTRY {
+            pi_push_kept(mut x, mut r, frame, mut head, mut node)?
+            true
+        } else {
+            match move reader_entry_body(mut r, frame)? {
+                SessionEntryBody.Message(message) => {
+                    if message.role is .Assistant && message.reply.provider.len() > 0 {
+                        node.model = "${message.reply.provider}/${message.reply.model}"
+                    }
+                    if origin is .Some(body) {
+                        pi_push_original(mut x, mut r, .Some(message), mut head, body)?
+                    } else {
+                        pi_push_message(mut x, mut r, message, mut head, at_ms)?
+                    }
+                    true
+                },
+                SessionEntryBody.Compaction(compaction) => {
+                    if origin is .Some(body) {
+                        pi_push_original(mut x, mut r, .None, mut head, body)?
+                    } else {
+                        head.kind = "compaction"
+                        pi_push_compaction(mut x, compaction, head)
+                    }
+                    true
+                },
+                _ => false,
+            }
+        }
+    } catch {
+        SessionError.Damaged { .. } => false,
+        std.json.Bad { .. } => false,
+        _ => ?,
+    }
+    if written {
+        node.written_id = id
+        x.report.entries += 1
+        x.nodes.insert(frame.id, move node)
+    } else {
+        x.out.truncate(start)
+        x.report.entries = entries
+        x.report.skipped += 1
+        x.nodes.insert(frame.id, move parent)
+    }
+    written
+}
+
+priv fn pi_flush(mut x: PiExport, file: view std.sys.AtomicFile, target: str) needs { std.sys.Fs } fails { SessionError } {
+    std.sys.AtomicFile.write_all(file, x.out.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(target, kind),
+    }
+    x.out.clear()
+}
+
+priv fn pi_write_all(
+    mut r: SessionReader,
+    file: view std.sys.AtomicFile,
+    target: str,
+    id: str,
+    scope: PiJsonlScope,
+    now_ms: u64,
+) -> PiJsonlReport needs { std.sys.Fs } fails { SessionError } {
+    reader_index(mut r)?
+    let meta = reader_meta(mut r)?
+    let x = PiExport {}
+    let workspace = if std.path.is_abs(meta.workspace_root) { meta.workspace_root.clone() } else {
+        std.path.resolve(meta.workspace_root) catch { std.sys.IoError { .. } => meta.workspace_root.clone() }
+    }
+    let keeps_all = scope is .AllEntries
+    x.out.push_str("{\"type\":\"session\",\"version\":3")
+    pi_push_str(mut x.out, "id", id)
+    pi_push_str(mut x.out, "timestamp", pi_time(if keeps_all { reader_wall_ms(r, meta.created_at_ms) } else { now_ms }))
+    pi_push_str(mut x.out, "cwd", workspace)
+    if keeps_all && meta.parent_path.len() > 0 {
+        pi_push_str(mut x.out, "parentSession", meta.parent_path)
+    }
+    x.out.push_str("}\n")
+    let leaf = r.state.leaf
+    let order = Vec.new<u64>()
+    if keeps_all {
+        for index in 0..r.frames.len() {
+            if r.frames[index].flags & FLAG_NODE != 0 {
+                order.push(index)
+            }
+        }
+    } else {
+        order = reader_path(mut r, leaf)?
+    }
+    let last = PiNode {}
+    for index in order {
+        let frame = r.frames[index]
+        let parent = if keeps_all { x.nodes.lookup(frame.parent) ?? PiNode {} } else { last.clone() }
+        let _ = pi_push_node(mut x, mut r, frame, move parent)?
+        last = x.nodes.lookup(frame.id) ?? PiNode {}
+        if x.out.len() >= PI_FLUSH_BYTES {
+            pi_flush(mut x, file, target)?
+        }
+    }
+    if keeps_all {
+        last = x.nodes.lookup(leaf) ?? PiNode {}
+    } else {
+        let state = r.state
+        pi_push_choices(mut x, mut r, mut last, leaf ^ 1, state.model_at, state.thinking_at, now_ms)?
+    }
+    x.report.leaf_id = last.written_id.clone()
+    x.report.skipped += r.damaged_regions
+    pi_flush(mut x, file, target)?
+    x.report
+}
+
+priv fn file_id_of(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    stat.file_id()
+}
+
+priv fn is_same_file(path: str, other: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.path.resolve(other) catch { std.sys.IoError { .. } => return false }
+    if resolved == path {
+        return true
+    }
+    let own = file_id_of(path)
+    own.is_some() && own == file_id_of(resolved)
+}
+
+priv fn is_in_folder(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    if folder.len() == 0 {
+        return false
+    }
+    let current = path.clone()
+    for _ in 0..PI_ANCESTORS_MAX {
+        let parent = std.path.parent(current) catch { std.NotFound { .. } => return false }
+        if parent == current || parent.len() == 0 {
+            return false
+        }
+        if is_same_file(parent, folder) {
+            return true
+        }
+        current = parent
+    }
+    false
+}
+
+/// Path an export may write to: `path` itself when it is free, else the file it resolves to. Refuses saved sessions and the pi file session `id` was opened from.
+pub fn SessionStore.export_target(store: view SessionStore, id: str, path: str) -> str needs { std.sys.Fs } fails { SessionError } {
+    if !path_is_taken(path)? {
+        return path.clone()
+    }
+    let resolved = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    let stat = std.sys.Fs.stat(resolved) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    if !(stat.kind is std.sys.FileKind.File) {
+        fail SessionError.Io { kind: if stat.kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }, path: path.clone() }
+    }
+    if is_in_folder(resolved, store.directory) || is_in_folder(resolved, store.root) {
+        fail SessionError.AlreadyExists
+    }
+    let reader = store.open_reader(id)?
+    defer SessionReader.close(move reader)
+    let source_path = reader_meta(mut reader)?.source_path.clone()
+    if source_path.len() > 0 && is_same_file(resolved, source_path) {
+        fail SessionError.AlreadyExists
+    }
+    resolved
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { SessionError } {
+    let parent = std.path.parent(path) ?? "."
+    let folder = if parent.len() == 0 { "." } else { parent }
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail SessionError.Io { kind, path: folder } }
+}
+
+pub fn SessionStore.write_pi_jsonl(
+    store: view SessionStore,
+    id: str,
+    path: str,
+    scope: PiJsonlScope,
+    now_ms: u64,
+) -> PiJsonlReport needs { std.sys.Fs } fails { SessionError } {
+    let reader = store.open_reader(id)?
+    defer SessionReader.close(move reader)
+    let target = store.export_target(id, path)?
+    make_parent(target)?
+    let file = std.sys.AtomicFile.create(target, PI_FILE_MODE) catch { std.sys.IoError { kind, .. } => fail SessionError.Io { kind, path: target } }
+    let written: Result<PiJsonlReport, SessionError> = try pi_write_all(mut reader, file, target, id, scope, now_ms)
+    match move written {
+        Result.Ok(report) => {
+            std.sys.AtomicFile.commit(move file) catch { std.sys.IoError { kind, .. } => fail SessionError.Io { kind, path: target } }
+            report
+        },
+        Result.Err(error) => {
+            std.sys.AtomicFile.abort(move file)
+            fail error
+        },
+    }
+}

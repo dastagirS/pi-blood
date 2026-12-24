@@ -14,6 +14,12 @@ priv struct OpenAiStreamState {
     stop_reason: StopReason = StopReason.Stop
     has_finish_reason: bool = false
     emitted: bool = false
+    reply: ReplyDetails = ReplyDetails {}
+    text_block: Option<u64> = Option.None
+    thinking_block: Option<u64> = Option.None
+    reasoning_field: str = ""
+    reasoning_opaque: str = ""
+    reasoning_details: Vec<ReasoningDetail> = Vec.new<ReasoningDetail>()
 }
 
 priv enum OpenAiDispatch {
@@ -41,11 +47,12 @@ priv fn openai_stream(
 ) -> ProviderStreamResult needs { std.sys.Env, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let api_key: str = config.effective_api_key()
     let endpoint: str = openai_endpoint(config.base_url)
-    let max_tokens: Option<u64> = openai_effective_max_tokens(request)
+    let plan: OpenAiPlan = openai_plan(config, request)
+    plan.cache_key = openai_cache_key(config, request.session_id, config_read_env(CACHE_RETENTION_ENV) == "long")
     let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
     let max_attempts: u64 = max_retries_capped + 1u64
 
-    let payload: str = openai_encode_request(config.model.id, request, max_tokens, config.model.supports_images) catch {
+    let payload: str = openai_encode_request(config, request, plan) catch {
         std.json.Bad { .. } => {
             let message: str = "Failed to encode OpenAI-compatible request JSON"
             let _ = on_event(ProviderEvent.Error {
@@ -64,7 +71,7 @@ priv fn openai_stream(
         },
     }
 
-    let base_request: http.ClientRequest = openai_build_request(config, request.messages, endpoint, api_key, move payload, request.timeout_ms) catch {
+    let base_request: http.ClientRequest = openai_build_request(config, request.messages, request.session_id, endpoint, api_key, move payload, request.timeout_ms) catch {
         error => {
             let _ = error
             let message: str = "Invalid OpenAI-compatible request headers"
@@ -96,6 +103,7 @@ priv fn openai_stream(
         attempt += 1u64
         let outcome: OpenAiAttempt = openai_run_attempt(
             base_request,
+            new_reply(config, request, ""),
             config.model.input_cost_per_million,
             config.model.output_cost_per_million,
             cancel,
@@ -247,7 +255,7 @@ priv fn openai_write_image(mut w: std.json.Writer, image: view ProviderImage) {
     w.end_object()
 }
 
-priv fn openai_write_message(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool) {
+priv fn openai_write_message(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool, needs_reasoning_content: bool) {
     w.begin_object()
     match message.role {
         ProviderRole.System => {
@@ -275,6 +283,9 @@ priv fn openai_write_message(mut w: std.json.Writer, message: view ProviderMessa
                 }
                 w.end_array()
             }
+            if needs_reasoning_content {
+                w.field_str("reasoning_content", "")
+            }
         },
         ProviderRole.Tool => {
             w.field_str("role", "tool")
@@ -291,12 +302,12 @@ priv fn openai_write_message(mut w: std.json.Writer, message: view ProviderMessa
 }
 
 priv fn openai_encode_request(
-    configured_model_id: str,
+    config: view ProviderConfig,
     request: view ProviderRequest,
-    max_tokens: Option<u64>,
-    accepts_images: bool,
+    plan: view OpenAiPlan,
 ) -> str fails { std.json.Bad } {
-    let trimmed_model: str = configured_model_id.trim()
+    let accepts_images: bool = config.model.supports_images
+    let trimmed_model: str = config.model.id.trim()
     let model_id: str = if trimmed_model.is_empty() { DEFAULT_OPENAI_MODEL_ID.clone() } else { trimmed_model }
     let w: std.json.Writer = request_json_writer(request)
     w.begin_object()
@@ -312,7 +323,11 @@ priv fn openai_encode_request(
     let run_start: u64 = 0u64
     let index: u64 = 0u64
     while index < request.messages.len() {
-        openai_write_message(mut w, request.messages[index], accepts_images)
+        if reply_pieces(request.messages[index]) is .Some(pieces) {
+            openai_write_reply(mut w, config, request.messages[index], pieces, plan)?
+        } else {
+            openai_write_message(mut w, request.messages[index], accepts_images, openai_needs_reasoning_content(plan))
+        }
         index += 1u64
         if index == request.messages.len() || request.messages[index].role != ProviderRole.Tool {
             image_write_tool_images_message(mut w, request.messages, run_start, index, accepts_images, { mut out, image =>
@@ -323,12 +338,19 @@ priv fn openai_encode_request(
     }
     w.end_array()
     w.field_bool("stream", true)
-    w.key("stream_options")
-    w.begin_object()
-    w.field_bool("include_usage", true)
-    w.end_object()
-    match max_tokens {
-        Option.Some(value) => w.field_u64("max_tokens", value),
+    if !plan.cache_key.is_empty() {
+        w.field_str(PROMPT_CACHE_KEY_FIELD, plan.cache_key)
+    }
+    let traits = config.model_traits()
+    if traits.reports_stream_usage {
+        w.key("stream_options")
+        w.begin_object()
+        w.field_bool("include_usage", true)
+        w.end_object()
+    }
+    openai_write_routing(mut w, traits)?
+    match plan.max_tokens {
+        Option.Some(value) => w.field_u64(plan.max_tokens_field, value),
         Option.None => (),
     }
     match request.temperature {
@@ -344,13 +366,15 @@ priv fn openai_encode_request(
         w.end_array()
         w.field_str("tool_choice", "auto")
     }
+    openai_write_thinking(mut w, plan)?
     w.end_object()
-    w.finish()
+    with_sampling(config, request, w.finish())?
 }
 
 priv fn openai_build_request(
     config: view ProviderConfig,
     messages: view Vec<ProviderMessage>,
+    session_id: str,
     endpoint: str,
     api_key: str,
     move payload: str,
@@ -366,6 +390,7 @@ priv fn openai_build_request(
     let request: http.ClientRequest = http.ClientRequest.post(endpoint)
     let request: http.ClientRequest = request.with_timeout(timeout)
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let request: http.ClientRequest = request_with_identity(move request, config, session_id)?
     let request: http.ClientRequest = request.with_header("Accept", "text/event-stream")?
     let request: http.ClientRequest = request.with_header("Content-Type", "application/json")?
     let request: http.ClientRequest = request_with_json_payload(move request, move payload)
@@ -718,7 +743,10 @@ priv fn openai_apply_tool_delta(
             state.tool_calls.push(ProviderToolCall { arguments_json: "" })
             state.tool_slots_used.push(false)
         }
-        state.tool_slots_used[index] = true
+        if !state.tool_slots_used[index] {
+            state.tool_slots_used[index] = true
+            let _ = open_reply_block(mut state.reply.blocks, ReplyBlockKind.ToolCall)
+        }
         if !id_value.is_empty() {
             if state.tool_calls[index].id.is_empty() {
                 state.tool_calls[index].id = id_value.clone()
@@ -751,6 +779,12 @@ priv fn openai_apply_tool_delta(
     OpenAiDispatch.Continue
 }
 
+priv fn openai_thinking_block(mut state: OpenAiStreamState) -> u64 {
+    let block: u64 = state.thinking_block ?? open_reply_block(mut state.reply.blocks, ReplyBlockKind.Thinking)
+    state.thinking_block = Option.Some(block)
+    block
+}
+
 priv fn openai_apply_delta(
     mut state: OpenAiStreamState,
     delta: std.json.Cursor,
@@ -761,25 +795,41 @@ priv fn openai_apply_delta(
         std.json.Kind.Null => return OpenAiDispatch.Continue,
         _ => return OpenAiDispatch.Error { message: "Stream delta is not a JSON object" },
     }
-    let reasoning_option: Option<str> = match delta.opt_str("reasoning_content")? {
-        Option.Some(value) => Option.Some(value),
-        Option.None => delta.opt_str("reasoning")?,
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        let reasoning: str = delta.str_or(field, "") ?? ""
+        if reasoning.is_empty() {
+            continue
+        }
+        state.reasoning_field = if field == "reasoning" && state.reply.provider == "opencode-go" { "reasoning_content" } else { field.clone() }
+        let block: u64 = openai_thinking_block(mut state)
+        grow_reply_block(mut state.reply.blocks, block, reasoning.len())
+        state.thinking.push(reasoning)
+        state.emitted = true
+        if !on_event(ProviderEvent.ThinkingDelta { text: reasoning }) {
+            return OpenAiDispatch.CallbackStopped
+        }
+        break
     }
-    match reasoning_option {
-        Option.Some(reasoning) => {
-            if !reasoning.is_empty() {
-                state.thinking.push(reasoning)
-                state.emitted = true
-                if !on_event(ProviderEvent.ThinkingDelta { text: reasoning }) {
-                    return OpenAiDispatch.CallbackStopped
-                }
+    let opaque: str = delta.str_or("reasoning_opaque", "") ?? ""
+    if !opaque.is_empty() {
+        let _ = openai_thinking_block(mut state)
+        state.reasoning_opaque = opaque
+    }
+    if delta.opt_field("reasoning_details")? is .Some(details) && details.kind()? is .Array {
+        let items: std.json.Cursor = details
+        while items.next_elem()? is .Some(item) {
+            if parse_reasoning_detail(item)? is .Some(detail) {
+                let _ = openai_thinking_block(mut state)
+                append_reasoning_detail(mut state.reasoning_details, detail.clone())
             }
-        },
-        Option.None => (),
+        }
     }
     match delta.opt_str("content")? {
         Option.Some(content_text) => {
             if !content_text.is_empty() {
+                let block: u64 = state.text_block ?? open_reply_block(mut state.reply.blocks, ReplyBlockKind.Text)
+                state.text_block = Option.Some(block)
+                grow_reply_block(mut state.reply.blocks, block, content_text.len())
                 state.text.push(content_text)
                 state.emitted = true
                 if !on_event(ProviderEvent.TextDelta { text: content_text }) {
@@ -834,6 +884,13 @@ priv fn openai_handle_sse_data_inner(
             return OpenAiDispatch.Error { message }
         },
         Option.None => (),
+    }
+    if state.reply.response_id.is_empty() {
+        state.reply.response_id = cursor.str_or("id", "") ?? ""
+    }
+    let answered_by: str = cursor.str_or("model", "") ?? ""
+    if state.reply.response_model.is_empty() && answered_by != state.reply.model {
+        state.reply.response_model = answered_by
     }
     match cursor.opt_field("choices")? {
         Option.Some(choices) => match choices.kind()? {
@@ -967,7 +1024,10 @@ priv fn openai_finish_state_attempt(
     status_code: u16,
 ) -> OpenAiAttempt {
     let emitted: bool = state.emitted
-    let OpenAiStreamState { text, thinking, tool_calls, tool_slots_used, usage, .. } = move state
+    if state.thinking_block is .Some(block) {
+        state.reply.blocks[block].signature = openai_reasoning_signature(state.reasoning_field, state.reasoning_opaque, state.reasoning_details)
+    }
+    let OpenAiStreamState { text, thinking, tool_calls, tool_slots_used, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = openai_finalize_tool_calls(tool_calls, tool_slots_used)
     OpenAiAttempt {
         emitted,
@@ -982,6 +1042,7 @@ priv fn openai_finish_state_attempt(
             retryable,
             status_code,
             attempts: 1u64,
+            reply,
         },
     }
 }
@@ -1052,13 +1113,14 @@ priv fn openai_open_stream(
 
 priv fn openai_read_sse(
     status_code: u16,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> OpenAiAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let state: OpenAiStreamState = OpenAiStreamState {}
+    let state: OpenAiStreamState = OpenAiStreamState { reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
     let saw_done: bool = false
@@ -1149,6 +1211,7 @@ priv fn openai_read_sse(
 
 priv fn openai_run_attempt(
     base_request: http.ClientRequest,
+    reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
@@ -1199,5 +1262,5 @@ priv fn openai_run_attempt(
             },
         }
     }
-    openai_read_sse(status_code, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+    openai_read_sse(status_code, reply, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
 }

@@ -56,8 +56,14 @@ priv fn config_is_compatible_provider(raw: str) -> bool {
         || raw == "compatible"
 }
 
-priv fn config_provider_id_from_env() -> str needs { std.sys.Env } {
-    let raw: str = std.text.lower(config_read_trimmed("PI_CODING_PROVIDER"))
+priv fn config_provider_id_from_env(models: view ModelsConfig) -> str needs { std.sys.Env } {
+    let named: str = config_read_trimmed("PI_CODING_PROVIDER")
+    let raw: str = std.text.lower(named)
+    for id in models_provider_ids(models) {
+        if std.text.eq_ignore_ascii_case(id, named) {
+            return id.clone()
+        }
+    }
     if raw.is_empty() || raw == "faux" {
         return "faux"
     }
@@ -141,8 +147,8 @@ priv fn config_auth_env(c: view ProviderConfig, name: str) -> str needs { std.sy
     config_read_trimmed(name)
 }
 
-priv fn config_cloudflare_credential(credential: Credential) -> CloudflareCredential {
-    let key: str = Credential.key_value(credential).trim()
+priv fn config_cloudflare_credential(credential: Credential) -> CloudflareCredential needs { std.sys.Env } {
+    let key = Credential.resolved_key(credential)
     CloudflareCredential {
         api_key: if key.is_empty() { Option.None } else { Option.Some(key) },
         account_id: Credential.env_value(credential, "CLOUDFLARE_ACCOUNT_ID"),
@@ -153,6 +159,7 @@ priv fn config_cloudflare_credential(credential: Credential) -> CloudflareCreden
 priv fn config_apply_cloudflare(
     provider_id: str,
     base_url: str,
+    config_key: Option<str>,
 ) -> (str, str, str) needs { std.sys.Env, std.sys.Fs } {
     let kind: CloudflareAuthKind = if provider_id == "cloudflare-workers-ai" {
         CloudflareAuthKind.WorkersAi
@@ -162,6 +169,9 @@ priv fn config_apply_cloudflare(
     let stored: Option<Credential> = match load_auth_credential(provider_id) {
         Result.Ok { value } => value,
         Result.Err { error: _ } => Option.None,
+    }
+    if stored.is_none() && config_key is .Some(key) {
+        stored = Option.Some(Credential.api_key(provider_id, key))
     }
     let resolved_auth: Option<CloudflareAuthResult> = match stored {
         Option.Some(credential) => cloudflare_auth_from_env_with_credential(kind, config_cloudflare_credential(credential)),
@@ -183,12 +193,27 @@ priv fn config_apply_cloudflare(
     }
 }
 
-priv fn config_apply_auth(mut c: ProviderConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn config_apply_auth(mut c: ProviderConfig, models: view ModelsConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let provider: str = c.provider_id.trim().clone()
     if provider.is_empty() || provider == "faux" {
         return
     }
-    match resolve_provider_auth(provider, provider_api_name(c.api)) {
+    let record = load_auth_at(auth_path()).ok() ?? return
+    let stored = AuthRecord.get(record, provider)
+    let has_config_key = false
+    if stored.is_none() && !record.invalid_providers.contains(provider) && models_api_key(models, provider) is .Some(raw_key) {
+        let value = resolve_config_value(raw_key, [])
+        match value {
+            ConfigValue.Resolved(key) => c.api_key = key.clone(),
+            _ => {
+                c.config_error = "API key auth failed for provider ${provider}: ${config_value_problem(value, "API key for provider \"${provider}\"")}"
+                return
+            },
+        }
+        has_config_key = true
+        AuthRecord.set(mut record, Credential.api_key(provider, raw_key))
+    }
+    match resolve_provider_auth_with_record(provider, provider_api_name(c.api), record) {
         Option.Some(auth) => {
             let api_key: str = auth.api_key.trim().clone()
             if !api_key.is_empty() {
@@ -206,14 +231,31 @@ priv fn config_apply_auth(mut c: ProviderConfig) needs { std.sys.Env, std.sys.Fs
             c.auth_headers = auth.headers.clone()
             c.auth_env = auth.env.clone()
         },
-        Option.None => (),
+        Option.None => if !has_config_key {
+            if provider_profile(provider).is_none() && models_provider(models, provider).is_some() {
+                c.config_error = "Provider is not configured: ${provider}"
+            }
+            return
+        },
+    }
+    let problem = models_apply_headers(models, mut c, stored is .Some(credential) && Credential.is_oauth(credential))
+    if !problem.is_empty() {
+        c.config_error = problem
     }
 }
 
-/// Update provider-specific fields for a resolved model specification.
+/// Switch to a model. A model that models.json lists or changes is used as the file describes it.
 pub fn ProviderConfig.apply_model(mut c: ProviderConfig, move model: ModelSpec) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let models = load_models_config()
+    let current: Option<ModelSpec> = if models_provider(models, model.provider).is_some() { models_model(models, model.provider, model.id) } else { Option.None }
+    config_apply_spec(mut c, current ?? model, models)
+}
+
+priv fn config_apply_spec(mut c: ProviderConfig, move model: ModelSpec, models: view ModelsConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let model_provider: str = model.provider.trim().clone()
-    let provider: str = if model_provider.is_empty() || model_provider == "faux" {
+    let provider: str = if model_provider == "faux" && model.api == ProviderApi.Faux {
+        "faux"
+    } else if model_provider.is_empty() || model_provider == "faux" {
         if c.provider_id.trim().is_empty() || c.provider_id == "faux" {
             "faux"
         } else {
@@ -253,7 +295,11 @@ pub fn ProviderConfig.apply_model(mut c: ProviderConfig, move model: ModelSpec) 
     } else {
         model.base_url.clone()
     }
-    let override_base: str = config_base_override(provider)
+    let override_base: str = if models_sets_base_url(models, provider, model.id) {
+        config_read_trimmed("PI_CODING_BASE_URL")
+    } else {
+        config_base_override(provider)
+    }
     let initial_base: str = if !override_base.is_empty() {
         override_base
     } else if provider == OPENAI_COMPATIBLE_PROVIDER_ID && raw_base.trim().is_empty() {
@@ -277,7 +323,7 @@ pub fn ProviderConfig.apply_model(mut c: ProviderConfig, move model: ModelSpec) 
     }
     let stored_key: str = ""
     if provider == "cloudflare-workers-ai" || provider == "cloudflare-ai-gateway" {
-        let cloudflare = config_apply_cloudflare(provider, resolved_base)
+        let cloudflare = config_apply_cloudflare(provider, resolved_base, models_api_key(models, provider))
         resolved_base = cloudflare.0
         stored_key = cloudflare.1
         config_error = cloudflare.2
@@ -311,12 +357,18 @@ pub fn ProviderConfig.apply_model(mut c: ProviderConfig, move model: ModelSpec) 
     c.config_error = config_error
     c.auth_headers = []
     c.auth_env = []
-    config_apply_auth(mut c)
+    c.extra_headers = []
+    c.traits = models_traits(models, provider, c.model.id)
+    config_apply_auth(mut c, models)
+    if c.config_error.is_empty() && models_unknown_api(models, provider, c.model.id) is .Some(name) {
+        c.config_error = "No API provider registered for api: ${name}"
+    }
 }
 
 /// Build provider configuration from environment variables and the catalog registry.
 pub fn ProviderConfig.from_env() -> ProviderConfig needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let provider_id: str = config_provider_id_from_env()
+    let models = load_models_config()
+    let provider_id: str = config_provider_id_from_env(models)
     let requested_model: str = config_read_trimmed("PI_CODING_MODEL")
     let resolved_model_opt: Option<ModelSpec> = if provider_id == "faux" {
         match model_spec_for_provider("faux", requested_model) {
@@ -324,9 +376,11 @@ pub fn ProviderConfig.from_env() -> ProviderConfig needs { std.sys.Env, std.sys.
             Option.None => Option.Some { value: faux_model() },
         }
     } else if requested_model.is_empty() {
-        default_model_for_provider(provider_id)
+        models_default_model(models, provider_id)
     } else {
-        resolve_model_reference(requested_model, provider_id)
+        let is_custom = provider_profile(provider_id).is_none() && models_provider(models, provider_id).is_some()
+        let is_named = requested_model.starts_with("${provider_id}/") || models_model(models, provider_id, requested_model).is_some()
+        models_resolve(models, if is_custom && !is_named { "${provider_id}/${requested_model}" } else { requested_model }, provider_id)
     }
     let resolved_model: ModelSpec = match resolved_model_opt {
         Option.Some { value } => value,
@@ -373,7 +427,7 @@ pub fn ProviderConfig.from_env() -> ProviderConfig needs { std.sys.Env, std.sys.
         faux_scenario: scenario,
         faux_chunk_delay_ms: DEFAULT_FAUX_CHUNK_DELAY_MS,
     }
-    config.apply_model(model)
+    config_apply_spec(mut config, model, models)
     config
 }
 

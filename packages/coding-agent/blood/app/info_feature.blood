@@ -1,0 +1,306 @@
+namespace pi_coding_agent
+
+priv const KEYBINDINGS_FILE_NAME: str = "keybindings.json"
+priv const HIDE_THINKING_SETTING: str = "hideThinkingBlock"
+priv const DOUBLE_ESCAPE_SETTING: str = "doubleEscapeAction"
+priv const DOUBLE_ESCAPE_MS: u64 = 500
+priv const QUEUED_KEY_ACTIONS_MAX: u64 = 32
+
+pub struct InfoFeature {
+    pub queued_actions: Vec<str> = Vec.new<str>(),
+    pub thinking_unsaved: bool = false,
+    pub escaped_at_ms: Option<u64> = Option.None,
+}
+
+pub fn info_commands() -> Vec<pi_coding_ui.UiCommand> {
+    [
+        pi_coding_ui.UiCommand { name: "changelog", description: "Show changelog entries" },
+        pi_coding_ui.UiCommand { name: "hotkeys", description: "Show all keyboard shortcuts" },
+    ]
+}
+
+pub fn CodingApp.start_info(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let over_ssh = std.sys.Env.var_non_empty("SSH_CONNECTION").is_some()
+        || std.sys.Env.var_non_empty("SSH_CLIENT").is_some()
+        || std.sys.Env.var_non_empty("SSH_TTY").is_some()
+    app.ui.screen.windows_terminal = std.sys.Env.var_non_empty("WT_SESSION").is_some() && !over_ssh
+    if app.load_keybindings() is .Some(text) {
+        let path = std.path.join(pi_provider.auth_dir(), KEYBINDINGS_FILE_NAME)
+        std.sys.write_text(path, text) catch {
+            std.sys.IoError { kind, .. } => app.ui.add_warning_message("Could not update the old action names in $path: ${kind.message()}"),
+        }
+    }
+    let _ = now_ms
+}
+
+pub fn CodingApp.reload_info(mut app: CodingApp) needs { std.sys.Env, std.sys.Fs } {
+    let _ = app.load_keybindings()
+}
+
+priv fn CodingApp.load_keybindings(mut app: CodingApp) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let platform = host_key_platform()
+    let path = std.path.join(pi_provider.auth_dir(), KEYBINDINGS_FILE_NAME)
+    let read: Result<Option<str>, str> = try {
+        Result.Ok(.Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of())))
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { Result.Ok(.None) } else { Result.Err(kind.message()) },
+    }
+    let loaded: Result<pi_coding_ui.KeybindingsFile, str> = match read {
+        Result.Ok(found) => match found {
+            .Some(text) => pi_coding_ui.read_keybindings(text),
+            .None => Result.Ok(pi_coding_ui.KeybindingsFile {}),
+        },
+        Result.Err(reason) => Result.Err(reason.clone()),
+    }
+    match loaded {
+        Result.Ok(file) => {
+            app.ui.set_keybindings(platform, file.bindings)
+            file.migrated_text.clone()
+        },
+        Result.Err(reason) => {
+            app.ui.set_keybindings(platform, [])
+            app.ui.add_warning_message("Invalid keybindings file $path: $reason")
+            .None
+        },
+    }
+}
+
+pub fn host_key_platform() -> pi_coding_ui.KeyPlatform needs { std.sys.Env, std.sys.Fs } {
+    let platform = pi_coding_ui.build_key_platform()
+    if platform == pi_coding_ui.KeyPlatform.Linux && runs_in_wsl() {
+        pi_coding_ui.KeyPlatform.WindowsLinux
+    } else {
+        platform
+    }
+}
+
+priv fn runs_in_wsl() -> bool needs { std.sys.Env, std.sys.Fs } {
+    for name in ["WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV"] {
+        if std.sys.Env.var_non_empty(name).is_some() {
+            return true
+        }
+    }
+    let release = try { std.text.from_utf8_lossy(std.sys.Fs.read("/proc/version")?.view_of()) } catch { std.sys.IoError { .. } => return false }
+    let lower = std.text.ascii_lower_str(release)
+    lower.contains("microsoft") || lower.contains("wsl")
+}
+
+pub fn CodingApp.poll_info(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    app.save_thinking_visibility()
+    for _ in 0..QUEUED_KEY_ACTIONS_MAX {
+        if app.exit_requested
+            || app.info_feature.queued_actions.len() == 0
+            || app.ui.overlay_kind != pi_coding_ui.UiOverlayKind.None {
+            return
+        }
+        if app.busy && !runs_between_requests(app.info_feature.queued_actions[0]) {
+            return
+        }
+        if app.info_feature.queued_actions.try_remove(0) is .Some(action) {
+            app.run_key_action(action, now_ms)
+        }
+    }
+}
+
+priv fn runs_between_requests(action: str) -> bool {
+    match action {
+        "app.thinking.cycle" => true,
+        "app.model.cycleForward" => true,
+        "app.model.cycleBackward" => true,
+        "app.clipboard.pasteImage" => true,
+        "app.suspend" => true,
+        _ => false,
+    }
+}
+
+pub fn CodingApp.stop_info(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    app.info_feature.queued_actions.clear()
+    app.save_thinking_visibility()
+}
+
+pub fn CodingApp.run_info_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let _ = argument.len() + now_ms
+    match name {
+        "hotkeys" => {
+            let text = pi_coding_ui.hotkeys_markdown(app.ui.keybindings, app.ui.key_platform)
+            app.ui.add_info_message(pi_coding_ui.HOTKEYS_TITLE, text)
+        },
+        "changelog" => {
+            let text = pi_coding_ui.changelog_markdown(app.assets.changelog)
+            app.ui.add_info_message(pi_coding_ui.CHANGELOG_TITLE, text)
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn CodingApp.answer_info_request(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let _ = answer.is_some()
+    app.ui.flash("Unknown request ${request_id}", now_ms)
+}
+
+pub fn CodingApp.run_key_action(mut app: CodingApp, action: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if app.run_ui_key_action(action, now_ms) {
+        app.save_thinking_visibility()
+        return
+    }
+    match action {
+        "app.interrupt" => app.handle_idle_escape(now_ms),
+        "app.thinking.cycle" => app.cycle_thinking_level(now_ms),
+        "app.model.cycleForward" => app.cycle_model(true, now_ms),
+        "app.model.cycleBackward" => app.cycle_model(false, now_ms),
+        "app.model.select" => app.handle_command("model", "", now_ms),
+        "app.session.new" => app.handle_command("new", "", now_ms),
+        "app.session.tree" => app.handle_command("tree", "", now_ms),
+        "app.session.fork" => app.handle_command("fork", "", now_ms),
+        "app.session.resume" => {
+            if !app.run_feature_command("resume", "", now_ms) {
+                app.show_sessions_overlay(now_ms)
+            }
+        },
+        "app.clipboard.pasteImage" => app.paste_clipboard(now_ms),
+        "app.suspend" => app.suspend(now_ms),
+        _ => app.ui.flash("Unknown key action ${action}", now_ms),
+    }
+}
+
+pub fn CodingApp.run_stream_key_action(mut app: CodingApp, action: str, now_ms: u64) {
+    if action == "app.interrupt" || app.run_ui_key_action(action, now_ms) {
+        return
+    }
+    if app.info_feature.queued_actions.len() >= QUEUED_KEY_ACTIONS_MAX {
+        app.ui.flash("Too many keys are waiting for the reply to end", now_ms)
+        return
+    }
+    app.info_feature.queued_actions.push(action.clone())
+}
+
+priv fn CodingApp.run_ui_key_action(mut app: CodingApp, action: str, now_ms: u64) -> bool {
+    match action {
+        "app.thinking.toggle" => {
+            app.show_thinking = !app.show_thinking
+            app.ui.set_show_thinking(app.show_thinking)
+            app.info_feature.thinking_unsaved = true
+            app.ui.flash(if app.show_thinking { "Thinking blocks: visible" } else { "Thinking blocks: hidden" }, now_ms)
+        },
+        "app.tools.expand" => {
+            let expanded = !app.ui.tools_expanded()
+            app.ui.set_tools_expanded(expanded)
+            app.ui.flash(if expanded { "Tool output: expanded" } else { "Tool output: collapsed" }, now_ms)
+        },
+        "app.message.copy" => {
+            if !app.ui.screen.get_copy_on_select() && app.ui.screen.has_active_selection() {
+                let _ = app.ui.screen.copy_active_selection_to_clipboard(now_ms)
+            } else {
+                app.copy_last_assistant(now_ms)
+            }
+        },
+        "app.editor.external" => app.ui.flash("The external editor is not available yet", now_ms),
+        "app.message.followUp" => app.ui.flash("Queued messages are not available yet", now_ms),
+        "app.message.dequeue" => app.ui.flash("Queued messages are not available yet", now_ms),
+        _ => return false,
+    }
+    true
+}
+
+priv fn CodingApp.save_thinking_visibility(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !app.info_feature.thinking_unsaved {
+        return
+    }
+    app.info_feature.thinking_unsaved = false
+    let hidden = if app.show_thinking { "false" } else { "true" }
+    if app.save_setting(HIDE_THINKING_SETTING, .Some(hidden)) is Result.Err(reason) {
+        app.ui.add_warning_message("Thinking block visibility was not saved: $reason")
+    }
+}
+
+priv fn CodingApp.handle_idle_escape(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let command = match app.setting_json(DOUBLE_ESCAPE_SETTING) ?? "" {
+        "\"none\"" => return,
+        "\"fork\"" => "fork",
+        _ => "tree",
+    }
+    if app.info_feature.escaped_at_ms is .Some(escaped_at_ms) && now_ms < escaped_at_ms + DOUBLE_ESCAPE_MS {
+        app.info_feature.escaped_at_ms = Option.None
+        app.handle_command(command, "", now_ms)
+    } else {
+        app.info_feature.escaped_at_ms = Option.Some(now_ms)
+    }
+}
+
+priv fn CodingApp.paste_clipboard(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, tui_native.NativePlatform } {
+    if pi_tui.read_host_clipboard_file_paths() is tui_native.NativePathsResult.Paths(paths) {
+        for path in paths {
+            for c in path.chars() {
+                if c < 32 || c >= 127 && c <= 159 {
+                    app.ui.add_error_message("Failed to paste from clipboard: Clipboard file path contains control characters")
+                    return
+                }
+            }
+        }
+        if paths.len() == 1 && pi_coding_ui.is_image_path(paths[0]) {
+            app.route_input(pi_tui.paste_input_sequence(paths[0]), now_ms)
+        } else {
+            app.ui.insert_editor_paths(paths)
+        }
+        return
+    }
+    if pi_tui.read_host_clipboard_image() is tui_native.NativeBytesResult.Data(bytes) {
+        if pi_agent_tools.image_mime_type(bytes.view_of()) is .Some(mime_type) {
+            match save_clipboard_image(bytes, mime_type) {
+                Result.Ok(path) => app.route_input(pi_tui.paste_input_sequence(path), now_ms),
+                Result.Err(reason) => app.ui.add_error_message("Failed to paste from clipboard: $reason"),
+            }
+            return
+        }
+    }
+    if pi_tui.read_host_clipboard() is .Some(text) {
+        app.ui.insert_editor_text(text)
+    }
+}
+
+priv fn save_clipboard_image(bytes: Vec<u8>, mime_type: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let extension = match mime_type {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+    try {
+        let path = std.path.join(std.sys.temp_dir(), "pi-clipboard-${std.Uuid.v4()?}.$extension")
+        std.sys.Fs.write(path, bytes)?
+        Result.Ok(path)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(kind.message()),
+        std.os.Errno { .. } => Result.Err("no random file name could be made"),
+    }
+}
+
+priv fn CodingApp.suspend(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Clock, tui_native.NativePlatform } {
+    if std.os.windows() {
+        app.ui.flash("Suspend to background is not supported on Windows", now_ms)
+        return
+    }
+    app.ui.screen.stop(pi_tui.TuiStopOptions {}, now_ms)
+    app.sync_exit_restore_sequence()
+    let _ = app.flush_output()
+    app.raw.exit()
+    let stopped: bool = try {
+        std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGTSTP)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !app.raw.enter() {
+        app.finish_exit(1)
+        return
+    }
+    let resumed_ms = pi_tui.runtime_now_ms()
+    let _ = app.refresh_dimensions()
+    app.ui.screen.start(resumed_ms)
+    app.sync_exit_restore_sequence()
+    app.ui.screen.request_render(true)
+    if !stopped {
+        app.ui.flash("Pi could not be suspended", resumed_ms)
+    }
+}

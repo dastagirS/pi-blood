@@ -1,0 +1,303 @@
+namespace pi_provider
+
+priv const GOOGLE_LEVEL_MODEL_VERSION: u64 = 4
+priv const GOOGLE_DYNAMIC_BUDGET: i64 = -1
+
+priv enum GoogleThinking {
+    Unset,
+    Level { name: str, includes_thoughts: bool },
+    Budget { tokens: i64, includes_thoughts: bool },
+}
+
+priv struct GooglePlan {
+    thinking: GoogleThinking = GoogleThinking.Unset
+    max_tokens: Option<u64> = Option.None
+    error: str = ""
+}
+
+priv fn google_uses_level(traits: view ModelTraits, model_id: str) -> bool {
+    if !traits.google_thinking_config.is_empty() {
+        return traits.google_thinking_config == "level"
+    }
+    let id: str = std.text.lower(model_id)
+    if id == "gemini-flash-latest" || id == "gemini-flash-lite-latest" || id.contains("gemma4") || id.contains("gemma-4") {
+        return true
+    }
+    if (google_gemini_major_version(id) ?? 0) >= GOOGLE_LEVEL_MODEL_VERSION {
+        return true
+    }
+    let parts: Vec<str> = id.split("gemini-3")
+    for index in 1..parts.len() {
+        let rest: str = parts[index].clone()
+        if rest.starts_with(".") {
+            let digits: u64 = 1
+            while digits < rest.len() && rest.byte(digits) >= '0' && rest.byte(digits) <= '9' {
+                digits += 1
+            }
+            rest = if digits > 1 { rest[digits..].clone() } else { "" }
+        }
+        if rest.starts_with("-pro") || rest.starts_with("-flash") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn google_level_name(config: view ProviderConfig, traits: view ModelTraits, level: ThinkingLevel) -> Result<str, str> {
+    let name: str = std.text.lower(effort_or_name(traits, level))
+    match name {
+        "minimal" | "low" | "medium" | "high" | "xhigh" => Result.Ok(name),
+        _ => Result.Err("Unsupported Google thinking level mapping for ${config.model.provider}/${config.model.id}: ${ThinkingLevel.name(level)} -> ${name}"),
+    }
+}
+
+priv fn google_budget(model_id: str, budgets: ThinkingBudgets, level: ThinkingLevel) -> i64 {
+    if custom_thinking_budget(budgets, level) is .Some(tokens) {
+        return tokens.to_i64()
+    }
+    let pro = model_id.contains("2.5-pro")
+    if !pro && !model_id.contains("2.5-flash") {
+        return GOOGLE_DYNAMIC_BUDGET
+    }
+    match level {
+        ThinkingLevel.Off => 0,
+        ThinkingLevel.Minimal => if model_id.contains("2.5-flash-lite") { 512 } else { 128 },
+        ThinkingLevel.Low => 2_048,
+        ThinkingLevel.Medium => 8_192,
+        _ => if pro { 32_768 } else { 24_576 },
+    }
+}
+
+priv fn google_plan(config: view ProviderConfig, request: view ProviderRequest) -> GooglePlan {
+    let plan = GooglePlan { max_tokens: google_effective_max_tokens(request) }
+    let .Some(requested) = requested_thinking_level(config, request) else { return plan }
+    let traits = config.model_traits()
+    let level = clamp_thinking_level(true, traits, requested)
+    let active = requested != ThinkingLevel.Off && level != ThinkingLevel.Off
+    plan.max_tokens = thinking_max_tokens(config, request)
+    let by_level = config.api == ProviderApi.GoogleInteractions || google_uses_level(traits, config.model.id)
+    if level == ThinkingLevel.Off || (!active && !by_level) {
+        if config.api != ProviderApi.GoogleInteractions {
+            plan.thinking = GoogleThinking.Budget { tokens: 0, includes_thoughts: false }
+        }
+        return plan
+    }
+    match google_level_name(config, traits, level) {
+        Result.Err(reason) => {
+            plan.error = reason
+        },
+        Result.Ok(name) => {
+            plan.thinking = if by_level {
+                GoogleThinking.Level { name, includes_thoughts: active }
+            } else {
+                let resolved = ThinkingLevel.from_name(name) ?? level
+                GoogleThinking.Budget { tokens: google_budget(config.model.id, request.thinking_budgets, resolved), includes_thoughts: true }
+            }
+        },
+    }
+    plan
+}
+
+priv fn google_write_generation_config(mut w: std.json.Writer, request: view ProviderRequest, plan: view GooglePlan) {
+    if plan.max_tokens.is_none() && request.temperature.is_none() && plan.thinking is .Unset {
+        return
+    }
+    w.key("generationConfig")
+    w.begin_object()
+    if plan.max_tokens is .Some(max_tokens) {
+        w.field_u64("maxOutputTokens", max_tokens)
+    }
+    if request.temperature is .Some(temperature) {
+        w.field_f64("temperature", temperature)
+    }
+    match plan.thinking {
+        GoogleThinking.Unset => (),
+        GoogleThinking.Level { name, includes_thoughts } => {
+            google_begin_thinking_config(mut w, includes_thoughts)
+            w.field_str("thinkingLevel", std.text.upper(name))
+            w.end_object()
+        },
+        GoogleThinking.Budget { tokens, includes_thoughts } => {
+            google_begin_thinking_config(mut w, includes_thoughts)
+            w.field_i64("thinkingBudget", tokens)
+            w.end_object()
+        },
+    }
+    w.end_object()
+}
+
+priv fn google_begin_thinking_config(mut w: std.json.Writer, includes_thoughts: bool) {
+    w.key("thinkingConfig")
+    w.begin_object()
+    if includes_thoughts {
+        w.field_bool("includeThoughts", true)
+    }
+}
+
+priv fn google_write_interaction_config(mut w: std.json.Writer, plan: view GooglePlan) {
+    if plan.max_tokens.is_none() && plan.thinking is .Unset {
+        return
+    }
+    w.key("generation_config")
+    w.begin_object()
+    if plan.thinking is .Level { name, .. } {
+        w.field_str("thinking_level", name)
+        w.field_str("thinking_summaries", "auto")
+    }
+    if plan.max_tokens is .Some(max_tokens) {
+        w.field_u64("max_output_tokens", max_tokens)
+    }
+    w.end_object()
+}
+
+priv fn google_thought_signature(signature: str) -> str {
+    if signature.is_empty() || signature.len() % 4 != 0 {
+        return ""
+    }
+    let end = signature.len()
+    for _ in 0..2 {
+        if end > 0 && signature.byte(end - 1) == '=' {
+            end -= 1
+        }
+    }
+    for index in 0..end {
+        let byte = signature.byte(index)
+        let valid = (byte >= 'A' && byte <= 'Z')
+            || (byte >= 'a' && byte <= 'z')
+            || (byte >= '0' && byte <= '9')
+            || byte == '+' || byte == '/' || byte == '_' || byte == '-'
+        if !valid {
+            return ""
+        }
+    }
+    if end == 0 { "" } else { signature.clone() }
+}
+
+priv fn google_piece_is_sent(message: view ProviderMessage, piece: view ReplyPiece, same_model: bool) -> bool {
+    let signed = same_model && !google_thought_signature(piece.signature).is_empty()
+    match piece.kind {
+        ReplyBlockKind.ToolCall => true,
+        ReplyBlockKind.Text => signed || !message.content[piece.start..piece.end].trim().is_empty(),
+        ReplyBlockKind.Thinking => signed || (same_model && !message.thinking[piece.start..piece.end].trim().is_empty()),
+    }
+}
+
+priv fn google_reply_is_sent(config: view ProviderConfig, message: view ProviderMessage, pieces: Vec<ReplyPiece>) -> bool {
+    let same_model = reply_from_model(config, message.reply)
+    for piece in pieces {
+        if google_piece_is_sent(message, piece, same_model) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn google_write_reply(
+    mut w: std.json.Writer,
+    config: view ProviderConfig,
+    message: view ProviderMessage,
+    pieces: Vec<ReplyPiece>,
+) fails { std.json.Bad } {
+    let same_model = reply_from_model(config, message.reply)
+    google_begin_content(mut w, "model")
+    for piece in pieces {
+        if !google_piece_is_sent(message, piece, same_model) {
+            continue
+        }
+        let signature: str = if same_model { google_thought_signature(piece.signature) } else { "" }
+        if piece.kind is .ToolCall {
+            google_write_function_call_part(mut w, message.tool_calls[piece.call_index], signature)?
+            continue
+        }
+        w.begin_object()
+        if piece.kind is .Thinking {
+            w.field_bool("thought", true)
+            w.field_str("text", message.thinking[piece.start..piece.end])
+        } else {
+            w.field_str("text", message.content[piece.start..piece.end])
+        }
+        if !signature.is_empty() {
+            w.field_str("thoughtSignature", signature)
+        }
+        w.end_object()
+    }
+    google_end_content(mut w)
+}
+
+priv fn google_write_interaction_reply(
+    mut w: std.json.Writer,
+    config: view ProviderConfig,
+    message: view ProviderMessage,
+    pieces: Vec<ReplyPiece>,
+) fails { std.json.Bad } {
+    let same_model = reply_from_model(config, message.reply)
+    let signed = false
+    let output_open = false
+    for piece in pieces {
+        if piece.kind is .Text {
+            if piece.start == piece.end {
+                continue
+            }
+            if !output_open {
+                w.begin_object()
+                w.field_str("type", "model_output")
+                w.key("content")
+                w.begin_array()
+                output_open = true
+            }
+            image_write_text_block(mut w, "text", message.content[piece.start..piece.end])
+            continue
+        }
+        let thought: str = message.thinking[piece.start..piece.end].clone()
+        let blank = thought.trim().is_empty()
+        if piece.kind is .Thinking && (!same_model || (blank && piece.signature.is_empty())) {
+            continue
+        }
+        if output_open {
+            w.end_array()
+            w.end_object()
+            output_open = false
+        }
+        if piece.kind is .Thinking {
+            signed = signed || !piece.signature.is_empty()
+            w.begin_object()
+            w.field_str("type", "thought")
+            if !piece.signature.is_empty() {
+                w.field_str("signature", piece.signature)
+            }
+            if !blank {
+                w.key("summary")
+                w.begin_array()
+                image_write_text_block(mut w, "text", thought)
+                w.end_array()
+            }
+            w.end_object()
+            continue
+        }
+        if !signed {
+            google_write_skip_signature(mut w)
+            signed = true
+        }
+        google_write_interaction_call(mut w, message.tool_calls[piece.call_index])?
+    }
+    if output_open {
+        w.end_array()
+        w.end_object()
+    }
+}
+
+priv fn google_write_skip_signature(mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("type", "thought")
+    w.field_str("signature", GOOGLE_SKIP_THOUGHT_SIGNATURE)
+    w.end_object()
+}
+
+priv fn google_write_interaction_call(mut w: std.json.Writer, call: view ProviderToolCall) fails { std.json.Bad } {
+    w.begin_object()
+    w.field_str("type", "function_call")
+    w.field_str("id", call.id)
+    w.field_str("name", call.name)
+    w.field_raw("arguments", google_valid_json_object(call.arguments_json))?
+    w.end_object()
+}

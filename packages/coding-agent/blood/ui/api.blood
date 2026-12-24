@@ -38,19 +38,45 @@ pub struct UiPicker {
     pub id: str = ""
     pub title: str = ""
     pub options: Vec<UiPickerOption> = Vec.new<UiPickerOption>()
+    pub details: str = ""
+    pub hint: str = ""
+    pub selected: str = ""
+    pub search: Option<str> = Option.None
+    pub actions: Vec<str> = Vec.new<str>()
+    pub keep_open: bool = false
+    pub filtered_by_app: bool = false
+    pub empty_text: str = pi_tui.SELECT_DEFAULT_EMPTY_TEXT
+}
+
+pub struct UiPickerAction {
+    pub picker_id: str = ""
+    pub action: str = ""
+    pub value: str = ""
+    pub query: str = ""
+    pub matches: Vec<str> = Vec.new<str>()
 }
 
 pub struct UiPickerOption {
     pub value: str = ""
     pub label: str = ""
     pub description: str = ""
+    pub search_text: str = ""
+    pub search_penalty: f64 = 0.0
 }
 
 pub struct UiInputRequest {
     pub id: str = ""
     pub title: str = ""
     pub placeholder: str = ""
+    pub value: str = ""
     pub masked: bool = false
+}
+
+pub struct UiEditorRequest {
+    pub id: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub value: str = ""
 }
 
 pub struct UiImage {
@@ -80,7 +106,7 @@ pub struct UiTheme {
 }
 
 @derive(Copy, Eq)
-pub enum UiOverlayKind { None, Help, Models, Settings, Sessions, Approval, Picker, Input }
+pub enum UiOverlayKind { None, Help, Models, Settings, Sessions, Approval, Picker, Input, Editor }
 
 pub enum UiEvent {
     SubmitPrompt { text: str },
@@ -98,10 +124,13 @@ pub enum UiEvent {
     ToggleThinkingRequested,
     PickerSelected { picker_id: str, value: str },
     PickerCancelled { picker_id: str },
+    PickerAction { request: UiPickerAction },
     InputSubmitted { input_id: str, value: str },
     InputCancelled { input_id: str },
+    KeyAction { action: str },
 }
 
+priv const DEFAULT_IMAGE_WIDTH_CELLS: u64 = 60
 priv const ROOT_HEADER: u64 = 0
 priv const ROOT_TRANSCRIPT: u64 = 1
 priv const ROOT_LOADER: u64 = 2
@@ -117,6 +146,29 @@ priv const PASTE_START: str = "\u{1b}[200~"
 priv const PASTE_END: str = "\u{1b}[201~"
 priv const PASTED_PATH_BYTES_MAX: u64 = 4_096
 priv const IMAGE_FILE_SUFFIXES: [str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+priv const CLEAR_TWICE_MS: u64 = 500
+priv const RULE_COLUMNS_MAX: u64 = 1_000
+priv const HIDDEN_THINKING_LABEL: str = "Thinking..."
+priv const TOOL_PREVIEW_LINES: u64 = 10
+priv const LIST_PREVIEW_LINES: u64 = 20
+priv const COMMAND_PREVIEW_LINES: u64 = 5
+priv const EDITOR_KEY_ACTIONS: [str; 15] = [
+    "app.message.followUp",
+    "app.suspend",
+    "app.thinking.cycle",
+    "app.model.cycleForward",
+    "app.model.cycleBackward",
+    "app.model.select",
+    "app.tools.expand",
+    "app.thinking.toggle",
+    "app.editor.external",
+    "app.message.copy",
+    "app.message.dequeue",
+    "app.session.new",
+    "app.session.tree",
+    "app.session.fork",
+    "app.session.resume",
+]
 
 priv struct PastedPath {
     text: str
@@ -129,6 +181,8 @@ priv enum TranscriptItem {
     Assistant { text: str, thinking: str, active: bool },
     System { text: str },
     Error { text: str },
+    Warning { text: str },
+    Info { title: str, text: str },
     Images { images: Vec<UiImage> },
     Tool {
         call_id: str,
@@ -185,15 +239,23 @@ pub struct CodingUi {
         SETTINGS_MAX_VISIBLE,
     ),
     priv settings_options: Vec<UiSettingOption> = Vec.new<UiSettingOption>(),
-    priv overlay_request_id: str = "",
+    pub overlay_request_id: str = "",
     priv overlay_input: pi_tui.InputComp = pi_tui.InputComp.new("> ", ""),
     priv overlay_input_masked: bool = false,
+    priv overlay_editor: pi_tui.EditorComp = pi_tui.EditorComp.new(),
+    priv overlay_editor_columns: u64 = 0,
+    priv picker: PickerState = PickerState {},
+    pub keybindings: tui_keys.KeybindingsManager = tui_keys.default_keybindings(),
+    pub key_platform: KeyPlatform = KeyPlatform.Linux,
+    priv cleared_at_ms: Option<u64> = Option.None,
+    priv tools_expanded: bool = false,
     pub last_input_ms: u64 = 0,
     priv theme: UiTheme = UiTheme {},
     priv attachments: Vec<str> = Vec.new<str>(),
     priv pasted_path: Option<PastedPath> = Option.None,
     priv image_protocol: tui_terminal.ImageProtocol = tui_terminal.ImageProtocol.None,
     priv image_cell: tui_terminal.CellDimensions = tui_terminal.CellDimensions { width_px: 9, height_px: 18 },
+    priv image_width_cells: u64 = DEFAULT_IMAGE_WIDTH_CELLS,
 }
 
 pub fn CodingUi.new(
@@ -258,10 +320,33 @@ pub fn CodingUi.new(
         ),
         settings_options: Vec.new<UiSettingOption>(),
     }
+    ui.set_keybindings(build_key_platform(), [])
     configure_editor(mut ui)
     mount_root(mut ui)
     rebuild_root(mut ui)
     ui
+}
+
+pub fn CodingUi.set_keybindings(
+    mut ui: CodingUi,
+    platform: KeyPlatform,
+    bindings: Vec<tui_keys.KeybindingsConfigEntry>,
+) {
+    ui.key_platform = platform
+    ui.keybindings = tui_keys.KeybindingsManager.new(app_keybindings(platform), bindings)
+    ui.screen.set_keybindings(ui.keybindings)
+    ui.editor.set_keybindings(ui.keybindings)
+    ui.dirty = true
+    if ui.overlay_id.is_some() {
+        ui.overlay_select.set_keybindings(ui.keybindings)
+        ui.overlay_settings.set_keybindings(ui.keybindings)
+        ui.overlay_input.set_keybindings(ui.keybindings)
+        ui.overlay_editor.set_keybindings(ui.keybindings)
+        if ui.overlay_kind is UiOverlayKind.Editor {
+            ui.overlay_hint = editor_hint_text(ui)
+        }
+        update_overlay_component(mut ui)
+    }
 }
 
 pub fn CodingUi.set_header(mut ui: CodingUi, title: str, subtitle: str) {
@@ -296,6 +381,22 @@ pub fn CodingUi.set_show_thinking(mut ui: CodingUi, enabled: bool) {
     refresh_transcript_components(mut ui)
 }
 
+pub fn CodingUi.tools_expanded(ui: view CodingUi) -> bool {
+    ui.tools_expanded
+}
+
+pub fn CodingUi.set_tools_expanded(mut ui: CodingUi, expanded: bool) {
+    if ui.tools_expanded == expanded {
+        return
+    }
+    ui.tools_expanded = expanded
+    for index in 0..ui.transcript.len() {
+        if ui.transcript[index] is TranscriptItem.Tool { .. } {
+            show_transcript_item(mut ui, index)
+        }
+    }
+}
+
 pub fn CodingUi.add_user_message(mut ui: CodingUi, text: str) {
     append_transcript_item(mut ui, TranscriptItem.User { text: text.clone() })
 }
@@ -326,6 +427,14 @@ pub fn CodingUi.add_system_message(mut ui: CodingUi, text: str) {
 
 pub fn CodingUi.add_error_message(mut ui: CodingUi, text: str) {
     append_transcript_item(mut ui, TranscriptItem.Error { text: text.clone() })
+}
+
+pub fn CodingUi.add_warning_message(mut ui: CodingUi, text: str) {
+    append_transcript_item(mut ui, TranscriptItem.Warning { text: text.clone() })
+}
+
+pub fn CodingUi.add_info_message(mut ui: CodingUi, title: str, text: str) {
+    append_transcript_item(mut ui, TranscriptItem.Info { title: title.clone(), text: text.clone() })
 }
 
 pub fn CodingUi.add_images(mut ui: CodingUi, images: Vec<UiImage>) {
@@ -364,12 +473,13 @@ pub fn CodingUi.apply_theme(mut ui: CodingUi, theme: UiTheme) {
     ui.loader.message_style = Option.Some(style_loader_message(theme))
     ui.loader.color_mode = theme.color_mode
     ui.loader.invalidate()
-    style_editor(mut ui)
+    style_editor(mut ui.editor, theme)
     refresh_transcript_components(mut ui)
     rebuild_root(mut ui)
     if ui.overlay_id.is_some() {
-        ui.overlay_select = style_select_list(ui.overlay_select, theme)
+        ui.overlay_select = style_select_list(ui.overlay_select.clone(), theme)
         ui.overlay_settings = style_settings_list(ui.overlay_settings, theme)
+        style_editor(mut ui.overlay_editor, theme)
         update_overlay_component(mut ui)
     }
 }
@@ -473,6 +583,22 @@ pub fn CodingUi.set_editor_text(mut ui: CodingUi, text: str) {
     mark_dirty(mut ui)
 }
 
+pub fn CodingUi.insert_editor_text(mut ui: CodingUi, text: str) {
+    ui.editor.insert_text_at_cursor(text)
+    mark_dirty(mut ui)
+}
+
+pub fn CodingUi.insert_editor_paths(mut ui: CodingUi, paths: Vec<str>) {
+    let cursor = ui.editor.get_cursor()
+    let lines = ui.editor.get_lines()
+    let line: str = if cursor.line < lines.len() { lines[cursor.line].clone() } else { "" }
+    let before = line[0..cursor.col]
+    let after = line[cursor.col..]
+    let lead = if before.len() > 0 && before.trim_end().len() == before.len() { " " } else { "" }
+    let trail = if after.len() > 0 && after.trim_start().len() == after.len() { " " } else { "" }
+    ui.insert_editor_text("$lead${std.text.join(paths, "\n")}$trail")
+}
+
 pub fn CodingUi.focus_editor(mut ui: CodingUi) {
     if ui.overlay_id.is_some() {
         return
@@ -500,31 +626,23 @@ pub fn CodingUi.handle_input(mut ui: CodingUi, data: str, now_ms: u64) -> bool {
         return true
     }
     ui.last_input_ms = now_ms
-    if is_ctrl_c(data) {
-        if ui.busy {
-            push_event(mut ui, UiEvent.AbortRequested)
-        } else {
-            push_event(mut ui, UiEvent.QuitRequested)
-        }
-        return true
-    }
     if ui.overlay_id.is_some() {
-        if is_escape(data) {
-            if ui.overlay_kind is UiOverlayKind.Approval {
-                push_event(mut ui, UiEvent.ApprovalDecision { approved: false })
-            }
-            push_overlay_cancel(mut ui)
-            dismiss_overlay(mut ui)
-            return true
-        }
         return handle_overlay_input(mut ui, data, now_ms)
-    }
-    if is_escape(data) && ui.busy {
-        push_event(mut ui, UiEvent.AbortRequested)
-        return true
     }
     if ui.dirty {
         rebuild_root(mut ui)
+    }
+    ui.screen.last_now_ms = now_ms
+    if ui.screen.handle_key_input(data) {
+        return true
+    }
+    if !ui.screen.search_focused && !data.starts_with(PASTE_START) {
+        if tui_keys.is_key_release(data) {
+            return false
+        }
+        if handle_app_key(mut ui, data, now_ms) {
+            return true
+        }
     }
     let pasted: Option<str> = if ui.busy { Option.None } else { pasted_image_path(data) }
     let editor_before: Option<pi_tui.EditorComp> = if pasted.is_some() { Option.Some(ui.editor.clone()) } else { Option.None }
@@ -551,6 +669,59 @@ pub fn CodingUi.handle_input(mut ui: CodingUi, data: str, now_ms: u64) -> bool {
     }
 }
 
+pub fn CodingUi.key_matches(ui: view CodingUi, data: str, action: str) -> bool {
+    ui.keybindings.matches_with_state(data, action, tui_keys.KeyProtocolState {
+        kitty_active: ui.screen.terminal.kitty_protocol_active,
+        windows_terminal: ui.screen.windows_terminal,
+    })
+}
+
+priv fn handle_app_key(mut ui: CodingUi, data: str, now_ms: u64) -> bool {
+    let completing = ui.editor.is_showing_autocomplete()
+    if completing
+        && (ui.key_matches(data, "tui.select.pageUp") || ui.key_matches(data, "tui.select.pageDown")) {
+        return false
+    }
+    if ui.key_matches(data, "app.clipboard.pasteImage") {
+        push_event(mut ui, UiEvent.KeyAction { action: "app.clipboard.pasteImage" })
+        return true
+    }
+    if ui.key_matches(data, "app.interrupt") {
+        if completing {
+            return false
+        }
+        if ui.busy {
+            push_event(mut ui, UiEvent.AbortRequested)
+        } else if ui.editor.get_text().trim().len() == 0 {
+            push_event(mut ui, UiEvent.KeyAction { action: "app.interrupt" })
+        }
+        return true
+    }
+    if ui.key_matches(data, "app.exit") && ui.editor.get_text().len() == 0 {
+        push_event(mut ui, UiEvent.QuitRequested)
+        return true
+    }
+    if ui.key_matches(data, "tui.editor.historyPrevious") || ui.key_matches(data, "tui.editor.historyNext") {
+        return false
+    }
+    if ui.key_matches(data, "app.clear") {
+        if ui.cleared_at_ms is .Some(cleared_at_ms) && now_ms < cleared_at_ms + CLEAR_TWICE_MS {
+            push_event(mut ui, UiEvent.QuitRequested)
+        } else {
+            ui.clear_editor()
+            ui.cleared_at_ms = Option.Some(now_ms)
+        }
+        return true
+    }
+    for action in EDITOR_KEY_ACTIONS {
+        if ui.key_matches(data, action) {
+            push_event(mut ui, UiEvent.KeyAction { action: action.clone() })
+            return true
+        }
+    }
+    false
+}
+
 pub fn CodingUi.advance(mut ui: CodingUi, now_ms: u64) -> bool {
     let activity = false
     let previous_ms = ui.last_now_ms
@@ -564,6 +735,11 @@ pub fn CodingUi.advance(mut ui: CodingUi, now_ms: u64) -> bool {
     if ui.editor.terminal_rows != rows {
         ui.editor.set_terminal_rows(rows)
         ui.dirty = true
+        activity = true
+    }
+    if ui.overlay_kind is UiOverlayKind.Editor
+        && (ui.overlay_editor.terminal_rows != rows || ui.overlay_editor_columns != ui.screen.terminal.cols) {
+        update_overlay_component(mut ui)
         activity = true
     }
     if ui.editor.advance_autocomplete(elapsed) {
@@ -583,8 +759,8 @@ pub fn CodingUi.show_help(mut ui: CodingUi, commands: Vec<UiCommand>) {
     ensure_root(mut ui)
     ui.overlay_heading = ""
     ui.overlay_details = ""
-    ui.overlay_hint = "Esc closes"
-    ui.overlay_help_text = build_help_text(commands)
+    ui.overlay_hint = ""
+    ui.overlay_help_text = build_help_text(ui, commands)
     ui.overlay_kind = UiOverlayKind.Help
     let component = build_overlay_component(ui)
     open_overlay(mut ui, UiOverlayKind.Help, component)
@@ -601,11 +777,11 @@ pub fn CodingUi.show_models(mut ui: CodingUi, models: Vec<UiModelOption>) {
             description: model.description.clone(),
         })
     }
-    let list = style_select_list(pi_tui.SelectListComp.new(items, SELECT_MAX_VISIBLE), ui.theme)
+    let list = overlay_select_list(ui, move items, SELECT_MAX_VISIBLE)
     ui.overlay_select = list
     ui.overlay_heading = "## Models"
     ui.overlay_details = ""
-    ui.overlay_hint = "Enter selects · Esc closes"
+    ui.overlay_hint = overlay_hint_text(ui, "tui.select.confirm", "selects", "closes")
     ui.overlay_kind = UiOverlayKind.Models
     let component = build_overlay_component(ui)
     open_overlay(mut ui, UiOverlayKind.Models, component)
@@ -630,10 +806,11 @@ pub fn CodingUi.show_settings(mut ui: CodingUi, settings: Vec<UiSettingOption>) 
         SETTINGS_MAX_VISIBLE,
         true,
     ), ui.theme)
+    list.set_keybindings(ui.keybindings)
     ui.overlay_settings = list
     ui.overlay_heading = "## Settings"
     ui.overlay_details = ""
-    ui.overlay_hint = "Enter cycles value · Esc closes"
+    ui.overlay_hint = overlay_hint_text(ui, "tui.select.confirm", "cycles value", "closes")
     ui.overlay_kind = UiOverlayKind.Settings
     let component = build_overlay_component(ui)
     open_overlay(mut ui, UiOverlayKind.Settings, component)
@@ -654,44 +831,27 @@ pub fn CodingUi.show_sessions(mut ui: CodingUi, sessions: Vec<UiSessionOption>) 
             description: session.description.clone(),
         })
     }
-    let list = style_select_list(pi_tui.SelectListComp.new(items, SELECT_MAX_VISIBLE), ui.theme)
+    let list = overlay_select_list(ui, move items, SELECT_MAX_VISIBLE)
     ui.overlay_select = list
     ui.overlay_heading = "## Sessions"
     ui.overlay_details = ""
-    ui.overlay_hint = "Enter opens session · Esc closes"
+    ui.overlay_hint = overlay_hint_text(ui, "tui.select.confirm", "opens session", "closes")
     ui.overlay_kind = UiOverlayKind.Sessions
     let component = build_overlay_component(ui)
     open_overlay(mut ui, UiOverlayKind.Sessions, component)
 }
 
-pub fn CodingUi.show_picker(mut ui: CodingUi, picker: UiPicker) {
-    ensure_root(mut ui)
-    let items = Vec.new<pi_tui.SelectItem>()
-    for option in picker.options {
-        items.push(pi_tui.SelectItem {
-            value: option.value.clone(),
-            label: if option.label.len() > 0 { option.label.clone() } else { option.value.clone() },
-            description: option.description.clone(),
-        })
-    }
-    ui.overlay_select = style_select_list(pi_tui.SelectListComp.new(items, SELECT_MAX_VISIBLE), ui.theme)
-    ui.overlay_request_id = picker.id.clone()
-    ui.overlay_heading = "## ${picker.title}"
-    ui.overlay_details = ""
-    ui.overlay_hint = "Enter selects · Esc closes"
-    ui.overlay_kind = UiOverlayKind.Picker
-    let component = build_overlay_component(ui)
-    open_overlay(mut ui, UiOverlayKind.Picker, component)
-}
-
 pub fn CodingUi.show_input(mut ui: CodingUi, request: UiInputRequest) {
     ensure_root(mut ui)
-    ui.overlay_input = pi_tui.InputComp.new("> ", request.placeholder)
+    ui.overlay_input = overlay_input(ui, request.placeholder)
+    if request.value.len() > 0 {
+        ui.overlay_input.set_value(request.value)
+    }
     ui.overlay_input_masked = request.masked
     ui.overlay_request_id = request.id.clone()
     ui.overlay_heading = "## ${request.title}"
     ui.overlay_details = ""
-    ui.overlay_hint = "Enter confirms · Esc cancels"
+    ui.overlay_hint = overlay_hint_text(ui, "tui.input.submit", "confirms", "cancels")
     ui.overlay_kind = UiOverlayKind.Input
     let component = build_overlay_component(ui)
     open_overlay(mut ui, UiOverlayKind.Input, component)
@@ -702,7 +862,7 @@ pub fn CodingUi.show_approval(mut ui: CodingUi, request: UiApprovalRequest, now_
     ui.last_now_ms = now_ms
     ui.overlay_heading = ""
     ui.overlay_details = build_approval_details(request)
-    ui.overlay_hint = "Enter or y approves · n or Esc denies"
+    ui.overlay_hint = approval_hint_text(ui)
     let items = Vec.new<pi_tui.SelectItem>()
     items.push(pi_tui.SelectItem {
         value: "allow",
@@ -714,11 +874,7 @@ pub fn CodingUi.show_approval(mut ui: CodingUi, request: UiApprovalRequest, now_
         label: "Deny",
         description: "Skip this tool",
     })
-    let list = style_select_list(pi_tui.SelectListComp.new(
-        items,
-        APPROVAL_SELECT_MAX_VISIBLE,
-    ), ui.theme)
-    ui.overlay_select = list
+    ui.overlay_select = overlay_select_list(ui, move items, APPROVAL_SELECT_MAX_VISIBLE)
     ui.overlay_kind = UiOverlayKind.Approval
     let component = build_overlay_component(ui)
     open_overlay(mut ui, UiOverlayKind.Approval, component)
@@ -754,6 +910,46 @@ pub fn CodingUi.set_file_entries(mut ui: CodingUi, entries: Vec<pi_tui.FileEntry
 pub fn CodingUi.update_model_label(mut ui: CodingUi, model_label: str) {
     ui.footer_model = model_label.clone()
     mark_dirty(mut ui)
+}
+
+priv fn overlay_select_list(ui: view CodingUi, move items: Vec<pi_tui.SelectItem>, max_visible: u64) -> pi_tui.SelectListComp {
+    let list = style_select_list(pi_tui.SelectListComp { items, max_visible }, ui.theme)
+    list.set_keybindings(ui.keybindings)
+    list
+}
+
+priv fn overlay_input(ui: view CodingUi, placeholder: str) -> pi_tui.InputComp {
+    let input = pi_tui.InputComp.new("> ", placeholder)
+    input.set_keybindings(ui.keybindings)
+    input
+}
+
+priv fn first_key_text(ui: view CodingUi, action: str) -> str {
+    let keys = ui.keybindings.get_keys(action)
+    keys.truncate(1)
+    let shown = key_display_text(keys, ui.key_platform)
+    if shown == "Escape" { "Esc" } else { shown }
+}
+
+priv fn overlay_hint_text(ui: view CodingUi, confirm_action: str, confirm_text: str, cancel_text: str) -> str {
+    let confirm_key = first_key_text(ui, confirm_action)
+    let cancel_key = first_key_text(ui, "tui.select.cancel")
+    let parts = Vec.new<str>()
+    if confirm_key.len() > 0 {
+        parts.push("$confirm_key $confirm_text")
+    }
+    if cancel_key.len() > 0 {
+        parts.push("$cancel_key $cancel_text")
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn approval_hint_text(ui: view CodingUi) -> str {
+    let confirm_key = first_key_text(ui, "tui.select.confirm")
+    let cancel_key = first_key_text(ui, "tui.select.cancel")
+    let approve = if confirm_key.len() > 0 { "$confirm_key or y" } else { "y" }
+    let deny = if cancel_key.len() > 0 { "n or $cancel_key" } else { "n" }
+    "$approve approves · $deny denies"
 }
 
 priv fn color_index(index: u8) -> Option<tui_colors.Color> {
@@ -969,6 +1165,13 @@ priv fn build_loader(ui: view CodingUi) -> pi_tui.Component {
     pi_tui.Component.vstack(children)
 }
 
+pub fn CodingUi.set_image_width(mut ui: CodingUi, cells: u64) {
+    if ui.image_width_cells != cells {
+        ui.image_width_cells = cells
+        refresh_transcript_components(mut ui)
+    }
+}
+
 priv fn images_component(ui: view CodingUi, images: Vec<UiImage>) -> pi_tui.Component {
     let children = Vec.with_capacity<pi_tui.Component>(images.len())
     for image in images {
@@ -988,6 +1191,7 @@ priv fn images_component(ui: view CodingUi, images: Vec<UiImage>) -> pi_tui.Comp
             tui_terminal.TerminalCapabilities { images: ui.image_protocol, true_color: false, hyperlinks: false },
         )
         reference.set_cell_dimensions(ui.image_cell)
+        reference.set_max_cells(Option.Some(ui.image_width_cells), Option.None)
         reference.set_fallback_style(Option.Some(style_dim(ui.theme)), ui.theme.color_mode)
         children.push(pi_tui.Component.Image(reference))
     }
@@ -1013,17 +1217,21 @@ priv fn pasted_image_path(data: str) -> Option<str> {
         return Option.None
     }
     let text = data[PASTE_START.len()..data.len() - PASTE_END.len()].trim()
+    if is_image_path(text) { Option.Some(text) } else { Option.None }
+}
+
+pub fn is_image_path(text: str) -> bool {
     if text.contains("\n") || text.contains("\r") {
-        return Option.None
+        return false
     }
     let quote_length: u64 = if text.ends_with("'") || text.ends_with("\"") { 1 } else { 0 }
     let name = std.text.ascii_lower_str(text[0..text.len() - quote_length].clone())
     for suffix in IMAGE_FILE_SUFFIXES {
         if name.ends_with(suffix) {
-            return Option.Some(text)
+            return true
         }
     }
-    Option.None
+    false
 }
 
 priv fn quote_text(text: str) -> str {
@@ -1045,6 +1253,8 @@ priv fn tool_card_component(
     diff: str,
     is_error: bool,
     status_text: str,
+    expanded: bool,
+    expand_key: str,
     theme: UiTheme,
 ) -> pi_tui.Component {
     let children = Vec.new<pi_tui.Component>()
@@ -1069,9 +1279,10 @@ priv fn tool_card_component(
     if details.len() > 0 {
         children.push(styled_text(details, 1, 0, style_dim(theme), theme))
     }
-    if output.len() > 0 {
+    let shown_output = if expanded { output.clone() } else { tool_output_preview(tool_name, output, is_error, expand_key) }
+    if shown_output.len() > 0 {
         children.push(styled_text("Output", 1, 0, style_dim(theme), theme))
-        children.push(styled_text(output, 2, 0, tui_colors.TextStyle {}, theme))
+        children.push(styled_text(shown_output, 2, 0, tui_colors.TextStyle {}, theme))
     }
     if diff.len() > 0 {
         children.push(styled_text("Diff", 1, 0, style_dim(theme), theme))
@@ -1079,6 +1290,46 @@ priv fn tool_card_component(
     }
     let body = pi_tui.Component.vstack(children)
     boxed([body], 1, 0, style_card_bg(theme), theme)
+}
+
+priv fn tool_output_preview(tool_name: str, output: str, is_error: bool, expand_key: str) -> str {
+    if tool_name == "read" && !is_error {
+        return ""
+    }
+    let from_end = tool_name == "run_command"
+    let limit = if from_end {
+        COMMAND_PREVIEW_LINES
+    } else if tool_name == "list" {
+        LIST_PREVIEW_LINES
+    } else {
+        TOOL_PREVIEW_LINES
+    }
+    let text = output.trim_end()
+    let lines = std.text.split(text, "\n")
+    if lines.len() <= limit {
+        return text.clone()
+    }
+    let hidden = lines.len() - limit
+    if from_end {
+        "... ($hidden earlier lines, $expand_key to expand)\n${std.text.join(lines.slice(hidden, lines.len()), "\n")}"
+    } else {
+        "${std.text.join(lines.slice(0, limit), "\n")}\n... ($hidden more lines, $expand_key to expand)"
+    }
+}
+
+priv fn info_component(title: str, text: str, theme: UiTheme) -> pi_tui.Component {
+    let rule = pi_tui.Component.TruncatedText(pi_tui.TruncatedTextComp {
+        text: modal_text(std.text.repeat("─", RULE_COLUMNS_MAX), style_border(theme), theme),
+        ellipsis: "",
+    })
+    pi_tui.Component.vstack([
+        rule.clone(),
+        styled_text(title, 0, 0, style_accent(theme), theme),
+        pi_tui.Component.spacer(1),
+        markdown_component(text),
+        pi_tui.Component.spacer(1),
+        rule,
+    ])
 }
 
 priv fn style_diff(diff: str, theme: UiTheme) -> str {
@@ -1111,6 +1362,10 @@ priv fn assistant_component(text: str, thinking: str, active: bool, show_thinkin
     if thinking_visible {
         children.push(styled_text("Thinking", 0, 0, style_dim(theme), theme))
         children.push(markdown_component(quote_text(thinking)))
+    } else if thinking.trim().len() > 0 {
+        let style = style_dim(theme)
+        style.italic = true
+        children.push(styled_text(HIDDEN_THINKING_LABEL, 0, 0, style, theme))
     }
     if text.len() > 0 {
         children.push(markdown_component(text))
@@ -1134,6 +1389,8 @@ priv fn transcript_item_component(ui: view CodingUi, item: view TranscriptItem) 
         },
         TranscriptItem.System { text } => markdown_component(text),
         TranscriptItem.Error { text } => styled_text("error: ${text}", 0, 0, style_error(theme), theme),
+        TranscriptItem.Warning { text } => styled_text("Warning: ${text}", 0, 0, style_warning(theme), theme),
+        TranscriptItem.Info { title, text } => info_component(title, text, theme),
         TranscriptItem.Images { images } => images_component(ui, images),
         TranscriptItem.Tool {
             tool_name,
@@ -1144,11 +1401,22 @@ priv fn transcript_item_component(ui: view CodingUi, item: view TranscriptItem) 
             is_error,
             status_text,
             ..
-        } => tool_card_component(tool_name, title, details, output, diff, is_error, status_text, theme),
+        } => tool_card_component(
+            tool_name,
+            title,
+            details,
+            output,
+            diff,
+            is_error,
+            status_text,
+            ui.tools_expanded,
+            std.text.join(ui.keybindings.get_keys("app.tools.expand"), "/"),
+            theme,
+        ),
     }
 }
 
-priv fn build_help_text(commands: Vec<UiCommand>) -> str {
+priv fn build_help_text(ui: view CodingUi, commands: Vec<UiCommand>) -> str {
     let out = "# Help\n\n## Slash commands\n\n"
     let count: u64 = 0
     for command in commands {
@@ -1167,11 +1435,21 @@ priv fn build_help_text(commands: Vec<UiCommand>) -> str {
         out.push("No slash commands are registered.\n")
     }
     out.push("\n## Keys\n\n")
-    out.push("- Enter submit · Shift+Enter newline · Tab autocomplete\n")
-    out.push("- Up/Down history or menu selection · PageUp/PageDown scroll\n")
-    out.push("- Ctrl+C abort while streaming, or quit when idle\n")
-    out.push("- Esc close an overlay, cancel autocomplete, or abort while streaming\n")
-    out.push("- Ctrl+Shift+F search transcript, Enter next match, Esc close search\n")
+    for (action, text) in [
+        ("tui.input.submit", "send the message"),
+        ("tui.input.newLine", "add a line"),
+        ("app.interrupt", "stop a reply"),
+        ("app.clear", "clear the editor, twice to exit"),
+        ("app.exit", "exit when the editor is empty"),
+        ("tui.altScreen.search", "search the transcript"),
+        ("tui.select.cancel", "close a panel"),
+    ] {
+        let keys = key_display_text(ui.keybindings.get_keys(action), ui.key_platform)
+        if keys.len() > 0 {
+            out.push("- $keys $text\n")
+        }
+    }
+    out.push("- /hotkeys lists every key\n")
     out.push("\n## Overlay selectors\n\n")
     out.push("- /model, /sessions, /settings, /help open the matching panel\n")
     out
@@ -1238,22 +1516,22 @@ priv fn configure_editor(mut ui: CodingUi) {
     ui.editor.set_autocomplete_max_visible(8)
     let rows: u64 = if ui.screen.terminal.rows > 1 { ui.screen.terminal.rows } else { 24 }
     ui.editor.set_terminal_rows(rows)
-    style_editor(mut ui)
+    style_editor(mut ui.editor, ui.theme)
 }
 
-priv fn style_editor(mut ui: CodingUi) {
-    ui.editor.set_border_style(Option.Some(style_border(ui.theme)), ui.theme.color_mode)
-    ui.editor.set_select_list_styles(
-        Option.Some(style_accent(ui.theme)),
-        Option.Some(style_dim(ui.theme)),
-        Option.Some(style_dim(ui.theme)),
-        Option.Some(style_dim(ui.theme)),
-        ui.theme.color_mode,
+priv fn style_editor(mut editor: pi_tui.EditorComp, theme: UiTheme) {
+    editor.set_border_style(Option.Some(style_border(theme)), theme.color_mode)
+    editor.set_select_list_styles(
+        Option.Some(style_accent(theme)),
+        Option.Some(style_dim(theme)),
+        Option.Some(style_dim(theme)),
+        Option.Some(style_dim(theme)),
+        theme.color_mode,
     )
 }
 
-priv fn style_select_list(list: pi_tui.SelectListComp, theme: UiTheme) -> pi_tui.SelectListComp {
-    let styled = list.clone()
+priv fn style_select_list(move list: pi_tui.SelectListComp, theme: UiTheme) -> pi_tui.SelectListComp {
+    let styled = list
     styled.set_selected_text_style(Option.Some(style_accent(theme)), theme.color_mode)
     styled.set_description_style(Option.Some(style_dim(theme)), theme.color_mode)
     styled.set_secondary_styles(
@@ -1323,14 +1601,24 @@ priv fn build_overlay_component(ui: view CodingUi) -> pi_tui.Component {
             )
         },
         UiOverlayKind.Picker => {
+            let children = Vec.new<pi_tui.Component>()
+            children.push(markdown_component(ui.overlay_heading.clone()))
+            if ui.overlay_details.len() > 0 {
+                children.push(styled_text(ui.overlay_details, 0, 0, style_dim(ui.theme), ui.theme))
+            }
+            if ui.picker.searchable {
+                let input = ui.overlay_input.clone()
+                input.focused = true
+                children.push(pi_tui.Component.Input(input))
+                children.push(pi_tui.Component.spacer(1))
+            }
             let list = ui.overlay_select.clone()
             list.focused = true
-            stack_select_overlay(
-                ui.overlay_heading.clone(),
-                pi_tui.Component.SelectList(list),
-                ui.overlay_hint.clone(),
-                ui.theme,
-            )
+            children.push(pi_tui.Component.SelectList(list))
+            if ui.overlay_hint.len() > 0 {
+                children.push(styled_text(ui.overlay_hint, 0, 0, style_dim(ui.theme), ui.theme))
+            }
+            boxed([pi_tui.Component.vstack(children)], 1, 1, style_panel_bg(ui.theme), ui.theme)
         },
         UiOverlayKind.Input => {
             let input = ui.overlay_input.clone()
@@ -1345,6 +1633,7 @@ priv fn build_overlay_component(ui: view CodingUi) -> pi_tui.Component {
                 ui.theme,
             )
         },
+        UiOverlayKind.Editor => editor_overlay_component(ui),
         UiOverlayKind.Settings => {
             let list = ui.overlay_settings.clone()
             list.focused = true
@@ -1392,7 +1681,8 @@ priv fn open_overlay(
     }
     ui.overlay_id = Option.None
     ui.overlay_kind = kind
-    let id = ui.screen.show_overlay(component, panel_overlay_options())
+    let options = if kind is UiOverlayKind.Editor { editor_overlay_options() } else { panel_overlay_options() }
+    let id = ui.screen.show_overlay(component, options)
     ui.overlay_id = Option.Some(id)
     ui.screen.request_render(false)
 }
@@ -1417,6 +1707,8 @@ priv fn dismiss_overlay(mut ui: CodingUi) {
     ui.overlay_request_id = ""
     ui.overlay_input = pi_tui.InputComp.new("> ", "")
     ui.overlay_input_masked = false
+    ui.overlay_editor = pi_tui.EditorComp.new()
+    ui.picker = PickerState {}
     if ui.overlay_id.is_none() {
         focus_editor_component(mut ui)
     }
@@ -1428,19 +1720,17 @@ priv fn update_overlay_component(mut ui: CodingUi) {
         Option.Some(value) => value,
         Option.None => return,
     }
+    if ui.overlay_kind is UiOverlayKind.Editor {
+        measure_overlay_editor(mut ui)
+    }
     let component = build_overlay_component(ui)
     let count = ui.screen.base.overlay_stack.len()
     let index: u64 = 0
     while index < count {
         if ui.screen.base.overlay_stack[index].id == id {
-            let entry = ui.screen.base.overlay_stack[index].clone()
-            entry.component = component.clone()
-            ui.screen.base.overlay_stack[index] = entry
-            ui.screen.set_focus_snapshot(
-                Option.Some(component.clone()),
-                pi_tui.AltScreenFocusLocation.Overlay(id),
-            )
-            index = count
+            ui.screen.base.overlay_stack[index].component = component
+            ui.screen.set_focus_snapshot(Option.None, pi_tui.AltScreenFocusLocation.Overlay(id))
+            break
         } else {
             index += 1
         }
@@ -1456,11 +1746,12 @@ priv fn overlay_interactive(component: pi_tui.Component) -> Option<pi_tui.Compon
             }
             match box.children[0].clone() {
                 pi_tui.Component.VStack(stack) => {
-                    if stack.children.len() > 1 {
-                        Option.Some(stack.children[1].clone())
-                    } else {
-                        Option.None
+                    for child in stack.children {
+                        if child is pi_tui.Component.SelectList(_) | pi_tui.Component.SettingsList(_) | pi_tui.Component.Editor(_) {
+                            return Option.Some(child.clone())
+                        }
                     }
+                    Option.None
                 },
                 _ => Option.None,
             }
@@ -1483,6 +1774,9 @@ priv fn sync_overlay_interactive(mut ui: CodingUi) {
                 pi_tui.Component.SettingsList(list) => {
                     ui.overlay_settings = list
                 },
+                pi_tui.Component.Editor(editor) => {
+                    ui.overlay_editor = editor
+                },
                 _ => {},
             },
             Option.None => {},
@@ -1495,7 +1789,7 @@ priv fn push_overlay_cancel(mut ui: CodingUi) {
     let request_id = ui.overlay_request_id.clone()
     match ui.overlay_kind {
         UiOverlayKind.Picker => push_event(mut ui, UiEvent.PickerCancelled { picker_id: request_id }),
-        UiOverlayKind.Input => push_event(mut ui, UiEvent.InputCancelled { input_id: request_id }),
+        UiOverlayKind.Input | UiOverlayKind.Editor => push_event(mut ui, UiEvent.InputCancelled { input_id: request_id }),
         _ => {},
     }
 }
@@ -1665,39 +1959,33 @@ priv fn sync_from_screen(mut ui: CodingUi) {
     }
 }
 
-priv fn is_ctrl_c(data: str) -> bool {
-    data == "\u{03}" || tui_keys.matches_key(data, "ctrl+c")
-}
-
-priv fn is_escape(data: str) -> bool {
-    data == "\u{1b}" || tui_keys.matches_key(data, "escape")
-}
-
 priv fn handle_overlay_input(mut ui: CodingUi, data: str, now_ms: u64) -> bool {
     if ui.screen.is_mouse_sequence(data) {
         return handle_overlay_mouse(mut ui, data, now_ms)
     }
+    if tui_keys.is_key_release(data) {
+        return false
+    }
     match ui.overlay_kind {
         UiOverlayKind.Models => handle_select_overlay(mut ui, data),
         UiOverlayKind.Sessions => handle_select_overlay(mut ui, data),
-        UiOverlayKind.Picker => handle_select_overlay(mut ui, data),
+        UiOverlayKind.Picker => handle_picker_overlay(mut ui, data),
         UiOverlayKind.Input => handle_input_overlay(mut ui, data),
+        UiOverlayKind.Editor => handle_editor_overlay(mut ui, data),
         UiOverlayKind.Settings => handle_settings_overlay(mut ui, data),
         UiOverlayKind.Approval => handle_approval_overlay(mut ui, data),
-        UiOverlayKind.Help => true,
+        UiOverlayKind.Help => {
+            if ui.key_matches(data, "tui.select.cancel") {
+                dismiss_overlay(mut ui)
+            }
+            true
+        },
         UiOverlayKind.None => false,
     }
 }
 
 priv fn handle_select_overlay(mut ui: CodingUi, data: str) -> bool {
-    let component = pi_tui.Component.SelectList(ui.overlay_select.clone())
-    let _ = pi_tui.Component.handle_input(mut component, data)
-    match component {
-        pi_tui.Component.SelectList(next) => {
-            ui.overlay_select = next
-        },
-        _ => {},
-    }
+    let _ = pi_tui.select_list_handle_input(mut ui.overlay_select, data)
     let _ = process_select_events(mut ui)
     if ui.overlay_id.is_some() {
         update_overlay_component(mut ui)
@@ -1726,14 +2014,7 @@ priv fn handle_input_overlay(mut ui: CodingUi, data: str) -> bool {
 }
 
 priv fn handle_settings_overlay(mut ui: CodingUi, data: str) -> bool {
-    let component = pi_tui.Component.SettingsList(ui.overlay_settings.clone())
-    let _ = pi_tui.Component.handle_input(mut component, data)
-    match component {
-        pi_tui.Component.SettingsList(next) => {
-            ui.overlay_settings = next
-        },
-        _ => {},
-    }
+    let _ = pi_tui.settings_list_handle_input(mut ui.overlay_settings, data)
     let _ = process_settings_events(mut ui)
     if ui.overlay_id.is_some() {
         update_overlay_component(mut ui)
@@ -1752,14 +2033,7 @@ priv fn handle_approval_overlay(mut ui: CodingUi, data: str) -> bool {
         dismiss_overlay(mut ui)
         return true
     }
-    let component = pi_tui.Component.SelectList(ui.overlay_select.clone())
-    let _ = pi_tui.Component.handle_input(mut component, data)
-    match component {
-        pi_tui.Component.SelectList(next) => {
-            ui.overlay_select = next
-        },
-        _ => {},
-    }
+    let _ = pi_tui.select_list_handle_input(mut ui.overlay_select, data)
     let _ = process_approval_events(mut ui)
     if ui.overlay_id.is_some() {
         update_overlay_component(mut ui)
@@ -1805,6 +2079,9 @@ priv fn process_select_events(mut ui: CodingUi) -> bool {
             } else if ui.overlay_kind is UiOverlayKind.Picker {
                 let request_id = ui.overlay_request_id.clone()
                 push_event(mut ui, UiEvent.PickerSelected { picker_id: request_id, value: item.value.clone() })
+                if ui.picker.keep_open {
+                    return true
+                }
             }
             dismiss_overlay(mut ui)
             return true

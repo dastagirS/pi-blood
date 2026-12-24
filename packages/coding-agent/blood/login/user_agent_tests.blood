@@ -1,0 +1,159 @@
+namespace pi_agent_login
+
+priv const COPILOT_REQUEST_STARTS: [str; 5] = [
+    "POST /login/device/code ",
+    "POST /login/oauth/access_token ",
+    "GET /copilot_internal/v2/token ",
+    "GET /models ",
+    "POST /models/claude-haiku-4.5/policy ",
+]
+priv const COPILOT_TEST_MODELS: str = "{\"data\":[{\"id\":\"claude-haiku-4.5\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"unconfigured\"}}]}"
+
+bundle LoginTlsTestHost = {
+    std.sys.MemFs,
+    std.sys.SystemEnv,
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Test,
+    http.LiteralLookup
+}
+
+priv fn copilot_replies() -> Vec<str> {
+    [
+        mock_ok(DEVICE_START_BODY),
+        mock_ok("{\"access_token\":\"${TEST_REFRESH}\"}"),
+        mock_ok("{\"token\":\"${TEST_ACCESS}\",\"expires_at\":9999999999}"),
+        mock_reply("200 OK", "Transfer-Encoding: chunked\r\n", "").replace("Content-Length: 0\r\n", "").replace("\r\n\r\n", "\r\n\r\n${chunked_text(COPILOT_TEST_MODELS)}"),
+        mock_ok("{}"),
+    ]
+}
+
+priv fn chunked_text(text: str) -> str {
+    let chunks = ""
+    for index in 0..text.len() {
+        chunks.push("1\r\n${text[index..index + 1]}\r\n")
+    }
+    "${chunks}0\r\n\r\n"
+}
+
+priv fn header_values(request: str, name: str) -> Vec<str> {
+    let values: Vec<str> = []
+    let head = request[0..request.find("\r\n\r\n") ?? request.len()].clone()
+    for line in head.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0..colon], name) {
+            values.push(line[colon + 1..].trim())
+        }
+    }
+    values
+}
+
+priv fn copilot_wire_problem(requests: Vec<str>) -> str {
+    if requests.len() != COPILOT_REQUEST_STARTS.len() {
+        return "${requests.len()} requests were sent"
+    }
+    for index in 0..requests.len() {
+        let start = COPILOT_REQUEST_STARTS[index]
+        if !requests[index].starts_with(start) {
+            return "request ${index} is not ${start}"
+        }
+        let agents = header_values(requests[index], "User-Agent")
+        if agents != ["GitHubCopilotChat/0.35.0"] {
+            return "${start}sent the user agents [${std.text.join(agents, ", ")}]"
+        }
+        for name in ["Host", "Accept"] {
+            if header_values(requests[index], name).len() != 1 {
+                return "${start}sent ${name} ${header_values(requests[index], name).len()} times"
+            }
+        }
+        if index >= 2 && header_values(requests[index], "Editor-Version") != ["vscode/1.107.0"] {
+            return "${start}lost its editor headers"
+        }
+    }
+    ""
+}
+
+test "copilot sign-in sends only the Copilot user agent over plain http" {
+    provide { LoginTestHost } {
+        let server = open_mock(copilot_replies())?
+        defer close_mock(move server)
+        let flow = begin_login(test_options("github-copilot", "device-code", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        for count in 1..=server.replies.len() {
+            drive(mut flow, mut server, count)
+            flow.not_before_ns = 0
+        }
+        assert copilot_wire_problem(server.requests) == ""
+        assert flow.error.message == "" && flow.phase == LoginPhase.Succeeded
+    }
+}
+
+priv fn copilot_tls_requests(trusted: bool, mut requests: Vec<str>) -> LoginFlow
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.TlsRoots.TestControl, http.HostLookup }
+    fails { std.sys.IoError, TestSetupFailed, tls.CertWriteError, tls.ServerConfigError } {
+    let server = open_tls_server(trusted)?
+    defer server.close()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let flow = begin_login(test_options("github-copilot", "device-code", MEMORY_AUTH_PATH), "https://127.0.0.1:${port}")?
+    let replies = copilot_replies()
+    let received = std.bytes.Bytes.new()
+    let peer = TlsPeer.Listening
+    for _ in 0..TLS_ROUNDS_MAX {
+        if flow.is_finished() {
+            break
+        }
+        flow.not_before_ns = 0
+        let _ = flow.poll()
+        let reply = if requests.len() < replies.len() { replies[requests.len()].clone() } else { mock_bad("{}") }
+        let current = std.mem.replace<TlsPeer>(mut peer, TlsPeer.Done)
+        let next = step_tls_peer(move current, listener, server, mut received, reply)
+        let is_done = next is .Done
+        close_tls_peer(std.mem.replace<TlsPeer>(mut peer, move next))
+        if is_done {
+            if received.len() > 0 {
+                requests.push(std.text.from_utf8_lossy(received.view_of()))
+            }
+            received.clear()
+            close_tls_peer(std.mem.replace<TlsPeer>(mut peer, TlsPeer.Listening))
+        }
+    }
+    close_tls_peer(move peer)
+    let _ = flow.cancel()
+    flow
+}
+
+test "copilot sign-in sends only the Copilot user agent over https" {
+    provide { LoginTlsTestHost } {
+        let requests: Vec<str> = []
+        let flow = copilot_tls_requests(true, mut requests)?
+        assert copilot_wire_problem(requests) == ""
+        assert flow.error.message == "" && flow.phase == LoginPhase.Succeeded
+    }
+}
+
+test "copilot sign-in refuses a certificate it does not trust and sends nothing" {
+    provide { LoginTlsTestHost } {
+        let requests: Vec<str> = []
+        let flow = copilot_tls_requests(false, mut requests)?
+        assert requests.is_empty()
+        assert flow.phase == LoginPhase.Failed && flow.error.message.contains("secure connection")
+    }
+}
+
+test "other sign-ins keep the default user agent" {
+    provide { LoginTestHost } {
+        assert store_expired(MEMORY_AUTH_PATH, "xai", [])
+        let server = open_mock([mock_ok(token_body(TEST_ACCESS))])?
+        defer close_mock(move server)
+        let flow = begin_renewal(test_options("xai", "", MEMORY_AUTH_PATH), server.origin)?
+        defer { let _ = flow.cancel() }
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Succeeded
+        assert header_values(server.requests[0], "User-Agent") == ["blood"]
+    }
+}

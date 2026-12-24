@@ -1,0 +1,287 @@
+namespace pi_coding_core
+
+priv const PI_SUFFIX: str = ".jsonl"
+priv const LIST_EDGE_BYTES: u64 = 65_536
+priv const LIST_FOLDERS_MAX: u64 = 10_000
+priv const FIRST_MESSAGE_BYTES_MAX: u64 = 400
+priv const OWN_FRAME_COST_BYTES: u64 = 4_096
+
+pub struct SessionFileRef {
+    pub path: str = ""
+    pub is_pi: bool = false
+}
+
+pub struct SessionListing {
+    pub path: str = ""
+    pub is_pi: bool = false
+    pub id: str = ""
+    pub name: str = ""
+    pub first_message: str = ""
+    pub cwd: str = ""
+    pub parent_path: str = ""
+    pub modified_ms: u64 = 0
+    pub message_count: u64 = 0
+    pub size: u64 = 0
+    pub is_complete: bool = false
+}
+
+pub struct SessionScan {
+    pub listing: SessionListing = SessionListing {}
+    pub text: str = ""
+    pub raw_text: str = ""
+    pub is_done: bool = false
+    priv window: PiLineWindow = PiLineWindow {}
+    priv active_at_ms: u64 = 0
+    priv own_at: u64 = 0
+    priv found: SessionListing = SessionListing {}
+}
+
+pub fn list_session_files(directory: str) -> Vec<SessionFileRef> needs { std.sys.Fs } {
+    let files = Vec.new<SessionFileRef>()
+    let entries = std.sys.Fs.list(directory) catch { std.sys.IoError { .. } => return files }
+    for entry in entries {
+        let path = std.path.join(directory, entry.name)
+        if session_file_from_name(directory, entry.name).is_some() {
+            files.push(SessionFileRef { path, is_pi: false })
+        } else if entry.name.ends_with(PI_SUFFIX) {
+            files.push(SessionFileRef { path, is_pi: true })
+        }
+    }
+    files
+}
+
+pub fn list_all_session_files(root: str) -> Vec<SessionFileRef> needs { std.sys.Fs } {
+    let files = Vec.new<SessionFileRef>()
+    let folders = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return files }
+    for index in 0..std.num.min(folders.len(), LIST_FOLDERS_MAX) {
+        if !(folders[index].kind is std.sys.FileKind.File) {
+            files.append_move(list_session_files(std.path.join(root, folders[index].name)))
+        }
+    }
+    files
+}
+
+priv fn first_words(text: str) -> str {
+    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), FIRST_MESSAGE_BYTES_MAX))
+    text[0..end].clone()
+}
+
+priv fn pi_plain_text(content: std.json.Cursor) -> str fails { std.json.Bad } {
+    if pi_is_kind(content, .Str) {
+        return content.as_str()?
+    }
+    let text = ""
+    let blocks = content
+    while blocks.next_elem()? is .Some(block) {
+        if pi_text(block, "type") == "text" {
+            if text.len() > 0 {
+                text.push(" ")
+            }
+            text.push(block.field("text")?.as_str()?)
+        }
+    }
+    text
+}
+
+priv fn SessionScan.add_text(mut scan: SessionScan, text: str) {
+    if text.len() == 0 {
+        return
+    }
+    if scan.raw_text.len() > 0 {
+        scan.text.push(" ")
+        scan.raw_text.push(" ")
+    }
+    scan.text.push(single_spaced(text))
+    scan.raw_text.push(text)
+}
+
+priv fn SessionScan.take_line(mut scan: SessionScan, line: [u8], keeps_text: bool) {
+    let c = std.json.Cursor.new(line)
+    let kind = pi_text(c, "type")
+    if kind == "session_info" {
+        scan.found.name = pi_text(c, "name").trim()
+        return
+    }
+    if kind != "message" {
+        return
+    }
+    scan.found.message_count += 1
+    let .Some(message) = pi_part(c, "message") else {
+        return
+    }
+    let role = pi_text(message, "role")
+    if role != "user" && role != "assistant" {
+        return
+    }
+    let own = pi_number(message, "timestamp").to_u64()
+    scan.active_at_ms = std.num.max(scan.active_at_ms, if own > 0 { own } else { pi_parse_time(pi_text(c, "timestamp")) })
+    let needs_first = role == "user" && scan.found.first_message.len() == 0
+    if !keeps_text && !needs_first {
+        return
+    }
+    let .Some(content) = pi_part(message, "content") else {
+        return
+    }
+    let text = pi_plain_text(content) catch { std.json.Bad { .. } => return }
+    if needs_first {
+        scan.found.first_message = first_words(text)
+    }
+    if keeps_text {
+        scan.add_text(text)
+    }
+}
+
+priv fn read_pi_edge(fd: view std.os.Fd, path: str, at: u64, count: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { SessionError } {
+    let edge = std.bytes.Bytes.with_capacity(count)
+    let _ = std.sys.Fs.read_at(fd, at, count, mut edge) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    edge
+}
+
+priv fn SessionScan.take_edge(mut scan: SessionScan, edge: view std.bytes.Bytes, from: u64) {
+    let at = from
+    while at < edge.len() {
+        let end = std.bytes.find_byte(edge.view_of(), at, edge.len(), '\n')
+        if end > at {
+            scan.take_line(edge.view_range(at, end), false)
+        }
+        at = end + 1
+    }
+}
+
+priv fn read_pi_listing(path: str) -> SessionListing needs { std.sys.Fs } fails { SessionError } {
+    let fd = pi_open(path)?
+    defer std.sys.close_quiet(move fd)
+    let stat = pi_stat(fd, path)?
+    let window = PiLineWindow {}
+    let header = pi_find_header(fd, path, stat.len, mut window)?
+    let scan = SessionScan {}
+    scan.found = SessionListing {
+        path: path.clone(),
+        is_pi: true,
+        id: header.id.clone(),
+        cwd: header.cwd.clone(),
+        parent_path: header.parent_path.clone(),
+        size: stat.len,
+    }
+    let is_small = stat.len <= 2 * LIST_EDGE_BYTES
+    let head = read_pi_edge(fd, path, 0, if is_small { stat.len } else { LIST_EDGE_BYTES })?
+    scan.take_edge(head, 0)
+    if is_small {
+        scan.found.is_complete = true
+    } else {
+        scan.active_at_ms = 0
+        let tail = read_pi_edge(fd, path, stat.len - LIST_EDGE_BYTES, LIST_EDGE_BYTES)?
+        scan.take_edge(tail, std.bytes.find_byte(tail.view_of(), 0, tail.len(), '\n'))
+        scan.found.message_count = 0
+    }
+    scan.found.modified_ms = if scan.active_at_ms > 0 {
+        scan.active_at_ms
+    } else if is_small && header.created_at_ms > 0 {
+        header.created_at_ms
+    } else {
+        std.num.max(stat.modified.ns / 1_000_000, 0).to_u64()
+    }
+    scan.found
+}
+
+priv fn read_own_listing(path: str) -> SessionListing needs { std.sys.Fs } fails { SessionError } {
+    let folder = std.path.parent(path) ?? "."
+    let .Some(file) = session_file_from_name(folder, std.path.file_name(path) ?? "") else {
+        fail SessionError.InvalidId
+    }
+    let reader = open_session_file(file.path, file.format)?
+    defer SessionReader.close(move reader)
+    let meta = reader_meta(mut reader)?
+    let title = reader_title(mut reader)?
+    SessionListing {
+        path: path.clone(),
+        id: file.id.clone(),
+        name: reader_name(mut reader)?,
+        first_message: if title == DEFAULT_SESSION_TITLE { "" } else { title },
+        cwd: meta.workspace_root.clone(),
+        parent_path: meta.parent_path.clone(),
+        modified_ms: reader_wall_ms(reader, reader.updated_at_ms),
+        message_count: reader.state.messages,
+        size: reader.size,
+        is_complete: true,
+    }
+}
+
+pub fn read_session_listing(file: view SessionFileRef) -> Option<SessionListing> needs { std.sys.Fs } {
+    try {
+        Option.Some(if file.is_pi { read_pi_listing(file.path)? } else { read_own_listing(file.path)? })
+    } catch {
+        _ => Option.None,
+    }
+}
+
+pub fn SessionScan.new(listing: view SessionListing) -> SessionScan {
+    SessionScan { listing: listing.to_owned() }
+}
+
+priv fn SessionScan.step_pi(mut scan: SessionScan, bytes_max: u64) needs { std.sys.Fs } fails { SessionError } {
+    let path = scan.listing.path.clone()
+    let size = scan.listing.size
+    let fd = pi_open(path)?
+    defer std.sys.close_quiet(move fd)
+    let used: u64 = 0
+    while used < bytes_max {
+        let window = std.mem.replace(mut scan.window, PiLineWindow {})
+        if !pi_window_next(fd, path, size, mut window)? {
+            scan.is_done = true
+            scan.listing.is_complete = true
+            scan.listing.name = scan.found.name.clone()
+            scan.listing.first_message = scan.found.first_message.clone()
+            scan.listing.message_count = scan.found.message_count
+            if scan.active_at_ms > 0 {
+                scan.listing.modified_ms = scan.active_at_ms
+            }
+            return
+        }
+        used += window.line_end + 1
+        scan.take_line(window.buffer.view_range(0, window.line_end), true)
+        scan.window = window
+    }
+}
+
+priv fn SessionScan.step_own(mut scan: SessionScan, bytes_max: u64) needs { std.sys.Fs } fails { SessionError } {
+    let format = if scan.listing.path.ends_with(BINARY_SUFFIX) { SessionFormat.Binary } else { SessionFormat.Jsonl }
+    let reader = reader_open(scan.listing.path, format, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer SessionReader.close(move reader)
+    reader_measure(mut reader)?
+    reader.scanned = std.num.max(scan.own_at, header_length(format))
+    let used: u64 = 0
+    while used < bytes_max {
+        if !reader_scan_next(mut reader)? {
+            scan.is_done = true
+            return
+        }
+        scan.own_at = reader.scanned
+        used += OWN_FRAME_COST_BYTES
+        let frame = reader.frames[reader.frames.len() - 1]
+        if frame.kind != KIND_MESSAGE {
+            continue
+        }
+        used += frame.body_length
+        if reader_entry_body(mut reader, frame)? is SessionEntryBody.Message(message) {
+            if message.is_prompt() || message.role is .Assistant {
+                scan.add_text(message.content)
+            }
+        }
+    }
+}
+
+pub fn SessionScan.step(mut scan: SessionScan, bytes_max: u64) needs { std.sys.Fs } {
+    if scan.is_done {
+        return
+    }
+    try {
+        if scan.listing.is_pi {
+            scan.step_pi(bytes_max)?
+        } else {
+            scan.step_own(bytes_max)?
+        }
+    } catch {
+        _ => { scan.is_done = true },
+    }
+}
