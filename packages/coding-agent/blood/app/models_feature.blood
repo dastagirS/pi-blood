@@ -7,6 +7,8 @@ priv const SAVE_THINKING_ACTION: str = "app.thinking.save"
 priv const SAVE_MODELS_ACTION: str = "app.models.save"
 priv const SWITCH_SCOPE_ACTION: str = "tui.input.tab"
 priv const ENABLED_MODELS_SETTING: str = "enabledModels"
+priv const THINKING_COLUMN_WIDTH: u64 = 32
+priv const SCOPE_ROWS_MAX: u64 = 8
 priv const DEFAULT_LEVEL_SETTING: str = "defaultThinkingLevel"
 priv const SCOPE_ACTIONS: [str; 6] = [
     "app.models.enableAll",
@@ -24,6 +26,7 @@ pub struct ModelsFeature {
     priv unsaved: bool = false,
     priv shows_scope: bool = false,
     priv config_error: str = "",
+    priv opened_at_ms: Option<u64> = Option.None,
 }
 
 pub fn models_commands() -> Vec<pi_coding_ui.UiCommand> {
@@ -35,23 +38,25 @@ pub fn models_commands() -> Vec<pi_coding_ui.UiCommand> {
 
 pub fn CodingApp.start_models(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     app.report_models_error()
+    app.models_feature.available = pi_provider.available_models()
     let patterns = app.enabled_model_patterns()
     if !patterns.is_empty() {
-        let scope = pi_provider.resolve_model_scope(patterns, pi_provider.available_models())
+        let scope = pi_provider.resolve_model_scope(patterns, app.models_feature.available)
         app.models_feature.scoped = scope.models.clone()
         for warning in scope.warnings {
-            app.ui.add_system_message("Warning: ${warning.message}")
+            app.ui.add_warning_message(warning.message)
         }
     }
     if app.session.messages.is_empty() && app.first_scoped_model() is .Some(first) {
         app.switch_model(first.model, first.thinking_level, now_ms)
     }
     app.session.thinking_level = pi_provider.ThinkingLevel.name(app.current_thinking_level())
+    app.refresh_startup()
 }
 
 pub fn CodingApp.poll_models(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    let _ = now_ms
     app.keep_thinking_level()
+    app.reload_open_model_list(now_ms)
 }
 
 pub fn CodingApp.stop_models(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
@@ -60,7 +65,7 @@ pub fn CodingApp.stop_models(mut app: CodingApp) needs { std.sys.Stdio, std.sys.
 pub fn CodingApp.run_models_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     match name {
         "thinking" => app.run_thinking_command(argument, now_ms),
-        "scoped-models" => app.show_scoped_models(),
+        "scoped-models" => app.show_scoped_models(now_ms),
         "model" => app.run_model_command(argument, now_ms),
         _ => return false,
     }
@@ -127,9 +132,9 @@ pub fn CodingApp.add_thinking(app: view CodingApp, mut request: pi_provider.Prov
     }
 }
 
-pub fn CodingApp.cycle_thinking_level(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn CodingApp.cycle_thinking_level(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !app.config.provider.model.supports_reasoning {
-        app.ui.flash("Current model does not support thinking", now_ms)
+        app.ui.show_status("Current model does not support thinking")
         return
     }
     let levels = app.config.provider.thinking_levels()
@@ -141,7 +146,8 @@ pub fn CodingApp.cycle_thinking_level(mut app: CodingApp, now_ms: u64) needs { s
         }
     }
     app.set_thinking_level(levels[next])
-    app.ui.flash("Thinking level: ${pi_provider.ThinkingLevel.name(levels[next])}", now_ms)
+    app.refresh_chrome()
+    app.ui.show_status("Thinking level: ${pi_provider.ThinkingLevel.name(levels[next])}")
 }
 
 pub fn CodingApp.cycle_model(mut app: CodingApp, forward: bool, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -167,7 +173,7 @@ pub fn CodingApp.cycle_model(mut app: CodingApp, forward: bool, now_ms: u64) nee
         }
     }
     let .Some(next) = next_cycle_index(current, choices.len(), forward) else {
-        app.ui.flash(if is_scoped { "Only one model in scope" } else { "Only one model available" }, now_ms)
+        app.ui.show_status(if is_scoped { "Only one model in scope" } else { "Only one model available" })
         return
     }
     app.switch_model(choices[next].model, choices[next].thinking_level, now_ms)
@@ -179,32 +185,32 @@ pub fn CodingApp.cycle_model(mut app: CodingApp, forward: bool, now_ms: u64) nee
         ""
     }
     let name: str = if model.name.is_empty() { model.id.clone() } else { model.name.clone() }
-    app.ui.flash("Switched to ${name}${shown}", now_ms)
+    app.ui.show_status("Switched to ${name}${shown}")
 }
 
 /// Switch to a model by its exact name, or open the model picker with the text as its search.
 pub fn CodingApp.run_model_command(mut app: CodingApp, argument: str, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let text: str = argument.trim()
-    let candidates: Vec<pi_provider.ModelSpec> = []
-    if app.models_feature.scoped.is_empty() {
-        candidates = pi_provider.available_models()
-    }
-    for item in app.models_feature.scoped {
-        candidates.push(item.model.clone())
-    }
     if !text.is_empty() {
+        let candidates: Vec<pi_provider.ModelSpec> = []
+        if app.models_feature.scoped.is_empty() {
+            candidates = pi_provider.available_models()
+            app.models_feature.available = candidates.clone()
+        }
+        for item in app.models_feature.scoped {
+            candidates.push(item.model.clone())
+        }
         let found: Option<pi_provider.ModelSpec> = match pi_provider.find_exact_model(text, candidates) {
             Option.Some(index) => Option.Some(candidates[index].clone()),
             Option.None => blood_only_model(text),
         }
         if found is .Some(model) {
             app.switch_model(model, Option.None, now_ms)
-            app.ui.flash("Model: ${model.id}", now_ms)
+            app.ui.show_status("Model: ${model.id}")
             return
         }
     }
-    app.models_feature.available = pi_provider.available_models()
-    app.models_feature.config_error = pi_provider.models_config_error()
+    app.models_feature.opened_at_ms = Option.Some(now_ms)
     app.models_feature.shows_scope = !app.models_feature.scoped.is_empty()
     app.ui.show_picker(app.model_picker(Option.Some(text)))
 }
@@ -213,7 +219,7 @@ pub fn CodingApp.run_model_command(mut app: CodingApp, argument: str, now_ms: u6
 pub fn CodingApp.report_models_error(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env } {
     app.models_feature.config_error = pi_provider.models_config_error()
     if !app.models_feature.config_error.is_empty() {
-        app.ui.add_system_message("Warning: models.json error: ${app.models_feature.config_error}")
+        app.ui.add_warning_message("models.json error: ${app.models_feature.config_error}")
     }
 }
 
@@ -223,7 +229,7 @@ priv fn CodingApp.keep_thinking_level(mut app: CodingApp) {
     }
 }
 
-priv fn CodingApp.set_thinking_level(mut app: CodingApp, level: pi_provider.ThinkingLevel) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn CodingApp.set_thinking_level(mut app: CodingApp, level: pi_provider.ThinkingLevel) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let name: str = pi_provider.ThinkingLevel.name(app.config.provider.clamp_level(level))
     if app.session.thinking_level != name {
         app.session.thinking_level = name
@@ -234,7 +240,7 @@ priv fn CodingApp.set_thinking_level(mut app: CodingApp, level: pi_provider.Thin
 priv fn CodingApp.switch_model(mut app: CodingApp, model: pi_provider.ModelSpec, level: Option<pi_provider.ThinkingLevel>, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let next = level ?? app.preferred_thinking_level(model)
     let kind = if model.provider == "faux" { pi_provider.ProviderKind.Faux } else { pi_provider.ProviderKind.OpenAiCompatible }
-    app.update_model(model.clone(), kind, now_ms)
+    app.update_model(model.clone(), kind)
     app.session.thinking_level = pi_provider.ThinkingLevel.name(app.config.provider.clamp_level(next))
     app.mark_dirty_and_save()
 }
@@ -246,11 +252,11 @@ priv fn CodingApp.preferred_thinking_level(app: view CodingApp, model: view pi_p
         ?? pi_provider.ThinkingLevel.Medium
 }
 
-priv fn CodingApp.saved_default_level(app: view CodingApp) -> Option<pi_provider.ThinkingLevel> {
+pub fn CodingApp.saved_default_level(app: view CodingApp) -> Option<pi_provider.ThinkingLevel> {
     pi_provider.ThinkingLevel.from_name(app.text_setting(DEFAULT_LEVEL_SETTING))
 }
 
-priv fn CodingApp.text_setting(app: view CodingApp, name: str) -> str {
+pub fn CodingApp.text_setting(app: view CodingApp, name: str) -> str {
     let json = app.setting_json(name) ?? return ""
     std.json.decode<str>(json) catch { std.json.Bad { .. } => "" }
 }
@@ -272,11 +278,7 @@ priv fn CodingApp.first_scoped_model(app: view CodingApp) -> Option<pi_provider.
     starting_model(app.models_feature.scoped, "${app.text_setting("defaultProvider")}/${app.text_setting("defaultModel")}")
 }
 
-priv fn CodingApp.keys_text(app: view CodingApp, action: str) -> str {
-    pi_coding_ui.key_display_text(app.ui.keybindings.get_keys(action), app.ui.key_platform)
-}
-
-priv fn CodingApp.save_or_report(mut app: CodingApp, name: str, value_json: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn CodingApp.save_or_report(mut app: CodingApp, name: str, value_json: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     match app.save_setting(name, value_json) {
         Result.Ok(_) => true,
         Result.Err(reason) => {
@@ -313,7 +315,7 @@ priv fn CodingApp.choose_thinking_level(mut app: CodingApp, name: str, persist: 
     }
     app.set_thinking_level(level)
     let saved = persist && app.save_or_report(DEFAULT_LEVEL_SETTING, Option.Some(std.json.encode<str>(name)))
-    app.ui.flash(if saved { "Default thinking level: ${name}" } else { "Thinking level: ${name}" }, now_ms)
+    app.ui.show_status(if saved { "Default thinking level: ${name}" } else { "Thinking level: ${name}" })
 }
 
 priv fn CodingApp.thinking_picker(app: view CodingApp, levels: Vec<pi_provider.ThinkingLevel>) -> pi_coding_ui.UiPicker {
@@ -333,18 +335,35 @@ priv fn CodingApp.thinking_picker(app: view CodingApp, levels: Vec<pi_provider.T
     }
     pi_coding_ui.UiPicker {
         id: THINKING_REQUEST.clone(),
-        title: "Thinking Level",
+        parts: [
+            pi_coding_ui.UiPart.Border(.Border),
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.text("Thinking Level", .Plain, 0),
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.text("${app.ui.key_label("app.thinking.cycle")} cycles thinking levels in-session", .Plain, 0),
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Input,
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Body,
+            pi_coding_ui.UiPart.Blank,
+            app.default_hint(SAVE_THINKING_ACTION),
+            pi_coding_ui.UiPart.Border(.Border),
+        ],
+        rows: .Columns { widest: THINKING_COLUMN_WIDTH },
+        rows_max: options.len(),
         options,
-        details: "${app.keys_text("app.thinking.cycle")} cycles thinking levels in-session",
-        hint: app.default_hint(SAVE_THINKING_ACTION),
         selected: pi_provider.ThinkingLevel.name(current),
         search: Option.Some(""),
         actions: [SAVE_THINKING_ACTION.clone()],
     }
 }
 
-priv fn CodingApp.default_hint(app: view CodingApp, save_action: str) -> str {
-    "${app.keys_text("tui.select.confirm")} to select · ${app.keys_text(save_action)} to set as default · ${app.keys_text("tui.select.cancel")} to cancel"
+priv fn CodingApp.default_hint(app: view CodingApp, save_action: str) -> pi_coding_ui.UiPart {
+    pi_coding_ui.UiPart.text(
+        "  ${app.ui.key_label("tui.select.confirm")} to select · ${app.ui.key_label(save_action)} to set as default · ${app.ui.key_label("tui.select.cancel")} to cancel",
+        .Dim,
+        0,
+    )
 }
 
 priv fn CodingApp.choose_model(mut app: CodingApp, key: str, persist: bool, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -366,9 +385,9 @@ priv fn CodingApp.choose_model(mut app: CodingApp, key: str, persist: bool, now_
     }
     app.switch_model(model, Option.None, now_ms)
     if persist && app.save_default_model(model) {
-        app.ui.flash("Default model: ${key}", now_ms)
+        app.ui.show_status("Default model: ${key}")
     } else {
-        app.ui.flash("Model: ${model.id}", now_ms)
+        app.ui.show_status("Model: ${model.id}")
     }
 }
 
@@ -414,50 +433,100 @@ priv fn CodingApp.model_picker(app: view CodingApp, move search: Option<str>) ->
     let options = Vec.with_capacity<pi_coding_ui.UiPickerOption>(models.len())
     for model in models {
         let key = model_key(model)
-        let badge: str = if key == saved { " · default" } else { "" }
+        let is_default = key == saved
+        let notes = model_notes(model)
+        if is_default {
+            notes.push(pi_coding_ui.UiSpan.of(" · default", .Muted))
+        }
         options.push(pi_coding_ui.UiPickerOption {
-            label: "${check_mark(key == current)}${model.id} [${model.provider}]${badge}",
-            description: model.name.clone(),
-            search_text: "${model.provider} ${key} ${model.provider} ${model.id} ${model.name}${if key == saved { " default" } else { "" }}",
+            label: model.id.clone(),
+            notes,
+            footer: "Model Name: ${model.name}",
+            is_marked: key == current,
+            is_default,
+            search_text: "${model.provider} ${key} ${model.provider} ${model.id} ${model.name}${if is_default { " default" } else { "" }}",
             value: key,
         })
     }
-    let actions: Vec<str> = [SAVE_MODELS_ACTION.clone()]
-    let details: str = "Only showing models from configured providers. Use /login to add providers."
+    let parts: Vec<pi_coding_ui.UiPart> = [pi_coding_ui.UiPart.Border(.Border), pi_coding_ui.UiPart.Blank]
     if has_scope {
-        actions.push(SWITCH_SCOPE_ACTION.clone())
-        details = "Scope: ${if app.models_feature.shows_scope { "scoped" } else { "all" }} · ${app.keys_text(SWITCH_SCOPE_ACTION)} scope (all/scoped)"
+        let shows_scope = app.models_feature.shows_scope
+        parts.push(pi_coding_ui.UiPart.Line {
+            spans: [
+                pi_coding_ui.UiSpan.of("Scope: ", .Muted),
+                pi_coding_ui.UiSpan.of("all", if shows_scope { .Muted } else { .Accent }),
+                pi_coding_ui.UiSpan.of(" | ", .Muted),
+                pi_coding_ui.UiSpan.of("scoped", if shows_scope { .Accent } else { .Muted }),
+            ],
+            padding: 0,
+        })
+        let hint = app.ui.key_hint(SWITCH_SCOPE_ACTION, "scope")
+        hint.push(pi_coding_ui.UiSpan.of(" (all/scoped)", .Muted))
+        parts.push(pi_coding_ui.UiPart.Line { spans: hint, padding: 0 })
+    } else {
+        parts.push(pi_coding_ui.UiPart.text("Only showing models from configured providers. Use /login to add providers.", .Warning, 0))
     }
-    if !app.models_feature.config_error.is_empty() {
-        details = "${details}\n${app.models_feature.config_error}"
-    }
+    parts.append_move([
+        pi_coding_ui.UiPart.Blank,
+        pi_coding_ui.UiPart.Input,
+        pi_coding_ui.UiPart.Blank,
+        pi_coding_ui.UiPart.Body,
+        pi_coding_ui.UiPart.Blank,
+        app.default_hint(SAVE_MODELS_ACTION),
+        pi_coding_ui.UiPart.Border(.Border),
+    ])
     pi_coding_ui.UiPicker {
         id: SELECT_REQUEST.clone(),
-        title: "Select model",
+        parts,
+        rows: .Marked,
         empty_text: "No matching models",
         options,
-        details,
-        hint: app.default_hint(SAVE_MODELS_ACTION),
+        problem: app.models_feature.config_error.clone(),
         selected: if opens { current } else { "" },
         search,
-        actions,
+        actions: [SAVE_MODELS_ACTION.clone(), SWITCH_SCOPE_ACTION.clone()],
     }
 }
 
-priv fn CodingApp.show_scoped_models(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn CodingApp.reload_open_model_list(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(opened_at_ms) = app.models_feature.opened_at_ms else { return }
+    if now_ms <= opened_at_ms {
+        return
+    }
+    app.models_feature.opened_at_ms = Option.None
+    let shows_scopes = app.ui.overlay_request_id == SCOPED_REQUEST
+    if !(app.ui.overlay_kind is .Picker) || (!shows_scopes && app.ui.overlay_request_id != SELECT_REQUEST) {
+        return
+    }
     let available = pi_provider.available_models()
-    let enabled: Option<Vec<str>> = Option.None
-    if !app.models_feature.scoped.is_empty() {
+    let config_error = pi_provider.models_config_error()
+    if available == app.models_feature.available && config_error == app.models_feature.config_error {
+        return
+    }
+    app.models_feature.available = available.clone()
+    app.models_feature.config_error = config_error
+    if !shows_scopes {
+        let _ = app.ui.update_picker(app.model_picker(Option.None))
+        return
+    }
+    if !app.models_feature.unsaved && app.models_feature.scoped.is_empty() {
+        app.models_feature.enabled = configured_model_keys(app.enabled_model_patterns(), available)
+    }
+    app.models_feature.scoped = scope_from_keys(app.models_feature.enabled, available)
+    let _ = app.ui.update_picker(app.scope_picker("", Option.None))
+}
+
+priv fn CodingApp.show_scoped_models(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    app.models_feature.enabled = if app.models_feature.scoped.is_empty() {
+        configured_model_keys(app.enabled_model_patterns(), app.models_feature.available)
+    } else {
         let keys: Vec<str> = []
         for item in app.models_feature.scoped {
             keys.push(model_key(item.model))
         }
-        enabled = Option.Some(keys)
-    } else {
-        enabled = configured_model_keys(app.enabled_model_patterns(), available)
+        Option.Some(keys)
     }
-    app.models_feature.available = available
-    app.models_feature.enabled = enabled
+    app.models_feature.opened_at_ms = Option.Some(now_ms)
     app.models_feature.unsaved = false
     app.ui.show_picker(app.scope_picker("", Option.Some("")))
 }
@@ -479,7 +548,14 @@ priv fn CodingApp.scope_picker(app: view CodingApp, selected: str, move search: 
                 Option.Some(index) => options.push(scope_option(feature.available[index], true)),
                 Option.None => {
                     unavailable_count += 1
-                    options.push(pi_coding_ui.UiPickerOption { value: key.clone(), label: "  ${key} [unavailable]", description: "Model unavailable" })
+                    options.push(pi_coding_ui.UiPickerOption {
+                        value: key.clone(),
+                        label: key.clone(),
+                        notes: [pi_coding_ui.UiSpan.of(" [unavailable]", .Muted)],
+                        footer: "Model unavailable",
+                        is_struck: true,
+                        search_text: key.clone(),
+                    })
                 },
             }
         }
@@ -498,18 +574,41 @@ priv fn CodingApp.scope_picker(app: view CodingApp, selected: str, move search: 
     } else {
         "${enabled.len() - unavailable_count}/${keys.len()} enabled${if unavailable_count > 0 { " · ${unavailable_count} unavailable" } else { "" }}"
     }
-    let hint = "${app.keys_text("tui.select.confirm")} toggle · ${app.keys_text("app.models.enableAll")} all · ${app.keys_text("app.models.clearAll")} clear · ${app.keys_text("app.models.toggleProvider")} provider · ${app.keys_text("app.models.reorderUp")}/${app.keys_text("app.models.reorderDown")} reorder · ${app.keys_text(SAVE_MODELS_ACTION)} save · ${count}"
+    let hints: Vec<str> = []
+    for (action, text) in [("tui.select.confirm", "toggle"), ("app.models.enableAll", "all"), ("app.models.clearAll", "clear"), ("app.models.toggleProvider", "provider")] {
+        hints.push("${app.ui.key_label(action)} $text")
+    }
+    hints.push("${app.ui.key_label("app.models.reorderUp")}/${app.ui.key_label("app.models.reorderDown")} reorder")
+    hints.push("${app.ui.key_label(SAVE_MODELS_ACTION)} save")
+    hints.push(count)
+    let footer: Vec<pi_coding_ui.UiSpan> = [pi_coding_ui.UiSpan.of("  ${std.text.join(hints, " · ")}${if feature.unsaved { " " } else { "" }}", .Dim)]
+    if feature.unsaved {
+        footer.push(pi_coding_ui.UiSpan.of("(unsaved)", .Warning))
+    }
     pi_coding_ui.UiPicker {
         id: SCOPED_REQUEST.clone(),
-        title: "Model Configuration",
+        parts: [
+            pi_coding_ui.UiPart.Border(.Border),
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.heading("Model Configuration", 0),
+            pi_coding_ui.UiPart.text("Session-only. ${app.ui.key_label(SAVE_MODELS_ACTION)} to save to settings.", .Muted, 0),
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Input,
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Body,
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Line { spans: footer, padding: 0 },
+            pi_coding_ui.UiPart.Border(.Border),
+        ],
+        rows: .Marked,
+        rows_max: SCOPE_ROWS_MAX,
         empty_text: "No matching models",
         options,
-        details: "Session-only. ${app.keys_text(SAVE_MODELS_ACTION)} to save to settings.",
-        hint: if feature.unsaved { "${hint} (unsaved)" } else { hint },
         selected: selected.clone(),
         search,
         actions,
         keep_open: true,
+        clears_search: true,
     }
 }
 
@@ -543,17 +642,20 @@ priv fn CodingApp.edit_scope(mut app: CodingApp, request: pi_coding_ui.UiPickerA
 }
 
 priv fn CodingApp.change_scope(mut app: CodingApp, move enabled: Option<Vec<str>>, selected: str) {
+    app.chrome_feature.is_stale = true
     app.models_feature.scoped = scope_from_keys(enabled, app.models_feature.available)
     app.models_feature.enabled = enabled
     app.models_feature.unsaved = true
-    let _ = app.ui.update_picker(app.scope_picker(selected, Option.None))
+    let picker = app.scope_picker(selected, Option.None)
+    picker.keeps_position = true
+    let _ = app.ui.update_picker(picker)
 }
 
 priv fn CodingApp.save_scope(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if app.save_or_report(ENABLED_MODELS_SETTING, enabled_models_json(app.models_feature.enabled, model_keys(app.models_feature.available))) {
         app.models_feature.unsaved = false
         let _ = app.ui.update_picker(app.scope_picker("", Option.None))
-        app.ui.flash("Model selection saved to settings", now_ms)
+        app.ui.show_status("Model selection saved to settings")
     }
 }
 
@@ -600,11 +702,47 @@ priv fn provider_model_keys(models: Vec<pi_provider.ModelSpec>, member: str) -> 
 priv fn scope_option(model: view pi_provider.ModelSpec, enabled: bool) -> pi_coding_ui.UiPickerOption {
     let key = model_key(model)
     pi_coding_ui.UiPickerOption {
-        label: "${check_mark(enabled)}${model.id} [${model.provider}]",
-        description: model.name.clone(),
+        label: model.id.clone(),
+        notes: model_notes(model),
+        footer: "Model Name: ${model.name}",
+        is_marked: enabled,
         search_text: "${model.id} ${model.provider} ${key} ${model.provider} ${model.id} ${model.name}",
         value: key,
     }
+}
+
+priv fn model_notes(model: view pi_provider.ModelSpec) -> Vec<pi_coding_ui.UiSpan> {
+    let name = distinct_model_name(model.id, model.name)
+    let shown: str = if name.is_empty() { "" } else { " ($name)" }
+    [pi_coding_ui.UiSpan.of("$shown [${model.provider}]", .Muted)]
+}
+
+priv fn label_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word: str = ""
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) {
+            std.text.push_char(mut word, c)
+        } else if !word.is_empty() {
+            words.push(std.text.lower(std.mem.replace(mut word, "")))
+        }
+    }
+    if !word.is_empty() {
+        words.push(std.text.lower(word))
+    }
+    words
+}
+
+priv fn distinct_model_name(id: str, name: str) -> str {
+    let id_words = label_words(id)
+    let compact = std.text.join(id_words, "")
+    for word in label_words(name) {
+        let is_long = word.len() > std.text.cluster_at(word, 0).end
+        if !id_words.contains(word) && !(is_long && compact.contains(word)) {
+            return name.trim()
+        }
+    }
+    ""
 }
 
 priv fn compare_listed_models(left: view pi_provider.ModelSpec, right: view pi_provider.ModelSpec, current: str, saved: str) -> Ordering {

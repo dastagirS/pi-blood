@@ -13,7 +13,7 @@ Pi Blood is a terminal coding agent. You give it a task, and it reads files, edi
 
 It is an unofficial rewrite of Pi, which is written in TypeScript. The aim is the same agent, with the same commands, keys, settings and folders, but much faster and smaller.
 
-> **Early work in progress.** The core works, but the screen does not match Pi yet and some features are missing. See [What is missing](#what-is-missing).
+> **Early work in progress.** The core works, but some features are missing and the screen does not match Pi everywhere. See [What is missing](#what-is-missing).
 
 ## Pi Blood and Pi, measured
 
@@ -66,7 +66,7 @@ The difference grows with the length of the session:
 
 ## What is missing
 
-- **Screen:** it does not look like Pi yet. This is being worked on now.
+- **Screen:** it follows Pi's layout, but does not match it everywhere. Code blocks have one colour, and 16 rows of Pi's `/settings` are left out because they would do nothing here.
 - **Extensions:** Pi's TypeScript extensions do not run.
 - **Input:** `!` shell commands, queued follow-up messages and the external editor.
 - **Model lists** are not downloaded from the providers in the background.
@@ -111,6 +111,8 @@ Run the tests from `packages/`:
 blood check --all-errors
 blood test --all-reaching --timeout 120
 ```
+
+A separate tool [compares the screen with Pi's](packages/coding-agent/blood/README.md#comparing-the-screen-with-pi).
 
 ## License
 

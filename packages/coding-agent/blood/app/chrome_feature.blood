@@ -1,0 +1,310 @@
+namespace pi_coding_agent
+
+priv const TITLE_NAME: str = "π"
+priv const BRANCH_CHECK_MS: u64 = 500
+priv const PREFERRED_PROVIDERS: [str; 2] = ["radius", "openrouter"]
+priv const KIMI_PROVIDER: str = "kimi-coding"
+priv const COMMAND_ORDER: [str; 24] = [
+    "settings", "model", "tree", "thinking", "scoped-models", "export", "import", "share", "bug", "copy", "name", "session",
+    "changelog", "hotkeys", "fork", "clone", "trust", "login", "logout", "new", "compact", "resume", "reload", "quit",
+]
+
+pub struct ChromeFeature {
+    pub is_stale: bool = true,
+    pub home: str = "",
+    pub folder: str = "",
+    pub branch: str = "",
+    priv workspace: str = "",
+    priv model_key: str = "",
+    priv has_other_providers: bool = false,
+    priv is_subscription: bool = false,
+    priv title: str = "",
+    priv head: Option<pi_agent_resources.GitHead> = Option.None,
+    priv head_stamp: str = "",
+    priv next_branch_check_ms: u64 = 0,
+    priv context: Option<ContextUse> = Option.None,
+}
+
+priv struct ContextUse {
+    session_id: str
+    leaf: u64
+    message_count: u64
+    tokens: Option<u64>
+}
+
+priv fn ordered_commands(commands: Vec<pi_coding_ui.UiCommand>) -> Vec<pi_coding_ui.UiCommand> {
+    let out = Vec.with_capacity<pi_coding_ui.UiCommand>(commands.len())
+    for name in COMMAND_ORDER {
+        for command in commands {
+            if command.name == name {
+                out.push(command.clone())
+            }
+        }
+    }
+    for command in commands {
+        let is_ordered = false
+        for name in COMMAND_ORDER {
+            is_ordered = is_ordered || command.name == name
+        }
+        if !is_ordered {
+            out.push(command.clone())
+        }
+    }
+    out
+}
+
+pub fn CodingApp.start_chrome(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    app.chrome_feature.is_stale = true
+    app.chrome_feature.workspace = ""
+    app.poll_chrome(now_ms)
+    app.refresh_startup()
+}
+
+pub fn CodingApp.poll_chrome(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if app.chrome_feature.workspace != app.config.workspace_root {
+        app.chrome_feature.workspace = app.config.workspace_root.clone()
+        app.chrome_feature.home = resolved_path(std.sys.Env.var_non_empty("HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? "")
+        app.chrome_feature.folder = resolved_path(app.config.workspace_root)
+        app.chrome_feature.head = pi_agent_resources.find_git_head(app.chrome_feature.folder)
+        app.chrome_feature.head_stamp = ""
+        app.chrome_feature.branch = ""
+        app.chrome_feature.next_branch_check_ms = 0
+    }
+    if now_ms >= app.chrome_feature.next_branch_check_ms {
+        app.chrome_feature.next_branch_check_ms = now_ms + BRANCH_CHECK_MS
+        if app.chrome_feature.head is .Some(head) {
+            let stamp = head.stamp()
+            if stamp != app.chrome_feature.head_stamp {
+                app.chrome_feature.branch = head.branch(stamp)
+                app.chrome_feature.head_stamp = stamp
+            }
+        }
+    }
+    let key = model_key(app.config.provider.model)
+    if app.chrome_feature.is_stale || app.chrome_feature.model_key != key {
+        app.chrome_feature.is_stale = false
+        app.chrome_feature.model_key = key
+        app.read_accounts()
+    }
+    app.refresh_chrome()
+    let title = app.window_title()
+    if title != app.chrome_feature.title {
+        app.ui.screen.terminal.set_title(title)
+        app.chrome_feature.title = title
+    }
+}
+
+pub fn CodingApp.window_title(app: view CodingApp) -> str {
+    let folder = std.path.file_name(app.chrome_feature.folder) ?? ""
+    if app.session.name.len() > 0 { "$TITLE_NAME - ${app.session.name} - $folder" } else { "$TITLE_NAME - $folder" }
+}
+
+priv fn CodingApp.read_accounts(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let models = pi_provider.available_models()
+    let providers = Set.new<str>()
+    for model in models {
+        providers.insert(model.provider.clone())
+    }
+    app.chrome_feature.has_other_providers = providers.len() > 1
+    let provider = app.config.provider.model.provider.clone()
+    app.chrome_feature.is_subscription = provider == KIMI_PROVIDER || (sells_subscription(provider) && has_stored_sign_in(provider))
+    let offered = if app.models_feature.scoped.is_empty() { models } else { [item.model.clone() for item in app.models_feature.scoped] }
+    app.ui.set_command_arguments([
+        pi_coding_ui.UiCommandArguments { command: "model", arguments: [model_argument(model) for model in offered] },
+        pi_coding_ui.UiCommandArguments { command: "thinking", arguments: thinking_arguments(app.config.provider.thinking_levels()) },
+        pi_coding_ui.UiCommandArguments { command: "login", arguments: login_arguments() },
+    ])
+}
+
+priv fn sells_subscription(provider: str) -> bool {
+    let .Some(found) = pi_agent_login.login_provider(provider) else { return false }
+    for method in found.methods {
+        if method.subscription {
+            return true
+        }
+    }
+    false
+}
+
+priv fn model_argument(model: view pi_provider.ModelSpec) -> pi_coding_ui.UiArgument {
+    let key = model_key(model)
+    pi_coding_ui.UiArgument {
+        label: model.id.clone(),
+        description: model.provider.clone(),
+        search_text: "${model.id} ${model.provider} $key ${model.provider} ${model.id} ${model.name}",
+        value: key,
+    }
+}
+
+priv fn thinking_arguments(levels: Vec<pi_provider.ThinkingLevel>) -> Vec<pi_coding_ui.UiArgument> {
+    let out = Vec.new<pi_coding_ui.UiArgument>()
+    for level in levels {
+        let name: str = pi_provider.ThinkingLevel.name(level)
+        out.push(pi_coding_ui.UiArgument { value: name.clone(), label: name.clone(), search_text: name })
+    }
+    out
+}
+
+priv fn provider_rank(id: str) -> u64 {
+    for index in 0..PREFERRED_PROVIDERS.len() {
+        if PREFERRED_PROVIDERS[index] == id {
+            return index
+        }
+    }
+    PREFERRED_PROVIDERS.len()
+}
+
+priv fn login_arguments() -> Vec<pi_coding_ui.UiArgument> {
+    let providers = pi_agent_login.login_providers()
+    providers.sort_by { a, b =>
+        let order = provider_rank(a.id).cmp(provider_rank(b.id))
+        if order == Ordering.Equal { pi_provider.compare_model_ids(a.name, b.name) } else { order }
+    }
+    let out = Vec.with_capacity<pi_coding_ui.UiArgument>(providers.len())
+    for provider in providers {
+        let kinds = Vec.new<str>()
+        let search = "${provider.id} ${provider.name}"
+        for method in provider.methods {
+            let kind = if method.kind is .ApiKey { "API key" } else if method.subscription { "subscription" } else { "account" }
+            if !kinds.contains(kind) {
+                kinds.push(kind.clone())
+                search.push(if method.kind is .ApiKey { " api_key $kind" } else { " oauth $kind" })
+            }
+        }
+        let types = std.text.join(kinds, "/")
+        out.push(pi_coding_ui.UiArgument {
+            value: provider.id.clone(),
+            label: provider.id.clone(),
+            description: if provider.name == provider.id { types } else { "${provider.name} · $types" },
+            search_text: search,
+        })
+    }
+    out
+}
+
+pub fn CodingApp.cancel_hint(app: view CodingApp) -> str {
+    "(${std.text.join(app.ui.keybindings.get_keys("app.interrupt"), "/")} to cancel)"
+}
+
+priv fn home_relative(path: str, home: str) -> str {
+    if home.len() == 0 || !is_inside(path, home) {
+        return path.clone()
+    }
+    let separator = if std.os.windows() { "\\" } else { "/" }
+    let rest: view str = path[home.len()..]
+    if rest.len() == 0 {
+        "~"
+    } else if rest.starts_with(separator) {
+        "~$rest"
+    } else {
+        "~$separator$rest"
+    }
+}
+
+pub fn CodingApp.refresh_chrome(mut app: CodingApp) {
+    let model: view pi_provider.ModelSpec = app.config.provider.model
+    let level: str = pi_provider.ThinkingLevel.name(app.current_thinking_level())
+    let folder = home_relative(if app.chrome_feature.folder.len() > 0 { app.chrome_feature.folder } else { app.config.workspace_root }, app.chrome_feature.home)
+    if app.chrome_feature.branch.len() > 0 {
+        folder.push(" (${app.chrome_feature.branch})")
+    }
+    if app.session.name.len() > 0 {
+        folder.push(" • ${app.session.name}")
+    }
+    let context_tokens = app.known_context_use()
+    let percent = if model.context_window > 0 { (context_tokens ?? 0).to_f64() * 100.0 / model.context_window.to_f64() } else { 0.0 }
+    let used = if context_tokens.is_some() { "${fixed(percent, 1)}%" } else { "?" }
+    let footer = pi_coding_ui.UiFooter {
+        folder,
+        stats: app.footer_stats(),
+        context: "$used/${format_tokens(model.context_window)}${if app.setting_flag("compaction.enabled") { " (auto)" } else { "" }}",
+        context_percent: percent,
+        provider: if app.chrome_feature.has_other_providers { model.provider.clone() } else { "" },
+        model: if !model.supports_reasoning { model.id.clone() } else if level == "off" { "${model.id} • thinking off" } else { "${model.id} • $level" },
+    }
+    app.ui.set_footer(footer)
+    app.ui.set_thinking_level(level)
+}
+
+priv fn CodingApp.footer_stats(app: view CodingApp) -> str {
+    let session: view pi_coding_core.AgentSession = app.session
+    let parts = Vec.new<str>()
+    for (mark, count) in [
+        ("↑", session.total_input_tokens),
+        ("↓", session.total_output_tokens),
+        ("R", session.total_cache_read_tokens),
+        ("W", session.total_cache_write_tokens),
+    ] {
+        if count > 0 {
+            parts.push("$mark${format_tokens(count)}")
+        }
+    }
+    if session.total_cache_read_tokens + session.total_cache_write_tokens > 0 && latest_cache_hit(session) is .Some(rate) {
+        parts.push("CH${fixed(rate, 1)}%")
+    }
+    if session.total_cost_usd > 0.0 || app.chrome_feature.is_subscription {
+        parts.push("$$${fixed(session.total_cost_usd, 3)}")
+    }
+    if app.chrome_feature.is_subscription {
+        parts.push("(sub)")
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn latest_cache_hit(session: view pi_coding_core.AgentSession) -> Option<f64> {
+    let index = session.messages.len()
+    while index > 0 {
+        index -= 1
+        let message: view pi_coding_core.ConversationMessage = session.messages[index]
+        if message.role is .Assistant {
+            let api = pi_provider.provider_api_from_name(message.reply.api)
+            let prompt = pi_agent_compaction.usage_context_tokens(api, message.usage).saturating_sub(message.usage.output_tokens)
+            return if prompt > 0 { Option.Some(message.usage.cache_read_tokens.to_f64() * 100.0 / prompt.to_f64()) } else { Option.None }
+        }
+    }
+    Option.None
+}
+
+priv fn CodingApp.known_context_use(mut app: CodingApp) -> Option<u64> {
+    let leaf = app.session.leaf()
+    let message_count = app.session.messages.len()
+    if app.chrome_feature.context is .Some(known) && known.leaf == leaf && known.message_count == message_count && known.session_id == app.session.id {
+        return known.tokens
+    }
+    let tokens = app.context_use()
+    app.chrome_feature.context = Option.Some(ContextUse { session_id: app.session.id.clone(), leaf, message_count, tokens })
+    tokens
+}
+
+pub fn CodingApp.context_use(app: view CodingApp) -> Option<u64> {
+    let session: view pi_coding_core.AgentSession = app.session
+    let compacted = session.compactions.len()
+    let first = if compacted > 0 { session.compactions[compacted - 1].message_count } else { 0 }
+    let trailing: u64 = 0
+    let index = session.messages.len()
+    while index > first {
+        index -= 1
+        let message: view pi_coding_core.ConversationMessage = session.messages[index]
+        if !message.is_sent() {
+            continue
+        }
+        if message.role is .Assistant {
+            let reported = pi_agent_compaction.usage_context_tokens(pi_provider.provider_api_from_name(message.reply.api), message.usage)
+            if reported > 0 {
+                return Option.Some(reported + trailing)
+            }
+        }
+        let bytes = message.content.len() + message.thinking.len() + message.images.len() * pi_agent_compaction.ESTIMATED_IMAGE_BYTES
+        for call in message.tool_calls {
+            bytes += call.name.len() + call.arguments_json.len()
+        }
+        trailing += pi_agent_compaction.bytes_to_tokens(bytes)
+    }
+    if compacted > 0 {
+        return Option.None
+    }
+    if trailing > 0 {
+        trailing += pi_agent_compaction.estimate_prefix_tokens(app.effective_system_prompt(), app.turn_tools())
+    }
+    Option.Some(trailing)
+}

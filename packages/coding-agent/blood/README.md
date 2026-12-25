@@ -83,6 +83,21 @@ The binary links native clipboard/modifier/exit-restore integration through `tui
 - Lint: `blood lint` from `packages/` reports warnings and advice, no errors.
 - End-to-end PTY smoke checks verified alternate-screen enter/exit, faux streaming, tool approval writing `faux-demo.txt`, session persistence, model refresh/cache fallback, and all provider drivers against local SSE/EventStream mock servers (auth headers, request payloads, rendered responses, usage totals, pi-messages tool-call round trip).
 
+## Comparing the screen with Pi
+
+`screen-compare` runs this app and the TypeScript pi from this checkout with a local mock model and the same keys. It compares every character, colour and background. It needs Node.js, Python 3, `npm install --ignore-scripts` at the repository root and a built app.
+
+```bash
+node packages/coding-agent/blood/screen-compare/compare.mjs --known --summary
+```
+
+- Names such as `model` or `reply` run only those scenarios. `--list` shows all of them.
+- `--known` ignores context percentages and hints for features this app does not have.
+- `--size 80x24`, `--theme light` and `--blood <path>` change the window, the theme and the app. `--show` prints both screens.
+- Everything runs in a temporary folder, never in `~/.pi`.
+
+At 120x40, 61 of 87 screens match with `--known`, and 3 of 87 without it.
+
 ## Limits
 
 - macOS and Windows native shims are implemented and statically reviewed but require those platforms to compile and run.

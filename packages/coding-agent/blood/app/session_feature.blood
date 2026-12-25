@@ -3,8 +3,6 @@ namespace pi_coding_agent
 priv const TREE_REQUEST: str = "session:tree"
 priv const FORK_REQUEST: str = "session:fork"
 priv const IMPORT_REQUEST: str = "session:import"
-priv const BRANCH_CHOICE: str = "branch:"
-priv const BACK_CHOICE: str = "back:"
 priv const COPY_REQUEST: str = "session:copy"
 priv const CWD_REQUEST: str = "session:cwd"
 priv const PROGRESS_REQUEST: str = "session:progress"
@@ -25,6 +23,8 @@ priv const DELETE_ACTION: str = "app.session.delete"
 priv const DELETE_EMPTY_ACTION: str = "app.session.deleteNoninvasive"
 priv const PI_FILE_NOTE: str = "This is a session file of the TypeScript pi, which this app never changes. Open it to work in a copy."
 priv const RESUME_ROWS_MAX: u64 = 2_000
+priv const RESUME_NOTE_MS: u64 = 2_000
+priv const RESUME_FAILURE_MS: u64 = 3_000
 priv const RESUME_STEP_NS: u64 = 25_000_000
 priv const RESUME_READ_BYTES: u64 = 1_048_576
 priv const IMPORT_STEP_NS: u64 = 50_000_000
@@ -37,8 +37,6 @@ priv const DAY_MS: u64 = 86_400_000
 priv const SESSION_DIR_ENV: str = "PI_CODING_AGENT_SESSION_DIR"
 priv const IMPORT_LOST: str = "The import was interrupted"
 priv const WRITER_LOST: str = "The session file is no longer held open"
-priv const PICKER_OPTIONS_MAX: u64 = 100
-priv const BRANCH_OPTIONS_MAX: u64 = 50
 priv const LABEL_BYTES_MAX: u64 = 120
 
 pub struct SessionFeature {
@@ -81,6 +79,10 @@ priv struct ResumeState {
     query: str = ""
     search: pi_coding_core.SessionQuery = pi_coding_core.parse_session_query("")
     target: str = ""
+    is_confirming: bool = false
+    note: str = ""
+    is_failure: bool = false
+    note_until_ms: u64 = 0
 }
 
 priv struct OpenedSession {
@@ -91,13 +93,13 @@ priv struct OpenedSession {
 
 pub fn session_commands() -> Vec<pi_coding_ui.UiCommand> {
     [
-        pi_coding_ui.UiCommand { name: "tree", description: "Switch branch or go back to an earlier prompt" },
-        pi_coding_ui.UiCommand { name: "fork", description: "Start a new session from an earlier prompt" },
-        pi_coding_ui.UiCommand { name: "clone", description: "Continue in a copy of this session" },
-        pi_coding_ui.UiCommand { name: "import", description: "Import and resume a session from a JSONL file", argument_hint: "<path.jsonl>" },
+        pi_coding_ui.UiCommand { name: "tree", description: "Navigate session tree (switch branches)" },
+        pi_coding_ui.UiCommand { name: "fork", description: "Create a new fork from a previous user message" },
+        pi_coding_ui.UiCommand { name: "clone", description: "Duplicate the current session at the current position" },
+        pi_coding_ui.UiCommand { name: "import", description: "Import a JSONL session, preserving its ID and working directory" },
         pi_coding_ui.UiCommand { name: "resume", description: "Resume another session" },
         pi_coding_ui.UiCommand { name: "session", description: "Show session info and stats" },
-        pi_coding_ui.UiCommand { name: "name", description: "Set session display name", argument_hint: "<name>" },
+        pi_coding_ui.UiCommand { name: "name", description: "Set session display name" },
     ]
 }
 
@@ -124,8 +126,8 @@ pub fn CodingApp.stop_session(mut app: CodingApp) needs { std.sys.Stdio, std.sys
 
 pub fn CodingApp.run_session_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     match name {
-        "tree" => app.show_tree(now_ms),
-        "fork" => app.show_fork(now_ms),
+        "tree" => app.show_tree(0),
+        "fork" => app.show_fork(),
         "clone" => app.clone_open_session(now_ms),
         "import" => app.ask_import(argument),
         "resume" => app.show_resume(false),
@@ -138,14 +140,14 @@ pub fn CodingApp.run_session_command(mut app: CodingApp, name: str, argument: st
 
 pub fn CodingApp.answer_session_request(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     if request_id == DELETE_REQUEST || request_id == RENAME_REQUEST {
-        app.finish_resume_change(request_id, answer ?? "", now_ms)
+        app.finish_resume_change(request_id, answer, now_ms)
         return
     }
     if request_id == PROGRESS_REQUEST {
         app.ui.focus_editor()
         app.session_feature.pending.is_resume = app.session_feature.import_run.pending.is_resume
         app.drop_import()
-        app.cancel_import(now_ms)
+        app.cancel_import()
         return
     }
     if request_id == RESUME_REQUEST {
@@ -155,7 +157,7 @@ pub fn CodingApp.answer_session_request(mut app: CodingApp, request_id: str, ans
     let .Some(value) = answer else {
         app.ui.focus_editor()
         if app.session_feature.pending.path.len() > 0 {
-            app.cancel_import(now_ms)
+            app.cancel_import()
         }
         return
     }
@@ -164,7 +166,7 @@ pub fn CodingApp.answer_session_request(mut app: CodingApp, request_id: str, ans
     } else if request_id == FORK_REQUEST {
         app.fork_from(value, now_ms)
     } else if value == NO_CHOICE && request_id != COPY_REQUEST {
-        app.cancel_import(now_ms)
+        app.cancel_import()
     } else if request_id == IMPORT_REQUEST {
         app.check_import(now_ms)
     } else if request_id == COPY_REQUEST {
@@ -265,7 +267,7 @@ priv fn keep_writer(move writer: pi_coding_core.SessionWriter) -> u64 needs { st
     }
 }
 
-priv fn CodingApp.hold_session(mut app: CodingApp) -> Option<str> needs { std.sys.Fs } {
+pub fn CodingApp.hold_session(mut app: CodingApp) -> Option<str> needs { std.sys.Fs } {
     if app.holds_session(app.session.id) {
         return Option.None
     }
@@ -393,15 +395,14 @@ priv fn CodingApp.replace_session(mut app: CodingApp, id: str, now_ms: u64) -> b
     }
 }
 
-priv fn CodingApp.show_session(mut app: CodingApp, move session: pi_coding_core.AgentSession, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn CodingApp.show_session(mut app: CodingApp, move session: pi_coding_core.AgentSession, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     app.ui.clear_transcript()
     app.session.release_text()
     app.session = session
     app.config.provider.apply_model(app.session.model.clone())
     app.session.model = app.config.provider.model.clone()
     app.stream_error_message = ""
-    app.ui.update_model_label(app_model_label(app.config))
-    app.rebuild_transcript(now_ms)
+    app.rebuild_transcript()
     app.refresh_chrome()
     app.ui.close_overlay()
     app.ui.focus_editor()
@@ -423,53 +424,7 @@ priv fn option_label(text: str) -> str {
     if label.len() == 0 { "(no text)" } else { label }
 }
 
-priv fn prompt_options(session: view pi_coding_core.AgentSession, limit: u64, prefix: str, description: str) -> Vec<pi_coding_ui.UiPickerOption> {
-    let options = Vec.new<pi_coding_ui.UiPickerOption>()
-    let index = session.messages.len()
-    while index > 0 && options.len() < limit {
-        index -= 1
-        let message: view pi_coding_core.ConversationMessage = session.messages[index]
-        if message.is_prompt() {
-            options.push(pi_coding_ui.UiPickerOption {
-                value: "${prefix}${pi_coding_core.session_id_hex(message.id)}",
-                label: option_label(message.content.text()),
-                description: "${description} · message ${index + 1}",
-            })
-        }
-    }
-    options
-}
-
-priv fn branch_options(branches: Vec<pi_coding_core.SessionBranch>, current: u64) -> Vec<pi_coding_ui.UiPickerOption> {
-    let options = Vec.new<pi_coding_ui.UiPickerOption>()
-    for branch in branches {
-        let place = if branch.leaf == current { "current branch" } else { "branch" }
-        options.push(pi_coding_ui.UiPickerOption {
-            value: "${BRANCH_CHOICE}${pi_coding_core.session_id_hex(branch.leaf)}",
-            label: option_label(if branch.prompt.len() > 0 { branch.prompt } else { branch.reply }),
-            description: "${place} · ${branch.messages} messages · ${option_label(branch.reply)}",
-        })
-    }
-    options
-}
-
-priv fn CodingApp.tree_options(mut app: CodingApp) -> Result<Vec<pi_coding_ui.UiPickerOption>, str> needs { std.sys.Fs } {
-    let found = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<Vec<pi_coding_core.SessionBranch>, str>>(app.session_feature.writer) { mut writer =>
-        try { Result.Ok(writer.branches(BRANCH_OPTIONS_MAX)?) } catch { error => Result.Err(error.message()) }
-    }
-    match found {
-        Option.Some(Result.Ok(branches)) => {
-            let options = branch_options(branches, app.session.leaf())
-            let prompts = prompt_options(app.session, PICKER_OPTIONS_MAX - options.len(), BACK_CHOICE, "go back to before this prompt")
-            options.append_move(move prompts)
-            Result.Ok(options)
-        },
-        Option.Some(Result.Err(reason)) => Result.Err(reason.clone()),
-        Option.None => Result.Err(WRITER_LOST.clone()),
-    }
-}
-
-priv fn CodingApp.can_move_in_tree(mut app: CodingApp) -> bool needs { std.sys.Fs } {
+pub fn CodingApp.can_move_in_tree(mut app: CodingApp) -> bool needs { std.sys.Fs } {
     app.persist_session()
     let .Some(reason) = app.hold_session() else {
         return true
@@ -478,118 +433,9 @@ priv fn CodingApp.can_move_in_tree(mut app: CodingApp) -> bool needs { std.sys.F
     false
 }
 
-priv fn CodingApp.show_tree(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs } {
-    if !app.can_move_in_tree() {
-        return
-    }
-    match app.tree_options() {
-        Result.Ok(options) => {
-            if options.len() == 0 {
-                app.ui.flash("This session has no messages yet", now_ms)
-            } else {
-                app.ui.show_picker(pi_coding_ui.UiPicker { id: TREE_REQUEST.clone(), title: "Session tree, newest first", options: options.clone() })
-            }
-        },
-        Result.Err(reason) => app.ui.add_error_message("Could not read the session tree: ${reason}"),
-    }
-}
-
-priv fn CodingApp.prompt_position(app: view CodingApp, id: u64) -> Option<(u64, str)> {
-    let .Some(parent) = app.session.parent_of(id) else {
-        return Option.None
-    }
-    for message in app.session.messages {
-        if message.id == id {
-            let text = message.content.required_text() catch { tui_utils.TextReleased { .. } => return Option.None }
-            return Option.Some((parent, text))
-        }
-    }
-    Option.None
-}
-
-priv fn CodingApp.move_in_tree(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let goes_back = choice.starts_with(BACK_CHOICE)
-    let prefix = if goes_back { BACK_CHOICE } else { BRANCH_CHOICE }
-    let selected: Option<u64> = if choice.starts_with(prefix) { pi_coding_core.session_id_from_hex(choice[prefix.len()..]) } else { Option.None }
-    let .Some(id) = selected else {
-        app.ui.flash("Unknown branch", now_ms)
-        return
-    }
-    let target = id
-    let prompt = ""
-    if goes_back {
-        let .Some(position) = app.prompt_position(id) else {
-            app.ui.flash("That prompt is no longer in the session", now_ms)
-            return
-        }
-        target = position.0
-        prompt = position.1.clone()
-    } else if id == app.session.leaf() {
-        app.ui.focus_editor()
-        app.ui.flash("Already on this branch", now_ms)
-        return
-    }
-    if !app.can_move_in_tree() {
-        return
-    }
-    let moved = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<pi_coding_core.AgentSession, str>>(app.session_feature.writer) { mut writer =>
-        try {
-            writer.move_leaf(target, now_ms)?
-            Result.Ok(writer.session()?)
-        } catch {
-            error => Result.Err(error.message()),
-        }
-    }
-    match move moved {
-        Option.Some(Result.Ok(session)) => {
-            session.id = app.session.id.clone()
-            app.show_session(session, now_ms)
-            if goes_back {
-                app.ui.set_editor_text(prompt)
-            }
-            app.ui.flash(if goes_back { "Went back to before this prompt" } else { "Switched branch" }, now_ms)
-        },
-        Option.Some(Result.Err(reason)) => app.ui.add_error_message("Could not change the branch: ${reason}"),
-        Option.None => app.ui.add_error_message("Could not change the branch: ${WRITER_LOST}"),
-    }
-}
-
-priv fn CodingApp.show_fork(mut app: CodingApp, now_ms: u64) {
-    let options = prompt_options(app.session, PICKER_OPTIONS_MAX, "", "new session from before this prompt")
-    if options.len() == 0 {
-        app.ui.flash("This session has no messages yet", now_ms)
-        return
-    }
-    app.ui.show_picker(pi_coding_ui.UiPicker { id: FORK_REQUEST.clone(), title: "Fork from a prompt, newest first", options })
-}
-
-priv fn CodingApp.fork_from(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let position: Option<(u64, str)> = if pi_coding_core.session_id_from_hex(choice) is .Some(id) { app.prompt_position(id) } else { Option.None }
-    let .Some(found) = position else {
-        app.ui.flash("That prompt is no longer in the session", now_ms)
-        return
-    }
-    app.persist_session()
-    let new_id = unique_session_id(app.store, now_ms + 1)
-    let failure: Option<str> = try {
-        let _ = app.store.fork(app.session.id, found.0, new_id, now_ms)?
-        Option.None
-    } catch {
-        error => Option.Some(error.message()),
-    }
-    if failure is .Some(reason) {
-        app.ui.add_error_message("Could not fork the session: ${reason}")
-        return
-    }
-    if app.switch_session(new_id, now_ms) {
-        app.ui.set_editor_text(found.1)
-        app.ui.flash("Forked into a new session", now_ms)
-    }
-}
-
 priv fn CodingApp.clone_open_session(mut app: CodingApp, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if app.session.messages.len() == 0 {
-        app.ui.flash("This session has no messages yet", now_ms)
+        app.ui.show_status("Nothing to clone yet")
         return
     }
     app.persist_session()
@@ -622,10 +468,10 @@ priv fn CodingApp.clone_open_session(mut app: CodingApp, now_ms: u64) needs { st
     if has_unsaved {
         app.session.replace_messages(move messages)
         app.session.compactions = compactions
-        app.rebuild_transcript(now_ms)
+        app.rebuild_transcript()
         app.persist_session()
     }
-    app.ui.flash("Now working in a copy of the session", now_ms)
+    app.ui.show_status("Cloned to new session")
 }
 
 priv fn CodingApp.resolve_path(app: view CodingApp, path: str) -> str needs { std.sys.Env } {
@@ -698,7 +544,6 @@ priv fn CodingApp.move_workspace(mut app: CodingApp, workspace: str, now_ms: u64
     app.config.provider.apply_model(model)
     app.session.model = app.config.provider.model.clone()
     app.session.thinking_level = level
-    app.ui.update_model_label(app_model_label(app.config))
     app.start_mcp(now_ms)
     app.refresh_chrome()
 }
@@ -720,16 +565,15 @@ priv fn CodingApp.ask_import(mut app: CodingApp, argument: str) {
     app.session_feature.pending = PendingImport { path: path.clone(), directory: app.store.directory.clone() }
     app.ui.show_picker(pi_coding_ui.UiPicker {
         id: IMPORT_REQUEST.clone(),
-        title: "Import session",
-        details: "Replace current session with ${path}?",
+        title: "Import session\nReplace current session with ${path}?",
         options: [pi_coding_ui.UiPickerOption { value: YES_CHOICE, label: "Yes" }, pi_coding_ui.UiPickerOption { value: NO_CHOICE, label: "No" }],
     })
 }
 
-priv fn CodingApp.cancel_import(mut app: CodingApp, now_ms: u64) {
+priv fn CodingApp.cancel_import(mut app: CodingApp) {
     let is_resume = app.session_feature.pending.is_resume
     app.session_feature.pending = PendingImport {}
-    app.ui.flash(if is_resume { "Resume cancelled" } else { "Import cancelled" }, now_ms)
+    app.ui.show_status(if is_resume { "Resume cancelled" } else { "Import cancelled" })
 }
 
 priv fn CodingApp.fail_import(mut app: CodingApp, reason: str) {
@@ -768,6 +612,7 @@ priv fn CodingApp.check_import(mut app: CodingApp, now_ms: u64) needs { std.sys.
             pi_coding_ui.UiPickerOption { value: YES_CHOICE, label: "Open the existing copy", description: existing.id.clone() },
             pi_coding_ui.UiPickerOption { value: NO_CHOICE, label: "Copy it again", description: "Makes another copy" },
         ],
+        rows: .Columns { widest: pi_coding_ui.COMMAND_COLUMN_WIDTH },
     })
 }
 
@@ -843,7 +688,7 @@ priv fn CodingApp.open_fork(mut app: CodingApp, directory: str, id: str, workspa
     if app.open_in_folder(directory, id, now_ms) {
         app.session.workspace_root = workspace.clone()
         app.persist_session()
-        app.ui.add_system_message("Forked into new session ${id} in ${workspace}.${note}")
+        app.ui.show_status("Forked into new session ${id} in ${workspace}.${note}")
     }
 }
 
@@ -936,9 +781,7 @@ priv fn CodingApp.show_import_progress(mut app: CodingApp, handle: u64) {
     let percent = std.hot.try_with_box<pi_coding_core.PiImportJob, u64>(handle) { job => job.percent() } ?? 0
     let picker = pi_coding_ui.UiPicker {
         id: PROGRESS_REQUEST.clone(),
-        title: "Copying the session",
-        details: "${percent}% of ${app.session_feature.import_run.pending.path}",
-        options: [pi_coding_ui.UiPickerOption { value: NO_CHOICE, label: "Cancel" }],
+        parts: app.ui.loader_parts("Copying the session: ${percent}% of ${app.session_feature.import_run.pending.path}"),
     }
     if !app.ui.update_picker(picker) && app.ui.overlay_kind != pi_coding_ui.UiOverlayKind.Approval {
         app.ui.show_picker(picker)
@@ -996,13 +839,13 @@ priv fn CodingApp.open_import(mut app: CodingApp, pending: view PendingImport, i
     }
     app.move_workspace(workspace, now_ms)
     if !pending.is_resume {
-        app.ui.add_system_message("Session imported from: `${pending.path}`.${note}")
+        app.ui.show_status("Session imported from: ${pending.path}${note}")
     } else if folder_is_missing(pending.cwd) {
-        app.ui.add_system_message("Resumed session in ${workspace}.${note}")
+        app.ui.show_status("Resumed session in ${workspace}${note}")
     } else if pending.is_own {
-        app.ui.flash("Resumed session", now_ms)
+        app.ui.show_status("Resumed session")
     } else {
-        app.ui.add_system_message("Resumed session in a copy. The original file is not changed.${note}")
+        app.ui.show_status("Resumed session in a copy. The original file is not changed.${note}")
     }
 }
 
@@ -1029,9 +872,9 @@ priv fn CodingApp.name_session(mut app: CodingApp, argument: str, now_ms: u64) n
     let wanted = argument.trim()
     if wanted.len() == 0 {
         if app.session.name.len() > 0 {
-            app.ui.add_system_message("Session name: ${app.session.name}")
+            app.ui.add_line("Session name: ${app.session.name}")
         } else {
-            app.ui.add_error_message("Usage: /name <name>")
+            app.ui.add_warning_message("Usage: /name <name>")
         }
         return
     }
@@ -1041,9 +884,9 @@ priv fn CodingApp.name_session(mut app: CodingApp, argument: str, now_ms: u64) n
         return
     }
     if name != wanted {
-        app.ui.flash("Session name was normalized", now_ms)
+        app.ui.add_warning_message("Session name was normalized from ${std.json.encode(wanted)} to ${std.json.encode(name)}")
     }
-    app.ui.add_system_message("Session name set: ${name}")
+    app.ui.add_line("Session name set: ${name}")
 }
 
 priv fn CodingApp.save_session_name(mut app: CodingApp, name: str, now_ms: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
@@ -1095,49 +938,58 @@ priv fn fixed(value: f64, places: u64) -> str {
     "${scaled / scale}.${std.text.repeat("0", places - fraction.len())}${fraction}"
 }
 
-priv fn CodingApp.session_info(app: view CodingApp, stats: view pi_coding_core.SessionStats) -> str needs { std.sys.Fs } {
+priv fn info_heading(text: str) -> pi_coding_ui.UiInfoRow {
+    pi_coding_ui.UiInfoRow { label: text.clone() }
+}
+
+priv fn info_row(label: str, value: str, note: str = "") -> pi_coding_ui.UiInfoRow {
+    pi_coding_ui.UiInfoRow { label: label.clone(), value: value.clone(), note: note.clone() }
+}
+
+priv fn CodingApp.session_info(app: view CodingApp, stats: view pi_coding_core.SessionStats) -> Vec<pi_coding_ui.UiInfoRow> needs { std.sys.Fs } {
     let session: view pi_coding_core.AgentSession = app.session
-    let lines: Vec<str> = ["**Session Info**", ""]
+    let blank = pi_coding_ui.UiInfoRow {}
+    let rows: Vec<pi_coding_ui.UiInfoRow> = [info_heading("Session Info"), blank.clone()]
     if session.name.len() > 0 {
-        lines.push("Name: ${session.name}")
+        rows.push(info_row("Name:", session.name))
     }
-    lines.push("File: ${app.store.file_path(session.id) ?? "In-memory"}")
-    lines.push("ID: ${session.id}")
-    lines.push("")
-    lines.push("**Messages**")
-    lines.push("Total: ${stats.total_messages}")
-    lines.push("User: ${stats.user_messages}")
-    lines.push("Assistant: ${stats.assistant_messages}")
-    lines.push("Tools: ${stats.tool_calls} calls, ${stats.tool_results} results")
-    lines.push("")
-    lines.push("**Tokens**")
+    rows.push(info_row("File:", app.store.file_path(session.id) ?? "In-memory"))
+    rows.push(info_row("ID:", session.id))
+    rows.push(blank.clone())
+    rows.push(info_heading("Messages"))
+    rows.push(info_row("Total:", "${stats.total_messages}"))
+    rows.push(info_row("User:", "${stats.user_messages}"))
+    rows.push(info_row("Assistant:", "${stats.assistant_messages}"))
+    rows.push(info_row("Tools:", "${stats.tool_calls} calls, ${stats.tool_results} results"))
+    rows.push(blank.clone())
+    rows.push(info_heading("Tokens"))
     let cached = session.total_cache_read_tokens
     let uncached = session.total_input_tokens + session.total_cache_write_tokens
     let prompt = cached + uncached
-    lines.push("Input: ${grouped(prompt)}")
+    rows.push(info_row("Input:", grouped(prompt)))
     if cached > 0 || session.total_cache_write_tokens > 0 {
-        lines.push("  Cached: ${grouped(cached)} (${fixed(cached.to_f64() * 100.0 / prompt.to_f64(), 1)}%)")
-        let written = if session.total_cache_write_tokens > 0 { " (${grouped(session.total_cache_write_tokens)} written to cache)" } else { "" }
-        lines.push("  Uncached: ${grouped(uncached)}${written}")
+        rows.push(info_row("  Cached:", grouped(cached), "(${fixed(cached.to_f64() * 100.0 / prompt.to_f64(), 1)}%)"))
+        let written = if session.total_cache_write_tokens > 0 { "(${grouped(session.total_cache_write_tokens)} written to cache)" } else { "" }
+        rows.push(info_row("  Uncached:", grouped(uncached), written))
     }
-    lines.push("Output: ${grouped(session.total_output_tokens)}")
-    lines.push("Total: ${grouped(prompt + session.total_output_tokens)}")
-    lines.push("")
-    lines.push("**Cache Warming**")
-    lines.push("Mode: ${app.setting_text("cacheWarming") ?? "off"}")
-    lines.push("Status: Inactive (cache warming unavailable)")
+    rows.push(info_row("Output:", grouped(session.total_output_tokens)))
+    rows.push(info_row("Total:", grouped(prompt + session.total_output_tokens)))
+    rows.push(blank.clone())
+    rows.push(info_heading("Cache Warming"))
+    rows.push(info_row("Mode:", app.setting_text("cacheWarming") ?? "off"))
+    rows.push(info_row("Status:", "Inactive (cache warming unavailable)"))
     if session.total_cost_usd > 0.0 {
-        lines.push("")
-        lines.push("**Cost**")
-        lines.push("Total: $$${fixed(session.total_cost_usd, 3)}")
+        rows.push(blank)
+        rows.push(info_heading("Cost"))
+        rows.push(info_row("Total:", "$$${fixed(session.total_cost_usd, 3)}"))
         let selected = "${session.model.provider}/${session.model.id}"
         if stats.models.len() > 1 || (stats.models.len() == 1 && stats.models[0].model != selected) {
             for used in stats.models {
-                lines.push("  ${used.model}: $$${fixed(used.cost_usd, 3)} (${format_tokens(used.tokens)} tokens)")
+                rows.push(info_row("  ${used.model}:", "$$${fixed(used.cost_usd, 3)}", "(${format_tokens(used.tokens)} tokens)"))
             }
         }
     }
-    std.text.join(lines, "\n")
+    rows
 }
 
 priv fn CodingApp.show_session_info(mut app: CodingApp) needs { std.sys.Fs } {
@@ -1148,7 +1000,7 @@ priv fn CodingApp.show_session_info(mut app: CodingApp) needs { std.sys.Fs } {
         error => Result.Err(error.message()),
     }
     match stats {
-        Result.Ok(found) => app.ui.add_system_message(app.session_info(found)),
+        Result.Ok(found) => app.ui.add_facts(app.session_info(found)),
         Result.Err(reason) => app.ui.add_error_message("Could not read the session: ${reason}"),
     }
 }
@@ -1195,6 +1047,9 @@ priv fn CodingApp.show_resume(mut app: CodingApp, shows_all: bool) needs { std.s
         named_only: previous.named_only,
         sort: previous.sort,
         query: previous.query.clone(),
+        note: previous.note.clone(),
+        is_failure: previous.is_failure,
+        note_until_ms: previous.note_until_ms,
         search: pi_coding_core.parse_session_query(previous.query),
         files: if shows_all && app.store.root.len() > 0 {
             pi_coding_core.list_all_session_files(app.store.root)
@@ -1246,9 +1101,12 @@ priv fn unread_count(scans: [pi_coding_core.SessionScan]) -> u64 {
 }
 
 priv fn CodingApp.continue_resume(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let _ = now_ms
     if app.ui.overlay_kind != pi_coding_ui.UiOverlayKind.Picker {
         return
+    }
+    if app.session_feature.resume.note.len() > 0 && now_ms >= app.session_feature.resume.note_until_ms {
+        app.session_feature.resume.note = ""
+        let _ = app.ui.update_picker(resume_picker(app))
     }
     let resume: view ResumeState = app.session_feature.resume
     if resume.listed < resume.files.len() {
@@ -1261,10 +1119,6 @@ priv fn CodingApp.continue_resume(mut app: CodingApp, now_ms: u64) needs { std.s
     let _ = app.ui.update_picker(resume_picker(app))
 }
 
-priv fn CodingApp.action_keys(app: view CodingApp, action: str) -> str {
-    pi_coding_ui.key_display_text(app.ui.keybindings.get_keys(action), app.ui.key_platform)
-}
-
 priv fn CodingApp.is_searching(app: view CodingApp) -> bool {
     let resume: view ResumeState = app.session_feature.resume
     resume.search.problem.len() == 0
@@ -1272,32 +1126,79 @@ priv fn CodingApp.is_searching(app: view CodingApp) -> bool {
         && (unread_count(resume.scans) > 0 || resume.search.has_pattern_work(resume.scans.len()))
 }
 
-priv fn CodingApp.resume_details(app: view CodingApp, count: u64) -> str {
+priv fn CodingApp.resume_header(app: view CodingApp) -> pi_coding_ui.UiPart {
     let resume: view ResumeState = app.session_feature.resume
-    let scope = if resume.shows_all { "○ Current Folder | ◉ All" } else { "◉ Current Folder | ○ All" }
-    if resume.listed < resume.files.len() {
-        scope = "Loading ${resume.listed}/${resume.files.len()}"
+    let right: Vec<pi_coding_ui.UiSpan> = if resume.listed < resume.files.len() {
+        [pi_coding_ui.UiSpan.of("○ Current Folder | ", .Muted), pi_coding_ui.UiSpan.of("Loading ${resume.listed}/${resume.files.len()}", .Accent)]
     } else if app.is_searching() {
-        scope = "Searching ${resume.scans.len() - unread_count(resume.scans)}/${resume.scans.len()}"
+        [pi_coding_ui.UiSpan.of("Searching ${resume.scans.len() - unread_count(resume.scans)}/${resume.scans.len()}", .Accent)]
+    } else if resume.shows_all {
+        [pi_coding_ui.UiSpan.of("○ Current Folder | ", .Muted), pi_coding_ui.UiSpan.of("◉ All", .Accent)]
+    } else {
+        [pi_coding_ui.UiSpan.of("◉ Current Folder", .Accent), pi_coding_ui.UiSpan.of(" | ○ All", .Muted)]
     }
     let sort = match resume.sort {
         pi_coding_core.SessionSort.Threaded => "Threaded",
         pi_coding_core.SessionSort.Recent => "Recent",
         pi_coding_core.SessionSort.Relevance => "Fuzzy",
     }
-    let details = "${scope}  Name: ${if resume.named_only { "Named" } else { "All" }}  Sort: ${sort}"
-    if resume.search.problem.len() > 0 {
-        details.push("\n\n${resume.search.problem}")
-    } else if count > RESUME_ROWS_MAX {
-        details.push("\n\nShowing the first ${RESUME_ROWS_MAX} of ${count} sessions")
+    right.append_move([
+        pi_coding_ui.UiSpan.of("  ", .Plain),
+        pi_coding_ui.UiSpan.of("Name: ", .Muted),
+        pi_coding_ui.UiSpan.of(if resume.named_only { "Named" } else { "All" }, .Accent),
+        pi_coding_ui.UiSpan.of("  ", .Plain),
+        pi_coding_ui.UiSpan.of("Sort: ", .Muted),
+        pi_coding_ui.UiSpan.of(sort, .Accent),
+    ])
+    pi_coding_ui.UiPart.Sides {
+        left: [pi_coding_ui.UiSpan.bold(if resume.shows_all { "Resume Session (All)" } else { "Resume Session (Current Folder)" }, .Plain)],
+        right,
     }
-    details
+}
+
+priv fn CodingApp.resume_hints(app: view CodingApp, count: u64) -> Vec<pi_coding_ui.UiPart> {
+    let resume: view ResumeState = app.session_feature.resume
+    if resume.is_confirming {
+        let spans: Vec<pi_coding_ui.UiSpan> = [pi_coding_ui.UiSpan.of("Delete session? ", .Error)]
+        spans.append_move(app.ui.key_hint("tui.select.confirm", "confirm"))
+        spans.push(pi_coding_ui.UiSpan.of(" · ", .Plain))
+        spans.append_move(app.ui.key_hint("tui.select.cancel", "cancel"))
+        return [pi_coding_ui.UiPart.Cut { spans, padding: 0, ellipsis: "…" }, pi_coding_ui.UiPart.Blank]
+    }
+    let note = if resume.search.problem.len() > 0 {
+        resume.search.problem.clone()
+    } else if resume.note.len() > 0 {
+        resume.note.clone()
+    } else if count > RESUME_ROWS_MAX {
+        "Showing the first ${RESUME_ROWS_MAX} of ${count} sessions"
+    } else {
+        ""
+    }
+    if note.len() > 0 {
+        let tone: pi_coding_ui.UiTone = if resume.search.problem.len() > 0 || resume.is_failure { .Error } else { .Accent }
+        return [pi_coding_ui.UiPart.Cut { spans: [pi_coding_ui.UiSpan.of(note, tone)], padding: 0, ellipsis: "…" }, pi_coding_ui.UiPart.Blank]
+    }
+    let first = app.ui.key_hint(SCOPE_ACTION, "scope")
+    first.push(pi_coding_ui.UiSpan.of(" · ", .Muted))
+    first.push(pi_coding_ui.UiSpan.of("re:<pattern> regex · \"phrase\" exact", .Muted))
+    let second = Vec.new<pi_coding_ui.UiSpan>()
+    let path_text = if resume.shows_path { "path (on)" } else { "path (off)" }
+    for (action, text) in [(SORT_ACTION, "sort"), (NAMED_ACTION, "named"), (DELETE_ACTION, "delete"), (PATH_ACTION, path_text), (RENAME_ACTION, "rename")] {
+        if second.len() > 0 {
+            second.push(pi_coding_ui.UiSpan.of(" · ", .Muted))
+        }
+        second.append_move(app.ui.key_hint(action, text))
+    }
+    [
+        pi_coding_ui.UiPart.Cut { spans: first, padding: 0, ellipsis: "…" },
+        pi_coding_ui.UiPart.Cut { spans: second, padding: 0, ellipsis: "…" },
+    ]
 }
 
 priv fn CodingApp.resume_empty_text(app: view CodingApp) -> str {
     let resume: view ResumeState = app.session_feature.resume
-    let named_key = app.action_keys(NAMED_ACTION)
-    let scope_key = app.action_keys(SCOPE_ACTION)
+    let named_key = app.ui.key_text(NAMED_ACTION)
+    let scope_key = app.ui.key_text(SCOPE_ACTION)
     if resume.named_only && resume.shows_all {
         "No named sessions found. Press ${named_key} to show all."
     } else if resume.named_only {
@@ -1309,7 +1210,7 @@ priv fn CodingApp.resume_empty_text(app: view CodingApp) -> str {
     }
 }
 
-priv fn resume_picker(app: view CodingApp) -> pi_coding_ui.UiPicker needs { std.sys.Env, std.sys.Clock } {
+priv fn resume_picker(app: view CodingApp) -> pi_coding_ui.UiPicker needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let resume: view ResumeState = app.session_feature.resume
     let rows = pi_coding_core.session_rows(resume.scans, resume.search, resume.sort, resume.named_only)
     let now_ms = unix_ms()
@@ -1324,31 +1225,45 @@ priv fn resume_picker(app: view CodingApp) -> pi_coding_ui.UiPicker needs { std.
             notes.push(short_home(listing.path, home))
         }
         if resume.shows_all && listing.cwd.len() > 0 {
-            notes.push(short_home(listing.cwd, home))
+            notes.push(short_home(resolved_path(listing.cwd), resolved_path(home)))
         }
         notes.push(if listing.is_complete { "${listing.message_count}" } else { size_text(listing.size) })
         notes.push(age_text(listing.modified_ms, now_ms))
-        if listing.is_pi {
-            notes.push("pi")
-        }
-        if app.is_open_file(listing) {
-            notes.push("open")
+        let tone: pi_coding_ui.UiTone = if resume.is_confirming && listing.path == resume.target {
+            .Error
+        } else if app.is_open_file(listing) {
+            .Accent
+        } else if listing.name.len() > 0 {
+            .Warning
+        } else {
+            .Plain
         }
         options.push(pi_coding_ui.UiPickerOption {
             value: listing.path.clone(),
-            label: "${row.prefix}${if text.trim_view().len() > 0 { option_label(text) } else { "(no messages)" }}",
-            description: std.text.join(notes, " · "),
+            label: if text.trim_view().len() > 0 { option_label(text) } else { "(no messages)" },
+            description: std.text.join(notes, " "),
+            notes: [pi_coding_ui.UiSpan.of(row.prefix, tone)],
         })
     }
-    pi_coding_ui.UiPicker {
-        id: RESUME_REQUEST.clone(),
-        title: if resume.shows_all { "Resume Session (All)" } else { "Resume Session (Current Folder)" },
-        details: app.resume_details(rows.len()),
-        hint: "${app.action_keys(SCOPE_ACTION)} scope · re:<pattern> regex · \"phrase\" exact · ${app.action_keys(SORT_ACTION)} sort · ${app.action_keys(NAMED_ACTION)} named · ${app.action_keys(DELETE_ACTION)} delete · ${app.action_keys(PATH_ACTION)} path ${if resume.shows_path { "(on)" } else { "(off)" }} · ${app.action_keys(RENAME_ACTION)} rename",
-        options,
-        selected: resume.target.clone(),
-        search: Option.Some(resume.query.clone()),
-        actions: [
+    let parts: Vec<pi_coding_ui.UiPart> = [
+        pi_coding_ui.UiPart.Blank,
+        pi_coding_ui.UiPart.Border(.Accent),
+        pi_coding_ui.UiPart.Blank,
+        app.resume_header(),
+    ]
+    parts.append_move(app.resume_hints(rows.len()))
+    parts.append_move([
+        pi_coding_ui.UiPart.Blank,
+        pi_coding_ui.UiPart.Input,
+        pi_coding_ui.UiPart.Blank,
+        pi_coding_ui.UiPart.Body,
+        pi_coding_ui.UiPart.Blank,
+        pi_coding_ui.UiPart.Border(.Accent),
+    ])
+    let actions: Vec<str> = if resume.is_confirming {
+        []
+    } else {
+        [
             SCOPE_ACTION.clone(),
             SORT_ACTION.clone(),
             NAMED_ACTION.clone(),
@@ -1356,7 +1271,17 @@ priv fn resume_picker(app: view CodingApp) -> pi_coding_ui.UiPicker needs { std.
             RENAME_ACTION.clone(),
             DELETE_ACTION.clone(),
             DELETE_EMPTY_ACTION.clone(),
-        ],
+        ]
+    }
+    pi_coding_ui.UiPicker {
+        id: if resume.is_confirming { DELETE_REQUEST.clone() } else { RESUME_REQUEST.clone() },
+        parts,
+        rows: .Sessions,
+        options,
+        selected: resume.target.clone(),
+        search: Option.Some(resume.query.clone()),
+        actions,
+        is_locked: resume.is_confirming,
         filtered_by_app: true,
         empty_text: app.resume_empty_text(),
     }
@@ -1405,34 +1330,44 @@ priv fn CodingApp.choose_resume(mut app: CodingApp, path: str, now_ms: u64) need
     }
 }
 
-priv fn CodingApp.ask_delete(mut app: CodingApp, listing: view pi_coding_core.SessionListing, now_ms: u64) {
-    if listing.is_pi {
-        app.ui.flash(PI_FILE_NOTE, now_ms)
-        return
-    }
-    if app.is_open_file(listing) {
-        app.ui.flash("Cannot delete the currently active session", now_ms)
+priv fn CodingApp.note_resume(mut app: CodingApp, text: str, is_failure: bool, now_ms: u64) {
+    app.session_feature.resume.note = text.clone()
+    app.session_feature.resume.is_failure = is_failure
+    app.session_feature.resume.note_until_ms = now_ms + if is_failure { RESUME_FAILURE_MS } else { RESUME_NOTE_MS }
+}
+
+priv fn CodingApp.ask_delete(mut app: CodingApp, listing: view pi_coding_core.SessionListing, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if listing.is_pi || app.is_open_file(listing) {
+        app.note_resume(if listing.is_pi { PI_FILE_NOTE } else { "Cannot delete the currently active session" }, true, now_ms)
+        let _ = app.ui.update_picker(resume_picker(app))
         return
     }
     app.session_feature.resume.target = listing.path.clone()
-    app.ui.show_picker(pi_coding_ui.UiPicker {
-        id: DELETE_REQUEST.clone(),
-        title: "Delete session?",
-        details: option_label(if listing.name.len() > 0 { listing.name } else { listing.first_message }),
-        options: [pi_coding_ui.UiPickerOption { value: NO_CHOICE, label: "Cancel" }, pi_coding_ui.UiPickerOption { value: YES_CHOICE, label: "Delete" }],
-    })
+    app.session_feature.resume.is_confirming = true
+    app.ui.show_picker(resume_picker(app))
 }
 
-priv fn CodingApp.ask_rename(mut app: CodingApp, listing: view pi_coding_core.SessionListing, now_ms: u64) {
+priv fn CodingApp.ask_rename(mut app: CodingApp, listing: view pi_coding_core.SessionListing, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if listing.is_pi {
-        app.ui.flash(PI_FILE_NOTE, now_ms)
+        app.note_resume(PI_FILE_NOTE, true, now_ms)
+        let _ = app.ui.update_picker(resume_picker(app))
         return
     }
     app.session_feature.resume.target = listing.path.clone()
     app.ui.show_input(pi_coding_ui.UiInputRequest {
         id: RENAME_REQUEST.clone(),
-        title: "Rename Session",
-        placeholder: "Session name",
+        parts: [
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Border(.Accent),
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Line { spans: [pi_coding_ui.UiSpan.bold("Rename Session", .Plain)], padding: 1 },
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Input,
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.text("${app.ui.key_text("tui.input.submit")} to save · ${app.ui.key_text("tui.select.cancel")} to cancel", .Muted, 1),
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Border(.Accent),
+        ],
         value: listing.name.clone(),
     })
 }
@@ -1476,28 +1411,40 @@ priv fn CodingApp.rename_listed(mut app: CodingApp, listing: view pi_coding_core
     }
 }
 
-priv fn CodingApp.finish_resume_change(mut app: CodingApp, request_id: str, value: str, now_ms: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn CodingApp.finish_resume_change(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let found = app.resume_listing(app.session_feature.resume.target)
-    if found is .Some(listing) {
-        if request_id == DELETE_REQUEST && value == YES_CHOICE {
+    let target = app.session_feature.resume.target.clone()
+    app.session_feature.resume.is_confirming = false
+    let changed = false
+    if found is .Some(listing) && answer is .Some(value) {
+        if request_id == DELETE_REQUEST {
+            changed = true
             match app.delete_session(listing) {
-                Result.Ok(message) => app.ui.flash(message, now_ms),
-                Result.Err(reason) => app.ui.flash("Failed to delete: ${reason}", now_ms),
+                Result.Ok(message) => app.note_resume(message, false, now_ms),
+                Result.Err(reason) => app.note_resume("Failed to delete: ${reason}", true, now_ms),
             }
-        } else if request_id == RENAME_REQUEST && value.trim_view().len() > 0 {
+        } else if value.trim_view().len() > 0 {
+            changed = true
             if app.rename_listed(listing, one_line(value), now_ms) is .Err(reason) {
-                app.ui.flash("Failed to rename: ${reason}", now_ms)
+                app.note_resume("Failed to rename: ${reason}", true, now_ms)
             }
         }
     }
-    let target = app.session_feature.resume.target.clone()
-    app.show_resume(app.session_feature.resume.shows_all)
-    app.session_feature.resume.target = target
-    let _ = app.ui.update_picker(resume_picker(app))
+    if changed {
+        app.show_resume(app.session_feature.resume.shows_all)
+        app.session_feature.resume.target = target
+        let _ = app.ui.update_picker(resume_picker(app))
+    } else {
+        app.ui.show_picker(resume_picker(app))
+    }
     app.session_feature.resume.target = ""
 }
 
 pub fn CodingApp.run_session_picker_action(mut app: CodingApp, request: pi_coding_ui.UiPickerAction, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if request.picker_id == TREE_REQUEST {
+        app.run_tree_action(request, now_ms)
+        return
+    }
     if request.picker_id != RESUME_REQUEST {
         app.ui.flash("Unknown key action ${request.action}", now_ms)
         return

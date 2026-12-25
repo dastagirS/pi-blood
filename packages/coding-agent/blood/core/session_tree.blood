@@ -1,0 +1,172 @@
+namespace pi_coding_core
+
+@derive(Copy, Eq)
+pub enum SessionTreeKind { User, Assistant, Tool, Shell, System, Custom, Compaction, BranchSummary, Kept, Damaged }
+
+pub struct SessionTreeEntry {
+    pub id: u64 = 0
+    pub parent: u64 = 0
+    pub kind: SessionTreeKind = SessionTreeKind.Damaged
+    pub name: str = ""
+    pub text: str = ""
+    pub tool_call_id: str = ""
+    pub tool_calls: Vec<pi_provider.ProviderToolCall> = Vec.new<pi_provider.ProviderToolCall>()
+    pub stop_reason: pi_provider.StopReason = pi_provider.StopReason.Stop
+    pub error: str = ""
+    pub tokens: u64 = 0
+    pub label: str = ""
+    pub label_at_ms: u64 = 0
+}
+
+pub struct SessionTree {
+    pub entries: Vec<SessionTreeEntry> = Vec.new<SessionTreeEntry>()
+    pub leaf: u64 = 0
+}
+
+priv fn clipped_text(text: str, bytes_max: u64) -> str {
+    text[0..std.text.floor_char_boundary(text, std.num.min(text.len(), bytes_max))].clone()
+}
+
+priv fn tree_message(message: view ConversationMessage, bytes_max: u64) -> SessionTreeEntry {
+    let entry = SessionTreeEntry {
+        id: message.id,
+        name: message.custom_type.clone(),
+        text: clipped_text(message.content.text(), bytes_max),
+        tool_call_id: message.tool_call_id.clone(),
+        tool_calls: message.tool_calls.clone(),
+        stop_reason: message.stop_reason,
+        error: clipped_text(message.error.text(), bytes_max),
+    }
+    entry.kind = match message.custom_type {
+        "" => match message.role {
+            .User => .User,
+            .Assistant => .Assistant,
+            .Tool => .Tool,
+            .System => .System,
+        },
+        "branchSummary" => .BranchSummary,
+        "bashExecution" => .Shell,
+        _ => .Custom,
+    }
+    if entry.kind == .Tool {
+        entry.name = message.tool_name.clone()
+    }
+    if entry.kind == .BranchSummary && entry.text.starts_with(BRANCH_SUMMARY_PREFIX) {
+        let summary = entry.text[BRANCH_SUMMARY_PREFIX.len()..].clone()
+        entry.text = summary.replace(BRANCH_SUMMARY_SUFFIX, "")
+    }
+    entry
+}
+
+priv fn kept_field(c: std.json.Cursor, name: str) -> str {
+    c.str_or(name, "") catch { std.json.Bad { .. } => "" }
+}
+
+priv fn kept_text(kind: str, c: std.json.Cursor) -> str {
+    match kind {
+        "model_change" => kept_field(c, "modelId"),
+        "thinking_level_change" => kept_field(c, "thinkingLevel"),
+        "session_info" => kept_field(c, "name"),
+        "custom" => kept_field(c, "customType"),
+        "context_edit" => kept_field(c, "targetId"),
+        "label" => kept_field(c, "label"),
+        _ => "",
+    }
+}
+
+priv fn label_target(r: view SessionReader, written: str) -> u64 {
+    if session_id_from_hex(written) is .Some(own) && r.nodes.contains(own) {
+        return own
+    }
+    pi_node_id(written)
+}
+
+pub fn SessionReader.tree(mut r: SessionReader, text_bytes_max: u64) -> SessionTree needs { std.sys.Fs } fails { SessionError } {
+    reader_index(mut r)?
+    let tree = SessionTree { leaf: r.state.leaf }
+    let positions = Map.new<u64, u64>()
+    let labels = Map.new<u64, (str, u64)>()
+    for index in 0..r.frames.len() {
+        let frame = r.frames[index]
+        if frame.flags & FLAG_NODE == 0 || positions.contains(frame.id) {
+            continue
+        }
+        let entry = SessionTreeEntry {}
+        if frame.kind == KIND_ENTRY {
+            entry.kind = .Kept
+            let is_whole: bool = try {
+                reader_body(mut r, frame)?
+                true
+            } catch {
+                SessionError.Damaged { .. } => false,
+                _ => ?,
+            }
+            if is_whole {
+                let c = std.json.Cursor.new(r.body.view_of())
+                entry.name = kept_field(c, "type")
+                entry.text = clipped_text(kept_text(entry.name, c), text_bytes_max)
+                if entry.name == "label" {
+                    labels.insert(label_target(r, kept_field(c, "targetId")), (kept_field(c, "label"), reader_wall_ms(r, frame.at_ms)))
+                }
+            }
+        } else {
+            match move reader_entry_body(mut r, frame)? {
+                SessionEntryBody.Message(message) => entry = tree_message(message, text_bytes_max),
+                SessionEntryBody.Compaction(compaction) => {
+                    entry.kind = .Compaction
+                    entry.text = clipped_text(compaction.summary, text_bytes_max)
+                    entry.tokens = compaction.tokens_before
+                },
+                _ => {},
+            }
+        }
+        entry.id = frame.id
+        entry.parent = if frame.parent != frame.id && positions.contains(frame.parent) { frame.parent } else { 0 }
+        positions.insert(frame.id, tree.entries.len())
+        tree.entries.push(entry)
+    }
+    for index in 0..tree.entries.len() {
+        if labels.lookup(tree.entries[index].id) is .Some(label) {
+            tree.entries[index].label = label.0.clone()
+            tree.entries[index].label_at_ms = label.1
+        }
+    }
+    tree
+}
+
+pub fn SessionStore.tree(store: view SessionStore, id: str, text_bytes_max: u64) -> SessionTree needs { std.sys.Fs } fails { SessionError } {
+    let reader = store.open_reader(id)?
+    defer SessionReader.close(move reader)
+    reader.tree(text_bytes_max)?
+}
+
+pub fn SessionStore.entry_text(store: view SessionStore, id: str, entry_id: u64) -> str needs { std.sys.Fs } fails { SessionError } {
+    let reader = store.open_reader(id)?
+    defer SessionReader.close(move reader)
+    match move reader.entry(entry_id)?.body {
+        SessionEntryBody.Message(message) => {
+            let text = message.content.text()
+            if text.trim_view().len() == 0 && message.role is .Assistant { message.error.text() } else { text }
+        },
+        SessionEntryBody.Compaction(compaction) => compaction.summary,
+        _ => "",
+    }
+}
+
+pub fn SessionWriter.set_label(mut w: SessionWriter, target: u64, label: str, now_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    writer_index(mut w)?
+    if !w.reader.nodes.contains(target) {
+        fail SessionError.NotInSession { id: target }
+    }
+    let written = pi_written_id(reader_origin(mut w.reader, target)?, target)
+    let entry = std.json.Writer.new()
+    entry.begin_object()
+    entry.field_str("type", "label")
+    entry.field_str("targetId", written)
+    if label.len() > 0 {
+        entry.field_str("label", label)
+    }
+    entry.end_object()
+    let body = entry.finish_bytes()
+    writer_add_entry(mut w, mut body, 0, now_ms)?
+}

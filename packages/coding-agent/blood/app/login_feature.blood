@@ -8,9 +8,8 @@ priv const LOGIN_CODE_REQUEST: str = "login:code"
 priv const LOGIN_DEVICE_REQUEST: str = "login:device"
 priv const LOGIN_WAIT_REQUEST: str = "login:wait"
 priv const LOGOUT_REQUEST: str = "login:logout"
-priv const LOGIN_OPEN_ACTION: str = "open"
-priv const LOGIN_COPY_ACTION: str = "copy"
-priv const LOGIN_CANCEL_ACTION: str = "cancel"
+priv const LOGIN_TYPE_REQUEST: str = "login:type"
+priv const LOGIN_COPY_ACTION: str = "app.message.copy"
 priv const LOGIN_HIDDEN_PROVIDER: str = "google-ai-ultra"
 priv const LOGIN_DEVICE_ID_PROVIDER: str = "openai"
 priv const LOGIN_ENTERPRISE_INPUT: str = "enterprise_domain"
@@ -24,22 +23,26 @@ pub struct LoginFeature {
     pub values: Vec<pi_provider.AuthEnvEntry> = Vec.new<pi_provider.AuthEnvEntry>(),
     pub flow: Option<pi_agent_login.LoginFlow> = Option.None,
     pub renewal: Option<pi_agent_login.LoginFlow> = Option.None,
-    pub prompt_text: str = "",
     pub note: str = "",
+    pub url_copied: bool = false,
+    pub code_used: bool = false,
+    priv back: LoginBack = LoginBack.Closed,
     pub page_opened: bool = false,
     pub write_log_path: str = "",
     pub request_blocked: bool = false,
 }
 
-priv struct SignInPrompt {
-    id: str = "",
-    text: str = "",
+@derive(Eq)
+priv enum LoginBack {
+    Closed,
+    Types(str),
+    Providers { kind: str, query: str },
 }
 
 pub fn login_commands() -> Vec<pi_coding_ui.UiCommand> {
     [
-        pi_coding_ui.UiCommand { name: "login", description: "Sign in to a provider or store an API key", argument_hint: "[provider]" },
-        pi_coding_ui.UiCommand { name: "logout", description: "Remove a stored login or API key", argument_hint: "[provider]" },
+        pi_coding_ui.UiCommand { name: "login", description: "Configure provider authentication", argument_hint: "<provider>" },
+        pi_coding_ui.UiCommand { name: "logout", description: "Remove provider authentication" },
     ]
 }
 
@@ -63,7 +66,7 @@ pub fn CodingApp.poll_login(mut app: CodingApp, now_ms: u64) needs { std.sys.Std
         Option.Some(flow) => {
             let _ = flow.poll()
             if flow.is_finished() {
-                app.finish_sign_in(flow, now_ms)
+                app.finish_sign_in(flow)
             } else {
                 app.login_feature.flow = Option.Some(flow)
                 app.show_sign_in()
@@ -95,8 +98,8 @@ pub fn CodingApp.stop_login(mut app: CodingApp) needs { std.sys.Stdio, std.sys.T
 
 pub fn CodingApp.run_login_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     match name {
-        "login" => app.choose_login_provider(argument.trim(), now_ms),
-        "logout" => app.choose_logout(argument.trim(), now_ms),
+        "login" => app.open_login(argument.trim(), now_ms),
+        "logout" => app.choose_logout(argument.trim()),
         _ => return false,
     }
     true
@@ -104,23 +107,18 @@ pub fn CodingApp.run_login_command(mut app: CodingApp, name: str, argument: str,
 
 pub fn CodingApp.answer_login_request(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let .Some(value) = answer else {
-        let was_waiting = app.login_feature.flow.is_some()
-        app.cancel_sign_in()
-        app.clear_login_values()
-        app.ui.flash(if was_waiting { "Sign-in cancelled" } else { "Cancelled" }, now_ms)
+        app.leave_login(request_id)
         return
     }
     match request_id {
-        id if id == LOGIN_PROVIDER_REQUEST => app.choose_login_provider(value, now_ms),
+        id if id == LOGIN_TYPE_REQUEST => app.choose_login_type(value, now_ms),
+        id if id == LOGIN_PROVIDER_REQUEST => app.start_provider_login(value, now_ms),
         id if id == LOGIN_METHOD_REQUEST => app.choose_login_method(value, now_ms),
         id if id == LOGIN_INPUT_REQUEST => app.take_login_input(value, now_ms),
-        id if id == LOGIN_CODE_REQUEST => app.submit_sign_in_code(value, now_ms),
-        id if id == LOGIN_DEVICE_REQUEST => app.run_device_action(value, now_ms),
-        id if id == LOGIN_WAIT_REQUEST => {
-            app.cancel_sign_in()
-            app.ui.flash("Sign-in cancelled", now_ms)
-        },
-        id if id == LOGOUT_REQUEST => app.remove_login(value, now_ms),
+        id if id == LOGIN_CODE_REQUEST => app.submit_sign_in_code(value),
+        id if id == LOGIN_DEVICE_REQUEST => app.use_device_code(now_ms),
+        id if id == LOGIN_WAIT_REQUEST => app.show_sign_in(),
+        id if id == LOGOUT_REQUEST => app.remove_login(value),
         _ => app.ui.flash("Unknown request ${request_id}", now_ms),
     }
 }
@@ -222,6 +220,7 @@ priv fn CodingApp.block_request(mut app: CodingApp, message: str) {
 }
 
 priv fn CodingApp.reload_login(mut app: CodingApp, provider: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    app.chrome_feature.is_stale = true
     if app.config.provider.provider_id == provider {
         app.config.provider.apply_model(app.config.provider.model.clone())
     }
@@ -248,41 +247,7 @@ priv fn matches_login(wanted: str, id: str, name: str) -> bool {
     std.text.eq_ignore_ascii_case(wanted, id) || std.text.eq_ignore_ascii_case(wanted, name)
 }
 
-priv fn CodingApp.choose_login_provider(mut app: CodingApp, wanted: str, now_ms: u64) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
-    app.cancel_sign_in()
-    app.clear_login_values()
-    let options = Vec.new<pi_coding_ui.UiPickerOption>()
-    for provider in pi_agent_login.login_providers() {
-        if provider.id == LOGIN_HIDDEN_PROVIDER {
-            continue
-        }
-        if !wanted.is_empty() && matches_login(wanted, provider.id, provider.name) {
-            app.login_feature.provider = provider.id.clone()
-            app.show_login_methods(provider.methods, now_ms)
-            return
-        }
-        options.push(pi_coding_ui.UiPickerOption { value: provider.id.clone(), label: provider.name.clone(), description: provider.methods[0].label.clone() })
-    }
-    if !wanted.is_empty() {
-        app.ui.add_error_message("There is no login for `${wanted}`. Run /login to see the providers")
-        return
-    }
-    app.ui.show_picker(pi_coding_ui.UiPicker { id: LOGIN_PROVIDER_REQUEST, title: "Sign in to a provider", options })
-}
-
-priv fn CodingApp.show_login_methods(mut app: CodingApp, methods: Vec<pi_agent_login.LoginMethod>, now_ms: u64) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
-    if methods.len() == 1 {
-        app.choose_login_method(methods[0].id, now_ms)
-        return
-    }
-    let options = Vec.new<pi_coding_ui.UiPickerOption>()
-    for method in methods {
-        options.push(pi_coding_ui.UiPickerOption { value: method.id.clone(), label: method.label.clone() })
-    }
-    app.ui.show_picker(pi_coding_ui.UiPicker { id: LOGIN_METHOD_REQUEST, title: "Sign in to ${login_name(app.login_feature.provider)}", options })
-}
-
-priv fn CodingApp.choose_login_method(mut app: CodingApp, method_id: str, now_ms: u64) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+pub fn CodingApp.choose_login_method(mut app: CodingApp, method_id: str, now_ms: u64) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     if pi_agent_login.login_provider(app.login_feature.provider) is .Some(provider) {
         for method in provider.methods {
             if method.id == method_id {
@@ -295,7 +260,7 @@ priv fn CodingApp.choose_login_method(mut app: CodingApp, method_id: str, now_ms
     app.ui.add_error_message("This login method is not available")
 }
 
-priv fn CodingApp.continue_login(mut app: CodingApp, now_ms: u64) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+pub fn CodingApp.continue_login(mut app: CodingApp, now_ms: u64) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     let index = app.login_feature.values.len()
     if index < app.login_feature.method.inputs.len() {
         app.show_login_input(index)
@@ -309,19 +274,14 @@ priv fn CodingApp.continue_login(mut app: CodingApp, now_ms: u64) needs { std.sy
     let saved = pi_agent_login.save_api_key(provider, app.login_feature.method.id, app.login_feature.values)
     app.clear_login_values()
     match saved {
-        Result.Ok(_) => app.report_login("Saved the ${login_name(provider)} login", provider),
+        Result.Ok(_) => app.report_login("Saved API key for ${login_name(provider)}", provider),
         Result.Err(error) => {
-            app.ui.add_error_message(error.message)
+            app.ui.add_error_message("Failed to save API key for ${login_name(provider)}: ${error.message}")
             if error.kind == pi_agent_login.LoginErrorKind.InvalidInput {
                 app.show_login_input(0)
             }
         },
     }
-}
-
-priv fn CodingApp.show_login_input(mut app: CodingApp, index: u64) {
-    let input = app.login_feature.method.inputs[index].clone()
-    app.ui.show_input(pi_coding_ui.UiInputRequest { id: LOGIN_INPUT_REQUEST, title: input.label, masked: input.secret })
 }
 
 priv fn CodingApp.take_login_input(mut app: CodingApp, value: str, now_ms: u64) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
@@ -331,14 +291,14 @@ priv fn CodingApp.take_login_input(mut app: CodingApp, value: str, now_ms: u64) 
     }
     let id = app.login_feature.method.inputs[index].id.clone()
     if value.trim().is_empty() && id != LOGIN_ENTERPRISE_INPUT {
-        app.ui.flash("${app.login_feature.method.inputs[index].label} is required", now_ms)
+        app.ui.add_error_message("${app.login_feature.method.inputs[index].label} is required")
     } else {
         app.login_feature.values.push(pi_provider.AuthEnvEntry { name: id, value: value.clone() })
     }
     app.continue_login(now_ms)
 }
 
-priv fn CodingApp.clear_login_values(mut app: CodingApp) {
+pub fn CodingApp.clear_login_values(mut app: CodingApp) {
     for entry in mut app.login_feature.values {
         std.text.zeroize(mut entry.value)
     }
@@ -347,14 +307,11 @@ priv fn CodingApp.clear_login_values(mut app: CodingApp) {
 
 priv fn CodingApp.report_login(mut app: CodingApp, message: str, provider: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     app.reload_login(provider)
-    let hint = if app.config.provider.provider_id != provider {
-        "Use /models to choose one of its models"
-    } else if !app.config.provider.config_error.is_empty() {
-        "It cannot be used yet: ${app.config.provider.config_error}"
-    } else {
-        "It is used from the next request"
+    app.refresh_chrome()
+    app.ui.show_status("${message}. Credentials saved to ${pi_provider.auth_path()}")
+    if app.config.provider.provider_id == provider && !app.config.provider.config_error.is_empty() {
+        app.ui.add_error_message(app.config.provider.config_error)
     }
-    app.ui.add_system_message("${message} in `${pi_provider.auth_path()}`. ${hint}.")
 }
 
 priv fn CodingApp.begin_sign_in(mut app: CodingApp, now_ms: u64) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
@@ -381,8 +338,7 @@ priv fn CodingApp.begin_sign_in(mut app: CodingApp, now_ms: u64) needs { std.sys
             app.show_sign_in()
         },
         Result.Err(error) => {
-            app.ui.add_error_message(error.message)
-            app.ui.flash("Sign-in failed", now_ms)
+            app.ui.add_error_message("Failed to login to ${login_name(options.provider)}: ${error.message}")
         },
     }
 }
@@ -393,55 +349,30 @@ priv fn CodingApp.pause_write_log(mut app: CodingApp) needs { std.sys.Fs } {
     app.ui.screen.terminal.configure_write_log("")
 }
 
-priv fn sign_in_prompt(flow: view pi_agent_login.LoginFlow, note: str) -> SignInPrompt {
-    let text = "Sign in to ${login_name(flow.provider)}\n\n${flow.message}"
-    if !flow.url.is_empty() {
-        text.push("\n\n${flow.url}")
-    }
-    if !flow.user_code.is_empty() {
-        text.push("\n\nCode: `${flow.user_code}`")
-    }
-    let id = match flow.phase {
-        pi_agent_login.LoginPhase.WaitingForBrowser | pi_agent_login.LoginPhase.WaitingForCode => LOGIN_CODE_REQUEST,
-        pi_agent_login.LoginPhase.WaitingForDevice => LOGIN_DEVICE_REQUEST,
-        _ => LOGIN_WAIT_REQUEST,
-    }
-    if id == LOGIN_CODE_REQUEST {
-        text.push("\n\n${if note.is_empty() { "Press Enter on an empty line to copy the address" } else { note }}")
-    }
-    SignInPrompt { id, text }
-}
-
 priv fn CodingApp.shows_login_overlay(app: view CodingApp) -> bool {
     let takes_answers = app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Picker || app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Input
     takes_answers && app.ui.overlay_request_id.starts_with(LOGIN_REQUEST_PREFIX)
 }
 
-priv fn CodingApp.show_sign_in(mut app: CodingApp) {
-    let prompt: SignInPrompt = match app.login_feature.flow {
-        Option.Some(flow) => sign_in_prompt(flow, app.login_feature.note),
+pub fn CodingApp.show_sign_in(mut app: CodingApp) {
+    let id: str = match app.login_feature.flow {
+        Option.Some(flow) => match flow.phase {
+            pi_agent_login.LoginPhase.WaitingForBrowser | pi_agent_login.LoginPhase.WaitingForCode => LOGIN_CODE_REQUEST,
+            pi_agent_login.LoginPhase.WaitingForDevice => LOGIN_DEVICE_REQUEST,
+            _ => LOGIN_WAIT_REQUEST,
+        },
         Option.None => return,
     }
-    let no_overlay = app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None
-    if !no_overlay && (!app.shows_login_overlay() || prompt.text == app.login_feature.prompt_text) {
+    if !(app.ui.overlay_kind is .None) && !app.shows_login_overlay() {
         return
     }
-    let waits_for_code = prompt.id == LOGIN_CODE_REQUEST
-    if waits_for_code {
-        app.ui.show_input(pi_coding_ui.UiInputRequest { id: prompt.id.clone(), title: prompt.text.clone(), placeholder: "Paste the code or final address here" })
-    } else {
-        let options = Vec.new<pi_coding_ui.UiPickerOption>()
-        if prompt.id == LOGIN_DEVICE_REQUEST {
-            options.push(pi_coding_ui.UiPickerOption { value: LOGIN_OPEN_ACTION, label: "Copy the code and open the page" })
-            options.push(pi_coding_ui.UiPickerOption { value: LOGIN_COPY_ACTION, label: "Copy the code" })
-        }
-        options.push(pi_coding_ui.UiPickerOption { value: LOGIN_CANCEL_ACTION, label: "Cancel" })
-        app.ui.show_picker(pi_coding_ui.UiPicker { id: prompt.id.clone(), title: prompt.text.clone(), options })
+    let parts = app.sign_in_parts(id)
+    if !app.ui.update_input(id, parts) {
+        app.ui.show_input(pi_coding_ui.UiInputRequest { id: id.clone(), parts, actions: if id == LOGIN_CODE_REQUEST { [LOGIN_COPY_ACTION.clone()] } else { [] } })
     }
-    if waits_for_code && !app.login_feature.page_opened {
+    if id == LOGIN_CODE_REQUEST && !app.login_feature.page_opened {
         app.open_sign_in_page()
     }
-    app.login_feature.prompt_text = prompt.text
 }
 
 priv fn CodingApp.open_sign_in_page(mut app: CodingApp) {
@@ -451,12 +382,10 @@ priv fn CodingApp.open_sign_in_page(mut app: CodingApp) {
     }
 }
 
-priv fn CodingApp.submit_sign_in_code(mut app: CodingApp, value: str, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+priv fn CodingApp.submit_sign_in_code(mut app: CodingApp, value: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     match move std.mem.replace<Option<pi_agent_login.LoginFlow>>(mut app.login_feature.flow, Option.None) {
         Option.Some(flow) => {
-            if value.trim().is_empty() {
-                let _ = app.ui.screen.copy_text_to_clipboard(flow.url, now_ms)
-            } else {
+            if !value.trim().is_empty() {
                 app.login_feature.note = match flow.submit_code(value) {
                     Option.Some(error) => error.message.clone(),
                     Option.None => "",
@@ -469,20 +398,29 @@ priv fn CodingApp.submit_sign_in_code(mut app: CodingApp, value: str, now_ms: u6
     app.show_sign_in()
 }
 
-priv fn CodingApp.run_device_action(mut app: CodingApp, action: str, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    if action == LOGIN_CANCEL_ACTION {
-        app.cancel_sign_in()
-        app.ui.flash("Sign-in cancelled", now_ms)
+priv fn CodingApp.use_device_code(mut app: CodingApp, now_ms: u64) {
+    if !app.login_feature.code_used {
+        let code = match app.login_feature.flow {
+            Option.Some(flow) => flow.user_code.clone(),
+            Option.None => return,
+        }
+        let _ = app.ui.screen.copy_text_to_clipboard(code, now_ms)
+        app.open_sign_in_page()
+        app.login_feature.code_used = true
+    }
+    app.show_sign_in()
+}
+
+pub fn CodingApp.run_login_picker_action(mut app: CodingApp, request: pi_coding_ui.UiPickerAction, now_ms: u64) {
+    if request.action != LOGIN_COPY_ACTION {
         return
     }
-    let code = match app.login_feature.flow {
-        Option.Some(flow) => flow.user_code.clone(),
+    let url = match app.login_feature.flow {
+        Option.Some(flow) => flow.url.clone(),
         Option.None => return,
     }
-    let _ = app.ui.screen.copy_text_to_clipboard(code, now_ms)
-    if action == LOGIN_OPEN_ACTION {
-        app.open_sign_in_page()
-    }
+    let _ = app.ui.screen.copy_text_to_clipboard(url, now_ms)
+    app.login_feature.url_copied = true
     app.show_sign_in()
 }
 
@@ -490,8 +428,9 @@ priv fn CodingApp.close_sign_in(mut app: CodingApp) {
     if app.shows_login_overlay() {
         app.ui.close_overlay()
     }
-    app.login_feature.prompt_text = ""
     app.login_feature.note = ""
+    app.login_feature.url_copied = false
+    app.login_feature.code_used = false
     app.login_feature.page_opened = false
     if !app.login_feature.write_log_path.is_empty() {
         app.ui.screen.terminal.configure_write_log(app.login_feature.write_log_path)
@@ -499,7 +438,7 @@ priv fn CodingApp.close_sign_in(mut app: CodingApp) {
     }
 }
 
-priv fn CodingApp.cancel_sign_in(mut app: CodingApp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+pub fn CodingApp.cancel_sign_in(mut app: CodingApp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     match move std.mem.replace<Option<pi_agent_login.LoginFlow>>(mut app.login_feature.flow, Option.None) {
         Option.Some(flow) => {
             flow.abandon()
@@ -509,57 +448,61 @@ priv fn CodingApp.cancel_sign_in(mut app: CodingApp) needs { std.sys.Net, std.sy
     }
 }
 
-priv fn CodingApp.finish_sign_in(mut app: CodingApp, flow: view pi_agent_login.LoginFlow, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn CodingApp.finish_sign_in(mut app: CodingApp, flow: view pi_agent_login.LoginFlow) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     app.close_sign_in()
     if flow.phase == pi_agent_login.LoginPhase.Succeeded {
-        app.report_login("Signed in to ${login_name(flow.provider)}. The login is stored", flow.provider)
-        return
+        app.report_login("Logged in to ${login_name(flow.provider)}", flow.provider)
+    } else {
+        app.ui.add_error_message("Failed to login to ${login_name(flow.provider)}: ${flow.error.message}")
     }
-    let page = if flow.url.is_empty() { "" } else { ": ${flow.url}" }
-    if !flow.url.is_empty() {
-        app.ui.screen.terminal.configure_write_log("")
-    }
-    app.ui.add_error_message("${flow.error.message}${page}")
-    app.ui.flash("Sign-in failed", now_ms)
 }
 
-priv fn CodingApp.choose_logout(mut app: CodingApp, wanted: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn CodingApp.choose_logout(mut app: CodingApp, wanted: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let logins: Vec<pi_agent_login.StoredLogin> = match pi_agent_login.stored_logins() {
         Result.Ok(value) => value,
         Result.Err(error) => {
-            app.ui.add_error_message(error.message)
+            app.ui.add_error_message("Could not read stored credentials: ${error.message}")
             return
         },
     }
     if logins.is_empty() {
-        app.ui.add_system_message("There is no stored login to remove. Keys in environment variables are not changed by /logout.")
+        app.ui.show_status("No stored credentials to remove. /logout only removes credentials saved by /login; environment variables and models.json config are unchanged.")
         return
     }
-    let options = Vec.new<pi_coding_ui.UiPickerOption>()
+    let choices: Vec<LoginChoice> = []
     for login in logins {
         if !wanted.is_empty() && matches_login(wanted, login.provider, login.name) {
-            app.remove_login(login.provider, now_ms)
+            app.remove_login(login.provider)
             return
         }
-        options.push(pi_coding_ui.UiPickerOption { value: login.provider.clone(), label: login.name.clone(), description: if login.oauth { "Signed in" } else { "API key" } })
+        choices.push(LoginChoice {
+            provider: login.provider.clone(),
+            name: login.name.clone(),
+            is_oauth: login.oauth,
+            is_subscription: sells_subscription(login.provider),
+            status: pi_provider.ProviderAuthStatus { kind: .Configured, is_oauth: login.oauth, source: STORED_SOURCE },
+        })
     }
     if !wanted.is_empty() {
         app.ui.add_error_message("There is no stored login for `${wanted}`")
         return
     }
-    app.ui.show_picker(pi_coding_ui.UiPicker { id: LOGOUT_REQUEST, title: "Remove a stored login", options })
+    sort_choices(mut choices)
+    app.ui.show_picker(app.account_picker(LOGOUT_REQUEST, "Select provider to logout:", choices, ""))
 }
 
-priv fn CodingApp.remove_login(mut app: CodingApp, provider: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn CodingApp.remove_login(mut app: CodingApp, provider: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let was_oauth = has_stored_sign_in(provider)
     match pi_agent_login.logout(provider) {
-        Result.Ok(removed) => {
+        Result.Ok(_) => {
             app.reload_login(provider)
-            if removed {
-                app.ui.add_system_message("Removed the stored ${login_name(provider)} login. Keys in environment variables are not changed.")
+            app.refresh_chrome()
+            app.ui.show_status(if was_oauth {
+                "Logged out of ${login_name(provider)}"
             } else {
-                app.ui.flash("There was no stored login to remove", now_ms)
-            }
+                "Removed stored API key for ${login_name(provider)}. Environment variables and models.json config are unchanged."
+            })
         },
-        Result.Err(error) => app.ui.add_error_message(error.message),
+        Result.Err(error) => app.ui.add_error_message("Logout failed: ${error.message}"),
     }
 }

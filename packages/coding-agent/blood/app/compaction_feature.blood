@@ -15,8 +15,7 @@ priv enum CompactionOutcome { Compacted, NothingToCompact, Cancelled, Failed }
 pub fn compaction_commands() -> Vec<pi_coding_ui.UiCommand> {
     [pi_coding_ui.UiCommand {
         name: COMPACT_COMMAND.clone(),
-        description: "Summarize older messages to free context",
-        argument_hint: "[instructions]",
+        description: "Manually compact the session context",
     }]
 }
 
@@ -39,12 +38,12 @@ pub fn CodingApp.run_compaction_command(mut app: CodingApp, name: str, argument:
         app.ui.flash("Request already in progress", now_ms)
         return true
     }
-    app.begin_busy("Compacting", now_ms)
+    app.begin_busy("Compacting context... ${app.cancel_hint()}", now_ms)
     app.refresh_login_before_request()
     let outcome = app.compact_session(argument)
     app.end_busy(pi_tui.runtime_now_ms())
     if outcome is .NothingToCompact {
-        app.ui.flash("Nothing to compact yet", pi_tui.runtime_now_ms())
+        app.ui.add_error_message("Compaction failed: Nothing to compact (session too small)")
     }
     true
 }
@@ -64,7 +63,7 @@ pub fn CodingApp.compact_before_request(mut app: CodingApp) needs { std.sys.Stdi
     if app.compaction_feature.failed_prompt_id == Option.Some(prompt_id) {
         return
     }
-    if app.compact_during_turn() is .Failed {
+    if app.compact_during_turn("") is .Failed {
         app.compaction_feature.failed_prompt_id = Option.Some(prompt_id)
     }
 }
@@ -77,7 +76,7 @@ pub fn CodingApp.finish_provider_round(mut app: CodingApp, result: view pi_provi
             return false
         }
         app.compaction_feature.overflow_prompt_id = Option.Some(prompt_id)
-        let outcome = app.compact_during_turn()
+        let outcome = app.compact_during_turn("Context overflow detected, ")
         if outcome is .Cancelled {
             app.compaction_feature.overflow_prompt_id = Option.None
         }
@@ -149,21 +148,8 @@ priv fn last_prompt_id(session: view pi_coding_core.AgentSession) -> u64 {
     0
 }
 
-priv fn kept_message_index(session: view pi_coding_core.AgentSession) -> Option<u64> {
-    if session.compactions.is_empty() {
-        return Option.None
-    }
-    let kept_id = session.compactions[session.compactions.len() - 1].first_kept_id
-    for index in 0..session.messages.len() {
-        if kept_id != 0 && session.messages[index].id == kept_id {
-            return Option.Some(index)
-        }
-    }
-    Option.None
-}
-
 priv fn push_summary(mut messages: Vec<pi_provider.ProviderMessage>, session: view pi_coding_core.AgentSession) -> u64 {
-    let .Some(first_index) = kept_message_index(session) else {
+    let .Some(first_index) = pi_coding_core.first_kept_index(session.messages, session.compactions) else {
         return 0
     }
     messages.push(pi_agent_compaction.compaction_summary_message(session.compactions[session.compactions.len() - 1].summary))
@@ -223,9 +209,9 @@ priv fn CodingApp.context_tokens(app: view CodingApp) -> u64 fails { tui_utils.T
     pi_agent_compaction.estimate_context_tokens(messages, Option.None, prefix_tokens).tokens
 }
 
-priv fn CodingApp.compact_during_turn(mut app: CodingApp) -> CompactionOutcome needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
+priv fn CodingApp.compact_during_turn(mut app: CodingApp, reason: str) -> CompactionOutcome needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
     let activity = app.activity.clone()
-    app.set_activity("Compacting", pi_tui.runtime_now_ms())
+    app.set_activity("${reason}Auto-compacting... ${app.cancel_hint()}", pi_tui.runtime_now_ms())
     let outcome = app.compact_session("")
     if !(outcome is .Cancelled) {
         app.set_activity(activity, pi_tui.runtime_now_ms())
@@ -236,7 +222,7 @@ priv fn CodingApp.compact_during_turn(mut app: CodingApp) -> CompactionOutcome n
 priv fn CodingApp.compact_session(mut app: CodingApp, instructions: str) -> CompactionOutcome needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
     app.summarize_session(instructions) catch {
         tui_utils.TextReleased { .. } => {
-            app.ui.add_error_message("Could not compact the conversation. ${tui_utils.TextReleased {}.message()}")
+            app.ui.add_error_message("Compaction failed: ${tui_utils.TextReleased {}.message()}")
             CompactionOutcome.Failed
         },
     }
@@ -255,11 +241,11 @@ priv fn CodingApp.summarize_session(mut app: CodingApp, instructions: str) -> Co
     let usage = pi_provider.TokenUsage {}
     let summary = app.stream_summary(messages, plan, instructions, mut usage) catch {
         pi_agent_compaction.SummaryError.Aborted => {
-            app.ui.add_system_message("Compaction cancelled")
+            app.ui.add_error_message("Compaction cancelled")
             return CompactionOutcome.Cancelled
         },
         error => {
-            app.ui.add_error_message("Could not compact the conversation. ${error.describe()}")
+            app.ui.add_error_message("Compaction failed: ${error.describe()}")
             return CompactionOutcome.Failed
         },
     }
@@ -270,8 +256,7 @@ priv fn CodingApp.summarize_session(mut app: CodingApp, instructions: str) -> Co
     app.session.total_cost_usd += usage.cost_usd
     app.compaction_feature.usage = Option.None
     app.persist_session()
-    let tokens_after = app.context_tokens()?
-    app.ui.add_system_message("Compacted the conversation from about ${tokens_before} to ${tokens_after} tokens")
+    app.rebuild_transcript(true)
     if app.session_save_failed {
         app.ui.add_error_message("The compacted session could not be saved")
     }
@@ -286,8 +271,8 @@ pub fn CodingApp.stream_summary_request(mut app: CodingApp, request: pi_provider
         |event: Option<pi_provider.ProviderEvent>| -> bool {
             let _ = app.refresh_dimensions()
             let now_ms = pi_tui.runtime_now_ms()
-            if event is .Some(received) && received is .Retry { attempt, message } {
-                app.ui.flash("Retry ${attempt}: ${message}", now_ms)
+            if event is .Some(received) {
+                app.show_retry_state(received, now_ms)
             }
             app.stream_tick(now_ms)
         },

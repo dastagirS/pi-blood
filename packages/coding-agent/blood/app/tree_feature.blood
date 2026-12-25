@@ -1,0 +1,365 @@
+namespace pi_coding_agent
+
+priv const ENTRY_TEXT_BYTES: u64 = 800
+priv const ENTRY_TEXT_CHARS: u64 = 200
+priv const ERROR_TEXT_CHARS: u64 = 80
+priv const COMMAND_CHARS: u64 = 50
+priv const ARGUMENT_CHARS: u64 = 40
+
+priv fn first_chars(text: str, chars_max: u64) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == chars_max {
+            break
+        }
+        std.text.push_char(mut out, c)
+        count += 1
+    }
+    out
+}
+
+priv fn entry_line(text: str) -> str {
+    let line: str = ""
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7F && c <= 0x9F) {
+            line.push(" ")
+        } else {
+            std.text.push_char(mut line, c)
+        }
+    }
+    line.trim()
+}
+
+priv fn read_range(arguments: std.json.Value) -> str {
+    let offset: Option<u64> = if arguments.get_view("offset") is .Some(value) { value.as_u64() } else { Option.None }
+    let limit: Option<u64> = if arguments.get_view("limit") is .Some(value) { value.as_u64() } else { Option.None }
+    if offset.is_none() && limit.is_none() {
+        return ""
+    }
+    let start = offset ?? 1
+    match limit {
+        Option.Some(count) => ":$start-${start + count.saturating_sub(1)}",
+        Option.None => ":$start",
+    }
+}
+
+priv fn tool_call_text(name: str, arguments_json: str, home: str) -> str {
+    let arguments = std.json.Value.parse(arguments_json) ?? std.json.Value.Null
+    let path = short_home(json_text(arguments, "path"), home)
+    let text = match name {
+        "read" => "[read: $path${read_range(arguments)}]",
+        "write" | "edit" => "[$name: $path]",
+        "list" => "[ls: ${if path.is_empty() { "." } else { path }}]",
+        "run_command" => {
+            let command = json_text(arguments, "command")
+            let shown = first_chars(entry_line(command), COMMAND_CHARS)
+            "[bash: $shown${if first_chars(command, COMMAND_CHARS).len() < command.len() { "..." } else { "" }}]"
+        },
+        _ => {
+            let shown = first_chars(arguments_json, ARGUMENT_CHARS)
+            "[$name: $shown${if shown.len() < arguments_json.len() { "..." } else { "" }}]"
+        },
+    }
+    entry_line(text)
+}
+
+priv fn json_text(value: std.json.Value, name: str) -> str {
+    let .Some(found) = value.get_view(name) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn reply_spans(entry: view pi_coding_core.SessionTreeEntry, text: str) -> Vec<pi_coding_ui.UiSpan> {
+    let lead = pi_coding_ui.UiSpan.of("assistant: ", .Success)
+    if !text.is_empty() {
+        return [lead, pi_coding_ui.UiSpan.of(text, .Plain)]
+    }
+    if entry.stop_reason is .Aborted {
+        return [lead, pi_coding_ui.UiSpan.of("(aborted)", .Muted)]
+    }
+    if !entry.error.is_empty() {
+        return [lead, pi_coding_ui.UiSpan.of(first_chars(entry_line(entry.error), ERROR_TEXT_CHARS), .Error)]
+    }
+    [lead, pi_coding_ui.UiSpan.of("(no content)", .Muted)]
+}
+
+priv fn kept_spans(entry: view pi_coding_core.SessionTreeEntry) -> Vec<pi_coding_ui.UiSpan> {
+    let text = entry_line(entry.text)
+    let shown = match entry.name {
+        "model_change" => "[model: $text]",
+        "thinking_level_change" => "[thinking: $text]",
+        "session_info" => "[title: ${if text.is_empty() { "empty" } else { text }}]",
+        "label" => "[label: ${if text.is_empty() { "(cleared)" } else { text }}]",
+        "context_edit" => "[context edit: $text]",
+        "custom" => "[custom: $text]",
+        _ => "[${entry_line(entry.name)}]",
+    }
+    [pi_coding_ui.UiSpan.of(shown, .Dim)]
+}
+
+priv fn tree_row(entry: view pi_coding_core.SessionTreeEntry, calls: view Map<str, str>) -> pi_coding_ui.UiTreeEntry {
+    let text = first_chars(entry_line(entry.text), ENTRY_TEXT_CHARS)
+    let row = pi_coding_ui.UiTreeEntry { id: entry.id, parent: entry.parent, label: entry_line(entry.label) }
+    match entry.kind {
+        .User => {
+            row.is_user = true
+            row.spans = [pi_coding_ui.UiSpan.of("user: ", .Accent), pi_coding_ui.UiSpan.of(text, .Plain)]
+            row.search_text = "user $text"
+        },
+        .Assistant => {
+            row.is_silent = text.is_empty() && (entry.stop_reason is .Stop | .ToolCalls)
+            row.spans = reply_spans(entry, text)
+            row.search_text = "assistant $text"
+        },
+        .Tool => {
+            row.is_tool = true
+            row.spans = [pi_coding_ui.UiSpan.of(calls.lookup(entry.tool_call_id) ?? "[${entry_line(entry.name)}]", .Muted)]
+            row.search_text = "toolResult $text"
+        },
+        .Shell => {
+            row.spans = [pi_coding_ui.UiSpan.of("[bash]: $text", .Dim)]
+            row.search_text = "bashExecution $text"
+        },
+        .System => {
+            row.spans = [pi_coding_ui.UiSpan.of("[system]", .Dim)]
+            row.search_text = "system $text"
+        },
+        .Custom => {
+            row.spans = [pi_coding_ui.UiSpan.of("[${entry_line(entry.name)}]: ", .CustomLabel), pi_coding_ui.UiSpan.of(text, .Plain)]
+            row.search_text = "${entry.name} $text"
+        },
+        .Compaction => {
+            row.spans = [pi_coding_ui.UiSpan.of("[compaction: ${(entry.tokens + 500) / 1_000}k tokens]", .BorderAccent)]
+            row.search_text = "compaction"
+        },
+        .BranchSummary => {
+            row.spans = [pi_coding_ui.UiSpan.of("[branch summary]: ", .Warning), pi_coding_ui.UiSpan.of(text, .Plain)]
+            row.search_text = "branch summary $text"
+        },
+        .Kept => {
+            row.is_silent = entry.name == "usage"
+            row.is_setting = true
+            row.spans = kept_spans(entry)
+            row.search_text = "${entry.name.replace("_", " ")} $text"
+        },
+        .Damaged => {
+            row.spans = [pi_coding_ui.UiSpan.of("[damaged entry]", .Error)]
+            row.search_text = "damaged"
+        },
+    }
+    row
+}
+
+priv fn label_time(at_ms: u64) -> str needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: at_ms.to_i64() * 1_000_000 }
+    let shown = std.time.local(at) catch { std.sys.IoError { .. } => std.time.utc(at) }
+    let now = std.time.local(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => std.time.utc(std.sys.Clock.wall()) }
+    let time = std.time.format_civil(shown, "%H:%M")
+    if shown.date == now.date {
+        return time
+    }
+    let day = "${std.time.format_civil(shown, "%m/%d")} $time"
+    if shown.date.year == now.date.year { day } else { "${std.time.format_civil(shown, "%y")}/$day" }
+}
+
+priv fn CodingApp.read_tree(mut app: CodingApp) -> Option<pi_coding_core.SessionTree> needs { std.sys.Fs } {
+    let read: Result<pi_coding_core.SessionTree, str> = try {
+        Result.Ok(app.store.tree(app.session.id, ENTRY_TEXT_BYTES)?)
+    } catch {
+        error => Result.Err(error.message()),
+    }
+    match move read {
+        Result.Ok(tree) => Option.Some(tree),
+        Result.Err(reason) => {
+            app.ui.add_error_message("Could not read the session tree: $reason")
+            Option.None
+        },
+    }
+}
+
+pub fn CodingApp.show_tree(mut app: CodingApp, selected: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if app.session.messages.is_empty() && !app.holds_session(app.session.id) {
+        app.ui.show_status("No entries in session")
+        return
+    }
+    if !app.can_move_in_tree() {
+        return
+    }
+    let .Some(tree) = app.read_tree() else { return }
+    if tree.entries.is_empty() {
+        app.ui.show_status("No entries in session")
+        return
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let calls = Map.new<str, str>()
+    let entries = Vec.with_capacity<pi_coding_ui.UiTreeEntry>(tree.entries.len())
+    for entry in tree.entries {
+        for call in entry.tool_calls {
+            calls.insert(call.id.clone(), tool_call_text(call.name, call.arguments_json, home))
+        }
+        let row = tree_row(entry, calls)
+        if !row.label.is_empty() {
+            row.label_time = label_time(entry.label_at_ms)
+        }
+        entries.push(row)
+    }
+    app.ui.show_tree(pi_coding_ui.UiTree {
+        id: TREE_REQUEST.clone(),
+        entries,
+        leaf: tree.leaf,
+        selected,
+        filter: match app.setting_text("treeFilterMode") ?? "" {
+            "no-tools" => .NoTools,
+            "user-only" => .UserOnly,
+            "labeled-only" => .LabeledOnly,
+            "all" => .All,
+            _ => .Default,
+        },
+    })
+}
+
+priv fn entry_of(tree: view pi_coding_core.SessionTree, id: u64) -> Option<pi_coding_core.SessionTreeEntry> {
+    for entry in tree.entries {
+        if entry.id == id {
+            return Option.Some(entry.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn CodingApp.chosen_entry(mut app: CodingApp, choice: str) -> Option<(pi_coding_core.SessionTreeEntry, u64)> needs { std.sys.Fs } {
+    let id = std.num.parse_u64(choice) ?? 0
+    let tree = app.read_tree()?
+    let found = entry_of(tree, id)
+    if found is .Some(entry) {
+        return Option.Some((entry.clone(), tree.leaf))
+    }
+    app.ui.add_error_message("That entry is no longer in the session")
+    Option.None
+}
+
+priv fn CodingApp.full_entry_text(mut app: CodingApp, id: u64) -> str needs { std.sys.Fs } {
+    try { app.store.entry_text(app.session.id, id)? } catch {
+        error => {
+            app.ui.add_error_message("Could not read the entry: ${error.message()}")
+            ""
+        },
+    }
+}
+
+pub fn CodingApp.move_in_tree(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some((entry, leaf)) = app.chosen_entry(choice) else { return }
+    let goes_back = entry.kind is .User | .Custom
+    if entry.id == leaf && !goes_back {
+        app.ui.show_status("Already at this point")
+        return
+    }
+    if !app.can_move_in_tree() {
+        return
+    }
+    let prompt = if goes_back { app.full_entry_text(entry.id) } else { "" }
+    let target = if goes_back { entry.parent } else { entry.id }
+    let moved = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<pi_coding_core.AgentSession, str>>(app.session_feature.writer) { mut writer =>
+        try {
+            writer.move_leaf(target, now_ms)?
+            Result.Ok(writer.session()?)
+        } catch {
+            error => Result.Err(error.message()),
+        }
+    }
+    match move moved {
+        Option.Some(Result.Ok(session)) => {
+            session.id = app.session.id.clone()
+            app.show_session(session, now_ms)
+            if !prompt.is_empty() && app.ui.editor_is_blank() {
+                app.ui.set_editor_text(prompt)
+            }
+            app.ui.show_status("Navigated to selected point")
+        },
+        Option.Some(Result.Err(reason)) => app.ui.add_error_message("Could not change the branch: $reason"),
+        Option.None => app.ui.add_error_message("Could not change the branch: $WRITER_LOST"),
+    }
+}
+
+pub fn CodingApp.run_tree_action(mut app: CodingApp, request: pi_coding_ui.UiPickerAction, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let id = std.num.parse_u64(request.value) ?? 0
+    if request.action == pi_coding_ui.TREE_COPY_ACTION {
+        let text = app.full_entry_text(id)
+        if text.trim_view().is_empty() {
+            app.ui.add_error_message("Selected entry has no text to copy")
+        } else {
+            let _ = app.ui.screen.copy_text_to_clipboard(text, now_ms)
+            app.ui.show_status("Copied selected message to clipboard")
+        }
+        return
+    }
+    let label = one_line(request.query)
+    let saved = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<(), str>>(app.session_feature.writer) { mut writer =>
+        try {
+            writer.set_label(id, label, unix_ms())?
+            Result.Ok(())
+        } catch {
+            error => Result.Err(error.message()),
+        }
+    }
+    match saved {
+        Option.Some(Result.Ok(_)) => app.ui.set_tree_label(id, label, label_time(unix_ms())),
+        Option.Some(Result.Err(reason)) => app.ui.add_error_message("Could not save the label: $reason"),
+        Option.None => app.ui.add_error_message("Could not save the label: $WRITER_LOST"),
+    }
+}
+
+pub fn CodingApp.show_fork(mut app: CodingApp) needs { std.sys.Fs } {
+    app.persist_session()
+    let options = Vec.new<pi_coding_ui.UiPickerOption>()
+    if !app.session.messages.is_empty() {
+        let .Some(tree) = app.read_tree() else { return }
+        for entry in tree.entries {
+            if entry.kind == .User && !entry.text.is_empty() {
+                options.push(pi_coding_ui.UiPickerOption { value: "${entry.id}", label: entry_line(entry.text) })
+            }
+        }
+    }
+    if options.is_empty() {
+        app.ui.show_status("No messages to fork from")
+        return
+    }
+    app.ui.show_picker(pi_coding_ui.UiPicker {
+        id: FORK_REQUEST.clone(),
+        parts: [
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Line { spans: [pi_coding_ui.UiSpan.bold("Fork from Message", .Plain)], padding: 1 },
+            pi_coding_ui.UiPart.text("Select a user message to copy the active path up to that point into a new session", .Muted, 1),
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Border(.Border),
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Body,
+            pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.Border(.Border),
+        ],
+        rows: .Messages,
+        selected: options[options.len() - 1].value.clone(),
+        options,
+    })
+}
+
+pub fn CodingApp.fork_from(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some((entry, _)) = app.chosen_entry(choice) else { return }
+    let prompt = app.full_entry_text(entry.id)
+    app.persist_session()
+    let new_id = unique_session_id(app.store, now_ms + 1)
+    let failure: Option<str> = try {
+        let _ = app.store.fork(app.session.id, entry.parent, new_id, now_ms)?
+        Option.None
+    } catch {
+        error => Option.Some(error.message()),
+    }
+    if failure is .Some(reason) {
+        app.ui.add_error_message("Could not fork the session: $reason")
+        return
+    }
+    if app.switch_session(new_id, now_ms) {
+        app.ui.set_editor_text(prompt)
+        app.ui.show_status("Forked to new session")
+    }
+}
