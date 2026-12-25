@@ -1,0 +1,84 @@
+namespace pi_coding_agent
+
+priv const RETRY_CANCELLED: str = "Retry cancelled"
+priv const COUNTDOWN_STEP_MS: u64 = 1_000
+
+@derive(Copy, Eq)
+pub struct RetryOptions {
+    pub retries_max: u64 = 0
+    pub base_delay_ms: u64 = 0
+    pub delay_max_ms: u64 = 0
+}
+
+pub fn CodingApp.retry_options(app: view CodingApp) -> RetryOptions needs { std.sys.Env } {
+    let retries_max = if app.setting_flag("retry.enabled") { app.setting_number("retry.maxRetries") ?? 0 } else { 0 }
+    RetryOptions {
+        retries_max: pi_provider.max_retries_override() ?? retries_max,
+        base_delay_ms: app.setting_number("retry.baseDelayMs") ?? 0,
+        delay_max_ms: app.setting_number("retry.maxAgentDelayMs") ?? 0,
+    }
+}
+
+pub fn CodingApp.retry_reply(mut app: CodingApp, result: view pi_provider.ProviderStreamResult, message: str) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if app.abort_requested || app.exit_requested {
+        app.fail_retries(RETRY_CANCELLED)
+        return false
+    }
+    let options = app.retry_options()
+    let can_pass = result.retryable && !pi_agent_compaction.is_context_overflow(app.config.provider, result)
+    if !can_pass || app.retry_attempt >= options.retries_max {
+        app.fail_retries(message)
+        return false
+    }
+    app.retry_attempt += 1
+    app.omit_last_message()
+    if app.wait_for_retry(options, app.retry_attempt) {
+        return true
+    }
+    app.fail_retries(RETRY_CANCELLED)
+    false
+}
+
+pub fn CodingApp.fail_retries(mut app: CodingApp, reason: str) {
+    if app.retry_attempt > 0 {
+        app.ui.add_error_message("Retry failed after ${app.retry_attempt} attempts: $reason")
+        app.retry_attempt = 0
+    }
+}
+
+pub fn CodingApp.stopped_reply(app: view CodingApp) -> str {
+    match app.retry_attempt {
+        0 => ABORTED_REPLY,
+        1 => "Aborted after 1 retry attempt",
+        _ => "Aborted after ${app.retry_attempt} retry attempts",
+    }
+}
+
+pub fn CodingApp.wait_for_retry(mut app: CodingApp, options: RetryOptions, attempt: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let started_ms = pi_tui.runtime_now_ms()
+    let end_ms = started_ms.saturating_add(pi_provider.backoff_ms(options.base_delay_ms, options.delay_max_ms, attempt))
+    let now_ms = started_ms
+    let shown_seconds: Option<u64> = Option.None
+    while now_ms < end_ms {
+        let left_ms = end_ms - now_ms
+        let seconds = left_ms / COUNTDOWN_STEP_MS + (if left_ms % COUNTDOWN_STEP_MS > 0 { 1 } else { 0 })
+        if shown_seconds != Option.Some(seconds) {
+            shown_seconds = Option.Some(seconds)
+            app.ui.show_retry("Retrying (${attempt}/${options.retries_max}) in ${seconds}s... ${app.cancel_hint()}")
+        }
+        let _ = app.refresh_dimensions()
+        if !app.stream_tick(now_ms) {
+            break
+        }
+        let next_step_ms = left_ms - (seconds - 1) * COUNTDOWN_STEP_MS
+        let timeout_ms = std.num.min<u64>(app.next_poll_timeout_ms(now_ms).to_u64(), next_step_ms)
+        match runtime_poll_readable(0, timeout_ms.to_i32()) {
+            Option.Some(true) => if !app.read_input_chunk(pi_tui.runtime_now_ms()) { app.finish_exit(0) },
+            Option.Some(false) => (),
+            Option.None => app.finish_exit(1),
+        }
+        now_ms = pi_tui.runtime_now_ms()
+    }
+    app.ui.end_retry()
+    app.stream_tick(now_ms)
+}

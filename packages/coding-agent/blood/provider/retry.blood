@@ -1,0 +1,271 @@
+namespace pi_provider
+
+priv const LIMIT_ERRORS: [str; 14] = [
+    r#"GoUsageLimitError"#,
+    r#"FreeUsageLimitError"#,
+    r#"Monthly usage limit reached"#,
+    r#"available balance"#,
+    r#"insufficient_quota"#,
+    r#"out of budget"#,
+    r#"quota exceeded"#,
+    r#"billing"#,
+    r#"subscription_sharing_usage_limit_exceeded"#,
+    r#"subscription_sharing_workplace_individual_usage_limit_exceeded"#,
+    r#""code"\s*:\s*"?1308(?![0-9])"#,
+    r#"reached (?:your monthly|today's) .*?(?:allowance|limit)"#,
+    r#"Monthly Google AI Ultra allowance reached"#,
+    r#"is not available on the Google AI Ultra plan"#,
+]
+
+priv const PASSING_ERRORS: [str; 71] = [
+    r#"overloaded"#,
+    r#"server_busy"#,
+    r#"servers are currently busy"#,
+    r#"currently experiencing high demand"#,
+    r#"model is at capacity"#,
+    r#"admission ceiling"#,
+    r#"rate.?limit"#,
+    r#"too many requests"#,
+    r#"^throttling error:"#,
+    r#"rate increased too quickly"#,
+    r#"(?<![a-z0-9])(?:429|500|502|503|504|520|524|525)(?![a-z0-9])"#,
+    r#"service.?(?:is.?)?(?:temporarily.?)?unavailable"#,
+    r#"provider.?(?:is.?)?temporarily.?unavailable"#,
+    r#"server.?error"#,
+    r#"internal.?error"#,
+    r#"provider.?returned.?(?:an.?)?error"#,
+    r#""type"\s*:\s*"api_error""#,
+    r#"exceeded request buffer limit while retrying upstream"#,
+    r#"unable to forward upstream"#,
+    r#"upstream.?request.?failed"#,
+    r#"upstream_stream_read_error"#,
+    r#"stream was interrupted"#,
+    r#"http/?2 stream failed"#,
+    r#"upstream.?sse.?stream.?failed"#,
+    r#"network.?error"#,
+    r#"connection.?error"#,
+    r#"connection.?refused"#,
+    r#"connection.?lost"#,
+    r#"connection.?closed"#,
+    r#"other side closed"#,
+    r#"fetch failed"#,
+    r#"request to \S+ failed, reason:"#,
+    r#"getaddrinfo"#,
+    r#"(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?![a-z0-9_])"#,
+    r#"connection reset by peer"#,
+    r#"ENOTFOUND"#,
+    r#"EAI_AGAIN"#,
+    r#"upstream.?connect"#,
+    r#"reset before headers"#,
+    r#"socket hang up"#,
+    r#"socket connection was closed"#,
+    r#"timed? out"#,
+    r#"timeout"#,
+    r#"terminated"#,
+    r#"schema_enforcement_failed"#,
+    r#"websocket.?closed"#,
+    r#"websocket.?error"#,
+    r#"websocket.?connection.?limit.?reached"#,
+    r#"ended without"#,
+    r#"stream ended before message_stop"#,
+    r#"stream ended before a terminal response event"#,
+    r#"http2 request did not get a response"#,
+    r#"provider finish_reason: error"#,
+    r#"provider stopped with: error"#,
+    r#"provider stopped with: malformed_response"#,
+    r#"returned an empty response"#,
+    r#"stopped before completing the response"#,
+    r#"stream disconnected before completion"#,
+    r#"cut short after the reply had begun"#,
+    r#"ended the response before it was complete"#,
+    r#"connection to the provider was reset"#,
+    r#"reported a failure while generating the response"#,
+    r#"pending stream has been canceled"#,
+    r#"retry delay"#,
+    r#"you can retry your request"#,
+    r#"try your request again"#,
+    r#"please retry your request"#,
+    r#"repeat the request later"#,
+    r#"ResourceExhausted"#,
+    r#"subscription_sharing_usage_unavailable"#,
+    r#"subscription_sharing_user_unavailable"#,
+]
+
+priv const MONTH_NAMES: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+priv const RESEND_BASE_DELAY_MS: u64 = 500
+priv const RESEND_DELAY_MAX_MS: u64 = 8_000
+priv const RESEND_WAIT_SLICE_MS: u64 = 25
+priv const MS_PER_SECOND: u64 = 1_000
+
+@derive(Copy)
+priv struct ResendPolicy {
+    max_retries: u64 = 0
+    base_delay_ms: u64 = RESEND_BASE_DELAY_MS
+    delay_max_ms: u64 = RESEND_DELAY_MAX_MS
+    server_delay_max_ms: u64 = 0
+}
+
+priv struct Refusal {
+    status_code: u16 = 0
+    should_retry: str = ""
+    retry_after_ms: str = ""
+    retry_after: str = ""
+}
+
+priv struct ProviderAttempt {
+    result: ProviderStreamResult
+    refusal: Option<Refusal> = .None
+}
+
+priv fn matches_any(patterns: [str], text: str) -> bool {
+    try {
+        regex.compile_pcre_with(std.text.join(patterns.to_vec(), "|"), regex.PcreOptions { case_insensitive: true, need_captures: false })?.is_match(text)
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+priv fn is_limit_error(text: str) -> bool {
+    matches_any(LIMIT_ERRORS, text)
+}
+
+pub fn is_retryable_error(text: str) -> bool {
+    !is_limit_error(text) && matches_any(PASSING_ERRORS, text)
+}
+
+priv fn is_retryable_client_error(error: http.ClientError) -> bool {
+    is_retryable_error(match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. } | http.RequestError.Tls { .. } => "Connection error.",
+            http.RequestError.Dns { .. } => "getaddrinfo",
+            http.RequestError.Timeout { .. } => "Request timed out.",
+            http.RequestError.Transport { .. } | http.RequestError.BodyRead { .. } => "terminated",
+            _ => "",
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => "$status",
+            http.ResponseError.Decode { .. } | http.ResponseError.Malformed { .. } => "terminated",
+            http.ResponseError.BodyTooLarge { .. } => "",
+        },
+    })
+}
+
+priv fn refusal_of(stream: http.HttpStream) -> Refusal {
+    Refusal {
+        status_code: stream.status(),
+        should_retry: stream.header("x-should-retry") ?? "",
+        retry_after_ms: stream.header("retry-after-ms") ?? "",
+        retry_after: stream.header("retry-after") ?? "",
+    }
+}
+
+priv fn Refusal.is_resent(refusal: view Refusal) -> bool {
+    match refusal.should_retry {
+        "true" => true,
+        "false" => false,
+        _ => refusal.status_code == 0 || refusal.status_code == 408 || refusal.status_code == 409 || refusal.status_code == 429 || refusal.status_code >= 500,
+    }
+}
+
+priv fn finite_number(text: str) -> Option<f64> {
+    let value = std.num.parse_f64(text.trim()) catch { std.Malformed { .. } => return .None }
+    if value.is_finite() { .Some(std.num.max<f64>(value, 0.0)) } else { .None }
+}
+
+priv fn http_date_ms(text: str) -> Option<u64> {
+    let parts = text.trim().split(" ")
+    if parts.len() != 6 {
+        return .None
+    }
+    let month: u64 = 0
+    for index in 0..MONTH_NAMES.len() {
+        if parts[2] == MONTH_NAMES[index] {
+            month = index + 1
+        }
+    }
+    let padded = if month < 10 { "0$month" } else { "$month" }
+    let at = std.time.parse_rfc3339("${parts[3]}-$padded-${parts[1]}T${parts[4]}Z") catch { std.Malformed { .. } => return .None }
+    .Some((std.num.max<i64>(at.ns / 1_000_000, 0)).to_u64())
+}
+
+priv fn server_delay_ms(refusal: view Refusal, wall_ms: u64) -> Option<u64> {
+    if finite_number(refusal.retry_after_ms) is .Some(delay_ms) {
+        return .Some(delay_ms.to_u64())
+    }
+    if finite_number(refusal.retry_after) is .Some(seconds) {
+        return .Some((seconds * MS_PER_SECOND.to_f64()).to_u64())
+    }
+    http_date_ms(refusal.retry_after).map { move at_ms => at_ms.saturating_sub(wall_ms) }
+}
+
+pub fn backoff_ms(base_delay_ms: u64, delay_max_ms: u64, attempt: u64) -> u64 {
+    let delay_ms = base_delay_ms
+    let step: u64 = 1
+    while step < attempt && delay_ms > 0 && delay_ms < delay_max_ms {
+        delay_ms = delay_ms.saturating_mul(2)
+        step += 1
+    }
+    std.num.min<u64>(delay_ms, delay_max_ms)
+}
+
+priv fn is_stopped(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() {
+        return true
+    }
+    if cancel is .Some(token) { token.is_cancelled() } else { false }
+}
+
+priv fn wait_to_resend(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    let remaining = delay_ms
+    while remaining > 0 && !is_stopped(cancel) {
+        let slice = std.num.min<u64>(remaining, RESEND_WAIT_SLICE_MS)
+        std.tasks.sleep(std.time.millis(slice.to_i64())) catch { std.tasks.Cancelled { .. } => return false }
+        remaining -= slice
+    }
+    !is_stopped(cancel)
+}
+
+priv fn report_failure(result: view ProviderStreamResult, on_event: ProviderEvent -> bool) {
+    if result.status is .Failed {
+        let _ = on_event(ProviderEvent.Error { message: result.error_message.clone(), retryable: result.retryable, status_code: result.status_code })
+    }
+}
+
+@inline
+priv fn stream_attempts(
+    base_request: view http.ClientRequest,
+    policy: ResendPolicy,
+    cancel: Option<std.tasks.CancelToken>,
+    send: () -> ProviderAttempt,
+) -> ProviderStreamResult needs { std.sys.Clock, std.tasks.Tasks } {
+    let resends_max = std.num.min<u64>(policy.max_retries, MAX_RETRIES_LIMIT)
+    let sent: u64 = 0
+    while !is_stopped(cancel) {
+        let ProviderAttempt { result, refusal } = send()
+        sent += 1
+        result.attempts = sent
+        result.error_message = without_request_secrets(base_request, result.error_message)
+        if !(result.status is .Failed) {
+            return result
+        }
+        let delay_ms: Option<u64> = .None
+        if sent <= resends_max && refusal is .Some(refused) && refused.is_resent() {
+            let wall_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+            let asked_ms = server_delay_ms(refused, wall_ms)
+            if asked_ms is .Some(asked) && policy.server_delay_max_ms > 0 && asked > policy.server_delay_max_ms {
+                let max_seconds = policy.server_delay_max_ms.saturating_add(MS_PER_SECOND - 1) / MS_PER_SECOND
+                result.error_message = "Server requested ${asked.saturating_add(MS_PER_SECOND - 1) / MS_PER_SECOND}s retry delay (max: ${max_seconds}s). ${result.error_message}"
+                result.retryable = is_retryable_error(result.error_message)
+            } else {
+                delay_ms = .Some(asked_ms ?? backoff_ms(policy.base_delay_ms, policy.delay_max_ms, sent))
+            }
+        }
+        let .Some(wait_ms) = delay_ms else {
+            return result
+        }
+        if !wait_to_resend(wait_ms, cancel) {
+            break
+        }
+    }
+    ProviderStreamResult { status: ProviderStatus.Aborted, stop_reason: StopReason.Aborted, attempts: sent }
+}

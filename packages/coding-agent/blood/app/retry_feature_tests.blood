@@ -1,0 +1,277 @@
+namespace pi_coding_agent
+
+priv const RETRY_TEST_CALL: str = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"half an answer","tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"write","arguments":"{\"path\":\"a.txt\",\"content\":\"one\"}"}}]}}]}
+
+"#
+priv const RETRY_TEST_TEXT: str = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"half an answer"}}]}
+
+"#
+priv const RETRY_TEST_USED: str = r#"data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":7}}
+
+"#
+priv const RETRY_TEST_FAST: str = "{\"retry\":{\"baseDelayMs\":1}}"
+
+priv struct RetryRun {
+    requests: Vec<str> = Vec.new<str>()
+    screen: str = ""
+    messages: u64 = 0
+    omitted: Vec<bool> = Vec.new<bool>()
+    saved_omitted: Vec<bool> = Vec.new<bool>()
+    errors: Vec<str> = Vec.new<str>()
+    calls: u64 = 0
+    input_tokens: u64 = 0
+    took_ms: u64 = 0
+    wrote_file: bool = false
+    exits: bool = false
+    last_text: str = ""
+}
+
+priv fn retry_status(status: str, message: str) -> str {
+    let body = "{\"error\":{\"message\":\"$message\"}}"
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn retry_serve(listener: std.os.Fd, replies: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let requests = Vec.new<str>()
+    let idle: u64 = 0
+    while idle < LOGIN_TEST_ROUNDS && requests.len() < QUESTION_REQUESTS_MAX {
+        let is_stopped = try {
+            let peer = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.set_nonblocking(peer, false)?
+            let received = std.bytes.Bytes.new()
+            for _ in 0..LOGIN_TEST_ROUNDS {
+                if login_request_is_whole(received) || std.sys.Net.recv_upto(peer, mut received, 65_536)? == 0 {
+                    break
+                }
+            }
+            idle = 0
+            let text = std.text.from_utf8_lossy(received.view_of())
+            if text.contains(QUESTION_SERVER_STOP) {
+                true
+            } else {
+                requests.push(text[(std.text.find(text, "\r\n\r\n") ?? 0) + 4..text.len()].clone())
+                std.sys.Net.send(peer, replies[std.num.min<u64>(requests.len(), replies.len()) - 1])?
+                false
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                idle += 1
+                std.sys.Clock.sleep(std.time.Duration { ns: LOGIN_TEST_PAUSE_NS })
+                false
+            },
+        }
+        if is_stopped {
+            return requests
+        }
+    }
+    requests
+}
+
+priv fn retry_run(settings: str, replies: Vec<str>, keys: Vec<str>) -> RetryRun needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { std.sys.IoError } {
+    let raw = [std.bytes.of_str(reply) for reply in replies]
+    retry_run_with(pi_provider.ProviderApi.OpenAiCompletions, settings, raw, keys)?
+}
+
+priv fn retry_run_with(api: pi_provider.ProviderApi, settings: str, replies: Vec<Vec<u8>>, keys: Vec<str>) -> RetryRun needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { std.sys.IoError } {
+    let run = RetryRun {}
+    let listener = login_gateway()?
+    defer std.sys.Net.close_quiet(move listener)
+    let keyboard = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move keyboard)
+    let typing = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(keyboard)?), Option.None)?
+    defer std.sys.Net.close_quiet(move typing)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Fs.make_dir_all("$LOGIN_TEST_ROOT/ws")?
+    std.sys.Fs.make_dir_all("$LOGIN_TEST_ROOT/agent")?
+    let keyboard_fd = keyboard.borrow().raw_fd()
+    provide { QuestionKeys.Script("Retrying (", keys.clone()), QuestionStdio, QuestionPoll(keyboard_fd) } {
+        let app = long_turn_app(port, 200_000)
+        std.sys.write_text("$LOGIN_TEST_ROOT/agent/settings.json", settings)?
+        app.settings_feature.settings.read(pi_provider.auth_dir())
+        app.apply_live_settings()
+        app.config.auto_approve = true
+        app.config.provider.api = api
+        app.config.provider.model.api = api
+        app.record_user_prompt("go", 2)
+        scope {
+            let server = fork { retry_serve(listener, replies) }
+            let started_ms = pi_tui.runtime_now_ms()
+            app.run_agent_turn(3)
+            run.took_ms = pi_tui.runtime_now_ms() - started_ms
+            let _ = long_turn_stop(port)
+            run.requests = std.tasks.Task.join_ok(move server)
+        }
+        assert !app.busy && app.retry_attempt == 0
+        run.messages = app.session.messages.len()
+        run.input_tokens = app.session.total_input_tokens
+        run.last_text = app.last_assistant_text.clone()
+        run.exits = app.exit_requested
+        for message in app.session.messages {
+            run.omitted.push(message.is_omitted)
+            run.calls += message.tool_calls.len()
+            if message.stop_reason is .Error | .Aborted {
+                run.errors.push(message.error.text())
+            }
+        }
+        for message in app.store.load(app.session.id).map({ move session => session.messages.clone() }) ?? Vec.new<pi_coding_core.ConversationMessage>() {
+            run.saved_omitted.push(message.is_omitted)
+        }
+        run.screen = drawn_session(mut app)
+        run.wrote_file = std.sys.Fs.exists("$LOGIN_TEST_ROOT/ws/a.txt")?
+    }
+    run
+}
+
+test "a reply dropped after partial text or a tool call is asked for again without it" {
+    for part in [RETRY_TEST_TEXT, RETRY_TEST_CALL] {
+        provide { LoginFeatureHost } {
+            let run = retry_run(RETRY_TEST_FAST, [order_reply("$part$RETRY_TEST_USED"), order_reply(ORDER_END)], [])?
+            assert run.requests.len() == 2 && !run.requests[1].contains("half an answer") && answered_calls(run.requests[1])? == []
+            assert !run.wrote_file && run.calls == 0 && run.last_text == "done"
+            assert run.omitted == [false, true, false] && run.saved_omitted == run.omitted
+            assert run.errors == ["Stream ended without finish_reason"]
+            assert run.screen.split("half an answer").len() == 2 && run.screen.contains("Error: Stream ended without finish_reason")
+            assert !run.screen.contains("Retry failed") && !run.screen.contains("use /bug")
+            assert run.input_tokens == 100
+        }
+    }
+}
+
+test "a server that always fails gets one request and three retries before and after output" {
+    for reply in [retry_status("500 Internal Server Error", "boom"), order_reply(RETRY_TEST_TEXT), order_reply(RETRY_TEST_CALL)] {
+        provide { LoginFeatureHost } {
+            let run = retry_run(RETRY_TEST_FAST, [reply.clone()], [])?
+            assert run.requests.len() == 4 && run.errors.len() == 4 && !run.wrote_file
+            assert run.requests[3] == run.requests[0]
+            assert run.omitted == [false, true, true, true, false] && run.saved_omitted == run.omitted
+            assert run.screen.contains("Error: Retry failed after 3 attempts: ")
+        }
+    }
+}
+
+test "limits refusals and other lasting errors are not retried" {
+    let ended = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n"
+    for reply in [
+        retry_status("429 Too Many Requests", "You exceeded your current quota, please check your plan and billing details"),
+        retry_status("429 Too Many Requests", "insufficient_quota"),
+        retry_status("400 Bad Request", "The mock refused this request"),
+        order_reply("$RETRY_TEST_TEXT$ended"),
+    ] {
+        provide { LoginFeatureHost } {
+            let run = retry_run(RETRY_TEST_FAST, [reply.clone()], [])?
+            assert run.requests.len() == 1 && run.omitted == [false, false]
+            assert !run.screen.contains("Retry failed")
+        }
+    }
+}
+
+priv fn retry_frame(kind: str, payload: str) -> std.bytes.Bytes {
+    let headers = std.bytes.Bytes.new()
+    for (name, value) in [(":message-type", "event"), (":event-type", kind.clone())] {
+        headers.push_byte(name.len().to_u8())
+        headers.push_str(name)
+        headers.push_byte(7)
+        headers.push_u16_be(value.len().to_u16())
+        headers.push_str(value)
+    }
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be((headers.len() + payload.len() + 16).to_u32())
+    frame.push_u32_be(headers.len().to_u32())
+    frame.push_u32_be(std.hash.crc32(frame.view_of()))
+    frame.push_bytes(headers.view_of())
+    frame.push_str(payload)
+    frame.push_u32_be(std.hash.crc32(frame.view_of()))
+    frame
+}
+
+test "bedrock gets four requests in all and one when retries are off" {
+    let dropped = std.bytes.Bytes.new()
+    dropped.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: 9999\r\nConnection: close\r\n\r\n")
+    dropped.push_bytes(retry_frame("messageStart", "{\"role\":\"assistant\"}").view_of())
+    dropped.push_bytes(retry_frame("contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"half an answer\"}}").view_of())
+    let refused = std.bytes.of_str(retry_status("503 Service Unavailable", "boom"))
+    for (reply, is_shown) in [(refused, false), (std.bytes.Bytes.into_vec(move dropped), true)] {
+        for (settings, requests) in [(RETRY_TEST_FAST.clone(), 4u64), ("{\"retry\":{\"enabled\":false}}", 1u64)] {
+            provide { LoginFeatureHost } {
+                std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIATEST")
+                std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "test-key")
+                let run = retry_run_with(pi_provider.ProviderApi.BedrockConverseStream, settings, [reply.clone()], [])?
+                std.test.assert_msg(run.requests.len() == requests && run.errors.len() == requests, "$settings: ${run.requests.len()} requests, ${std.text.join(run.errors, " / ")}")
+                assert run.screen.contains("half an answer") == is_shown
+            }
+        }
+    }
+}
+
+test "retry settings change the number and the delay" {
+    let failing = retry_status("500 Internal Server Error", "boom")
+    for (settings, requests, took_ms_min) in [
+        ("{\"retry\":{\"enabled\":false}}", 1u64, 0u64),
+        ("{\"retry\":{\"maxRetries\":0}}", 1u64, 0u64),
+        ("{\"retry\":{\"maxRetries\":2,\"baseDelayMs\":100}}", 3u64, 300u64),
+        ("{\"retry\":{\"maxRetries\":3,\"baseDelayMs\":9000,\"maxAgentDelayMs\":50}}", 4u64, 150u64),
+        ("{\"retry\":{\"maxRetries\":1,\"baseDelayMs\":1,\"provider\":{\"maxRetries\":1}}}", 4u64, 0u64),
+    ] {
+        provide { LoginFeatureHost } {
+            let run = retry_run(settings, [failing.clone()], [])?
+            std.test.assert_msg(run.requests.len() == requests && run.took_ms >= took_ms_min && run.took_ms < took_ms_min + 5_000, "$settings: ${run.requests.len()} requests in ${run.took_ms} ms")
+        }
+    }
+}
+
+test "the count starts again after a reply that ended well" {
+    provide { LoginFeatureHost } {
+        let failing = retry_status("500 Internal Server Error", "boom")
+        let calling = question_calls([("list", "{\"path\":\".\"}")], "tool_calls")
+        let run = retry_run("{\"retry\":{\"baseDelayMs\":1,\"maxRetries\":2}}", [failing.clone(), failing.clone(), calling, failing.clone(), failing, order_reply(ORDER_END)], [])?
+        assert run.requests.len() == 6 && run.last_text == "done" && !run.screen.contains("Retry failed")
+    }
+}
+
+test "escape and ctrl+d end the wait at once and send nothing more" {
+    let failing = order_reply(RETRY_TEST_TEXT)
+    for (keys, exits) in [("\u{1b}[27u", false), ("\u{04}", true)] {
+        provide { LoginFeatureHost } {
+            let run = retry_run("{\"retry\":{\"baseDelayMs\":60000}}", [failing.clone()], [keys.clone()])?
+            assert run.requests.len() == 1 && run.took_ms < 2_000 && run.exits == exits
+            assert run.screen.contains("Error: Retry failed after 1 attempts: Retry cancelled")
+            assert run.omitted == [false, true] && run.saved_omitted == run.omitted
+        }
+    }
+}
+
+test "the word aborted from a server is not a stop and a stop is never retried" {
+    assert !pi_provider.is_retryable_error("Request was aborted")
+    provide { LoginFeatureHost } {
+        let app = long_turn_app(1, 200_000)
+        app.abort_requested = true
+        let stopped = pi_provider.ProviderStreamResult { status: pi_provider.ProviderStatus.Failed, stop_reason: pi_provider.StopReason.Error, retryable: true, error_message: "terminated: aborted" }
+        assert !app.retry_reply(stopped, stopped.error_message) && app.retry_attempt == 0
+    }
+}
+
+test "a failed summary is asked for again and shows its errors only for a compaction" {
+    for shows_errors in [true, false] {
+        provide { LoginFeatureHost, QuestionKeys.Script("Retrying (", []), QuestionPoll(-1) } {
+            let listener = login_gateway()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let app = long_turn_app(port, 200_000)
+            std.sys.Fs.make_dir_all("$LOGIN_TEST_ROOT/agent")?
+            std.sys.write_text("$LOGIN_TEST_ROOT/agent/settings.json", RETRY_TEST_FAST)?
+            app.settings_feature.settings.read(pi_provider.auth_dir())
+            app.begin_busy("Compacting", 2)
+            let replies: Vec<Vec<u8>> = [std.bytes.of_str(retry_status("500 Internal Server Error", "boom")), std.bytes.of_str(order_reply(ORDER_END))]
+            scope {
+                let server = fork { retry_serve(listener, replies) }
+                let request = pi_provider.ProviderRequest { messages: [pi_provider.ProviderMessage { content: "sum up" }], timeout_ms: 5_000 }
+                let result = app.stream_summary_request(request, shows_errors)
+                let _ = long_turn_stop(port)
+                assert std.tasks.Task.join_ok(move server).len() == 2
+                assert result.status is .Ok && result.text == "done"
+            }
+            assert drawn_session(mut app).contains("Error: HTTP 500: boom") == shows_errors
+        }
+    }
+}

@@ -33,7 +33,6 @@ priv const anthropic_CLAUDE_CODE_TOOLS: [str; 17] = [
 priv const anthropic_DEFAULT_MODEL_ID: str = "claude-sonnet-4-5"
 priv const anthropic_DEFAULT_MAX_TOKENS: u64 = 4096u64
 priv const anthropic_MAX_TIMEOUT_MS: u64 = 3_600_000u64
-priv const anthropic_RETRY_SLICE_MS: u64 = 25u64
 priv const anthropic_MAX_BLOCKS: u64 = 512u64
 
 @derive(Copy, Eq)
@@ -58,7 +57,6 @@ priv struct AnthropicStreamState {
     error_message: str = ""
     saw_message_start: bool = false
     saw_message_stop: bool = false
-    emitted: bool = false
     own_tool_names: Vec<str> = Vec.new<str>()
     reply: ReplyDetails = ReplyDetails {}
 }
@@ -74,14 +72,8 @@ priv enum AnthropicBodyRead {
     Aborted,
 }
 
-priv struct AnthropicAttempt {
-    result: ProviderStreamResult,
-    emitted: bool,
-}
-
 priv struct AnthropicErrorPayload {
     message: str = ""
-    kind: str = ""
 }
 
 priv struct AnthropicErrorReport {
@@ -127,8 +119,6 @@ priv fn anthropic_stream_at(
     }
     let plan: AnthropicPlan = anthropic_plan(config, request)
     let reply: ReplyDetails = new_reply(config, request, if plan.thinking is .Managed { effort } { effort } else { "" })
-    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
-    let max_attempts: u64 = max_retries_capped + 1u64
 
     let payload: str = anthropic_encode_request(config, request, plan, claude_code) catch {
         std.json.Bad { .. } => {
@@ -169,17 +159,8 @@ priv fn anthropic_stream_at(
         },
     }
 
-    let attempt: u64 = 0u64
-    loop {
-        if anthropic_cancel_requested(cancel) {
-            return ProviderStreamResult {
-                status: ProviderStatus.Aborted,
-                stop_reason: StopReason.Aborted,
-                attempts: attempt,
-            }
-        }
-        attempt += 1u64
-        let outcome: AnthropicAttempt = anthropic_run_attempt(
+    let result: ProviderStreamResult = stream_attempts(base_request, ResendPolicy { max_retries: request.max_retries, server_delay_max_ms: config.max_retry_delay_ms }, cancel) {
+        anthropic_run_attempt(
             base_request,
             own_tool_names,
             reply,
@@ -188,49 +169,9 @@ priv fn anthropic_stream_at(
             cancel,
             on_event,
         )
-        let emitted: bool = outcome.emitted
-        let result: ProviderStreamResult = outcome.result
-        result.error_message = without_request_secrets(base_request, result.error_message)
-        result.attempts = attempt
-        let failed: bool = match result.status {
-            ProviderStatus.Failed => true,
-            _ => false,
-        }
-        if !failed {
-            return result
-        }
-        let retryable: bool = result.retryable
-        let status_code: u16 = result.status_code
-        let error_message: str = result.error_message.clone()
-        if !retryable || emitted || attempt >= max_attempts {
-            let _ = on_event(ProviderEvent.Error {
-                message: error_message.clone(),
-                retryable,
-                status_code,
-            })
-            return result
-        }
-        let next_attempt: u64 = attempt + 1u64
-        let delay_ms: u64 = anthropic_retry_delay_ms(attempt)
-        let retry_message: str = anthropic_retry_message(status_code, error_message, delay_ms)
-        if !on_event(ProviderEvent.Retry {
-            attempt: next_attempt,
-            message: retry_message,
-        }) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
-        if !anthropic_wait_retry(delay_ms, cancel) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
     }
+    report_failure(result, on_event)
+    result
 }
 
 priv fn anthropic_endpoint(base_url: str) -> str {
@@ -654,60 +595,6 @@ priv fn anthropic_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> boo
     }
 }
 
-priv fn anthropic_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
-    if anthropic_cancel_requested(cancel) {
-        return false
-    }
-    let remaining: u64 = delay_ms
-    while remaining > 0u64 {
-        let slice: u64 = std.num.min<u64>(remaining, anthropic_RETRY_SLICE_MS)
-        let waited: Result<(), std.tasks.Cancelled> = try {
-            std.tasks.sleep(std.time.millis(slice.to_i64()))?
-            Result.Ok { value: () }
-        } catch {
-            error => Result.Err { error },
-        }
-        match waited {
-            Result.Ok { value } => {
-                let _ = value
-            },
-            Result.Err { error } => {
-                let _ = error
-                return false
-            },
-        }
-        if anthropic_cancel_requested(cancel) {
-            return false
-        }
-        remaining -= slice
-    }
-    true
-}
-
-priv fn anthropic_retry_delay_ms(completed_attempt: u64) -> u64 {
-    let delay: u64 = RETRY_BASE_DELAY_MS
-    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
-    let step: u64 = 0u64
-    while step < doublings && delay < RETRY_MAX_DELAY_MS {
-        if delay > RETRY_MAX_DELAY_MS / 2u64 {
-            delay = RETRY_MAX_DELAY_MS
-        } else {
-            delay *= 2u64
-        }
-        step += 1u64
-    }
-    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
-}
-
-priv fn anthropic_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
-    let prefix: str = if status_code == 0u16 {
-        "Retrying Anthropic request"
-    } else {
-        "Retrying Anthropic request after HTTP $status_code"
-    }
-    "$prefix in ${delay_ms}ms: $error_message"
-}
-
 priv fn anthropic_client_error_is_cancelled(error: http.ClientError) -> bool {
     match error {
         http.ClientError.Request { kind, .. } => match kind {
@@ -729,28 +616,6 @@ priv fn anthropic_client_error_message(error: http.ClientError) -> str {
     "Request failed: ${error.describe()}"
 }
 
-priv fn anthropic_client_error_retryable(error: http.ClientError) -> bool {
-    match error {
-        http.ClientError.Request { kind, .. } => match kind {
-            http.RequestError.Connect { .. } => true,
-            http.RequestError.Dns { .. } => true,
-            http.RequestError.Timeout { .. } => true,
-            http.RequestError.Transport { .. } => true,
-            http.RequestError.BodyRead { .. } => true,
-            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
-                http.TlsErrorKind.Handshake => true,
-                http.TlsErrorKind.Closed => true,
-                _ => false,
-            },
-            _ => false,
-        },
-        http.ClientError.Response { status, kind, .. } => match kind {
-            http.ResponseError.Status => http.is_retryable_status(status),
-            _ => false,
-        },
-    }
-}
-
 priv fn anthropic_truncate(text: str, max_bytes: u64) -> str {
     let bytes: [u8] = text
     if bytes.len() <= max_bytes {
@@ -762,7 +627,6 @@ priv fn anthropic_truncate(text: str, max_bytes: u64) -> str {
 
 priv fn anthropic_error_payload_from_cursor(cursor: std.json.Cursor) -> AnthropicErrorPayload fails { std.json.Bad } {
     let message: str = ""
-    let kind: str = ""
     match cursor.kind()? {
         std.json.Kind.Object => {
             match cursor.opt_field("error")? {
@@ -773,10 +637,6 @@ priv fn anthropic_error_payload_from_cursor(cursor: std.json.Cursor) -> Anthropi
                     std.json.Kind.Object => {
                         match error_cursor.opt_str("message")? {
                             Option.Some { value } => message = value,
-                            Option.None => (),
-                        }
-                        match error_cursor.opt_str("type")? {
-                            Option.Some { value } => kind = value,
                             Option.None => (),
                         }
                     },
@@ -790,16 +650,10 @@ priv fn anthropic_error_payload_from_cursor(cursor: std.json.Cursor) -> Anthropi
                     Option.None => (),
                 }
             }
-            if kind.is_empty() {
-                match cursor.opt_str("type")? {
-                    Option.Some { value } => if value != "error" { kind = value },
-                    Option.None => (),
-                }
-            }
         },
         _ => (),
     }
-    AnthropicErrorPayload { message, kind }
+    AnthropicErrorPayload { message }
 }
 
 priv fn anthropic_parse_error_payload(data: str) -> AnthropicErrorPayload {
@@ -817,22 +671,6 @@ priv fn anthropic_parse_error_payload(data: str) -> AnthropicErrorPayload {
             AnthropicErrorPayload {}
         },
     }
-}
-
-priv fn anthropic_error_kind_retryable(kind: str) -> bool {
-    let normalized: str = std.text.lower(kind.trim())
-    normalized == "overloaded_error"
-        || normalized == "rate_limit_error"
-        || normalized == "api_error"
-        || normalized == "internal_server_error"
-        || normalized == "timeout_error"
-}
-
-priv fn anthropic_http_error_retryable(status: u16) -> bool {
-    if status == 529u16 {
-        return true
-    }
-    http.is_retryable_status(status)
 }
 
 priv fn anthropic_format_http_error(status: u16, body: str) -> str {
@@ -867,7 +705,7 @@ priv fn anthropic_format_sse_error(data: str) -> AnthropicErrorReport {
     }
     AnthropicErrorReport {
         message,
-        retryable: anthropic_error_kind_retryable(payload.kind),
+        retryable: is_retryable_error(data),
     }
 }
 
@@ -982,7 +820,6 @@ priv fn anthropic_emit_event(
     event: ProviderEvent,
     on_event: ProviderEvent -> bool,
 ) -> AnthropicDispatch {
-    state.emitted = true
     if on_event(event) {
         AnthropicDispatch.Continue
     } else {
@@ -1340,9 +1177,8 @@ priv fn anthropic_handle_sse_data(
     }
 }
 
-priv fn anthropic_error_attempt(message: str, retryable: bool, status_code: u16) -> AnthropicAttempt {
-    AnthropicAttempt {
-        emitted: false,
+priv fn anthropic_error_attempt(message: str, retryable: bool, status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Failed,
             stop_reason: StopReason.Error,
@@ -1354,9 +1190,8 @@ priv fn anthropic_error_attempt(message: str, retryable: bool, status_code: u16)
     }
 }
 
-priv fn anthropic_aborted_attempt(status_code: u16) -> AnthropicAttempt {
-    AnthropicAttempt {
-        emitted: false,
+priv fn anthropic_aborted_attempt(status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Aborted,
             stop_reason: StopReason.Aborted,
@@ -1387,12 +1222,10 @@ priv fn anthropic_finish_state_attempt(
     error_message: str,
     retryable: bool,
     status_code: u16,
-) -> AnthropicAttempt {
-    let emitted: bool = state.emitted
+) -> ProviderAttempt {
     let AnthropicStreamState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = anthropic_finalize_tool_calls(tool_calls)
-    AnthropicAttempt {
-        emitted,
+    ProviderAttempt {
         result: ProviderStreamResult {
             status,
             stop_reason,
@@ -1482,7 +1315,7 @@ priv fn anthropic_read_sse(
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> AnthropicAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let state: AnthropicStreamState = AnthropicStreamState { own_tool_names: own_tool_names.clone(), reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
@@ -1509,7 +1342,7 @@ priv fn anthropic_read_sse(
                     return anthropic_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
                 }
                 let message: str = anthropic_client_error_message(error)
-                let retryable: bool = anthropic_client_error_retryable(error)
+                let retryable: bool = is_retryable_client_error(error)
                 let error_status: u16 = anthropic_client_error_status(error)
                 return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
             },
@@ -1525,8 +1358,7 @@ priv fn anthropic_read_sse(
         let http.SseEvent { event: event_name, data, .. } = event
         if std.text.eq_ignore_ascii_case(event_name, "error") {
             let report: AnthropicErrorReport = anthropic_format_sse_error(data)
-            let retryable: bool = !state.emitted && report.retryable
-            return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, report.message, retryable, status_code)
+            return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, report.message, report.retryable, status_code)
         }
         if data.len() == 0u64 {
             continue
@@ -1544,8 +1376,7 @@ priv fn anthropic_read_sse(
                 return anthropic_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
             },
             AnthropicDispatch.Error { message, retryable } => {
-                let can_retry: bool = !state.emitted && retryable
-                return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, can_retry, status_code)
+                return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, status_code)
             },
         }
         if state.saw_message_stop {
@@ -1567,7 +1398,7 @@ priv fn anthropic_read_sse(
         } else {
             state.error_message.clone()
         }
-        return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_passing_failure(message), status_code)
+        return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_retryable_error(message), status_code)
     }
     let stop_reason: StopReason = state.stop_reason
     if !on_event(ProviderEvent.Usage { usage: state.usage }) {
@@ -1587,7 +1418,7 @@ priv fn anthropic_run_attempt(
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> AnthropicAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let stream_config: http.StreamConfig = anthropic_stream_config()
     let opened: Result<http.HttpStream, http.ClientError> = try {
         Result.Ok { value: anthropic_open_stream(base_request, cancel, stream_config)? }
@@ -1601,9 +1432,9 @@ priv fn anthropic_run_attempt(
                 return anthropic_aborted_attempt(0u16)
             }
             let message: str = anthropic_client_error_message(error)
-            let retryable: bool = anthropic_client_error_retryable(error)
+            let retryable: bool = is_retryable_client_error(error)
             let status_code: u16 = anthropic_client_error_status(error)
-            return anthropic_error_attempt(message, retryable, status_code)
+            return ProviderAttempt { refusal: .Some(Refusal {}), ..anthropic_error_attempt(message, retryable, status_code) }
         },
     }
     defer http.HttpStream.close(move stream)
@@ -1614,8 +1445,8 @@ priv fn anthropic_run_attempt(
             AnthropicBodyRead.Aborted => return anthropic_aborted_attempt(status_code),
             AnthropicBodyRead.Text { text } => {
                 let message: str = anthropic_format_http_error(status_code, text)
-                let retryable: bool = anthropic_http_error_retryable(status_code)
-                return anthropic_error_attempt(message, retryable, status_code)
+                let retryable: bool = is_retryable_error("$status_code $text")
+                return ProviderAttempt { refusal: .Some(refusal_of(stream)), ..anthropic_error_attempt(message, retryable, status_code) }
             },
         }
     }

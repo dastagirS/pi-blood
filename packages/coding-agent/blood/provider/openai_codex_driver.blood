@@ -1,5 +1,9 @@
 namespace pi_provider
 
+priv const CODEX_USAGE_LIMIT: str = "You have hit your ChatGPT usage limit."
+priv const CODEX_RESEND_BASE_DELAY_MS: u64 = 1_000
+priv const CODEX_USAGE_LIMIT_CODES: [str; 3] = ["usage_limit_reached", "usage_not_included", "rate_limit_exceeded"]
+priv const CODEX_RESENT_ERRORS: [str; 5] = ["rate.?limit", "overloaded", "service.?unavailable", "upstream.?connect", "connection.?refused"]
 priv const CODEX_DEFAULT_BASE_URL: str = "https://chatgpt.com/backend-api"
 priv const CODEX_DEFAULT_MODEL_ID: str = "gpt-5.6-luna"
 priv const CODEX_RESPONSES_PATH: str = "/codex/responses"
@@ -8,10 +12,6 @@ priv const CODEX_JWT_CLAIM_PATH: str = "https://api.openai.com/auth"
 priv const CODEX_JWT_ACCOUNT_FIELD: str = "chatgpt_account_id"
 priv const CODEX_MIN_OUTPUT_TOKENS: u64 = 16u64
 priv const CODEX_MAX_TIMEOUT_MS: u64 = 3_600_000u64
-priv const CODEX_RETRY_SLICE_MS: u64 = 25u64
-priv const CODEX_MAX_RETRY_DELAY_MS: u64 = 60_000u64
-priv const CODEX_MAX_RETRY_AFTER_SECONDS: u64 = 86_400u64
-priv const CODEX_MS_PER_SECOND: u64 = 1_000u64
 priv const CODEX_TOKENS_PER_MILLION: f64 = 1_000_000.0
 priv const CODEX_MAX_OUTPUT_SLOTS: u64 = 512u64
 priv const CODEX_BETA_HEADER: str = "responses=experimental"
@@ -52,7 +52,6 @@ priv struct CodexStreamState {
     usage: TokenUsage = TokenUsage {}
     stop_reason: StopReason = StopReason.Stop
     has_terminal: bool = false
-    emitted: bool = false
     reply: ReplyDetails = ReplyDetails {}
 }
 
@@ -65,12 +64,6 @@ priv enum CodexDispatch {
 priv enum CodexBodyRead {
     Text { text: str },
     Aborted,
-}
-
-priv struct CodexAttempt {
-    result: ProviderStreamResult,
-    emitted: bool,
-    retry_after_ms: Option<u64> = Option.None,
 }
 
 priv struct CodexRequestAuth {
@@ -105,8 +98,6 @@ pub fn openai_codex_stream(
     let endpoint: str = codex_endpoint(config.base_url)
     let plan: ResponsesPlan = codex_plan(config, request)
     plan.cache_key = session_id.clone()
-    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
-    let max_attempts: u64 = max_retries_capped + 1u64
 
     let payload: str = codex_encode_request(config, request, plan) catch {
         std.json.Bad { .. } => {
@@ -132,17 +123,8 @@ pub fn openai_codex_stream(
 
     let input_cost_per_million: f64 = config.model.input_cost_per_million
     let output_cost_per_million: f64 = config.model.output_cost_per_million
-    let attempt: u64 = 0u64
-    loop {
-        if codex_cancel_requested(cancel) {
-            return ProviderStreamResult {
-                status: ProviderStatus.Aborted,
-                stop_reason: StopReason.Aborted,
-                attempts: attempt,
-            }
-        }
-        attempt += 1u64
-        let outcome: CodexAttempt = codex_run_attempt(
+    let result: ProviderStreamResult = stream_attempts(base_request, ResendPolicy { max_retries: request.max_retries, base_delay_ms: CODEX_RESEND_BASE_DELAY_MS, delay_max_ms: std.u64.MAX, server_delay_max_ms: config.max_retry_delay_ms }, cancel) {
+        codex_run_attempt(
             base_request,
             new_reply(config, request, plan.marker),
             input_cost_per_million,
@@ -150,63 +132,9 @@ pub fn openai_codex_stream(
             cancel,
             on_event,
         )
-        let emitted: bool = outcome.emitted
-        let retry_after_ms: Option<u64> = outcome.retry_after_ms
-        let result: ProviderStreamResult = outcome.result
-        result.error_message = without_request_secrets(base_request, result.error_message)
-        result.attempts = attempt
-        let failed: bool = match result.status {
-            ProviderStatus.Failed => true,
-            _ => false,
-        }
-        if !failed {
-            return result
-        }
-        let retryable: bool = result.retryable
-        let status_code: u16 = result.status_code
-        let error_message: str = result.error_message.clone()
-        if !retryable || emitted || attempt >= max_attempts {
-            let _ = on_event(ProviderEvent.Error {
-                message: error_message.clone(),
-                retryable,
-                status_code,
-            })
-            return result
-        }
-        let delay_result: Result<u64, str> = codex_retry_delay_ms(attempt, retry_after_ms)
-        let delay_ms: u64 = match delay_result {
-            Result.Ok { value } => value,
-            Result.Err { error: delay_message } => {
-                result.retryable = false
-                result.error_message = delay_message.clone()
-                let _ = on_event(ProviderEvent.Error {
-                    message: delay_message,
-                    retryable: false,
-                    status_code,
-                })
-                return result
-            },
-        }
-        let next_attempt: u64 = attempt + 1u64
-        let retry_message: str = codex_retry_message(status_code, error_message, delay_ms)
-        if !on_event(ProviderEvent.Retry {
-            attempt: next_attempt,
-            message: retry_message,
-        }) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
-        if !codex_wait_retry(delay_ms, cancel) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
     }
+    report_failure(result, on_event)
+    result
 }
 
 priv fn codex_provider_label(config: view ProviderConfig) -> str {
@@ -586,110 +514,6 @@ priv fn codex_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool ne
     }
 }
 
-priv fn codex_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
-    if codex_cancel_requested(cancel) {
-        return false
-    }
-    let remaining: u64 = delay_ms
-    while remaining > 0u64 {
-        let slice: u64 = std.num.min<u64>(remaining, CODEX_RETRY_SLICE_MS)
-        let waited: Result<(), std.tasks.Cancelled> = try {
-            std.tasks.sleep(std.time.millis(slice.to_i64()))?
-            Result.Ok { value: () }
-        } catch {
-            error => Result.Err { error },
-        }
-        match waited {
-            Result.Ok { value } => {
-                let _ = value
-            },
-            Result.Err { error } => {
-                let _ = error
-                return false
-            },
-        }
-        if codex_cancel_requested(cancel) {
-            return false
-        }
-        remaining -= slice
-    }
-    true
-}
-
-priv fn codex_backoff_delay_ms(completed_attempt: u64) -> u64 {
-    let delay: u64 = RETRY_BASE_DELAY_MS
-    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
-    let step: u64 = 0u64
-    while step < doublings && delay < RETRY_MAX_DELAY_MS {
-        if delay > RETRY_MAX_DELAY_MS / 2u64 {
-            delay = RETRY_MAX_DELAY_MS
-        } else {
-            delay *= 2u64
-        }
-        step += 1u64
-    }
-    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
-}
-
-priv fn codex_retry_delay_ms(completed_attempt: u64, retry_after_ms: Option<u64>) -> Result<u64, str> {
-    match retry_after_ms {
-        Option.Some { value } => {
-            if value > CODEX_MAX_RETRY_DELAY_MS {
-                let seconds: u64 = (value + CODEX_MS_PER_SECOND - 1u64) / CODEX_MS_PER_SECOND
-                let max_seconds: u64 = CODEX_MAX_RETRY_DELAY_MS / CODEX_MS_PER_SECOND
-                return Result.Err { error: "Server requested ${seconds}s retry delay (max: ${max_seconds}s)" }
-            }
-            Result.Ok { value }
-        },
-        Option.None => Result.Ok { value: codex_backoff_delay_ms(completed_attempt) },
-    }
-}
-
-priv fn codex_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
-    let prefix: str = if status_code == 0u16 {
-        "Retrying Codex request"
-    } else {
-        "Retrying Codex request after HTTP $status_code"
-    }
-    "$prefix in ${delay_ms}ms: $error_message"
-}
-
-priv fn codex_parse_u64_trimmed(raw: str) -> Option<u64> {
-    let trimmed: str = raw.trim()
-    if trimmed.is_empty() {
-        return Option.None
-    }
-    try {
-        Option.Some { value: std.num.parse_u64(trimmed)? }
-    } catch {
-        std.Malformed { .. } => Option.None,
-        std.Overflow { .. } => Option.None,
-    }
-}
-
-priv fn codex_retry_after_delay_ms(
-    retry_after_ms_header: Option<str>,
-    retry_after_header: Option<str>,
-) -> Option<u64> {
-    match retry_after_ms_header {
-        Option.Some { value } => match codex_parse_u64_trimmed(value) {
-            Option.Some { value: millis } => return Option.Some { value: millis },
-            Option.None => (),
-        },
-        Option.None => (),
-    }
-    match retry_after_header {
-        Option.Some { value } => match codex_parse_u64_trimmed(value) {
-            Option.Some { value: seconds } => {
-                let capped: u64 = std.num.min<u64>(seconds, CODEX_MAX_RETRY_AFTER_SECONDS)
-                Option.Some { value: capped * CODEX_MS_PER_SECOND }
-            },
-            Option.None => Option.None,
-        },
-        Option.None => Option.None,
-    }
-}
-
 priv fn codex_client_error_is_cancelled(error: http.ClientError) -> bool {
     match error {
         http.ClientError.Request { kind, .. } => match kind {
@@ -709,28 +533,6 @@ priv fn codex_client_error_status(error: http.ClientError) -> u16 {
 
 priv fn codex_client_error_message(error: http.ClientError) -> str {
     "Request failed: ${error.describe()}"
-}
-
-priv fn codex_client_error_retryable(error: http.ClientError) -> bool {
-    match error {
-        http.ClientError.Request { kind, .. } => match kind {
-            http.RequestError.Connect { .. } => true,
-            http.RequestError.Dns { .. } => true,
-            http.RequestError.Timeout { .. } => true,
-            http.RequestError.Transport { .. } => true,
-            http.RequestError.BodyRead { .. } => true,
-            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
-                http.TlsErrorKind.Handshake => true,
-                http.TlsErrorKind.Closed => true,
-                _ => false,
-            },
-            _ => false,
-        },
-        http.ClientError.Response { status, kind, .. } => match kind {
-            http.ResponseError.Status => http.is_retryable_status(status),
-            _ => false,
-        },
-    }
 }
 
 priv fn codex_truncate(text: str, max_bytes: u64) -> str {
@@ -819,6 +621,38 @@ priv fn codex_format_http_error(status: u16, body: str) -> str {
     }
 }
 
+priv fn codex_http_failure(status: u16, body: str) -> str {
+    let failure: std.json.Value = std.json.Value.parse(body) ?? std.json.Value.Null
+    let error: std.json.Value = failure.get("error") ?? std.json.Value.Null
+    if !error.is_object() {
+        return if body.is_empty() { http.reason(status) } else { body.clone() }
+    }
+    let code: str = codex_json_text(error, "code")
+    if status == 429u16 || matches_any(CODEX_USAGE_LIMIT_CODES, if code.is_empty() { codex_json_text(error, "type") } else { code }) {
+        return CODEX_USAGE_LIMIT.clone()
+    }
+    let message: str = codex_json_text(error, "message")
+    if message.is_empty() { body.clone() } else { message }
+}
+
+priv fn codex_json_text(value: std.json.Value, name: str) -> str {
+    let .Some(found) = value.get_view(name) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn codex_refusal(move refusal: Refusal, body: str) -> Refusal {
+    let status: u16 = refusal.status_code
+    let is_passing: bool = if status == 429u16 {
+        !is_limit_error(body)
+    } else {
+        status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16 || matches_any(CODEX_RESENT_ERRORS, body)
+    }
+    if is_passing {
+        return Refusal { should_retry: "true", ..refusal }
+    }
+    Refusal { status_code: status, should_retry: if codex_http_failure(status, body).contains("usage limit") { "false" } else { "true" } }
+}
+
 priv fn codex_format_stream_error(body: str) -> str {
     let detail: str = codex_format_body_detail(body)
     if detail.is_empty() {
@@ -826,40 +660,6 @@ priv fn codex_format_stream_error(body: str) -> str {
     } else {
         "Provider error: $detail"
     }
-}
-
-priv fn codex_is_terminal_rate_limit_error(error_text: str) -> bool {
-    let lower: str = std.text.lower(error_text)
-    std.text.contains(lower, "gousagelimiterror")
-        || std.text.contains(lower, "freeusagelimiterror")
-        || std.text.contains(lower, "monthly usage limit reached")
-        || std.text.contains(lower, "available balance")
-        || std.text.contains(lower, "insufficient_quota")
-        || std.text.contains(lower, "out of budget")
-        || std.text.contains(lower, "quota exceeded")
-        || std.text.contains(lower, "billing")
-}
-
-priv fn codex_text_retryable(error_text: str) -> bool {
-    let lower: str = std.text.lower(error_text)
-    std.text.contains(lower, "rate limit")
-        || std.text.contains(lower, "rate_limit")
-        || std.text.contains(lower, "rate-limit")
-        || std.text.contains(lower, "overloaded")
-        || std.text.contains(lower, "service unavailable")
-        || std.text.contains(lower, "service_unavailable")
-        || std.text.contains(lower, "upstream connect")
-        || std.text.contains(lower, "connection refused")
-}
-
-priv fn codex_http_error_retryable(status: u16, error_text: str) -> bool {
-    if status == 429u16 && codex_is_terminal_rate_limit_error(error_text) {
-        return false
-    }
-    if status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16 {
-        return true
-    }
-    codex_text_retryable(error_text)
 }
 
 priv fn codex_cost_usd(
@@ -971,7 +771,6 @@ priv fn codex_apply_text_delta(
     let block: u64 = codex_reply_block(mut state, output_index, ReplyBlockKind.Text)
     grow_reply_block(mut state.reply.blocks, block, delta.len())
     state.text.push(delta)
-    state.emitted = true
     if !on_event(ProviderEvent.TextDelta { text: delta.clone() }) {
         return CodexDispatch.CallbackStopped
     }
@@ -990,7 +789,6 @@ priv fn codex_apply_thinking_delta(
     let block: u64 = codex_reply_block(mut state, output_index, ReplyBlockKind.Thinking)
     grow_reply_block(mut state.reply.blocks, block, delta.len())
     state.thinking.push(delta)
-    state.emitted = true
     if !on_event(ProviderEvent.ThinkingDelta { text: delta.clone() }) {
         return CodexDispatch.CallbackStopped
     }
@@ -1023,7 +821,6 @@ priv fn codex_register_tool_call(
         if !initial_arguments.is_empty() && state.slots[output_index].arguments_json.is_empty() {
             state.slots[output_index].arguments_json = initial_arguments.clone()
             state.tool_calls[tool_index].arguments_json = initial_arguments.clone()
-            state.emitted = true
             if !on_event(ProviderEvent.ToolCallDelta {
                 index: tool_index,
                 id: state.tool_calls[tool_index].id.clone(),
@@ -1049,7 +846,6 @@ priv fn codex_register_tool_call(
     state.slots[output_index].tool_index = tool_index
     state.slots[output_index].arguments_json = initial_arguments.clone()
     if !call_id.is_empty() || !name.is_empty() || !initial_arguments.is_empty() {
-        state.emitted = true
         if !on_event(ProviderEvent.ToolCallDelta {
             index: tool_index,
             id: call_id.clone(),
@@ -1292,7 +1088,6 @@ priv fn codex_handle_output_item_done(
                 state.slots[output_index].arguments_json = arguments.clone()
                 state.tool_calls[tool_index].arguments_json = arguments.clone()
                 if previous.is_empty() {
-                    state.emitted = true
                     if !on_event(ProviderEvent.ToolCallDelta {
                         index: tool_index,
                         id: state.tool_calls[tool_index].id.clone(),
@@ -1345,7 +1140,6 @@ priv fn codex_handle_tool_arguments_delta(
     let tool_index: u64 = state.slots[output_index].tool_index
     state.slots[output_index].arguments_json.push(delta)
     state.tool_calls[tool_index].arguments_json.push(delta)
-    state.emitted = true
     if !on_event(ProviderEvent.ToolCallDelta {
         index: tool_index,
         id: state.tool_calls[tool_index].id.clone(),
@@ -1387,7 +1181,6 @@ priv fn codex_handle_tool_arguments_done(
         state.slots[output_index].arguments_json = final_arguments.clone()
         state.tool_calls[tool_index].arguments_json = final_arguments.clone()
         if previous.is_empty() {
-            state.emitted = true
             if !on_event(ProviderEvent.ToolCallDelta {
                 index: tool_index,
                 id: state.tool_calls[tool_index].id.clone(),
@@ -1742,11 +1535,8 @@ priv fn codex_error_attempt(
     message: str,
     retryable: bool,
     status_code: u16,
-    retry_after_ms: Option<u64>,
-) -> CodexAttempt {
-    CodexAttempt {
-        emitted: false,
-        retry_after_ms,
+) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Failed,
             stop_reason: StopReason.Error,
@@ -1758,10 +1548,8 @@ priv fn codex_error_attempt(
     }
 }
 
-priv fn codex_aborted_attempt(status_code: u16) -> CodexAttempt {
-    CodexAttempt {
-        emitted: false,
-        retry_after_ms: Option.None,
+priv fn codex_aborted_attempt(status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Aborted,
             stop_reason: StopReason.Aborted,
@@ -1792,13 +1580,10 @@ priv fn codex_finish_state_attempt(
     error_message: str,
     retryable: bool,
     status_code: u16,
-) -> CodexAttempt {
-    let emitted: bool = state.emitted
+) -> ProviderAttempt {
     let CodexStreamState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = codex_finalize_tool_calls(tool_calls)
-    CodexAttempt {
-        emitted,
-        retry_after_ms: Option.None,
+    ProviderAttempt {
         result: ProviderStreamResult {
             status,
             stop_reason,
@@ -1887,7 +1672,7 @@ priv fn codex_read_sse(
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> CodexAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let state: CodexStreamState = CodexStreamState { reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
@@ -1914,7 +1699,7 @@ priv fn codex_read_sse(
                     return codex_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
                 }
                 let message: str = codex_client_error_message(error)
-                let retryable: bool = codex_client_error_retryable(error)
+                let retryable: bool = is_retryable_client_error(error)
                 let error_status: u16 = codex_client_error_status(error)
                 return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
             },
@@ -1933,7 +1718,7 @@ priv fn codex_read_sse(
         }
         if std.text.eq_ignore_ascii_case(event_name, "error") {
             let message: str = codex_format_stream_error(data)
-            return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+            return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_retryable_error(message), status_code)
         }
         if data.is_empty() {
             continue
@@ -1955,7 +1740,7 @@ priv fn codex_read_sse(
                 return codex_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
             },
             CodexDispatch.Error { message } => {
-                return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_passing_failure(message), status_code)
+                return codex_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_retryable_error(message), status_code)
             },
         }
     }
@@ -1980,7 +1765,7 @@ priv fn codex_run_attempt(
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> CodexAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let stream_config: http.StreamConfig = codex_stream_config()
     let opened: Result<http.HttpStream, http.ClientError> = try {
         Result.Ok { value: codex_open_stream(base_request, cancel, stream_config)? }
@@ -1994,27 +1779,23 @@ priv fn codex_run_attempt(
                 return codex_aborted_attempt(0u16)
             }
             let message: str = codex_client_error_message(error)
-            let retryable: bool = codex_client_error_retryable(error)
+            let retryable: bool = is_retryable_client_error(error)
             let status_code: u16 = codex_client_error_status(error)
-            return codex_error_attempt(message, retryable, status_code, Option.None)
+            return ProviderAttempt { refusal: .Some(Refusal {}), ..codex_error_attempt(message, retryable, status_code) }
         },
     }
     defer http.HttpStream.close(move stream)
     let status_code: u16 = stream.status()
     if status_code < 200u16 || status_code >= 300u16 {
-        let retry_after_ms_header: Option<str> = stream.header("retry-after-ms")
-        let retry_after_header: Option<str> = stream.header("retry-after")
-        let retry_after_ms: Option<u64> = codex_retry_after_delay_ms(
-            retry_after_ms_header,
-            retry_after_header,
-        )
         let body_outcome: CodexBodyRead = codex_read_body_bounded(mut stream, cancel)
         match body_outcome {
             CodexBodyRead.Aborted => return codex_aborted_attempt(status_code),
             CodexBodyRead.Text { text } => {
                 let message: str = codex_format_http_error(status_code, text)
-                let retryable: bool = codex_http_error_retryable(status_code, text)
-                return codex_error_attempt(message, retryable, status_code, retry_after_ms)
+                return ProviderAttempt {
+                    refusal: .Some(codex_refusal(move refusal_of(stream), text)),
+                    ..codex_error_attempt(message, is_retryable_error(codex_http_failure(status_code, text)), status_code)
+                }
             },
         }
     }
@@ -2028,7 +1809,7 @@ priv fn codex_run_attempt(
             CodexBodyRead.Aborted => return codex_aborted_attempt(status_code),
             CodexBodyRead.Text { text } => {
                 let message: str = codex_format_stream_error(text)
-                return codex_error_attempt(message, false, status_code, Option.None)
+                return codex_error_attempt(message, is_retryable_error(message), status_code)
             },
         }
     }

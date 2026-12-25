@@ -6,7 +6,6 @@ priv const bedrock_ALGORITHM: str = "AWS4-HMAC-SHA256"
 priv const bedrock_TERMINATOR: str = "aws4_request"
 priv const bedrock_EVENTSTREAM_CONTENT_TYPE: str = "application/vnd.amazon.eventstream"
 priv const bedrock_MAX_TIMEOUT_MS: u64 = 3_600_000u64
-priv const bedrock_RETRY_SLICE_MS: u64 = 25u64
 priv const bedrock_MAX_EVENT_MESSAGE_BYTES: u64 = 8_388_608u64
 priv const bedrock_MAX_EVENT_BUFFER_BYTES: u64 = 16_777_216u64
 priv const bedrock_MAX_EVENT_MESSAGES: u64 = 1_000_000u64
@@ -36,7 +35,6 @@ priv struct BedrockStreamState {
     stop_reason: StopReason = StopReason.Stop
     has_stop_reason: bool = false
     events_seen: u64 = 0u64
-    emitted: bool = false
     reply: ReplyDetails = ReplyDetails {}
 }
 
@@ -49,11 +47,6 @@ priv enum BedrockDispatch {
 priv enum BedrockBodyRead {
     Text { text: str },
     Aborted,
-}
-
-priv struct BedrockAttempt {
-    result: ProviderStreamResult,
-    emitted: bool,
 }
 
 priv enum BedrockParseStep {
@@ -154,19 +147,8 @@ pub fn bedrock_stream(
             return bedrock_failure_result(message, on_event)
         },
     }
-    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
-    let max_attempts: u64 = max_retries_capped + 1u64
-    let attempt: u64 = 0u64
-    loop {
-        if bedrock_cancel_requested(cancel) {
-            return ProviderStreamResult {
-                status: ProviderStatus.Aborted,
-                stop_reason: StopReason.Aborted,
-                attempts: attempt,
-            }
-        }
-        attempt += 1u64
-        let outcome: BedrockAttempt = bedrock_run_attempt(
+    let result: ProviderStreamResult = stream_attempts(base_request, ResendPolicy {}, cancel) {
+        bedrock_run_attempt(
             base_request,
             new_reply(config, request, ""),
             config.model.input_cost_per_million,
@@ -174,49 +156,9 @@ pub fn bedrock_stream(
             cancel,
             on_event,
         )
-        let emitted: bool = outcome.emitted
-        let result: ProviderStreamResult = outcome.result
-        result.error_message = without_request_secrets(base_request, result.error_message)
-        result.attempts = attempt
-        let failed: bool = match result.status {
-            ProviderStatus.Failed => true,
-            _ => false,
-        }
-        if !failed {
-            return result
-        }
-        let retryable: bool = result.retryable
-        let status_code: u16 = result.status_code
-        let error_message: str = result.error_message.clone()
-        if !retryable || emitted || attempt >= max_attempts {
-            let _ = on_event(ProviderEvent.Error {
-                message: error_message.clone(),
-                retryable,
-                status_code,
-            })
-            return result
-        }
-        let next_attempt: u64 = attempt + 1u64
-        let delay_ms: u64 = bedrock_retry_delay_ms(attempt)
-        let retry_message: str = bedrock_retry_message(status_code, error_message, delay_ms)
-        if !on_event(ProviderEvent.Retry {
-            attempt: next_attempt,
-            message: retry_message,
-        }) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
-        if !bedrock_wait_retry(delay_ms, cancel) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
     }
+    report_failure(result, on_event)
+    result
 }
 
 /// Alias for [[bedrock_stream]] named after the Amazon Bedrock ConverseStream API.
@@ -1188,7 +1130,6 @@ priv fn bedrock_apply_reasoning_delta(
                 if state.blocks[index].kind == BedrockBlockKind.Thinking {
                     state.thinking.push(text)
                     grow_reply_block(mut state.reply.blocks, state.blocks[index].reply_index, text.len())
-                    state.emitted = true
                     if !on_event(ProviderEvent.ThinkingDelta { text }) {
                         return BedrockDispatch.CallbackStopped
                     }
@@ -1225,7 +1166,6 @@ priv fn bedrock_apply_reasoning_delta(
                     let placeholder: str = bedrock_REDACTED_THINKING.clone()
                     state.thinking.push(placeholder)
                     grow_reply_block(mut state.reply.blocks, reply_index, placeholder.len())
-                    state.emitted = true
                     if !on_event(ProviderEvent.ThinkingDelta { text: placeholder }) {
                         return BedrockDispatch.CallbackStopped
                     }
@@ -1253,7 +1193,6 @@ priv fn bedrock_apply_delta(
                 if state.blocks[index].kind == BedrockBlockKind.Text {
                     state.text.push(text)
                     grow_reply_block(mut state.reply.blocks, state.blocks[index].reply_index, text.len())
-                    state.emitted = true
                     if !on_event(ProviderEvent.TextDelta { text }) {
                         return BedrockDispatch.CallbackStopped
                     }
@@ -1270,7 +1209,6 @@ priv fn bedrock_apply_delta(
                         let tool_index: u64 = state.blocks[index].tool_index
                         if tool_index < state.tool_calls.len() {
                             state.tool_calls[tool_index].arguments_json.push(input)
-                            state.emitted = true
                             if !on_event(ProviderEvent.ToolCallDelta {
                                 index: tool_index,
                                 id: "",
@@ -1355,7 +1293,6 @@ priv fn bedrock_handle_event(
                             state.blocks[index].tool_index = tool_index
                             state.blocks[index].reply_index = open_reply_block(mut state.reply.blocks, ReplyBlockKind.ToolCall)
                             state.blocks[index].closed = false
-                            state.emitted = true
                             if !on_event(ProviderEvent.ToolCallDelta {
                                 index: tool_index,
                                 id: tool_id,
@@ -1413,7 +1350,7 @@ priv fn bedrock_handle_event(
                 },
                 Option.None => {
                     let message: str = "Provider stopped with: $reason"
-                    return BedrockDispatch.Error { message, retryable: is_passing_failure(message) }
+                    return BedrockDispatch.Error { message, retryable: is_retryable_error(message) }
                 },
             },
             Option.None => return BedrockDispatch.Error { message: "Bedrock messageStop event is missing stopReason", retryable: false },
@@ -1599,13 +1536,6 @@ priv fn bedrock_exception_prefix(name: str) -> str {
     }
 }
 
-priv fn bedrock_exception_retryable(name: str) -> bool {
-    name == "InternalServerException"
-        || name == "ModelStreamErrorException"
-        || name == "ThrottlingException"
-        || name == "ServiceUnavailableException"
-}
-
 priv fn bedrock_is_exception_name(name: str) -> bool {
     if name == "InternalServerException"
         || name == "ModelStreamErrorException"
@@ -1765,7 +1695,7 @@ priv fn bedrock_exception_report(
     } else {
         core
     }
-    BedrockErrorReport { message, retryable: bedrock_exception_retryable(name) }
+    BedrockErrorReport { message, retryable: is_retryable_error(message) }
 }
 
 priv fn bedrock_parse_buffered(
@@ -1837,7 +1767,7 @@ priv fn bedrock_parse_buffered(
                         event_type,
                         data[payload_start..payload_end],
                     )
-                    let retryable: bool = !state.emitted && report.retryable
+                    let retryable: bool = report.retryable
                     return BedrockParseStep.Error {
                         message: report.message,
                         retryable,
@@ -1893,12 +1823,10 @@ priv fn bedrock_finish_state_attempt(
     error_message: str,
     retryable: bool,
     status_code: u16,
-) -> BedrockAttempt {
-    let emitted: bool = state.emitted
+) -> ProviderAttempt {
     let BedrockStreamState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = bedrock_finalize_tool_calls(tool_calls)
-    BedrockAttempt {
-        emitted,
+    ProviderAttempt {
         result: ProviderStreamResult {
             status,
             stop_reason,
@@ -1915,9 +1843,8 @@ priv fn bedrock_finish_state_attempt(
     }
 }
 
-priv fn bedrock_error_attempt(message: str, retryable: bool, status_code: u16) -> BedrockAttempt {
-    BedrockAttempt {
-        emitted: false,
+priv fn bedrock_error_attempt(message: str, retryable: bool, status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Failed,
             stop_reason: StopReason.Error,
@@ -1929,9 +1856,8 @@ priv fn bedrock_error_attempt(message: str, retryable: bool, status_code: u16) -
     }
 }
 
-priv fn bedrock_aborted_attempt(status_code: u16) -> BedrockAttempt {
-    BedrockAttempt {
-        emitted: false,
+priv fn bedrock_aborted_attempt(status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Aborted,
             stop_reason: StopReason.Aborted,
@@ -1949,60 +1875,6 @@ priv fn bedrock_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool 
         Option.Some(token) => token.is_cancelled(),
         Option.None => false,
     }
-}
-
-priv fn bedrock_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
-    if bedrock_cancel_requested(cancel) {
-        return false
-    }
-    let remaining: u64 = delay_ms
-    while remaining > 0u64 {
-        let slice: u64 = std.num.min<u64>(remaining, bedrock_RETRY_SLICE_MS)
-        let waited: Result<(), std.tasks.Cancelled> = try {
-            std.tasks.sleep(std.time.millis(slice.to_i64()))?
-            Result.Ok { value: () }
-        } catch {
-            error => Result.Err { error },
-        }
-        match waited {
-            Result.Ok { value } => {
-                let _ = value
-            },
-            Result.Err { error } => {
-                let _ = error
-                return false
-            },
-        }
-        if bedrock_cancel_requested(cancel) {
-            return false
-        }
-        remaining -= slice
-    }
-    true
-}
-
-priv fn bedrock_retry_delay_ms(completed_attempt: u64) -> u64 {
-    let delay: u64 = RETRY_BASE_DELAY_MS
-    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
-    let step: u64 = 0u64
-    while step < doublings && delay < RETRY_MAX_DELAY_MS {
-        if delay > RETRY_MAX_DELAY_MS / 2u64 {
-            delay = RETRY_MAX_DELAY_MS
-        } else {
-            delay *= 2u64
-        }
-        step += 1u64
-    }
-    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
-}
-
-priv fn bedrock_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
-    let prefix: str = if status_code == 0u16 {
-        "Retrying request"
-    } else {
-        "Retrying request after HTTP $status_code"
-    }
-    "$prefix in ${delay_ms}ms: $error_message"
 }
 
 priv fn bedrock_client_error_is_cancelled(error: http.ClientError) -> bool {
@@ -2024,28 +1896,6 @@ priv fn bedrock_client_error_status(error: http.ClientError) -> u16 {
 
 priv fn bedrock_client_error_message(error: http.ClientError) -> str {
     "Request failed: ${error.describe()}"
-}
-
-priv fn bedrock_client_error_retryable(error: http.ClientError) -> bool {
-    match error {
-        http.ClientError.Request { kind, .. } => match kind {
-            http.RequestError.Connect { .. } => true,
-            http.RequestError.Dns { .. } => true,
-            http.RequestError.Timeout { .. } => true,
-            http.RequestError.Transport { .. } => true,
-            http.RequestError.BodyRead { .. } => true,
-            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
-                http.TlsErrorKind.Handshake => true,
-                http.TlsErrorKind.Closed => true,
-                _ => false,
-            },
-            _ => false,
-        },
-        http.ClientError.Response { status, kind, .. } => match kind {
-            http.ResponseError.Status => http.is_retryable_status(status),
-            _ => false,
-        },
-    }
 }
 
 priv fn bedrock_read_body_bounded(
@@ -2130,7 +1980,7 @@ priv fn bedrock_read_event_stream(
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> BedrockAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let state: BedrockStreamState = BedrockStreamState { reply: reply.clone() }
     let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
@@ -2156,7 +2006,7 @@ priv fn bedrock_read_event_stream(
                     return bedrock_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
                 }
                 let message: str = bedrock_client_error_message(error)
-                let retryable: bool = bedrock_client_error_retryable(error)
+                let retryable: bool = is_retryable_client_error(error)
                 let error_status: u16 = bedrock_client_error_status(error)
                 return bedrock_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
             },
@@ -2214,7 +2064,7 @@ priv fn bedrock_run_attempt(
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> BedrockAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let stream_config: http.StreamConfig = bedrock_stream_config()
     let opened: Result<http.HttpStream, http.ClientError> = try {
         Result.Ok { value: bedrock_open_stream(base_request, cancel, stream_config)? }
@@ -2228,7 +2078,7 @@ priv fn bedrock_run_attempt(
                 return bedrock_aborted_attempt(0u16)
             }
             let message: str = bedrock_client_error_message(error)
-            let retryable: bool = bedrock_client_error_retryable(error)
+            let retryable: bool = is_retryable_client_error(error)
             let status_code: u16 = bedrock_client_error_status(error)
             return bedrock_error_attempt(message, retryable, status_code)
         },
@@ -2246,7 +2096,7 @@ priv fn bedrock_run_attempt(
             BedrockBodyRead.Text { text } => {
                 let name: str = bedrock_known_exception_name(exception_type)
                 let message: str = bedrock_format_http_error(status_code, text, name)
-                let retryable: bool = http.is_retryable_status(status_code) || bedrock_exception_retryable(name)
+                let retryable: bool = is_retryable_error(message)
                 return bedrock_error_attempt(message, retryable, status_code)
             },
         }
@@ -2261,7 +2111,7 @@ priv fn bedrock_run_attempt(
             BedrockBodyRead.Aborted => return bedrock_aborted_attempt(status_code),
             BedrockBodyRead.Text { text } => {
                 let message: str = bedrock_format_json_error(text)
-                return bedrock_error_attempt(message, false, status_code)
+                return bedrock_error_attempt(message, is_retryable_error(message), status_code)
             },
         }
     }

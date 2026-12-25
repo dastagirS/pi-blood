@@ -1,0 +1,170 @@
+namespace pi_provider
+
+priv const RETRY_TEST_REQUESTS_MAX: u64 = 20
+
+test "every pattern of both error lists compiles" {
+    for patterns in [LIMIT_ERRORS.to_vec(), PASSING_ERRORS.to_vec()] {
+        for pattern in patterns {
+            let _ = regex.compile_pcre_with(pattern, regex.PcreOptions { case_insensitive: true, need_captures: false })?
+        }
+        let _ = regex.compile_pcre_with(std.text.join(patterns, "|"), regex.PcreOptions { case_insensitive: true, need_captures: false })?
+    }
+}
+
+test "passing errors are retried and limits come first" {
+    let passing = [
+        "HTTP 429: slow down", "HTTP 503: try later", "529 Overloaded", "Provider finish_reason: network_error", "Provider finish_reason: error",
+        "Stream ended without finish_reason", "Anthropic stream ended before message_stop", "The service is temporarily unavailable",
+        "read ECONNRESET", "terminated", "Throttling error: slow", "Provider stopped with: MALFORMED_RESPONSE",
+        "Server requested 90s retry delay (max: 60s). boom", "{\"type\":\"api_error\"}",
+    ]
+    let lasting = [
+        "HTTP 429: insufficient_quota", "HTTP 429: Quota exceeded", "HTTP 503: check your billing", "429 GoUsageLimitError", "HTTP 429: {\"code\":\"1308\"}",
+        "429 You've reached your monthly allowance", "subscription_sharing_usage_limit_exceeded: rate limit",
+        "HTTP 400: bad request", "HTTP 401: no", "Provider finish_reason: content_filter", "The model refused to complete the request",
+        "Provider stopped with: SAFETY", "request 15003 failed", "Request was aborted", "Operation aborted", "",
+    ]
+    assert [text.clone() for text in passing if !is_retryable_error(text)] == []
+    assert [text.clone() for text in lasting if is_retryable_error(text)] == []
+}
+
+test "transport failures are retried as in the typescript pi" {
+    let cases: Vec<(http.RequestError, bool)> = [
+        (http.RequestError.Connect { detail: "refused" }, true),
+        (http.RequestError.Dns { host: "h", detail: "none" }, true),
+        (http.RequestError.Tls { kind: http.TlsErrorKind.Closed, detail: "" }, true),
+        (http.RequestError.Timeout { phase: http.TimeoutPhase.Idle }, true),
+        (http.RequestError.Transport { detail: "reset" }, true),
+        (http.RequestError.BodyRead { detail: "response body truncated" }, true),
+        (http.RequestError.InvalidUrl { detail: "timeout" }, false),
+        (http.RequestError.Cancelled, false),
+    ]
+    for (kind, retried) in cases {
+        assert is_retryable_client_error(http.ClientError.Request { method: http.Method.Post, url: "http://h/500", kind: kind.clone() }) == retried
+    }
+}
+
+test "delays double up to their limit and a server names its own" {
+    assert [backoff_ms(2_000, 60_000, attempt) for attempt in [1u64, 2, 3, 5, 6, 90]] == [2_000, 4_000, 8_000, 32_000, 60_000, 60_000]
+    assert backoff_ms(0, 60_000, std.u64.MAX) == 0 && backoff_ms(9, 5, 1) == 5
+    let now_ms: u64 = 1_445_412_470_000
+    let cases: Vec<(str, str, Option<u64>)> = [
+        ("", "", .None), ("250", "9", .Some(250)), ("soon", "1.5", .Some(1_500)), ("", "-3", .Some(0)),
+        ("", "Wed, 21 Oct 2015 07:28:00 GMT", .Some(10_000)), ("", "Wed, 21 Oct 2015 07:27:00 GMT", .Some(0)), ("", "later", .None),
+    ]
+    for (retry_after_ms, retry_after, delay_ms) in cases {
+        let refusal = Refusal { retry_after_ms: retry_after_ms.clone(), retry_after: retry_after.clone() }
+        assert server_delay_ms(refusal, now_ms) == delay_ms
+    }
+}
+
+priv fn retry_test_serve(listener: std.os.Fd, reply: str) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let requests: u64 = 0
+    while requests < RETRY_TEST_REQUESTS_MAX && image_test_wait(listener) {
+        try {
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let received = std.bytes.Bytes.new()
+            for _ in 0..IMAGE_TEST_READS_MAX {
+                if image_test_request_complete(received.view_of()) || !image_test_wait(peer) || std.sys.Net.recv_upto(peer, mut received, IMAGE_TEST_READ_BYTES)? == 0 {
+                    break
+                }
+            }
+            if received.len() == 0 {
+                return requests
+            }
+            requests += 1
+            std.sys.Net.send(peer, reply)?
+        } catch {
+            std.sys.IoError { .. } => return requests,
+        }
+    }
+    requests
+}
+
+priv fn retry_test_send(target: view EndApi, status: str, headers: str, body: str, max_retries: u64, max_delay_ms: u64) -> (u64, ProviderStreamResult)
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    for (name, value) in [("AWS_ACCESS_KEY_ID", "AKIATEST"), ("AWS_SECRET_ACCESS_KEY", "test-key"), (CODEX_ACCOUNT_ID_ENV, "account"), ("GOOGLE_CLOUD_PROJECT", "project"), ("GOOGLE_CLOUD_LOCATION", "location")] {
+        std.sys.Env.Test.set(name, value)
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let config = ProviderConfig {
+        kind: ProviderKind.OpenAiCompatible,
+        provider_id: target.provider.clone(),
+        api: target.api,
+        model: login_wire_model(target.provider, "model", target.api),
+        base_url: "http://127.0.0.1:$port",
+        api_key: "test",
+        max_retry_delay_ms: max_delay_ms,
+    }
+    let request = login_wire_request()
+    request.max_retries = max_retries
+    let reply = "HTTP/1.1 $status\r\nContent-Type: application/json\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let sent: u64 = 0
+    let result = ProviderStreamResult {}
+    scope {
+        let server = fork { retry_test_serve(listener, reply) }
+        result = stream_provider(config, request, Option.None, { _ => true })
+        let _ = try {
+            let stop = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+            std.sys.Net.close_quiet(move stop)
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        sent = std.tasks.Task.join_ok(move server)
+    }
+    (sent, result)
+}
+
+test "each driver sends one request by default and resends only as the typescript pi does" {
+    let refused = "{\"error\":{\"message\":\"boom\"}}"
+    for target in end_apis() {
+        let resends = !(target.api is .BedrockConverseStream | .MistralConversations | .PiMessages)
+        for (max_retries, expected) in [(DEFAULT_MAX_RETRIES, 1u64), (1u64, if resends { 2u64 } else { 1u64 })] {
+            provide { LoginWireHost } {
+                let (sent, result) = retry_test_send(target, "503 Service Unavailable", "Retry-After: 0\r\n", refused, max_retries, DEFAULT_MAX_RETRY_DELAY_MS)?
+                std.test.assert_msg(sent == expected && result.attempts == expected && result.status is .Failed, "${provider_api_name(target.api)} with $max_retries: $sent requests")
+            }
+        }
+    }
+}
+
+test "a server's delay is followed up to the limit and a refused resend is respected" {
+    let target = EndApi { api: ProviderApi.OpenAiCompletions, provider: "openai", call: [] }
+    let cases: Vec<(str, str, u64, u64, str)> = [
+        ("429 Too Many Requests", "Retry-After: 90\r\n", 60_000, 1, "Server requested 90s retry delay (max: 60s). HTTP 429: boom"),
+        ("429 Too Many Requests", "retry-after-ms: 1\r\n", 60_000, 2, "HTTP 429: boom"),
+        ("503 Service Unavailable", "x-should-retry: false\r\n", 60_000, 1, "HTTP 503: boom"),
+        ("400 Bad Request", "x-should-retry: true\r\nretry-after-ms: 1\r\n", 60_000, 2, "HTTP 400: boom"),
+        ("400 Bad Request", "", 60_000, 1, "HTTP 400: boom"),
+    ]
+    for (status, headers, max_delay_ms, expected, message) in cases {
+        provide { LoginWireHost } {
+            let (sent, result) = retry_test_send(target, status, headers, "{\"error\":{\"message\":\"boom\"}}", 1, max_delay_ms)?
+            std.test.assert_msg(sent == expected && result.error_message == message, "$status: $sent requests, ${result.error_message}")
+            assert result.retryable == !status.starts_with("400")
+        }
+    }
+}
+
+test "an error text hidden behind a message still decides about a retry" {
+    let cases: Vec<(ProviderApi, str, str, bool)> = [
+        (ProviderApi.OpenAiCompletions, "openai", "{\"error\":{\"message\":\"No\",\"code\":\"insufficient_quota\"}}", false),
+        (ProviderApi.OpenAiResponses, "openai", "{\"error\":{\"message\":\"No\",\"code\":\"insufficient_quota\"}}", false),
+        (ProviderApi.AnthropicMessages, "anthropic", "{\"error\":{\"message\":\"No\",\"type\":\"billing_error\"}}", false),
+        (ProviderApi.OpenAiCodexResponses, "openai-codex", "{\"error\":{\"message\":\"No\",\"type\":\"usage_limit_reached\"}}", false),
+        (ProviderApi.GoogleInteractions, "google-ai-ultra", "{\"error\":{\"message\":\"You've reached your monthly Google AI Ultra allowance\"}}", false),
+        (ProviderApi.OpenAiCompletions, "openai", "{\"error\":{\"message\":\"slow down\"}}", true),
+        (ProviderApi.GoogleInteractions, "google-ai-ultra", "{\"error\":{\"message\":\"slow down\"}}", true),
+    ]
+    for (api, provider, body, retryable) in cases {
+        provide { LoginWireHost } {
+            let (sent, result) = retry_test_send(EndApi { api, provider: provider.clone(), call: [] }, "429 Too Many Requests", "", body, 0, 60_000)?
+            std.test.assert_msg(sent == 1 && result.retryable == retryable, "$provider: ${result.error_message}")
+        }
+    }
+}

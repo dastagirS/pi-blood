@@ -4,7 +4,6 @@ priv const mistral_DEFAULT_BASE_URL: str = "https://api.mistral.ai"
 priv const mistral_ENDPOINT_PATH: str = "/v1/chat/completions"
 priv const mistral_DEFAULT_MODEL_ID: str = "mistral-small-latest"
 priv const mistral_MAX_TIMEOUT_MS: u64 = 3_600_000u64
-priv const mistral_RETRY_SLICE_MS: u64 = 25u64
 priv const mistral_CALL_ID_CHARACTERS: u64 = 9u64
 priv const mistral_CALL_ID_ATTEMPTS_MAX: u64 = 1_000u64
 priv const mistral_INVALID_EVENT: str = "Invalid Mistral streaming event"
@@ -19,7 +18,6 @@ priv struct MistralStreamState {
     stop_reason: StopReason = StopReason.Stop
     stop_problem: str = ""
     has_finish_reason: bool = false
-    emitted: bool = false
     reply: ReplyDetails = ReplyDetails {}
 }
 
@@ -32,11 +30,6 @@ priv enum MistralDispatch {
 priv enum MistralBodyRead {
     Text { text: str },
     Aborted,
-}
-
-priv struct MistralAttempt {
-    result: ProviderStreamResult,
-    emitted: bool,
 }
 
 /// Stream a Mistral Chat Completions response over SSE.
@@ -58,8 +51,6 @@ pub fn mistral_stream(
         }
     }
     let endpoint: str = mistral_endpoint(config.base_url)
-    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
-    let max_attempts: u64 = max_retries_capped + 1u64
 
     let payload: str = mistral_encode_request(config, request, mistral_plan(config, request)) catch {
         std.json.Bad { .. } => {
@@ -100,17 +91,8 @@ pub fn mistral_stream(
         },
     }
 
-    let attempt: u64 = 0u64
-    loop {
-        if mistral_cancel_requested(cancel) {
-            return ProviderStreamResult {
-                status: ProviderStatus.Aborted,
-                stop_reason: StopReason.Aborted,
-                attempts: attempt,
-            }
-        }
-        attempt += 1u64
-        let outcome: MistralAttempt = mistral_run_attempt(
+    let result: ProviderStreamResult = stream_attempts(base_request, ResendPolicy {}, cancel) {
+        mistral_run_attempt(
             base_request,
             new_reply(config, request, ""),
             config.model.input_cost_per_million,
@@ -118,49 +100,9 @@ pub fn mistral_stream(
             cancel,
             on_event,
         )
-        let emitted: bool = outcome.emitted
-        let result: ProviderStreamResult = outcome.result
-        result.error_message = without_request_secrets(base_request, result.error_message)
-        result.attempts = attempt
-        let failed: bool = match result.status {
-            ProviderStatus.Failed => true,
-            _ => false,
-        }
-        if !failed {
-            return result
-        }
-        let retryable: bool = result.retryable
-        let status_code: u16 = result.status_code
-        let error_message: str = result.error_message.clone()
-        if !retryable || emitted || attempt >= max_attempts {
-            let _ = on_event(ProviderEvent.Error {
-                message: error_message.clone(),
-                retryable,
-                status_code,
-            })
-            return result
-        }
-        let next_attempt: u64 = attempt + 1u64
-        let delay_ms: u64 = mistral_retry_delay_ms(attempt)
-        let retry_message: str = mistral_retry_message(status_code, error_message, delay_ms)
-        if !on_event(ProviderEvent.Retry {
-            attempt: next_attempt,
-            message: retry_message,
-        }) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
-        if !mistral_wait_retry(delay_ms, cancel) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
     }
+    report_failure(result, on_event)
+    result
 }
 
 priv fn mistral_endpoint(base_url: str) -> str {
@@ -476,60 +418,6 @@ priv fn mistral_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool 
     }
 }
 
-priv fn mistral_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
-    if mistral_cancel_requested(cancel) {
-        return false
-    }
-    let remaining: u64 = delay_ms
-    while remaining > 0u64 {
-        let slice: u64 = std.num.min<u64>(remaining, mistral_RETRY_SLICE_MS)
-        let waited: Result<(), std.tasks.Cancelled> = try {
-            std.tasks.sleep(std.time.millis(slice.to_i64()))?
-            Result.Ok { value: () }
-        } catch {
-            error => Result.Err { error },
-        }
-        match waited {
-            Result.Ok { value } => {
-                let _ = value
-            },
-            Result.Err { error } => {
-                let _ = error
-                return false
-            },
-        }
-        if mistral_cancel_requested(cancel) {
-            return false
-        }
-        remaining -= slice
-    }
-    true
-}
-
-priv fn mistral_retry_delay_ms(completed_attempt: u64) -> u64 {
-    let delay: u64 = RETRY_BASE_DELAY_MS
-    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
-    let step: u64 = 0u64
-    while step < doublings && delay < RETRY_MAX_DELAY_MS {
-        if delay > RETRY_MAX_DELAY_MS / 2u64 {
-            delay = RETRY_MAX_DELAY_MS
-        } else {
-            delay *= 2u64
-        }
-        step += 1u64
-    }
-    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
-}
-
-priv fn mistral_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
-    let prefix: str = if status_code == 0u16 {
-        "Retrying Mistral request"
-    } else {
-        "Retrying Mistral request after HTTP $status_code"
-    }
-    "$prefix in ${delay_ms}ms: $error_message"
-}
-
 priv fn mistral_client_error_is_cancelled(error: http.ClientError) -> bool {
     match error {
         http.ClientError.Request { kind, .. } => match kind {
@@ -549,28 +437,6 @@ priv fn mistral_client_error_status(error: http.ClientError) -> u16 {
 
 priv fn mistral_client_error_message(error: http.ClientError) -> str {
     "Request failed: ${error.describe()}"
-}
-
-priv fn mistral_client_error_retryable(error: http.ClientError) -> bool {
-    match error {
-        http.ClientError.Request { kind, .. } => match kind {
-            http.RequestError.Connect { .. } => true,
-            http.RequestError.Dns { .. } => true,
-            http.RequestError.Timeout { .. } => true,
-            http.RequestError.Transport { .. } => true,
-            http.RequestError.BodyRead { .. } => true,
-            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
-                http.TlsErrorKind.Handshake => true,
-                http.TlsErrorKind.Closed => true,
-                _ => false,
-            },
-            _ => false,
-        },
-        http.ClientError.Response { status, kind, .. } => match kind {
-            http.ResponseError.Status => http.is_retryable_status(status),
-            _ => false,
-        },
-    }
 }
 
 priv fn mistral_truncate(text: str, max_bytes: u64) -> str {
@@ -673,7 +539,6 @@ priv fn mistral_emit(mut state: MistralStreamState, kind: ReplyBlockKind, text: 
     let block: u64 = if known is .Some(open) && state.reply.blocks[open].kind == kind { open } else { open_reply_block(mut state.reply.blocks, kind) }
     state.open_block = Option.Some(block)
     grow_reply_block(mut state.reply.blocks, block, text.len())
-    state.emitted = true
     let is_thinking: bool = kind == ReplyBlockKind.Thinking
     if is_thinking {
         state.thinking.push(text)
@@ -748,7 +613,6 @@ priv fn mistral_apply_tool_call(mut state: MistralStreamState, call: std.json.Cu
         let _ = open_reply_block(mut state.reply.blocks, ReplyBlockKind.ToolCall)
     }
     state.tool_calls[slot].arguments_json.push(arguments)
-    state.emitted = true
     if on_event(ProviderEvent.ToolCallDelta { index: slot, id, name, arguments_delta: arguments }) {
         MistralDispatch.Continue
     } else {
@@ -819,9 +683,8 @@ priv fn mistral_handle_event(
     }
 }
 
-priv fn mistral_error_attempt(message: str, retryable: bool, status_code: u16) -> MistralAttempt {
-    MistralAttempt {
-        emitted: false,
+priv fn mistral_error_attempt(message: str, retryable: bool, status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Failed,
             stop_reason: StopReason.Error,
@@ -833,9 +696,8 @@ priv fn mistral_error_attempt(message: str, retryable: bool, status_code: u16) -
     }
 }
 
-priv fn mistral_aborted_attempt(status_code: u16) -> MistralAttempt {
-    MistralAttempt {
-        emitted: false,
+priv fn mistral_aborted_attempt(status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Aborted,
             stop_reason: StopReason.Aborted,
@@ -852,8 +714,7 @@ priv fn mistral_finish_state_attempt(
     error_message: str,
     retryable: bool,
     status_code: u16,
-) -> MistralAttempt {
-    let emitted: bool = state.emitted
+) -> ProviderAttempt {
     let MistralStreamState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = tool_calls
     for call in mut final_tool_calls {
@@ -861,8 +722,7 @@ priv fn mistral_finish_state_attempt(
             call.arguments_json = "{}"
         }
     }
-    MistralAttempt {
-        emitted,
+    ProviderAttempt {
         result: ProviderStreamResult {
             status,
             stop_reason,
@@ -951,7 +811,7 @@ priv fn mistral_read_sse(
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> MistralAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let state: MistralStreamState = MistralStreamState { reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
@@ -978,7 +838,7 @@ priv fn mistral_read_sse(
                     return mistral_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
                 }
                 let message: str = mistral_client_error_message(error)
-                let retryable: bool = mistral_client_error_retryable(error)
+                let retryable: bool = is_retryable_client_error(error)
                 let error_status: u16 = mistral_client_error_status(error)
                 return mistral_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
             },
@@ -1005,7 +865,7 @@ priv fn mistral_read_sse(
                 return mistral_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
             },
             MistralDispatch.Error { message } => {
-                return mistral_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+                return mistral_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_retryable_error(message), status_code)
             },
         }
     }
@@ -1015,7 +875,7 @@ priv fn mistral_read_sse(
     let stop_reason: StopReason = state.stop_reason
     if stop_reason == StopReason.Error {
         let problem: str = state.stop_problem.clone()
-        return mistral_finish_state_attempt(move state, ProviderStatus.Failed, stop_reason, problem, is_passing_failure(problem), status_code)
+        return mistral_finish_state_attempt(move state, ProviderStatus.Failed, stop_reason, problem, is_retryable_error(problem), status_code)
     }
     if !on_event(ProviderEvent.Usage { usage: state.usage }) {
         return mistral_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
@@ -1033,7 +893,7 @@ priv fn mistral_run_attempt(
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> MistralAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let stream_config: http.StreamConfig = mistral_stream_config()
     let opened: Result<http.HttpStream, http.ClientError> = try {
         Result.Ok { value: mistral_open_stream(base_request, cancel, stream_config)? }
@@ -1047,7 +907,7 @@ priv fn mistral_run_attempt(
                 return mistral_aborted_attempt(0u16)
             }
             let message: str = mistral_client_error_message(error)
-            let retryable: bool = mistral_client_error_retryable(error)
+            let retryable: bool = is_retryable_client_error(error)
             let status_code: u16 = mistral_client_error_status(error)
             return mistral_error_attempt(message, retryable, status_code)
         },
@@ -1060,7 +920,7 @@ priv fn mistral_run_attempt(
             MistralBodyRead.Aborted => return mistral_aborted_attempt(status_code),
             MistralBodyRead.Text { text } => {
                 let message: str = mistral_format_http_error(status_code, text)
-                let retryable: bool = http.is_retryable_status(status_code)
+                let retryable: bool = is_retryable_error(message)
                 return mistral_error_attempt(message, retryable, status_code)
             },
         }

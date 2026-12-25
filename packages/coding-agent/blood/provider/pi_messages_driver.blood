@@ -3,7 +3,6 @@ namespace pi_provider
 priv const pi_messages_DEFAULT_BASE_URL: str = "https://radius.pi.dev/v1"
 priv const pi_messages_ENDPOINT_PATH: str = "/messages"
 priv const pi_messages_MAX_TIMEOUT_MS: u64 = 3_600_000u64
-priv const pi_messages_RETRY_SLICE_MS: u64 = 25u64
 priv const pi_messages_MAX_SLOTS: u64 = 4_096u64
 
 @derive(Eq, Copy)
@@ -26,7 +25,6 @@ priv struct PiMessagesStreamState {
     tool_count: u64 = 0u64
     usage: TokenUsage = TokenUsage {}
     stop_reason: StopReason = StopReason.Stop
-    emitted: bool = false
     reply: ReplyDetails = ReplyDetails {}
 }
 
@@ -41,11 +39,6 @@ priv enum PiMessagesDispatch {
 priv enum PiMessagesBodyRead {
     Text { text: str },
     Aborted,
-}
-
-priv struct PiMessagesAttempt {
-    result: ProviderStreamResult,
-    emitted: bool,
 }
 
 /// Stream a pi-messages backend response over SSE.
@@ -73,8 +66,6 @@ pub fn pi_messages_stream(
         }
     }
     let endpoint: str = pi_messages_endpoint(config.base_url)
-    let max_retries_capped: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT)
-    let max_attempts: u64 = max_retries_capped + 1u64
 
     let payload: str = pi_messages_encode_request(config, request) catch {
         std.json.Bad { .. } => {
@@ -115,17 +106,8 @@ pub fn pi_messages_stream(
         },
     }
 
-    let attempt: u64 = 0u64
-    loop {
-        if pi_messages_cancel_requested(cancel) {
-            return ProviderStreamResult {
-                status: ProviderStatus.Aborted,
-                stop_reason: StopReason.Aborted,
-                attempts: attempt,
-            }
-        }
-        attempt += 1u64
-        let outcome: PiMessagesAttempt = pi_messages_run_attempt(
+    let result: ProviderStreamResult = stream_attempts(base_request, ResendPolicy {}, cancel) {
+        pi_messages_run_attempt(
             base_request,
             new_reply(config, request, ""),
             config.model.input_cost_per_million,
@@ -133,49 +115,9 @@ pub fn pi_messages_stream(
             cancel,
             on_event,
         )
-        let emitted: bool = outcome.emitted
-        let result: ProviderStreamResult = outcome.result
-        result.error_message = without_request_secrets(base_request, result.error_message)
-        result.attempts = attempt
-        let failed: bool = match result.status {
-            ProviderStatus.Failed => true,
-            _ => false,
-        }
-        if !failed {
-            return result
-        }
-        let retryable: bool = result.retryable
-        let status_code: u16 = result.status_code
-        let error_message: str = result.error_message.clone()
-        if !retryable || emitted || attempt >= max_attempts {
-            let _ = on_event(ProviderEvent.Error {
-                message: error_message.clone(),
-                retryable,
-                status_code,
-            })
-            return result
-        }
-        let next_attempt: u64 = attempt + 1u64
-        let delay_ms: u64 = pi_messages_retry_delay_ms(attempt)
-        let retry_message: str = pi_messages_retry_message(status_code, error_message, delay_ms)
-        if !on_event(ProviderEvent.Retry {
-            attempt: next_attempt,
-            message: retry_message,
-        }) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
-        if !pi_messages_wait_retry(delay_ms, cancel) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
     }
+    report_failure(result, on_event)
+    result
 }
 
 priv fn pi_messages_endpoint(base_url: str) -> str {
@@ -278,60 +220,6 @@ priv fn pi_messages_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> b
     }
 }
 
-priv fn pi_messages_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
-    if pi_messages_cancel_requested(cancel) {
-        return false
-    }
-    let remaining: u64 = delay_ms
-    while remaining > 0u64 {
-        let slice: u64 = std.num.min<u64>(remaining, pi_messages_RETRY_SLICE_MS)
-        let waited: Result<(), std.tasks.Cancelled> = try {
-            std.tasks.sleep(std.time.millis(slice.to_i64()))?
-            Result.Ok { value: () }
-        } catch {
-            error => Result.Err { error },
-        }
-        match waited {
-            Result.Ok { value } => {
-                let _ = value
-            },
-            Result.Err { error } => {
-                let _ = error
-                return false
-            },
-        }
-        if pi_messages_cancel_requested(cancel) {
-            return false
-        }
-        remaining -= slice
-    }
-    true
-}
-
-priv fn pi_messages_retry_delay_ms(completed_attempt: u64) -> u64 {
-    let delay: u64 = RETRY_BASE_DELAY_MS
-    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
-    let step: u64 = 0u64
-    while step < doublings && delay < RETRY_MAX_DELAY_MS {
-        if delay > RETRY_MAX_DELAY_MS / 2u64 {
-            delay = RETRY_MAX_DELAY_MS
-        } else {
-            delay *= 2u64
-        }
-        step += 1u64
-    }
-    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
-}
-
-priv fn pi_messages_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
-    let prefix: str = if status_code == 0u16 {
-        "Retrying PiMessages request"
-    } else {
-        "Retrying PiMessages request after HTTP $status_code"
-    }
-    "$prefix in ${delay_ms}ms: $error_message"
-}
-
 priv fn pi_messages_client_error_is_cancelled(error: http.ClientError) -> bool {
     match error {
         http.ClientError.Request { kind, .. } => match kind {
@@ -351,28 +239,6 @@ priv fn pi_messages_client_error_status(error: http.ClientError) -> u16 {
 
 priv fn pi_messages_client_error_message(error: http.ClientError) -> str {
     "Request failed: ${error.describe()}"
-}
-
-priv fn pi_messages_client_error_retryable(error: http.ClientError) -> bool {
-    match error {
-        http.ClientError.Request { kind, .. } => match kind {
-            http.RequestError.Connect { .. } => true,
-            http.RequestError.Dns { .. } => true,
-            http.RequestError.Timeout { .. } => true,
-            http.RequestError.Transport { .. } => true,
-            http.RequestError.BodyRead { .. } => true,
-            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
-                http.TlsErrorKind.Handshake => true,
-                http.TlsErrorKind.Closed => true,
-                _ => false,
-            },
-            _ => false,
-        },
-        http.ClientError.Response { status, kind, .. } => match kind {
-            http.ResponseError.Status => http.is_retryable_status(status),
-            _ => false,
-        },
-    }
 }
 
 priv fn pi_messages_opt_field_str(cursor: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } {
@@ -839,7 +705,6 @@ priv fn pi_messages_emit_text(
     if !on_event(ProviderEvent.TextDelta { text: text.clone() }) {
         return false
     }
-    state.emitted = true
     true
 }
 
@@ -851,7 +716,6 @@ priv fn pi_messages_emit_thinking(
     if !on_event(ProviderEvent.ThinkingDelta { text: text.clone() }) {
         return false
     }
-    state.emitted = true
     true
 }
 
@@ -871,7 +735,6 @@ priv fn pi_messages_emit_tool_delta(
     }) {
         return false
     }
-    state.emitted = true
     true
 }
 
@@ -1161,8 +1024,7 @@ priv fn pi_messages_finish_state_attempt(
     error_message: str,
     retryable: bool,
     status_code: u16,
-) -> PiMessagesAttempt {
-    let emitted: bool = state.emitted
+) -> ProviderAttempt {
     let PiMessagesStreamState { slots, usage, reply, .. } = move state
     let text: str = ""
     let thinking: str = ""
@@ -1195,8 +1057,7 @@ priv fn pi_messages_finish_state_attempt(
             },
         }
     }
-    PiMessagesAttempt {
-        emitted,
+    ProviderAttempt {
         result: ProviderStreamResult {
             status,
             stop_reason,
@@ -1217,7 +1078,7 @@ priv fn pi_messages_complete_attempt(
     move state: PiMessagesStreamState,
     status_code: u16,
     on_event: ProviderEvent -> bool,
-) -> PiMessagesAttempt {
+) -> ProviderAttempt {
     let stop_reason: StopReason = state.stop_reason
     let usage: TokenUsage = state.usage
     if !on_event(ProviderEvent.Usage { usage }) {
@@ -1237,7 +1098,7 @@ priv fn pi_messages_read_sse(
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> PiMessagesAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let state: PiMessagesStreamState = PiMessagesStreamState { reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
@@ -1264,7 +1125,7 @@ priv fn pi_messages_read_sse(
                     return pi_messages_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
                 }
                 let message: str = pi_messages_client_error_message(error)
-                let retryable: bool = pi_messages_client_error_retryable(error)
+                let retryable: bool = is_retryable_client_error(error)
                 let error_status: u16 = pi_messages_client_error_status(error)
                 return pi_messages_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
             },
@@ -1284,7 +1145,7 @@ priv fn pi_messages_read_sse(
         }
         if std.text.eq_ignore_ascii_case(event_name, "error") {
             let message: str = pi_messages_format_sse_error(trimmed_data)
-            return pi_messages_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, false, status_code)
+            return pi_messages_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_retryable_error(message), status_code)
         }
         let dispatch: PiMessagesDispatch = pi_messages_handle_sse_data(
             mut state,
@@ -1305,11 +1166,10 @@ priv fn pi_messages_read_sse(
                 if aborted {
                     return pi_messages_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, message, false, status_code)
                 }
-                return pi_messages_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_passing_failure(message), status_code)
+                return pi_messages_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_retryable_error(message), status_code)
             },
             PiMessagesDispatch.Error { message, retryable } => {
-                let can_retry: bool = !state.emitted && retryable
-                return pi_messages_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, can_retry, status_code)
+                return pi_messages_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, status_code)
             },
         }
     }
@@ -1324,9 +1184,8 @@ priv fn pi_messages_read_sse(
     )
 }
 
-priv fn pi_messages_error_attempt(message: str, retryable: bool, status_code: u16) -> PiMessagesAttempt {
-    PiMessagesAttempt {
-        emitted: false,
+priv fn pi_messages_error_attempt(message: str, retryable: bool, status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Failed,
             stop_reason: StopReason.Error,
@@ -1338,9 +1197,8 @@ priv fn pi_messages_error_attempt(message: str, retryable: bool, status_code: u1
     }
 }
 
-priv fn pi_messages_aborted_attempt(status_code: u16) -> PiMessagesAttempt {
-    PiMessagesAttempt {
-        emitted: false,
+priv fn pi_messages_aborted_attempt(status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Aborted,
             stop_reason: StopReason.Aborted,
@@ -1421,7 +1279,7 @@ priv fn pi_messages_run_attempt(
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> PiMessagesAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let stream_config: http.StreamConfig = pi_messages_stream_config()
     let opened: Result<http.HttpStream, http.ClientError> = try {
         Result.Ok { value: pi_messages_open_stream(base_request, cancel, stream_config)? }
@@ -1435,7 +1293,7 @@ priv fn pi_messages_run_attempt(
                 return pi_messages_aborted_attempt(0u16)
             }
             let message: str = pi_messages_client_error_message(error)
-            let retryable: bool = pi_messages_client_error_retryable(error)
+            let retryable: bool = is_retryable_client_error(error)
             let status_code: u16 = pi_messages_client_error_status(error)
             return pi_messages_error_attempt(message, retryable, status_code)
         },
@@ -1448,7 +1306,7 @@ priv fn pi_messages_run_attempt(
             PiMessagesBodyRead.Aborted => return pi_messages_aborted_attempt(status_code),
             PiMessagesBodyRead.Text { text } => {
                 let message: str = pi_messages_format_http_error(status_code, text)
-                let retryable: bool = http.is_retryable_status(status_code)
+                let retryable: bool = is_retryable_error("$status_code ${http.reason(status_code)}: $text")
                 return pi_messages_error_attempt(message, retryable, status_code)
             },
         }
@@ -1463,7 +1321,7 @@ priv fn pi_messages_run_attempt(
             PiMessagesBodyRead.Aborted => return pi_messages_aborted_attempt(status_code),
             PiMessagesBodyRead.Text { text } => {
                 let message: str = pi_messages_format_sse_error(text)
-                return pi_messages_error_attempt(message, false, status_code)
+                return pi_messages_error_attempt(message, is_retryable_error(message), status_code)
             },
         }
     }

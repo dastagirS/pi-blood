@@ -3,9 +3,15 @@ namespace pi_provider
 priv const GOOGLE_DEFAULT_MODEL_ID: str = "gemini-2.5-flash"
 priv const GOOGLE_DEFAULT_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
 priv const GOOGLE_MAX_TIMEOUT_MS: u64 = 3_600_000u64
-priv const GOOGLE_RETRY_SLICE_MS: u64 = 25u64
 priv const GOOGLE_MAX_SAFETY_RATINGS: u64 = 64u64
 priv const GOOGLE_MAX_OPEN_STEPS: u64 = 256u64
+priv const GOOGLE_PLAN_RESET_SECONDS_MIN: f64 = 300.0
+priv const GOOGLE_PLAN_LIMITS: [str; 4] = [
+    r#"reached (?:your monthly|today's) .*?(?:allowance|limit)"#,
+    r#"rate limit exceeded(?: for model \S+)? \((?:limit: \d+ )?(?:tokens|requests|usage|allowance) per (?:month|day)\)"#,
+    r#""quotaId"\s*:\s*"[^"]*(?:Month|Per30Days|Week|PerDay)"#,
+    r#""quotaValue"\s*:\s*"?0(?![0-9.])"#,
+]
 priv const GOOGLE_STEP_THOUGHT: u64 = 0u64
 priv const GOOGLE_STEP_MODEL_OUTPUT: u64 = 1u64
 priv const GOOGLE_STEP_FUNCTION_CALL: u64 = 2u64
@@ -40,11 +46,6 @@ priv enum GoogleBodyRead {
     Aborted,
 }
 
-priv struct GoogleAttempt {
-    result: ProviderStreamResult,
-    emitted: bool,
-}
-
 priv struct GoogleVertexTarget {
     base_url: str = "",
     project: str = "",
@@ -69,7 +70,6 @@ priv struct GoogleStreamState {
     raw_finish_reason: str = ""
     has_finish_reason: bool = false
     prompt_block_error: str = ""
-    emitted: bool = false
     reply: ReplyDetails = ReplyDetails {}
 }
 
@@ -83,7 +83,6 @@ priv struct GoogleInteractionState {
     usage: TokenUsage = TokenUsage {}
     status: str = ""
     has_completed: bool = false
-    emitted: bool = false
     reply: ReplyDetails = ReplyDetails {}
     step_blocks: Map<u64, u64> = Map.new<u64, u64>()
 }
@@ -118,14 +117,14 @@ pub fn google_generative_stream(
             return google_failure_result("Invalid Google Gemini request headers", on_event)
         },
     }
-    let max_attempts: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT) + 1u64
+    let policy: ResendPolicy = ResendPolicy { max_retries: request.max_retries, server_delay_max_ms: config.max_retry_delay_ms }
     google_stream_with_request(
         base_request,
         GoogleProtocol.Generative,
         new_reply(config, request, ""),
         config.model.input_cost_per_million,
         config.model.output_cost_per_million,
-        max_attempts,
+        policy,
         cancel,
         on_event,
     )
@@ -183,14 +182,14 @@ pub fn google_vertex_stream(
             return google_failure_result("Invalid Google Vertex request headers", on_event)
         },
     }
-    let max_attempts: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT) + 1u64
+    let policy: ResendPolicy = ResendPolicy { max_retries: request.max_retries, server_delay_max_ms: config.max_retry_delay_ms }
     google_stream_with_request(
         base_request,
         GoogleProtocol.Generative,
         new_reply(config, request, ""),
         config.model.input_cost_per_million,
         config.model.output_cost_per_million,
-        max_attempts,
+        policy,
         cancel,
         on_event,
     )
@@ -230,14 +229,14 @@ pub fn google_interactions_stream(
             return google_failure_result("Invalid Google Interactions request headers", on_event)
         },
     }
-    let max_attempts: u64 = std.num.min<u64>(request.max_retries, MAX_RETRIES_LIMIT) + 1u64
+    let policy: ResendPolicy = ResendPolicy { max_retries: request.max_retries, server_delay_max_ms: config.max_retry_delay_ms }
     google_stream_with_request(
         base_request,
         GoogleProtocol.Interactions,
         new_reply(config, request, ""),
         config.model.input_cost_per_million,
         config.model.output_cost_per_million,
-        max_attempts,
+        policy,
         cancel,
         on_event,
     )
@@ -864,60 +863,6 @@ priv fn google_cancel_requested(cancel: Option<std.tasks.CancelToken>) -> bool n
     }
 }
 
-priv fn google_wait_retry(delay_ms: u64, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
-    if google_cancel_requested(cancel) {
-        return false
-    }
-    let remaining: u64 = delay_ms
-    while remaining > 0u64 {
-        let slice: u64 = std.num.min<u64>(remaining, GOOGLE_RETRY_SLICE_MS)
-        let waited: Result<(), std.tasks.Cancelled> = try {
-            std.tasks.sleep(std.time.millis(slice.to_i64()))?
-            Result.Ok { value: () }
-        } catch {
-            error => Result.Err { error },
-        }
-        match waited {
-            Result.Ok { value } => {
-                let _ = value
-            },
-            Result.Err { error } => {
-                let _ = error
-                return false
-            },
-        }
-        if google_cancel_requested(cancel) {
-            return false
-        }
-        remaining -= slice
-    }
-    true
-}
-
-priv fn google_retry_delay_ms(completed_attempt: u64) -> u64 {
-    let delay: u64 = RETRY_BASE_DELAY_MS
-    let doublings: u64 = if completed_attempt > 1u64 { completed_attempt - 1u64 } else { 0u64 }
-    let step: u64 = 0u64
-    while step < doublings && delay < RETRY_MAX_DELAY_MS {
-        if delay > RETRY_MAX_DELAY_MS / 2u64 {
-            delay = RETRY_MAX_DELAY_MS
-        } else {
-            delay *= 2u64
-        }
-        step += 1u64
-    }
-    std.num.min<u64>(delay, RETRY_MAX_DELAY_MS)
-}
-
-priv fn google_retry_message(status_code: u16, error_message: str, delay_ms: u64) -> str {
-    let prefix: str = if status_code == 0u16 {
-        "Retrying request"
-    } else {
-        "Retrying request after HTTP $status_code"
-    }
-    "$prefix in ${delay_ms}ms: $error_message"
-}
-
 priv fn google_client_error_is_cancelled(error: http.ClientError) -> bool {
     match error {
         http.ClientError.Request { kind, .. } => match kind {
@@ -937,28 +882,6 @@ priv fn google_client_error_status(error: http.ClientError) -> u16 {
 
 priv fn google_client_error_message(error: http.ClientError) -> str {
     "Request failed: ${error.describe()}"
-}
-
-priv fn google_client_error_retryable(error: http.ClientError) -> bool {
-    match error {
-        http.ClientError.Request { kind, .. } => match kind {
-            http.RequestError.Connect { .. } => true,
-            http.RequestError.Dns { .. } => true,
-            http.RequestError.Timeout { .. } => true,
-            http.RequestError.Transport { .. } => true,
-            http.RequestError.BodyRead { .. } => true,
-            http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
-                http.TlsErrorKind.Handshake => true,
-                http.TlsErrorKind.Closed => true,
-                _ => false,
-            },
-            _ => false,
-        },
-        http.ClientError.Response { status, kind, .. } => match kind {
-            http.ResponseError.Status => http.is_retryable_status(status),
-            _ => false,
-        },
-    }
 }
 
 priv fn google_error_body_message(body: str) -> Option<str> fails { std.json.Bad } {
@@ -1328,13 +1251,11 @@ priv fn google_apply_generative_part(
             if !text.is_empty() {
                 if thought {
                     state.thinking.push(text)
-                    state.emitted = true
                     if !on_event(ProviderEvent.ThinkingDelta { text: text }) {
                         return GoogleDispatch.CallbackStopped
                     }
                 } else {
                     state.text.push(text)
-                    state.emitted = true
                     if !on_event(ProviderEvent.TextDelta { text: text }) {
                         return GoogleDispatch.CallbackStopped
                     }
@@ -1367,7 +1288,6 @@ priv fn google_apply_generative_part(
                     arguments_json: args_json.clone(),
                 })
                 state.reply.blocks.push(ReplyBlock { kind: ReplyBlockKind.ToolCall, signature })
-                state.emitted = true
                 if !on_event(ProviderEvent.ToolCallDelta {
                     index,
                     id: call_id,
@@ -1614,7 +1534,6 @@ priv fn google_handle_interaction_step_start(
         if !google_register_interaction_step(mut state, index, GOOGLE_STEP_FUNCTION_CALL, slot) {
             return GoogleDispatch.Error { message: "Too many concurrent Google interaction steps" }
         }
-        state.emitted = true
         if !on_event(ProviderEvent.ToolCallDelta {
             index: slot,
             id: call_id,
@@ -1656,7 +1575,6 @@ priv fn google_handle_interaction_step_delta(
         if !text.is_empty() {
             state.text.push(text)
             grow_reply_block(mut state.reply.blocks, block, text.len())
-            state.emitted = true
             if !on_event(ProviderEvent.TextDelta { text: text }) {
                 return GoogleDispatch.CallbackStopped
             }
@@ -1673,7 +1591,6 @@ priv fn google_handle_interaction_step_delta(
                         if !text.is_empty() {
                             state.thinking.push(text)
                             grow_reply_block(mut state.reply.blocks, block, text.len())
-                            state.emitted = true
                             if !on_event(ProviderEvent.ThinkingDelta { text: text }) {
                                 return GoogleDispatch.CallbackStopped
                             }
@@ -1693,7 +1610,6 @@ priv fn google_handle_interaction_step_delta(
                 Option.Some(slot) => {
                     if slot < state.tool_calls.len() {
                         state.tool_calls[slot].arguments_json.push(arguments)
-                        state.emitted = true
                         if !on_event(ProviderEvent.ToolCallDelta {
                             index: slot,
                             id: "",
@@ -1865,9 +1781,8 @@ priv fn google_finalize_tool_calls(tool_calls: view Vec<ProviderToolCall>) -> Ve
     final_calls
 }
 
-priv fn google_error_attempt(message: str, retryable: bool, status_code: u16) -> GoogleAttempt {
-    GoogleAttempt {
-        emitted: false,
+priv fn google_error_attempt(message: str, retryable: bool, status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Failed,
             stop_reason: StopReason.Error,
@@ -1879,9 +1794,8 @@ priv fn google_error_attempt(message: str, retryable: bool, status_code: u16) ->
     }
 }
 
-priv fn google_aborted_attempt(status_code: u16) -> GoogleAttempt {
-    GoogleAttempt {
-        emitted: false,
+priv fn google_aborted_attempt(status_code: u16) -> ProviderAttempt {
+    ProviderAttempt {
         result: ProviderStreamResult {
             status: ProviderStatus.Aborted,
             stop_reason: StopReason.Aborted,
@@ -1898,12 +1812,10 @@ priv fn google_finish_generative_attempt(
     error_message: str,
     retryable: bool,
     status_code: u16,
-) -> GoogleAttempt {
-    let emitted: bool = state.emitted
+) -> ProviderAttempt {
     let GoogleStreamState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = google_finalize_tool_calls(tool_calls)
-    GoogleAttempt {
-        emitted,
+    ProviderAttempt {
         result: ProviderStreamResult {
             status,
             stop_reason,
@@ -1927,12 +1839,10 @@ priv fn google_finish_interaction_attempt(
     error_message: str,
     retryable: bool,
     status_code: u16,
-) -> GoogleAttempt {
-    let emitted: bool = state.emitted
+) -> ProviderAttempt {
     let GoogleInteractionState { text, thinking, tool_calls, usage, reply, .. } = move state
     let final_tool_calls: Vec<ProviderToolCall> = google_finalize_tool_calls(tool_calls)
-    GoogleAttempt {
-        emitted,
+    ProviderAttempt {
         result: ProviderStreamResult {
             status,
             stop_reason,
@@ -2021,7 +1931,7 @@ priv fn google_read_generative_sse(
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> GoogleAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let state: GoogleStreamState = GoogleStreamState { reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
@@ -2063,7 +1973,7 @@ priv fn google_read_generative_sse(
                     )
                 }
                 let message: str = google_client_error_message(error)
-                let retryable: bool = google_client_error_retryable(error)
+                let retryable: bool = is_retryable_client_error(error)
                 let error_status: u16 = google_client_error_status(error)
                 return google_finish_generative_attempt(
                     move state,
@@ -2101,7 +2011,7 @@ priv fn google_read_generative_sse(
                 ProviderStatus.Failed,
                 StopReason.Error,
                 message,
-                false,
+                is_retryable_error(if message.starts_with("Provider error: ") { data } else { message }),
                 status_code,
             )
         }
@@ -2134,7 +2044,7 @@ priv fn google_read_generative_sse(
                     ProviderStatus.Failed,
                     StopReason.Error,
                     message,
-                    false,
+                    is_retryable_error(if message.starts_with("Provider error: ") { data } else { message }),
                     status_code,
                 )
             },
@@ -2165,7 +2075,7 @@ priv fn google_read_generative_sse(
             ProviderStatus.Failed,
             StopReason.Error,
             problem,
-            is_passing_failure(problem),
+            is_retryable_error(problem),
             status_code,
         )
     }
@@ -2205,7 +2115,7 @@ priv fn google_read_interactions_sse(
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> GoogleAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let state: GoogleInteractionState = GoogleInteractionState { reply: reply.clone() }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
@@ -2246,7 +2156,7 @@ priv fn google_read_interactions_sse(
                     )
                 }
                 let message: str = google_client_error_message(error)
-                let retryable: bool = google_client_error_retryable(error)
+                let retryable: bool = is_retryable_client_error(error)
                 let error_status: u16 = google_client_error_status(error)
                 return google_finish_interaction_attempt(
                     move state,
@@ -2284,7 +2194,7 @@ priv fn google_read_interactions_sse(
                 ProviderStatus.Failed,
                 StopReason.Error,
                 message,
-                false,
+                is_retryable_error(message),
                 status_code,
             )
         }
@@ -2316,7 +2226,7 @@ priv fn google_read_interactions_sse(
                     ProviderStatus.Failed,
                     StopReason.Error,
                     message,
-                    false,
+                    is_retryable_error(message),
                     status_code,
                 )
             },
@@ -2357,7 +2267,7 @@ priv fn google_read_interactions_sse(
             ProviderStatus.Failed,
             StopReason.Error,
             detail,
-            false,
+            is_retryable_error(detail),
             status_code,
         )
     }
@@ -2384,6 +2294,29 @@ priv fn google_read_interactions_sse(
     google_finish_interaction_attempt(move state, ProviderStatus.Ok, stop_reason, "", false, status_code)
 }
 
+priv fn google_refused_attempt(protocol: GoogleProtocol, message: str, body: str, refusal: Refusal) -> ProviderAttempt {
+    let status_code: u16 = refusal.status_code
+    if protocol is .Interactions {
+        let is_final: bool = status_code == 429u16 && google_is_plan_limit(body, refusal.retry_after)
+        return ProviderAttempt {
+            refusal: if is_final { .None } else { .Some(refusal.clone()) },
+            ..google_error_attempt(message, !is_final && is_retryable_error(message), status_code)
+        }
+    }
+    let is_json: bool = (std.json.Value.parse(body) ?? std.json.Value.Null).is_object()
+    ProviderAttempt {
+        refusal: .Some(Refusal { status_code }),
+        ..google_error_attempt(message, is_retryable_error(if is_json { body.clone() } else { "$status_code ${http.reason(status_code)}: $body" }), status_code)
+    }
+}
+
+priv fn google_is_plan_limit(body: str, retry_after: str) -> bool {
+    let wait_seconds: Option<f64> = finite_number(retry_after)
+    matches_any(GOOGLE_PLAN_LIMITS, body)
+        || (wait_seconds ?? 0.0) >= GOOGLE_PLAN_RESET_SECONDS_MIN
+        || (wait_seconds.is_none() && body.contains("Please upgrade your tier") && !body.contains("Please retry in"))
+}
+
 priv fn google_run_attempt(
     base_request: http.ClientRequest,
     protocol: GoogleProtocol,
@@ -2392,7 +2325,7 @@ priv fn google_run_attempt(
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
-) -> GoogleAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let stream_config: http.StreamConfig = google_stream_config()
     let opened: Result<http.HttpStream, http.ClientError> = try {
         Result.Ok { value: google_open_stream(base_request, cancel, stream_config)? }
@@ -2406,7 +2339,7 @@ priv fn google_run_attempt(
                 return google_aborted_attempt(0u16)
             }
             let message: str = google_client_error_message(error)
-            let retryable: bool = google_client_error_retryable(error)
+            let retryable: bool = is_retryable_client_error(error)
             let status_code: u16 = google_client_error_status(error)
             return google_error_attempt(message, retryable, status_code)
         },
@@ -2419,8 +2352,7 @@ priv fn google_run_attempt(
             GoogleBodyRead.Aborted => return google_aborted_attempt(status_code),
             GoogleBodyRead.Text { text } => {
                 let message: str = google_format_http_error(status_code, text)
-                let retryable: bool = http.is_retryable_status(status_code)
-                return google_error_attempt(message, retryable, status_code)
+                return google_refused_attempt(protocol, message, text, refusal_of(stream))
             },
         }
     }
@@ -2434,7 +2366,7 @@ priv fn google_run_attempt(
             GoogleBodyRead.Aborted => return google_aborted_attempt(status_code),
             GoogleBodyRead.Text { text } => {
                 let message: str = google_format_sse_error(text)
-                return google_error_attempt(message, false, status_code)
+                return google_error_attempt(message, is_retryable_error(text), status_code)
             },
         }
     }
@@ -2466,21 +2398,12 @@ priv fn google_stream_with_request(
     reply: ReplyDetails,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
-    max_attempts: u64,
+    policy: ResendPolicy,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> ProviderStreamResult needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
-    let attempt: u64 = 0u64
-    loop {
-        if google_cancel_requested(cancel) {
-            return ProviderStreamResult {
-                status: ProviderStatus.Aborted,
-                stop_reason: StopReason.Aborted,
-                attempts: attempt,
-            }
-        }
-        attempt += 1u64
-        let outcome: GoogleAttempt = google_run_attempt(
+    let result: ProviderStreamResult = stream_attempts(base_request, policy, cancel) {
+        google_run_attempt(
             base_request,
             protocol,
             reply,
@@ -2489,47 +2412,7 @@ priv fn google_stream_with_request(
             cancel,
             on_event,
         )
-        let emitted: bool = outcome.emitted
-        let result: ProviderStreamResult = outcome.result
-        result.error_message = without_request_secrets(base_request, result.error_message)
-        result.attempts = attempt
-        let failed: bool = match result.status {
-            ProviderStatus.Failed => true,
-            _ => false,
-        }
-        if !failed {
-            return result
-        }
-        let retryable: bool = result.retryable
-        let status_code: u16 = result.status_code
-        let error_message: str = result.error_message.clone()
-        if !retryable || emitted || attempt >= max_attempts {
-            let _ = on_event(ProviderEvent.Error {
-                message: error_message.clone(),
-                retryable,
-                status_code,
-            })
-            return result
-        }
-        let next_attempt: u64 = attempt + 1u64
-        let delay_ms: u64 = google_retry_delay_ms(attempt)
-        let retry_message: str = google_retry_message(status_code, error_message, delay_ms)
-        if !on_event(ProviderEvent.Retry {
-            attempt: next_attempt,
-            message: retry_message,
-        }) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
-        if !google_wait_retry(delay_ms, cancel) {
-            result.status = ProviderStatus.Aborted
-            result.stop_reason = StopReason.Aborted
-            result.retryable = false
-            result.error_message = ""
-            return result
-        }
     }
+    report_failure(result, on_event)
+    result
 }
