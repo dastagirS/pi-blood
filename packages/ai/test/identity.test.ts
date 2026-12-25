@@ -80,7 +80,7 @@ describe("client identity", () => {
 			`pi/9.9.9 (${process.platform}; ${runtime}; ${process.arch}) pi-coding-agent`,
 		);
 		expect(formatUserAgent({ userAgent: "short", version: "9.9.9" })).toBe("pi pi-ai");
-		expect(formatUserAgent({ userAgent: "short", client: "pi-durable" })).toBe("pi pi-durable");
+		expect(formatUserAgent({ userAgent: "short", client: "pi-client" })).toBe("pi pi-client");
 		expect(formatUserAgent({ version: "9.9.9", client: "" })).toBe(
 			`pi/9.9.9 (${process.platform}; ${runtime}; ${process.arch})`,
 		);
@@ -237,9 +237,9 @@ describe("client identity in requests", () => {
 		expect(fromModels.get("user-agent")).toBe("pi pi-ai");
 		expect(fromModels.get("x-openrouter-title")).toBe("models");
 
-		const wrapped = withClientIdentity(models, { attribution: attribution("wrapper"), client: "pi-durable" });
+		const wrapped = withClientIdentity(models, { attribution: attribution("wrapper"), client: "pi-client" });
 		const fromWrapper = await send(wrapped);
-		expect(fromWrapper.get("user-agent")).toBe("pi pi-durable");
+		expect(fromWrapper.get("user-agent")).toBe("pi pi-client");
 		expect(fromWrapper.get("x-openrouter-title")).toBe("wrapper");
 		expect(wrapped.getModel("openrouter", "test-model")).toBe(model);
 		// A MutableModels stays mutable.

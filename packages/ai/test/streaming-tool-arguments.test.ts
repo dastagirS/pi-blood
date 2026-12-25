@@ -12,7 +12,7 @@ import { normalizeContext } from "../src/utils/transcript.ts";
 import { allocatedBytes, collectUntilReleased } from "./memory-helpers.ts";
 
 // #9265: every provider re-parsed the accumulated tool-call arguments on each delta and kept the raw text on the
-// content block, where it reached partial messages, Durable commits and transcripts.
+// content block, where it reached partial messages and transcripts.
 
 const content = Array.from({ length: 20_000 }, (_, line) => `const line${line} = "value ${line}"; // \\ done\n`).join(
 	"",

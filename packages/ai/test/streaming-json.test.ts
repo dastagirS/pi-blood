@@ -532,7 +532,7 @@ describe("StreamingJsonParser ported test vectors", () => {
 	});
 });
 
-/** Asserts `value` is plain, finite JSON data: what consumers such as Durable's strict JSON copy accept. */
+/** Asserts `value` is plain, finite JSON data: what a strict JSON copy accepts. */
 function expectJson(value: JsonValue | undefined, label: string): void {
 	if (value === undefined || value === null || typeof value === "string" || typeof value === "boolean") return;
 	if (typeof value === "number") {
@@ -610,7 +610,7 @@ describe("StreamingJsonParser malformed text", () => {
 	});
 });
 
-/** A copy of a value kept current by applying the parser's changes, as a writer such as Durable keeps one. */
+/** A copy of a value kept current by applying the parser's changes, as a writer keeps one. */
 class Mirror {
 	value: JsonValue | undefined = undefined;
 

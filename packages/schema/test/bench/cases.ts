@@ -1,4 +1,4 @@
-// Speed cases: realistic schemas with a valid and an invalid value each. Argument checks shaped like Chord's
+// Speed cases: realistic schemas with a valid and an invalid value each. Argument checks shaped like an app's
 // contracts (closed objects, tagged unions), pi's built-in tool schemas, and MCP tool schemas with $ref and anyOf.
 
 import type { JsonSchema } from "../../src/index.ts";

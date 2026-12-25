@@ -2,7 +2,7 @@
 # The full suite needs rg (ripgrep) and fd on PATH. The isolated home has no tools and coding-agent tests run offline.
 set -euo pipefail
 
-# A command supplied instead of the full suite (e.g. CI's Chord tests) has its own prerequisites.
+# A command supplied instead of the full suite (e.g. one of CI's suites) has its own prerequisites.
 if [[ $# -eq 0 ]] && ! (type -P rg && type -P fd) >/dev/null; then
 	echo "./test.sh needs rg (ripgrep) and fd on PATH. Install both or add their directory to PATH." >&2
 	exit 1
@@ -80,11 +80,6 @@ done
 # Network tests fail with self-signed certificate errors without it.
 value="${NODE_EXTRA_CA_CERTS-}"
 [[ -z "$value" ]] || test_env+=("NODE_EXTRA_CA_CERTS=$value")
-
-# The pi-env tests build their daemon with cargo, whose toolchains live under the real home.
-test_env+=("RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}")
-# Their daemon build reuses a build of the same sources from the real home's cache (packages/env/scripts/build-daemon.mjs).
-test_env+=("PI_ENV_DAEMON_CACHE=${PI_ENV_DAEMON_CACHE:-$HOME/.cache/pi-env-daemon}")
 
 # Node's compile cache for this run, removed with it: the hundreds of processes the suites start (test workers, the
 # servers and workers tests fork) load the same thousands of source files, compiled again by each without it. A cache
