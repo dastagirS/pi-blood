@@ -9,7 +9,7 @@
  * (`AuthInteraction.catchRedirect`), else to this flow's own loopback callback server; pasting the
  * final address from the browser finishes it too.
  *
- * An app may name its product (`RadiusOAuthOptions.product`, such as `pi-roam`). Radius reads it
+ * An app may name its product (`RadiusOAuthOptions.product`, such as `my-app`). Radius reads it
  * when the sign-in creates or finds an unfunded account and decides what to offer it; it grants
  * nothing, and a Radius that doesn't know it ignores it.
  *
@@ -334,7 +334,7 @@ async function loginWithDeviceCode(
 export interface RadiusOAuthOptions {
 	name: string;
 	gateway: string;
-	/** The app signing in, as Radius names its products (`pi-roam`); Radius decides what its new accounts are offered. */
+	/** The app signing in, as Radius names its products; Radius decides what its new accounts are offered. */
 	product?: string;
 }
 

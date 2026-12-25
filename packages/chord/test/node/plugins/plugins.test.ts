@@ -6192,7 +6192,7 @@ describe("a selection of plugins (ERNDL-1839)", () => {
 		await itemPlugin(first, "x", "first");
 		await itemPlugin(second, "x", "second");
 		await itemPlugin(first, "y", "y1");
-		// A Pi's own root over the shared one, as Pi Roam stacks them: the own `x` goes, the shared one wins.
+		// A Pi's own root over the shared one: the own `x` goes, the shared one wins.
 		const { plugins } = await selecting([
 			{ path: first, stack: "owner" },
 			{ path: second, stack: "owner" },

@@ -169,7 +169,7 @@ describe("Radius OAuth", () => {
 				throw new Error(`Unexpected request: ${url}`);
 			}),
 		);
-		const oauth = createRadiusOAuth({ name: "Radius", gateway: GATEWAY, product: "pi-roam" });
+		const oauth = createRadiusOAuth({ name: "Radius", gateway: GATEWAY, product: "my-app" });
 
 		const aborter = new AbortController();
 		let authorize: URL | undefined;
@@ -183,10 +183,10 @@ describe("Radius OAuth", () => {
 			},
 		});
 		await expect(login).rejects.toThrow();
-		expect(authorize?.searchParams.get("product")).toBe("pi-roam");
+		expect(authorize?.searchParams.get("product")).toBe("my-app");
 
 		await expect(oauth.login(interaction("device-code"))).rejects.toThrow();
-		expect(devices.map((form) => form.get("product"))).toEqual(["pi-roam"]);
+		expect(devices.map((form) => form.get("product"))).toEqual(["my-app"]);
 	});
 
 	it("names the browser login its method choice's default", async () => {

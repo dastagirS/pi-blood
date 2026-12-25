@@ -85,7 +85,7 @@ const MIGRATIONS: readonly SqliteMigration[] = [
 		],
 	},
 	// Entry 4 changes nothing: its number marks a store an app converted to a clean history of its own definitions
-	// (Pi Roam's first release, ERNDL-1192), so code of entry 3 refuses it instead of migrating it again.
+	// (ERNDL-1192), so code of entry 3 refuses it instead of migrating it again.
 	{ version: 4, statements: [] },
 ];
 

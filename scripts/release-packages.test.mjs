@@ -26,12 +26,10 @@ test("lists the non-private direct subfolders and ignores nested package.json fi
 	]);
 });
 
-// Pi Roam (apps/roam) is published by build-binaries.yml's publish-pi-roam alone, from the tarball pi-roam-release.yml
-// packed: pi's publish list (scripts/publish.mjs, preview-packages.mjs) reads `packages/*` only, never `apps/`.
-test("the repository's publish list holds no app, Pi Roam included", () => {
+// pi's publish list (scripts/publish.mjs, preview-packages.mjs) reads `packages/*` only, never `apps/`.
+test("the repository's publish list holds no app", () => {
 	const root = new URL("../packages", import.meta.url).pathname;
 	const names = getPublicWorkspacePackages(root).map((pkg) => pkg.name);
 	assert.ok(names.length > 0);
-	assert.ok(!names.includes("@earendil-works/pi-roam"), names.join(", "));
 	assert.ok(getPublicWorkspacePackages(root).every((pkg) => !pkg.directory.includes("/apps/")));
 });

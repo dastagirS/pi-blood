@@ -989,16 +989,16 @@ describe.skipIf(process.platform === "win32")("pi-env agent", () => {
 		});
 
 		it("records who installed it and the binary's version, and keeps both", async () => {
-			const first = await install("--gateway", fake.url, "--code", fake.code(), "--managed-by", "pi-roam");
+			const first = await install("--gateway", fake.url, "--code", fake.code(), "--managed-by", "my-app");
 			expect(first).toMatchObject({ changed: true, binary: "replaced" });
-			expect(config()).toMatchObject({ managedBy: "pi-roam", version });
+			expect(config()).toMatchObject({ managedBy: "my-app", version });
 			// Not running: installed again, but the binary and the manager stay.
 			expect(await install()).toMatchObject({ changed: true, binary: "kept" });
-			expect(config()).toMatchObject({ managedBy: "pi-roam", version });
+			expect(config()).toMatchObject({ managedBy: "my-app", version });
 			const status = lastJson((await cli(["status", "--state", dir])).stdout);
 			expect(status).toMatchObject({
 				enrolled: true,
-				managedBy: "pi-roam",
+				managedBy: "my-app",
 				version,
 				principalId: OWNER.id,
 				organizationId: OWNER.organization_id,

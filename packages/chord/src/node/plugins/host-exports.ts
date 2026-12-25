@@ -7,7 +7,7 @@
 // exports. A package whose names are not all static (CommonJS such as React, or an `export *` reaching one) or that
 // does not bundle answers none: its imports stay unchecked. A Node host package the app's process loaded itself (its
 // server's own instance, the one its hosts' `require` answers) answers its namespace's names, read nowhere: bundling an
-// API that re-exports whole packages reads all of them (Pi Roam's `/v1/server`: 1,405 files, about 260 ms at every
+// API that re-exports whole packages reads all of them (one app's: 1,405 files, about 260 ms at every
 // start). Each read is kept for the owner's life (a plugins component's, or one a test harness shares across its
 // process's components): a first read's snapshot, as the base it reads only changes with a restart.
 

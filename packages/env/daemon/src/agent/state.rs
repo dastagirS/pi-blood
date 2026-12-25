@@ -19,7 +19,7 @@ pub struct AgentConfig {
     pub public_origin: Option<String>,
     pub name: Option<String>,
     pub service: Option<ServiceRecord>,
-    /// Who installed the agent (`install --managed-by`, such as `pi-roam`); absent for an install by hand.
+    /// Who installed the agent (`install --managed-by`, such as `my-app`); absent for an install by hand.
     pub managed_by: Option<String>,
     /// The version of the binary `install` put at `<data>/bin/pi-env`.
     pub version: Option<String>,
@@ -277,7 +277,7 @@ mod tests {
                 kind: "launchd".into(),
                 name: "dev.pi.env".into(),
             }),
-            managed_by: Some("pi-roam".into()),
+            managed_by: Some("my-app".into()),
             version: Some("1.10.0".into()),
         };
         state.write_agent(&config).unwrap();

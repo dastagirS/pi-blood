@@ -163,8 +163,7 @@ pub fn remove_address(folder: &Path, id: &str) {
 
 /// The temporary folder the runtime folder is in, whose socket paths take at most `longest` more bytes: `TMPDIR`'s
 /// when they fit a socket address; on macOS, where `TMPDIR` may name a long folder (a Nix shell's), else the per-user
-/// temporary folder, short and private whatever the environment says. Pi Roam's own sockets follow the same rule
-/// (its plugins' `socketFolder`). Elsewhere `TMPDIR`'s also when too long: `check_address` then refuses naming the path.
+/// temporary folder, short and private whatever the environment says. Elsewhere `TMPDIR`'s also when too long: `check_address` then refuses naming the path.
 pub fn temp_folder(longest: usize) -> PathBuf {
     fitting(PathBuf::from(crate::sys::tmpdir()), longest, short_temp)
 }

@@ -1,16 +1,16 @@
 # pi-env http
 
-`pi-env http` makes HTTP requests from the machine it runs on, for a client on another machine. A client (Pi Roam)
+`pi-env http` makes HTTP requests from the machine it runs on, for a client on another machine. A client
 reaches a machine through a pi-env connection, but some servers are reachable only from that machine: a server on its
 `localhost`, or one inside a VPN the machine is on. Through `pi-env http`, the client's requests leave from the machine
 and reach those servers as a program running there would.
 
-Example: Pi Roam runs on a laptop; the machine `gpu` is inside a company VPN; an MCP server is at
-`https://mcp.corp.internal/mcp`. The laptop can't resolve that name. Pi Roam starts `pi-env http` on `gpu` through its
+Example: the client runs on a laptop; the machine `gpu` is inside a company VPN; an MCP server is at
+`https://mcp.corp.internal/mcp`. The laptop can't resolve that name. The client starts `pi-env http` on `gpu` through its
 existing pi-env connection and sends `POST https://mcp.corp.internal/mcp` to it; the request leaves from `gpu`, inside
 the VPN, and the response comes back over the same connection.
 
-It is a generic carrier: it knows HTTP, not MCP or any other protocol on top of it. Pi Roam's first user is MCP servers
+It is a generic carrier: it knows HTTP, not MCP or any other protocol on top of it. Its first use is MCP servers
 named by URL in `mcp.json` files, with their OAuth sign-in; others (model providers only the machine reaches, fetching
 internal documents) can use the same.
 

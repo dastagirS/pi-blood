@@ -1,5 +1,5 @@
 // Where Pi's tools keep their files on each platform (docs/paths.md, the one statement of the layout): the family
-// folders of each kind (`piFoldersOn`, which Pi Roam builds its Pis' folders on), and the folders found through pi-env
+// folders of each kind (`piFoldersOn`, for an app that builds its Pis' folders on them), and the folders found through pi-env
 // below them: its data (enrollment, credentials, the installed binary), its state (`agent.log`, `status.json`), the
 // Tools folder a deployment over SSH puts the binary in, and the uploads folder of the sessions working on the machine.
 // The daemon computes pi-env's the same way (`daemon/src/paths.rs`); both are checked against the shared fixture
@@ -30,7 +30,7 @@ export type EnvPaths = {
 	/** The pi-env binaries a deployment over SSH puts there. */
 	readonly tools: string;
 	/**
-	 * Pi Roam's uploads: the files people attach and the agents make, one folder per session (or workspace) working on
+	 * The uploads: the files people attach and the agents make, one folder per session (or workspace) working on
 	 * the machine, whichever Pi it belongs to.
 	 */
 	readonly uploads: string;

@@ -89,7 +89,7 @@ describe("round trips", () => {
 describe("indexes", () => {
 	it("an index on a bool column (as defineTable declares one) round-trips", async () => {
 		// Found by ERNDL-1269's restore of a Pi: the things store's `outside_of` index over a bool column was refused
-		// by the import, so no Pi Roam server's store could be pulled from its backup.
+		// by the import, so no such store could be pulled from its backup.
 		const source = await memoryStore();
 		stores.push(source);
 		const Groups = defineTable("groups", {
