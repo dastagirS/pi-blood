@@ -1,0 +1,238 @@
+namespace pi_claude_cli
+
+priv const REGISTRY_ANSWER: str = "{\"latest\":\"2.1.400\",\"stable\":\"2.1.300\"}"
+
+/// Poll the client until its work is done and answer registry requests meanwhile. Answers how many there were.
+priv fn settle_with_registry(mut fake: Fake, listener: std.os.Fd, answer: str) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let count: u64 = 0
+    for _ in 0..FAKE_ROUNDS_MAX {
+        fake.client.poll(clock_ms())
+        try {
+            let peer = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.set_nonblocking(peer, false)?
+            fake.client.poll(clock_ms())
+            let received = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(peer, mut received, 65_536)?
+            std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Length: ${answer.len()}\r\nConnection: close\r\n\r\n$answer")?
+            count += 1
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+        if fake.client.jobs.is_empty() && fake.client.current.is_none() && fake.client.start_at_ms.is_none() {
+            return count
+        }
+        std.sys.Clock.sleep(std.time.millis(FAKE_PAUSE_MS))
+    }
+    count
+}
+
+priv fn open_registry(mut fake: Fake) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    fake.client.registry_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/tags"
+    listener
+}
+
+test "nothing runs at the start and everything is checked a moment later" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let listener = open_registry(mut fake)?
+        defer std.sys.Net.close_quiet(move listener)
+        fake.client.check_later(true, clock_ms())
+        for _ in 0..20 {
+            fake.client.poll(clock_ms())
+        }
+        assert read_state("${folder.path()}/log.jsonl") == ""
+        fake.client.check_later(true, 0)
+        fake.client.start_at_ms = Option.Some(0)
+        assert settle_with_registry(mut fake, listener, REGISTRY_ANSWER) == 1
+        assert fake.log("auth").len() == 1 && fake.log("version").len() == 1 && fake.log("start").len() == 2
+        assert !fake.log("auth")[0].contains("\"hasKey\":true")
+        let provider = fake.client.provider()
+        assert provider.is_configured && provider.is_subscription
+        assert [model.spec.id.clone() for model in provider.models] == ["claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-sonnet-5"]
+        assert fake.client.offer().is_some() && fake.client.take_notices().is_empty() && fake.client.take_changed()
+        let kept_path = state_file(LOGIN_FILE, fake.client.installation)
+        let kept = std.sys.Fs.read_text(kept_path)?
+        assert kept.contains("\"plan\":\"max\"") && !kept.contains("example")
+        assert std.sys.Fs.stat(kept_path)?.mode & 0o777 == 0o600
+
+        let next = ClaudeClient.new()
+        defer ClaudeClient.close(move next)
+        assert next.provider().models.len() == 3 && next.provider().is_subscription
+        next.registry_url = fake.client.registry_url.clone()
+        fake.client.answer_offer(false)
+        assert fake.log("update").is_empty() && fake.client.offer().is_none()
+    }
+}
+
+test "a second start asks for login and version but not for models or npm again" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let listener = open_registry(mut fake)?
+        defer std.sys.Net.close_quiet(move listener)
+        fake.client.check_later(true, 0)
+        fake.client.start_at_ms = Option.Some(0)
+        let _ = settle_with_registry(mut fake, listener, REGISTRY_ANSWER)
+        fake.client.answer_offer(false)
+        fake.client.check_later(true, 0)
+        fake.client.start_at_ms = Option.Some(0)
+        assert settle_with_registry(mut fake, listener, REGISTRY_ANSWER) == 0
+        assert fake.log("start").len() == 2 && fake.log("auth").len() == 2
+        assert fake.client.offer().is_none()
+    }
+}
+
+test "a short answer after an update is asked for again and removes nothing" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        fake.client.request_models()
+        fake.settle()
+        assert fake.client.take_notices()[0].text == "pi-claude-cli lists 3 models from Claude Code."
+        fake.write("models.json", r#"[[{"value":"sonnet","resolvedModel":"claude-sonnet-5"}]]"#)?
+        fake.write("models-asked", "0")?
+        fake.write("version", "2.1.350")?
+        fake.client.request_models()
+        fake.settle()
+        assert std.sys.Fs.read_text("${folder.path()}/models-asked")? == "2"
+        assert fake.client.provider().models.len() == 3
+        assert fake.client.take_notices()[0].text.contains("left out claude-haiku-4-5, claude-haiku-4-5-20251001")
+        fake.write("models.json", "[[]]")?
+        fake.client.request_models()
+        fake.settle()
+        assert fake.client.take_notices()[0].level == .Warning && fake.client.provider().models.len() == 3
+    }
+}
+
+test "a logged out CLI hides the models and the status says why" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        std.sys.Env.Test.set("PI_OFFLINE", "1")
+        fake.write("login.json", r#"{"loggedIn":false}"#)?
+        fake.client.request_status()
+        fake.settle()
+        assert !fake.client.provider().is_configured
+        assert [notice.level for notice in fake.client.take_notices()] == [NoticeLevel.Error, NoticeLevel.Info]
+        let config = fake.config.clone()
+        config.register_external(fake.client.provider())
+        for model in pi_provider.available_models(config.external) {
+            assert model.provider != PROVIDER_ID
+        }
+        fake.write("login.json", r#"{"loggedIn":true,"subscriptionType":"pro"}"#)?
+        fake.client.request_status()
+        fake.settle()
+        config.register_external(fake.client.provider())
+        assert config.is_external_subscription() && pi_provider.provider_has_credentials(PROVIDER_ID, config.external)
+        assert pi_provider.available_models(config.external).len() >= 3
+    }
+}
+
+test "an update runs only after a yes, renews the models and ends old processes" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let listener = open_registry(mut fake)?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = fake.ask("one")
+        fake.client.request_update()
+        assert settle_with_registry(mut fake, listener, REGISTRY_ANSWER) == 1
+        assert fake.log("update").is_empty()
+        let offered = fake.client.offer() ?? UpdateOffer {}
+        assert offered.is_requested && offered.text.contains("2.1.332 is installed; 2.1.400 is out (latest channel)")
+        fake.client.answer_offer(true)
+        fake.settle()
+        assert fake.log("update").len() == 1 && fake.client.process_ids().is_empty()
+        let texts = [notice.text.clone() for notice in fake.client.take_notices()]
+        assert texts[0] == "Updating Claude Code to 2.1.400…" && texts[1] == "Claude Code updated to 2.1.400." && texts[2].contains("lists 3 models")
+        fake.client.request_update()
+        let _ = settle_with_registry(mut fake, listener, REGISTRY_ANSWER)
+        assert fake.client.offer().is_none() && fake.client.take_notices()[0].text == "Claude Code 2.1.400 is the newest on the latest channel."
+    }
+}
+
+test "a failed update shows what the CLI printed" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let listener = open_registry(mut fake)?
+        defer std.sys.Net.close_quiet(move listener)
+        fake.write("update-fails", "1")?
+        fake.client.request_update()
+        let _ = settle_with_registry(mut fake, listener, REGISTRY_ANSWER)
+        fake.client.answer_offer(true)
+        fake.settle()
+        let notices = fake.client.take_notices()
+        assert notices[1].level == .Error && notices[1].text.contains("update: no permission")
+        let _ = settle_with_registry(mut fake, listener, "<html>")
+    }
+}
+
+test "another installation keeps its state apart" {
+    provide { FakeHost } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        assert read_installation() == (Installation { command: "claude" })
+        assert state_file("auth-status", read_installation()) == "/state/pi-claude-cli/auth-status.json"
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
+        let other = state_file("auth-status", read_installation())
+        assert other.starts_with("/state/pi-claude-cli/auth-status-") && other.len() == "/state/pi-claude-cli/auth-status-.json".len() + 12
+        std.sys.Env.Test.set(COMMAND_ENV, " /opt/claude ")
+        assert read_installation().command == "/opt/claude" && state_file("auth-status", read_installation()) != other
+        std.sys.Env.Test.set(COMMAND_ENV, "  ")
+        assert read_installation().command == "claude"
+    }
+}
+
+test "a provider that is not used only asks for the login once a day" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        fake.client.check_later(false, 0)
+        fake.settle()
+        assert fake.log("auth").len() == 1 && fake.log("version").is_empty() && fake.log("start").is_empty()
+        fake.client.check_later(false, 0)
+        assert fake.client.start_at_ms.is_none() && !fake.client.is_checked()
+        let missing = ClaudeClient.new()
+        defer ClaudeClient.close(move missing)
+        missing.program = ""
+        missing.login = LoginStatus {}
+        missing.check_later(true, 0)
+        assert missing.start_at_ms.is_none()
+    }
+}
+
+test "a CLI installed as a symlink is found" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        fake_environment(root)?
+        let program = read_installation().command
+        std.sys.Fs.symlink(program, "$root/claude")?
+        std.sys.Fs.symlink("$root/missing", "$root/broken")?
+        std.sys.Env.Test.set("PATH", root)
+        assert find_program(Installation { command: "claude" }) == Option.Some("$root/claude")
+        assert find_program(Installation { command: "$root/claude" }) == Option.Some("$root/claude")
+        assert find_program(Installation { command: "broken" }).is_none()
+        assert find_program(Installation { command: root }).is_none()
+    }
+}

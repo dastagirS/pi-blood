@@ -1,0 +1,268 @@
+namespace pi_claude_cli
+
+priv const START_ONE: str = r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":50,"cache_creation_input_tokens":25,"cache_creation":{"ephemeral_1h_input_tokens":20}}}}"#
+
+priv fn opened(tools: Vec<str> = ["read"]) -> Bridge {
+    new_bridge("claude-haiku-4-5", tools, Option.Some(pi_provider.ThinkingLevel.High))
+}
+
+priv fn feed(mut bridge: Bridge, events: Vec<str>) -> str fails { std.json.Bad } {
+    let seen = ""
+    for event in events {
+        match bridge_event(mut bridge, std.json.Cursor.new(event))? {
+            Option.Some(shown) => match shown {
+                pi_provider.ProviderEvent.TextDelta { text } => seen.push("t:$text;"),
+                pi_provider.ProviderEvent.ThinkingDelta { text } => seen.push("h:$text;"),
+                pi_provider.ProviderEvent.ToolCallDelta { index, id, name, arguments_delta } => seen.push("c$index:$id:$name:$arguments_delta;"),
+                _ => seen.push("?;"),
+            },
+            Option.None => (),
+        }
+    }
+    seen
+}
+
+priv fn text_events(index: u64, text: str) -> Vec<str> {
+    [
+        "{\"type\":\"content_block_start\",\"index\":$index,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":$index,\"delta\":{\"type\":\"text_delta\",\"text\":${quoted(text)}}}",
+        "{\"type\":\"content_block_stop\",\"index\":$index}",
+    ]
+}
+
+priv fn call_events(index: u64, id: str, name: str, parts: Vec<str>) -> Vec<str> {
+    let events: Vec<str> = ["{\"type\":\"content_block_start\",\"index\":$index,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\"}}"]
+    for part in parts {
+        events.push("{\"type\":\"content_block_delta\",\"index\":$index,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${quoted(part)}}}")
+    }
+    events.push("{\"type\":\"content_block_stop\",\"index\":$index}")
+    events
+}
+
+priv fn thinking_events(index: u64, deltas: Vec<str>) -> Vec<str> {
+    let events: Vec<str> = ["{\"type\":\"content_block_start\",\"index\":$index,\"content_block\":{\"type\":\"thinking\"}}"]
+    for delta in deltas {
+        events.push("{\"type\":\"content_block_delta\",\"index\":$index,\"delta\":$delta}")
+    }
+    events.push("{\"type\":\"content_block_stop\",\"index\":$index}")
+    events
+}
+
+priv fn ended(reason: str, usage: str = "{}") -> str {
+    "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"},\"usage\":$usage}"
+}
+
+priv fn close_to(a: f64, b: f64) -> bool {
+    a - b < 0.000001 && b - a < 0.000001
+}
+
+test "text blocks stream in order and orphans are ignored" {
+    let bridge = opened()
+    assert feed(mut bridge, [START_ONE])? == ""
+    assert feed(mut bridge, text_events(0, "First"))? == "t:First;"
+    assert feed(mut bridge, text_events(1, " second"))? == "t: second;"
+    assert feed(mut bridge, [text_events(5, "orphan")[1].clone(), text_events(9, "x")[2].clone()])? == ""
+    assert feed(mut bridge, [r#"{"type":"some_unknown_event"}"#, r#"{"type":"content_block_start","index":2,"content_block":{"type":"new"}}"#])? == ""
+    assert bridge.text == "First second" && bridge.reply.blocks.len() == 2 && bridge.reply.blocks[1].length == 7
+    assert bridge.reply.api == PROVIDER_ID && bridge.reply.response_id == "msg_1" && bridge.reply.thinking_level == "high"
+}
+
+test "usage and stop reasons are mapped" {
+    let bridge = opened()
+    let _ = feed(mut bridge, [START_ONE, ended("end_turn", r#"{"output_tokens":42}"#)])?
+    let usage = reply_usage(bridge)
+    assert usage.input_tokens == 100 && usage.output_tokens == 42 && usage.cache_read_tokens == 50 && usage.cache_write_tokens == 25
+    assert close_to(usage.cost_usd, (100.0 * 1.0 + 42.0 * 5.0 + 50.0 * 0.1 + 5.0 * 1.25 + 20.0 * 2.0) / 1_000_000.0)
+    for (reason, expected) in [
+        ("end_turn", pi_provider.StopReason.Stop),
+        ("pause_turn", pi_provider.StopReason.Stop),
+        ("stop_sequence", pi_provider.StopReason.Stop),
+        ("something_new", pi_provider.StopReason.Stop),
+        ("tool_use", pi_provider.StopReason.ToolCalls),
+        ("max_tokens", pi_provider.StopReason.Length),
+        ("model_context_window_exceeded", pi_provider.StopReason.Length),
+        ("refusal", pi_provider.StopReason.Error),
+        ("sensitive", pi_provider.StopReason.Error),
+    ] {
+        let _ = feed(mut bridge, [ended(reason)])?
+        assert bridge.stop_reason == expected
+        assert bridge.stop_error.is_empty() == !(expected is .Error)
+    }
+    let _ = feed(mut bridge, [r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"explanation":"Not this."}}}"#])?
+    assert bridge.stop_error == "Not this."
+    let _ = feed(mut bridge, [ended("end_turn")])?
+    assert bridge.stop_error == ""
+}
+
+test "tool calls stream with their own names and complete arguments" {
+    let bridge = opened(["lookup", "deploy.prod"])
+    let _ = feed(mut bridge, [START_ONE])?
+    assert feed(mut bridge, call_events(0, "toolu_1", "mcp__custom-tools__lookup", ["{\"que", "ry\":\"/a\"}"]))? == "c0:toolu_1:lookup:;c0:::{\"que;c0:::ry\":\"/a\"};"
+    let _ = feed(mut bridge, call_events(1, "toolu_2", claude_tool_name("deploy.prod"), []))?
+    let _ = feed(mut bridge, call_events(2, "toolu_3", "mcp__custom-tools__lookup", ["  ", "\n"]))?
+    let _ = feed(mut bridge, call_events(3, "toolu_4", "mcp__custom-tools__lookup", ["not json"]))?
+    assert [call.arguments_json.clone() for call in bridge.calls] == ["{\"query\":\"/a\"}", "{}", "{}", "not json"]
+    assert bridge.calls[1].name == "deploy.prod"
+}
+
+test "tools of the CLI itself never reach the app" {
+    let bridge = opened()
+    let _ = feed(mut bridge, [START_ONE])?
+    for name in ["ToolSearch", "Task", "Agent", "WebSearch", "Read", "mcp__other__x"] {
+        assert feed(mut bridge, call_events(0, "toolu_x", name, ["{}"]))? == ""
+    }
+    assert bridge.calls.is_empty() && bridge.reply.blocks.is_empty()
+}
+
+test "thinking keeps its signature, also when it is encrypted or redacted" {
+    let bridge = opened()
+    let _ = feed(mut bridge, [START_ONE])?
+    let shown = feed(mut bridge, thinking_events(0, [
+        r#"{"type":"signature_delta","signature":"sig-"}"#,
+        r#"{"type":"thinking_delta","thinking":"First. "}"#,
+        r#"{"type":"thinking_delta","thinking":"Second."}"#,
+        r#"{"type":"signature_delta","signature":"one"}"#,
+    ]))?
+    assert shown == "h:First. ;h:Second.;"
+    assert feed(mut bridge, thinking_events(1, [r#"{"type":"thinking_delta","thinking":""}"#, r#"{"type":"signature_delta","signature":"ENCRYPTED"}"#]))? == ""
+    assert feed(mut bridge, [r#"{"type":"content_block_start","index":2,"content_block":{"type":"redacted_thinking","data":"OPAQUE"}}"#])? == ""
+    let _ = feed(mut bridge, text_events(3, "answer"))?
+    assert bridge.thinking == "First. Second." && bridge.text == "answer"
+    assert [block.signature.clone() for block in bridge.reply.blocks] == ["sig-one", "ENCRYPTED", "OPAQUE", ""]
+    assert bridge.reply.blocks[2].redacted && bridge.reply.blocks[1].length == 0
+}
+
+test "several API messages add up and keep no signature" {
+    let bridge = opened()
+    let _ = feed(mut bridge, [START_ONE])?
+    let _ = feed(mut bridge, thinking_events(0, [r#"{"type":"signature_delta","signature":"SIG"}"#]))?
+    let _ = feed(mut bridge, [ended("tool_use", r#"{"output_tokens":40}"#), r#"{"type":"message_start","message":{"id":"msg_2","usage":{"input_tokens":7,"cache_read_input_tokens":200}}}"#])?
+    let _ = feed(mut bridge, text_events(0, "done"))?
+    let _ = feed(mut bridge, [ended("end_turn", r#"{"output_tokens":10}"#)])?
+    assert bridge.reply.response_id == "msg_2" && bridge.reply.blocks.len() == 1
+    assert used_counts(bridge) == (TokenCounts { input: 107, output: 50, cache_read: 250, cache_write: 25 })
+    let usage = reply_usage(bridge)
+    assert usage.input_tokens == 7 && usage.cache_read_tokens == 200 && usage.cache_write_tokens == 0 && usage.output_tokens == 50
+}
+
+test "the result's figures count every model and leave the context alone" {
+    let result = r#"{"modelUsage":{"claude-sonnet-5":{"inputTokens":8,"outputTokens":576,"cacheReadInputTokens":102641,"cacheCreationInputTokens":56920},"claude-haiku-4-5-20251001":{"inputTokens":1352,"outputTokens":16,"cacheReadInputTokens":0,"cacheCreationInputTokens":null}}}"#
+    assert process_counts(std.json.Cursor.new(result))? == Option.Some(TokenCounts { input: 1_360, output: 592, cache_read: 102_641, cache_write: 56_920 })
+    assert process_counts(std.json.Cursor.new("{\"modelUsage\":{}}"))?.is_none() && process_counts(std.json.Cursor.new("{}"))?.is_none()
+    let bridge = opened()
+    let _ = feed(mut bridge, [START_ONE])?
+    assert finish_turn(mut bridge, "", Option.Some(TokenCounts { input: 28, output: 429, cache_read: 64_055, cache_write: 17_662 })).is_none()
+    let usage = reply_usage(bridge)
+    assert usage.input_tokens == 100 && usage.output_tokens == 429 && usage.cache_read_tokens == 50
+}
+
+test "a final answer the stream lost is added once" {
+    let bridge = opened()
+    let _ = feed(mut bridge, [START_ONE])?
+    let _ = feed(mut bridge, text_events(0, "The answer is 42."))?
+    assert finish_turn(mut bridge, "The answer is 42.\n", Option.None).is_none()
+    assert finish_turn(mut bridge, "Something else", Option.None).is_some()
+    assert bridge.text == "The answer is 42.Something else" && bridge.reply.blocks.len() == 2
+}
+
+priv fn mismatch_with(input: str, records: Vec<str>) -> str fails { std.json.Bad } {
+    let bridge = opened()
+    let _ = feed(mut bridge, [START_ONE])?
+    let _ = feed(mut bridge, text_events(0, "\n\n"))?
+    let _ = feed(mut bridge, text_events(1, "Reading.\n"))?
+    let _ = feed(mut bridge, call_events(2, "toolu_1", "mcp__custom-tools__read", [input.clone()]))?
+    for record in records {
+        record_blocks(mut bridge, std.json.Cursor.new("{\"message\":{\"id\":\"msg_1\",\"content\":[$record]}}"))?
+    }
+    stream_mismatch(bridge)
+}
+
+priv fn recorded_call(input: str) -> str {
+    "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"mcp__custom-tools__read\",\"input\":$input}"
+}
+
+test "the stream is checked against the CLI's record" {
+    let text = r#"{"type":"text","text":" Reading."}"#
+    let input = r#"{"path":"a.txt","depth":1}"#
+    let call = recorded_call(r#"{ "depth": 1, "path": "a.txt" }"#)
+    assert mismatch_with(input, [])? == "" && mismatch_with(input, [text.clone()])? == ""
+    assert mismatch_with(input, [r#"{"type":"thinking"}"#, r#"{"type":"text","text":" "}"#, text.clone(), r#"{"type":"tool_use","id":"x","name":"Bash","input":{}}"#, call.clone()])? == ""
+    assert mismatch_with(input, [text.clone(), call.clone(), call.clone()])? == "the stream carried 2 of the 3 blocks the Claude CLI recorded"
+    let wrong: Vec<Vec<str>> = [
+        [r#"{"type":"text","text":"Writing."}"#, call.clone()],
+        [text.clone(), text.clone()],
+        [call.clone(), call.clone()],
+        [text.clone(), call.replace("toolu_1", "toolu_2")],
+        [text.clone(), call.replace("__read", "__bash")],
+        [text.clone(), recorded_call(r#"{"path":"b.txt","depth":1}"#)],
+    ]
+    for records in wrong {
+        assert mismatch_with(input, records)?.contains("differs from the Claude CLI's record")
+    }
+    assert mismatch_with("{\"path\": \"a.t", [text.clone(), call])? == ""
+    assert mismatch_with("", [text, r#"{"type":"tool_use","id":"toolu_1","name":"mcp__custom-tools__read"}"#])? == ""
+}
+
+test "a record of another message is ignored" {
+    let bridge = opened()
+    let _ = feed(mut bridge, [START_ONE])?
+    let _ = feed(mut bridge, text_events(0, "Done."))?
+    record_blocks(mut bridge, std.json.Cursor.new(r#"{"message":{"id":"msg_other","content":[{"type":"text","text":"x"}]}}"#))?
+    assert stream_mismatch(bridge) == ""
+}
+
+test "only the CLI's own decoding of unicode escapes is accepted" {
+    for (code, decoded, is_same) in [
+        (r"/\uFFFC/g", "/\u{FFFC}/g", true),
+        (r"echo '\u0041'", "echo 'A'", true),
+        (r"\u001f\u0020\u007f\u009F\u00a0\u0000", "\\u001f \\u007f\\u009F\u{a0}\\u0000", true),
+        (r"\ufffc \ud800", "\u{FFFC} \\ud800", true),
+        (r"\uD83D\uDE00", "😀", true),
+        (r"\uD800\uD83d\uDe00\uDFFF", "\\uD800😀\\uDFFF", true),
+        (r"\\uD83D\uDE00 \u0041", r"\\uD83D\uDE00 A", true),
+        (r"\\\uD83D\uDE00", r"\\😀", true),
+        (r"\\u0041", "A", false),
+        (r"\u005cu0041", "A", false),
+        (r"\n", "\n", false),
+        (r"\x41", "A", false),
+        (r"\u0041", "B", false),
+        ("A", r"\u0041", false),
+    ] {
+        let streamed = "{\"path\":\"a.txt\",\"nested\":[{\"code\":${quoted(code)}}]}"
+        let recorded = "{\"path\":\"a.txt\",\"nested\":[{\"code\":${quoted(decoded)}}]}"
+        assert same_input(streamed, recorded) == is_same
+    }
+}
+
+test "errors are rewritten only where the app needs it" {
+    for (message, expected) in [
+        ("prompt is too long: 214315 tokens > 200000 maximum", true),
+        ("input length and `max_tokens` exceed context limit: 195000 + 8192 > 200000", true),
+        ("API Error: 400 {\"message\":\"prompt is too long: 1 tokens > 0 maximum\"}", true),
+        ("rate limit exceeded, please slow down", false),
+        ("429 too many requests", false),
+        ("API Error: 529 Overloaded. This is a server-side issue, usually temporary", false),
+        ("Claude CLI exited unexpectedly with code 1", false),
+        ("context_length_exceeded: prompt is too long", false),
+    ] {
+        assert is_overflow(message) == expected
+        assert shown_error(message).starts_with("$OVERFLOW_PREFIX: ") == (expected || message.starts_with(OVERFLOW_PREFIX))
+    }
+}
+
+test "charges and refusals on plan limits are billing errors that are not retried" {
+    for original in [
+        "API Error: 400 Third-party apps now draw from your extra usage, not your plan limits.",
+        "You're out of extra usage. Add more at claude.ai/settings/usage",
+        "This request draws from your usage credits",
+    ] {
+        let shown = shown_error(original)
+        assert shown.starts_with(BILLING_PREFIX) && shown.ends_with("Original error: $original") && !pi_provider.is_retryable_error(shown)
+        assert shown_error(shown) == shown
+    }
+    assert shown_error("rate_limit_error: 429") == "rate_limit_error: 429"
+    let limit = read_rate_limit(std.json.Cursor.new(r#"{"rate_limit_info":{"status":"allowed_warning","rateLimitType":"five_hour","isUsingOverage":true}}"#))?
+    assert limit.is_charged && usage_credits_charge(limit).contains("allowed_warning, five_hour") && usage_credits_charge(limit).contains("$USAGE_CREDITS_ENV=1")
+    assert !read_rate_limit(std.json.Cursor.new(r#"{"rate_limit_info":{"isUsingOverage":null}}"#))?.is_charged
+    assert usage_credits_charge(RateLimit {}).contains("rate limit status unknown)")
+}

@@ -13,6 +13,8 @@ Full coding-agent-style application built on the pure-Blood alternate-screen TUI
 - `resources` (`pi_agent_resources`) - context files, skills, prompt templates, themes and project trust.
 - `login` (`pi_agent_login`) - API key, browser and device sign-in, token renewal and logout.
 - `mcp` (`pi_agent_mcp`) - MCP servers over stdio and streamable HTTP.
+- `claude_cli` (`pi_claude_cli`) - the `pi-claude-cli` provider, which runs models through an installed Claude Code. See its `README.md`.
+- `node_extensions` (`pi_node_extensions`) - pi's TypeScript and JavaScript extensions in separate Node processes. See its `README.md`.
 - `settings` (`pi_agent_settings`) - `settings.json` for the user and the project, with defaults, migrations and locked saving.
 - `export` (`pi_agent_export`) - HTML pages, session sharing and bug reports.
 - `assets` (`pi_agent_assets`) - the HTML export files and the changelog, embedded in the binary.

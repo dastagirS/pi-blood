@@ -1,0 +1,115 @@
+namespace pi_claude_cli
+
+priv const PARKED_MAX: u64 = 4
+priv const TURN_IDLE_MS: u64 = 3_600_000
+priv const CALL_IDLE_MS: u64 = 1_800_000
+priv const SHUTDOWN_ROUNDS_MAX: u64 = 2_000
+priv const SHUTDOWN_LIMIT_MS: u64 = 3_500
+priv const SHUTDOWN_PAUSE_MS: i64 = 5
+
+/// Processes waiting for the next call of their session, and those that are ending.
+priv struct Pool {
+    parked: Vec<ClaudeProcess>
+    closing: Vec<ClaudeProcess>
+}
+
+priv fn new_pool() -> Pool {
+    Pool { parked: Vec.new_linear(), closing: Vec.new_linear() }
+}
+
+priv fn retire(mut pool: Pool, move process: ClaudeProcess, now_ms: u64) needs { std.sys.Process } {
+    let _ = close_step(mut process, now_ms)
+    pool.closing.push_linear(move process)
+}
+
+/// Take the parked process of a session out of the pool.
+priv fn take_parked(mut pool: Pool, session_id: str) -> Vec<ClaudeProcess> {
+    let taken: Vec<ClaudeProcess> = Vec.new_linear()
+    for index in 0..pool.parked.len_linear() {
+        if pool.parked[index].session_id == session_id {
+            let process = pool.parked.swap_remove(index) catch { std.NotFound { .. } => break }
+            taken.push_linear(move process)
+            break
+        }
+    }
+    taken
+}
+
+/// Keep a process for the next call of its session. Over the limit the longest parked goes, one outside a tool call first.
+priv fn park(mut pool: Pool, move process: ClaudeProcess, now_ms: u64) needs { std.sys.Process } {
+    process.parked_at_ms = now_ms
+    process.idle_until_ms = now_ms + (if process.turn_active { CALL_IDLE_MS } else { TURN_IDLE_MS })
+    let replaced = take_parked(mut pool, process.session_id)
+    Vec.drain_with(move replaced) { move old => retire(mut pool, move old, now_ms) }
+    pool.parked.push_linear(move process)
+    if pool.parked.len_linear() <= PARKED_MAX {
+        return
+    }
+    let victim: u64 = 0
+    for index in 1..pool.parked.len_linear() - 1 {
+        let is_calling = pool.parked[index].turn_active
+        let victim_is_calling = pool.parked[victim].turn_active
+        let is_older = pool.parked[index].parked_at_ms < pool.parked[victim].parked_at_ms
+        if (victim_is_calling && !is_calling) || (victim_is_calling == is_calling && is_older) {
+            victim = index
+        }
+    }
+    let evicted = pool.parked.swap_remove(victim) catch { std.NotFound { .. } => return }
+    retire(mut pool, move evicted, now_ms)
+}
+
+/// Retire every parked process: the history they know is being replaced.
+priv fn retire_parked(mut pool: Pool, now_ms: u64) needs { std.sys.Process } {
+    let parked = std.mem.replace(mut pool.parked, Vec.new_linear())
+    Vec.drain_with(move parked) { move process => retire(mut pool, move process, now_ms) }
+}
+
+/// Answer what parked processes ask, end those that are idle or gone, and move ending ones on.
+priv fn pump_pool(mut pool: Pool, now_ms: u64) needs { std.sys.Process } {
+    let index: u64 = 0
+    while index < pool.parked.len_linear() {
+        pump_process(mut pool.parked[index], now_ms, 0)
+        if pool.parked[index].has_ended || now_ms >= pool.parked[index].idle_until_ms {
+            let process = pool.parked.swap_remove(index) catch { std.NotFound { .. } => return }
+            retire(mut pool, move process, now_ms)
+        } else {
+            index += 1
+        }
+    }
+    index = 0
+    while index < pool.closing.len_linear() {
+        if close_step(mut pool.closing[index], now_ms) {
+            let process = pool.closing.swap_remove(index) catch { std.NotFound { .. } => return }
+            release_process(move process)
+        } else {
+            index += 1
+        }
+    }
+}
+
+/// End every process, asking first and killing what is left after a few seconds.
+priv fn close_pool(move pool: Pool) needs { std.sys.Process, std.sys.Clock } {
+    let started_ms = clock_ms()
+    retire_parked(mut pool, started_ms)
+    for _ in 0..SHUTDOWN_ROUNDS_MAX {
+        let now_ms = clock_ms()
+        if pool.closing.len_linear() == 0 || now_ms - started_ms >= SHUTDOWN_LIMIT_MS {
+            break
+        }
+        pump_pool(mut pool, now_ms)
+        if pool.closing.len_linear() > 0 {
+            std.sys.Clock.sleep(std.time.millis(SHUTDOWN_PAUSE_MS))
+        }
+    }
+    let Pool { parked, closing } = move pool
+    Vec.drain_with(move parked) { move process => release_process(move process) }
+    Vec.drain_with(move closing) { move process => release_process(move process) }
+}
+
+priv fn clock_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / NS_PER_MS
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max<i64>(std.sys.Clock.wall().ns / NS_PER_MS.to_i64(), 0).to_u64()
+}

@@ -53,7 +53,7 @@ function prepareHome() {
 
 async function capture(app, steps) {
 	const { home, work, agent } = prepareHome();
-	const env = { HOME: home, PI_CODING_AGENT_DIR: agent, PI_CODING_AUTO_APPROVE: "1", PI_OFFLINE: "1", PI_TELEMETRY: "0", TERM: "xterm-256color", COLORTERM: "truecolor", PATH: process.env.PATH, TMPDIR: root, LANG: "en_US.UTF-8" };
+	const env = { HOME: home, PI_CODING_AGENT_DIR: agent, PI_CODING_AUTO_APPROVE: "1", PI_OFFLINE: "1", PI_TELEMETRY: "0", TERM: "xterm-256color", COLORTERM: "truecolor", PATH: process.env.PATH, PI_CLAUDE_CLI_COMMAND: "/nonexistent/claude", TMPDIR: root, LANG: "en_US.UTF-8" };
 	const screen = new Screen(apps[app], { cwd: work, env, cols, rows });
 	current = screen;
 	const shots = [];

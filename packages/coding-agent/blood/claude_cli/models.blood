@@ -1,0 +1,297 @@
+namespace pi_claude_cli
+
+priv const CATALOG_PROVIDER: str = "anthropic"
+priv const MODELS_FRESH_MS: u64 = 86_400_000
+priv const MISSING_GRACE_MS: u64 = 7_200_000
+priv const MISSING_GRACE_HOURS: u64 = 2
+priv const ACCOUNT_MODELS_MAX: u64 = 1_024
+priv const SNAPSHOT_DIGITS: u64 = 8
+priv const UNKNOWN_OUTPUT_TOKENS: u64 = 32_000
+priv const UNKNOWN_CONTEXT: u64 = 200_000
+priv const LONG_CONTEXT: u64 = 1_000_000
+
+/// One entry of the model picker the CLI offers for the account.
+@derive(Eq)
+priv struct AccountModel {
+    value: str = ""
+    resolved: str = ""
+    name: str = ""
+    thinks: bool = false
+}
+
+@derive(Eq)
+priv struct MissingModel {
+    id: str = ""
+    since_ms: u64 = 0
+}
+
+/// The models of the account, with those kept while the CLI leaves them out for a while.
+@derive(Eq)
+priv struct ModelList {
+    models: Vec<pi_provider.ModelSpec> = Vec.new<pi_provider.ModelSpec>()
+    missing: Vec<MissingModel> = Vec.new<MissingModel>()
+    checked_at_ms: u64 = 0
+    version: str = ""
+}
+
+priv fn without_marker(id: str) -> str {
+    if !id.ends_with("]") {
+        return id.trim()
+    }
+    let start = id.find("[") catch { NotFound { .. } => return id.trim() }
+    id[..start].trim()
+}
+
+priv fn without_date(id: str) -> str {
+    if id.len() <= SNAPSHOT_DIGITS + 1 {
+        return id.clone()
+    }
+    let start = id.len() - SNAPSHOT_DIGITS
+    if id.byte(start - 1) != '-' {
+        return id.clone()
+    }
+    for index in start..id.len() {
+        if !std.text.is_ascii_digit(id.byte(index)) {
+            return id.clone()
+        }
+    }
+    id[..start - 1].clone()
+}
+
+/// Id an entry stands for, or nothing for an alias the CLI did not resolve.
+priv fn account_model_id(entry: view AccountModel) -> str {
+    let id = without_marker(if entry.resolved.is_empty() { entry.value } else { entry.resolved })
+    if id.starts_with("claude-") { id } else { "" }
+}
+
+/// The account's models from the answer to `initialize`. None while there is no answer, empty when it was refused.
+priv fn answered_models(output: str) -> Option<Vec<AccountModel>> {
+    for line in output.lines() {
+        if !line.contains(MODELS_REQUEST_ID) {
+            continue
+        }
+        let models = read_account_models(line) catch { std.json.Bad { .. } => continue }
+        if models.is_some() {
+            return models
+        }
+    }
+    Option.None
+}
+
+priv fn read_account_models(line: str) -> Option<Vec<AccountModel>> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    if (root.opt_str("type")? ?? "") != "control_response" {
+        return Option.None
+    }
+    let response = root.field("response")?
+    if (response.opt_str("request_id")? ?? "") != MODELS_REQUEST_ID {
+        return Option.None
+    }
+    let models: Vec<AccountModel> = []
+    if (response.opt_str("subtype")? ?? "") != "success" {
+        return Option.Some(models)
+    }
+    let .Some(body) = response.opt_field("response")? else { return Option.Some(models) }
+    let .Some(entries) = body.opt_field("models")? else { return Option.Some(models) }
+    let items: std.json.Cursor = entries
+    for _ in 0..ACCOUNT_MODELS_MAX {
+        let .Some(item) = items.next_elem()? else { break }
+        models.push(AccountModel {
+            value: item.field("value")?.as_str()?,
+            resolved: item.opt_str("resolvedModel")? ?? "",
+            name: item.opt_str("displayName")? ?? "",
+            thinks: (item.opt_bool("supportsEffort")? ?? false) || (item.opt_bool("supportsAdaptiveThinking")? ?? false),
+        })
+    }
+    Option.Some(models)
+}
+
+priv fn catalog_specs() -> Vec<pi_provider.ModelSpec> {
+    let specs: Vec<pi_provider.ModelSpec> = []
+    for model in pi_provider.provider_catalog_models(CATALOG_PROVIDER) {
+        let spec = pi_provider.model_spec_from_catalog(model)
+        spec.provider = PROVIDER_ID.clone()
+        spec.api = pi_provider.ProviderApi.Unsupported
+        spec.base_url = ""
+        specs.push(spec)
+    }
+    specs
+}
+
+priv fn unknown_model(id: str, entry: view AccountModel) -> pi_provider.ModelSpec {
+    let named = if entry.resolved.is_empty() { entry.value.clone() } else { entry.resolved.clone() }
+    let is_alias = without_marker(entry.value) != id
+    pi_provider.ModelSpec {
+        id: id.clone(),
+        name: if is_alias || entry.name.is_empty() { id.clone() } else { entry.name.clone() },
+        provider: PROVIDER_ID.clone(),
+        api: pi_provider.ProviderApi.Unsupported,
+        context_window: if std.text.lower(named).ends_with("[1m]") { LONG_CONTEXT } else { UNKNOWN_CONTEXT },
+        max_output_tokens: UNKNOWN_OUTPUT_TOKENS,
+        supports_reasoning: entry.thinks,
+        supports_images: true,
+    }
+}
+
+/// Catalogue models the account offers, then those the catalogue does not know. Empty when the answer names no model.
+priv fn account_specs(catalog: Vec<pi_provider.ModelSpec>, account: Vec<AccountModel>) -> Vec<pi_provider.ModelSpec> {
+    let offered: Set<str> = Set.new<str>()
+    for entry in account {
+        let id = account_model_id(entry)
+        if !id.is_empty() {
+            let _ = offered.insert(without_date(id))
+        }
+    }
+    let specs: Vec<pi_provider.ModelSpec> = []
+    let known: Set<str> = Set.new<str>()
+    for spec in catalog {
+        if offered.contains(without_date(spec.id)) {
+            let _ = known.insert(without_date(spec.id))
+            specs.push(spec.clone())
+        }
+    }
+    let added: Set<str> = Set.new<str>()
+    for entry in account {
+        let id = account_model_id(entry)
+        if !id.is_empty() && !known.contains(without_date(id)) && added.insert(id.clone()) {
+            specs.push(unknown_model(id, entry))
+        }
+    }
+    specs
+}
+
+priv fn same_ids(left: Vec<pi_provider.ModelSpec>, right: Vec<pi_provider.ModelSpec>) -> bool {
+    let ids: Set<str> = Set.new<str>()
+    for spec in left {
+        let _ = ids.insert(spec.id.clone())
+    }
+    for spec in right {
+        if !ids.contains(spec.id) {
+            return false
+        }
+    }
+    left.len() == right.len()
+}
+
+/// The list after an answer. A model that is left out stays until it has been missing for the grace time.
+priv fn merged_list(known: view ModelList, answered: Vec<pi_provider.ModelSpec>, version: str, now_ms: u64) -> ModelList {
+    let list = ModelList { models: answered.clone(), checked_at_ms: now_ms, version: version.clone() }
+    for spec in known.models {
+        let is_answered = false
+        for candidate in answered {
+            is_answered = is_answered || candidate.id == spec.id
+        }
+        if is_answered {
+            continue
+        }
+        let since_ms = now_ms
+        for missing in known.missing {
+            if missing.id == spec.id {
+                since_ms = std.num.min<u64>(missing.since_ms, now_ms)
+            }
+        }
+        if now_ms - since_ms < MISSING_GRACE_MS {
+            list.missing.push(MissingModel { id: spec.id.clone(), since_ms })
+            list.models.push(spec.clone())
+        }
+    }
+    list
+}
+
+priv fn is_list_fresh(list: view ModelList, version: str, now_ms: u64) -> bool {
+    if list.version != version || now_ms < list.checked_at_ms || now_ms - list.checked_at_ms >= MODELS_FRESH_MS {
+        return false
+    }
+    for missing in list.missing {
+        if now_ms.saturating_sub(missing.since_ms) >= MISSING_GRACE_MS {
+            return false
+        }
+    }
+    true
+}
+
+priv fn encode_list(list: view ModelList) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("checkedAt", list.checked_at_ms)
+    w.field_str("version", list.version)
+    w.key("missing")
+    w.begin_array()
+    for missing in list.missing {
+        w.begin_object()
+        w.field_str("id", missing.id)
+        w.field_u64("since", missing.since_ms)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("models")
+    w.begin_array()
+    for spec in list.models {
+        w.begin_object()
+        w.field_str("id", spec.id)
+        w.field_str("name", spec.name)
+        w.field_u64("contextWindow", spec.context_window)
+        w.field_u64("maxTokens", spec.max_output_tokens)
+        w.field_bool("reasoning", spec.supports_reasoning)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// A kept list. Models the catalogue knows are described as it does today.
+priv fn decode_list(text: str, catalog: Vec<pi_provider.ModelSpec>) -> Option<ModelList> {
+    let list = (try read_list(text, catalog)).ok() ?? return Option.None
+    if list.models.is_empty() { Option.None } else { Option.Some(list) }
+}
+
+priv fn read_list(text: str, catalog: Vec<pi_provider.ModelSpec>) -> ModelList fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let list = ModelList { checked_at_ms: root.field("checkedAt")?.as_u64()?, version: root.field("version")?.as_str()? }
+    let models = root.field("models")?
+    for _ in 0..ACCOUNT_MODELS_MAX {
+        let .Some(item) = models.next_elem()? else { break }
+        let id = item.field("id")?.as_str()?
+        let found: Option<pi_provider.ModelSpec> = Option.None
+        for spec in catalog {
+            if spec.id == id {
+                found = Option.Some(spec.clone())
+            }
+        }
+        list.models.push(found ?? pi_provider.ModelSpec {
+            id,
+            name: item.field("name")?.as_str()?,
+            provider: PROVIDER_ID.clone(),
+            api: pi_provider.ProviderApi.Unsupported,
+            context_window: item.field("contextWindow")?.as_u64()?,
+            max_output_tokens: item.field("maxTokens")?.as_u64()?,
+            supports_reasoning: item.field("reasoning")?.as_bool()?,
+            supports_images: true,
+        })
+    }
+    let missing = root.field("missing")?
+    for _ in 0..ACCOUNT_MODELS_MAX {
+        let .Some(item) = missing.next_elem()? else { break }
+        let id = item.field("id")?.as_str()?
+        if list.models.find_index({ spec => spec.id == id }).is_some() {
+            list.missing.push(MissingModel { id, since_ms: item.field("since")?.as_u64()? })
+        }
+    }
+    list
+}
+
+priv fn external_models(specs: Vec<pi_provider.ModelSpec>) -> Vec<pi_provider.ExternalModel> {
+    [pi_provider.ExternalModel { spec: spec.clone(), traits: cli_model_traits(spec.id) } for spec in specs]
+}
+
+priv fn described_list(list: view ModelList) -> str {
+    let reported = list.models.len() - list.missing.len()
+    let summary = "pi-claude-cli lists $reported ${if reported == 1 { "model" } else { "models" }} from Claude Code."
+    if list.missing.is_empty() {
+        return summary
+    }
+    let names = std.text.join([missing.id.clone() for missing in list.missing], ", ")
+    let is_one = list.missing.len() == 1
+    "$summary Claude Code left out $names, which ${if is_one { "stays" } else { "stay" }} listed until ${if is_one { "it has" } else { "they have" }} been missing for $MISSING_GRACE_HOURS hours."
+}

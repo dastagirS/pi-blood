@@ -1,0 +1,144 @@
+namespace pi_claude_cli
+
+priv const REGISTRY_URL: str = "https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags"
+priv const REGISTRY_LIMIT_MS: u64 = 5_000
+priv const REGISTRY_BYTES_MAX: u64 = 65_536
+priv const REGISTRY_READ_BYTES: u64 = 16_384
+priv const REGISTRY_EVENTS_MAX: u64 = 16
+
+/// One request for the published versions, moved on by `pump_fetch`. It ends in `release_fetch`.
+priv struct Fetch {
+    core: http.ClientReactorCore
+    ticket: Option<http.ReactorTicket> = Option.None
+    body: Option<http.BodyHandle>
+    received: std.bytes.Bytes = std.bytes.Bytes.new()
+    status: u16 = 0
+    is_done: bool = false
+    has_failed: bool = false
+    deadline_ms: u64
+}
+
+priv fn start_fetch(url: str, now_ms: u64) -> Option<Fetch> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let config = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(0)
+        .with_max_stream_body_bytes(Option.Some(REGISTRY_BYTES_MAX))
+    let prepared: Result<http.PreparedOpen, bool> = try {
+        let roots: Option<tls.TrustStore> = if url.starts_with("https://") { Option.Some(tls.TrustStore.system()?) } else { Option.None }
+        let request = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout { connect_ms: REGISTRY_LIMIT_MS, headers_ms: REGISTRY_LIMIT_MS, total_ms: REGISTRY_LIMIT_MS, idle_ms: REGISTRY_LIMIT_MS })
+            .with_header("Accept", "application/json")?
+        Result.Ok(config.resolve_request(request, move roots)?)
+    } catch {
+        _ => Result.Err(false),
+    }
+    let opened: Option<http.ClientReactorCore> = try { Option.Some(http.ClientReactorCore.open(config)?) } catch { std.sys.IoError { .. } => Option.None }
+    match move opened {
+        Option.Some(core) => {
+            let fetch = Fetch { core, body: Option.None, deadline_ms: now_ms + REGISTRY_LIMIT_MS }
+            match move prepared {
+                Result.Ok(open) => fetch.ticket = Option.Some(fetch.core.submit_open(move open, std.sys.Clock.now())),
+                Result.Err(_) => fetch.has_failed = true,
+            }
+            Option.Some(fetch)
+        },
+        Option.None => {
+            match move prepared {
+                Result.Ok(open) => http.PreparedOpen.zeroize(move open),
+                Result.Err(_) => (),
+            }
+            Option.None
+        },
+    }
+}
+
+priv fn close_fetch_body(mut fetch: Fetch) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move std.mem.replace<Option<http.BodyHandle>>(mut fetch.body, Option.None) {
+        Option.Some(handle) => {
+            let _ = fetch.core.submit_close(move handle, true, std.sys.Clock.now())
+        },
+        Option.None => (),
+    }
+}
+
+/// Answers whether the request is over.
+priv fn pump_fetch(mut fetch: Fetch, now_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for _ in 0..REGISTRY_EVENTS_MAX {
+        if fetch.is_done || fetch.has_failed {
+            break
+        }
+        if !fetch.core.has_events() {
+            fetch.has_failed = try {
+                let _ = fetch.core.poll_once(Option.Some(0))?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+        }
+        if !fetch.core.has_events() {
+            break
+        }
+        take_fetch_events(mut fetch)
+    }
+    fetch.is_done || fetch.has_failed || now_ms >= fetch.deadline_ms
+}
+
+priv fn take_fetch_events(mut fetch: Fetch) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let events = fetch.core.take_events()
+    let wants_read = false
+    Vec.drain_with<http.ReactorEvent>(move events, { move event =>
+        match event {
+            http.ReactorEvent.Opened { response, .. } => {
+                let (status, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move response)
+                fetch.status = status
+                close_fetch_body(mut fetch)
+                match move std.mem.replace<Option<http.BodyHandle>>(mut fetch.body, Option.Some(move handle)) {
+                    Option.Some(old) => {
+                        let _ = fetch.core.submit_close(move old, true, std.sys.Clock.now())
+                    },
+                    Option.None => (),
+                }
+                wants_read = true
+            },
+            http.ReactorEvent.OpenFailed { .. } | http.ReactorEvent.ReadFailed { .. } => fetch.has_failed = true,
+            http.ReactorEvent.ReadDone { chunk, .. } => {
+                fetch.received.push_bytes(chunk.data)
+                if chunk.done { fetch.is_done = true } else { wants_read = true }
+            },
+            http.ReactorEvent.Closed { .. } => (),
+        }
+    })
+    if fetch.received.len() > REGISTRY_BYTES_MAX {
+        fetch.has_failed = true
+    }
+    if wants_read && !fetch.has_failed {
+        let is_accepted = match fetch.body {
+            Option.Some(handle) => fetch.core.submit_read(handle, REGISTRY_READ_BYTES, std.sys.Clock.now()).is_ok(),
+            Option.None => false,
+        }
+        fetch.has_failed = !is_accepted
+    }
+}
+
+/// End the request and answer its text, empty when it failed.
+priv fn release_fetch(move fetch: Fetch) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let text = if fetch.is_done && fetch.status == 200 { fetch.received.to_str() ?? "" } else { "" }
+    if !fetch.is_done && fetch.ticket is .Some(ticket) {
+        let _ = fetch.core.submit_cancel(ticket, std.sys.Clock.now())
+    }
+    close_fetch_body(mut fetch)
+    if fetch.core.has_events() {
+        take_fetch_events(mut fetch)
+        close_fetch_body(mut fetch)
+    }
+    let Fetch { core, body, .. } = move fetch
+    match move body {
+        Option.Some(handle) => {
+            let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle)
+        },
+        Option.None => (),
+    }
+    http.ClientReactorCore.shutdown(move core)
+    text
+}

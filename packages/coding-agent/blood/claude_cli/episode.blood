@@ -1,0 +1,545 @@
+namespace pi_claude_cli
+
+priv const LIVE_WAIT_NS: u64 = 16_000_000
+priv const LIVE_WAIT_MS: u64 = 16
+priv const CONTROL_LIMIT_MS: u64 = 5_000
+priv const RELIST_LIMIT_MS: u64 = 3_000
+priv const HOLD_LIMIT_MS: u64 = 20_000
+priv const SILENCE_LIMIT_MS: u64 = 300_000
+priv const FOLDER_RANDOM_BYTES: u64 = 12
+priv const PROMPT_FOLDER_MODE: u32 = 0o700
+
+@derive(Copy, Eq)
+priv enum StartMode { Fresh, Turn, Results }
+
+@derive(Copy, Eq)
+priv enum TurnEnd { HandedOver, Finished, Interrupted }
+
+/// One model call: what it asks and what is known about it.
+priv struct Episode {
+    signature: Signature
+    session_id: str = ""
+    messages: Vec<pi_provider.ProviderMessage> = Vec.new<pi_provider.ProviderMessage>()
+    tools_json: str = "[]"
+    thinking: CliThinking = CliThinking.Default
+    traits: pi_provider.ModelTraits = pi_provider.ModelTraits {}
+    silence_limit_ms: u64 = SILENCE_LIMIT_MS
+    allows_credits: bool = false
+    last_tick_ms: u64 = 0
+    unshown: str = ""
+    unshown_is_thinking: bool = false
+}
+
+priv fn delta_start(messages: [pi_provider.ProviderMessage]) -> u64 {
+    let index = messages.len()
+    while index > 0 && !(messages[index - 1].role is .Assistant) {
+        index -= 1
+    }
+    index
+}
+
+priv fn history_checkpoint(messages: [pi_provider.ProviderMessage], count: u64) -> Checkpoint {
+    let hasher = std.hash.Blake3.new()
+    for message in messages[..count] {
+        hash_message(mut hasher, message)
+    }
+    Checkpoint { count, hash: hasher.finish() }
+}
+
+/// Whether a waiting process can serve this call, and how. It can only when it knows exactly the history the call extends.
+priv fn start_mode(process: view ClaudeProcess, signature: view Signature, messages: [pi_provider.ProviderMessage]) -> StartMode {
+    let start = delta_start(messages)
+    if start > 0 {
+        let reply: view pi_provider.ReplyDetails = messages[start - 1].reply
+        if reply.provider != PROVIDER_ID && reply.api != PROVIDER_ID {
+            return .Fresh
+        }
+    }
+    let .Some(known) = process.acknowledged else { return .Fresh }
+    if process.has_ended || process.signature != signature || known.count > messages.len() || history_checkpoint(messages, known.count) != known {
+        return .Fresh
+    }
+    let delta: [pi_provider.ProviderMessage] = messages[start..]
+    let result_count: u64 = 0
+    let is_whole = true
+    for message in delta {
+        if message.role is .Tool {
+            result_count += 1
+            is_whole = is_whole && is_taken_whole(message)
+        }
+    }
+    if process.turn_active {
+        return if result_count == delta.len() && is_whole && awaits_results(process, delta) { .Results } else { .Fresh }
+    }
+    if result_count == 0 && !delta.is_empty() { .Turn } else { .Fresh }
+}
+
+/// Pump the process for a moment and let the app draw and read keys.
+priv fn step(mut pool: Pool, mut episode: Episode, mut process: ClaudeProcess, on_tick: Option<pi_provider.ProviderEvent> -> bool) needs { std.sys.Process, std.sys.Clock } fails { EpisodeError } {
+    pump_process(mut process, clock_ms(), LIVE_WAIT_NS)
+    let now_ms = clock_ms()
+    if now_ms - episode.last_tick_ms >= LIVE_WAIT_MS {
+        episode.last_tick_ms = now_ms
+        pump_pool(mut pool, now_ms)
+        if !on_tick(Option.None) {
+            fail EpisodeError.Aborted
+        }
+    }
+}
+
+priv fn await_answer(mut pool: Pool, mut episode: Episode, mut process: ClaudeProcess, on_tick: Option<pi_provider.ProviderEvent> -> bool) -> bool needs { std.sys.Process, std.sys.Clock } fails { EpisodeError } {
+    let deadline_ms = clock_ms() + CONTROL_LIMIT_MS
+    while process.control_answer.is_none() && !process.has_ended && clock_ms() < deadline_ms {
+        step(mut pool, mut episode, mut process, on_tick)?
+    }
+    process.awaited_control = ""
+    process.control_answer ?? false
+}
+
+/// Offer the call's tools from the next model request on. The change counts once the CLI asked for the list again.
+priv fn apply_tools(mut pool: Pool, mut episode: Episode, mut process: ClaudeProcess, on_tick: Option<pi_provider.ProviderEvent> -> bool) -> bool needs { std.sys.Process, std.sys.Clock } fails { EpisodeError } {
+    if process.tools_json == episode.tools_json {
+        return true
+    }
+    process.tools_json = episode.tools_json.clone()
+    process.has_listed_tools = false
+    await_control(mut process, "{\"subtype\":\"mcp_message\",\"server_name\":\"$SERVER_NAME\",\"message\":{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}}")
+    if !await_answer(mut pool, mut episode, mut process, on_tick)? {
+        return false
+    }
+    let deadline_ms = clock_ms() + RELIST_LIMIT_MS
+    while !process.has_listed_tools && !process.has_ended && clock_ms() < deadline_ms {
+        step(mut pool, mut episode, mut process, on_tick)?
+    }
+    process.has_listed_tools
+}
+
+priv fn apply_thinking(mut pool: Pool, mut episode: Episode, mut process: ClaudeProcess, on_tick: Option<pi_provider.ProviderEvent> -> bool) -> bool needs { std.sys.Process, std.sys.Clock } fails { EpisodeError } {
+    let .Some(controls) = thinking_controls(process.thinking, episode.thinking) else { return false }
+    for control in controls {
+        await_control(mut process, control)
+        if !await_answer(mut pool, mut episode, mut process, on_tick)? {
+            return false
+        }
+    }
+    process.thinking = episode.thinking.clone()
+    true
+}
+
+/// Give a new process the history as the messages themselves. Answers false when it did not take them as sent.
+priv fn import_frames(mut pool: Pool, mut episode: Episode, mut process: ClaudeProcess, frames: Vec<Frame>, on_tick: Option<pi_provider.ProviderEvent> -> bool) -> bool needs { std.sys.Process, std.sys.Clock } fails { EpisodeError } {
+    let last = frames.len() - 1
+    for index in 0..last {
+        if !frames[index].is_user {
+            write_line(mut process, frame_line(frames[index], episode.signature.model, false))
+            continue
+        }
+        process.held = .Waiting
+        write_line(mut process, frame_line(frames[index], episode.signature.model, true))
+        let deadline_ms = clock_ms() + HOLD_LIMIT_MS
+        while process.held == .Waiting && !process.has_ended && clock_ms() < deadline_ms {
+            step(mut pool, mut episode, mut process, on_tick)?
+        }
+        if process.held != .Taken {
+            return false
+        }
+        process.held = .Idle
+    }
+    start_turn(mut process, frame_line(frames[last], episode.signature.model, false))
+    true
+}
+
+priv fn result_failure(result: std.json.Cursor) -> str fails { std.json.Bad } {
+    let subtype = result.opt_str("subtype")? ?? ""
+    let is_error = result.opt_bool("is_error")? ?? false
+    if result.opt_field("error")? is .Some(error) && error.kind()? is .Str {
+        return error.as_str()?
+    }
+    if is_error && result.opt_str("result")? is .Some(text) {
+        return text
+    }
+    if result.opt_field("errors")? is .Some(errors) && errors.kind()? is .Array {
+        let texts: Vec<str> = []
+        let items: std.json.Cursor = errors
+        while items.next_elem()? is .Some(item) {
+            texts.push(if item.kind()? is .Str { item.as_str()? } else { std.text.from_utf8_lossy(item.raw()?) })
+        }
+        if !texts.is_empty() {
+            return std.text.join(texts, "; ")
+        }
+    }
+    if subtype != "success" || is_error {
+        return "Claude CLI returned ${if subtype.is_empty() { "non-success result" } else { subtype }}"
+    }
+    ""
+}
+
+/// Show the text collected so far.
+priv fn show_collected(mut episode: Episode, on_tick: Option<pi_provider.ProviderEvent> -> bool) fails { EpisodeError } {
+    if episode.unshown.is_empty() {
+        return
+    }
+    let text = std.mem.replace(mut episode.unshown, "")
+    let event = if episode.unshown_is_thinking { pi_provider.ProviderEvent.ThinkingDelta { text } } else { pi_provider.ProviderEvent.TextDelta { text } }
+    if !on_tick(Option.Some(event)) {
+        fail EpisodeError.Aborted
+    }
+}
+
+/// Collect text, so that everything the CLI already sent is drawn once, and show other events in order.
+priv fn show(mut episode: Episode, event: pi_provider.ProviderEvent, on_tick: Option<pi_provider.ProviderEvent> -> bool) fails { EpisodeError } {
+    let (is_thinking, text): (bool, str) = match event {
+        pi_provider.ProviderEvent.TextDelta { text } => (false, text.clone()),
+        pi_provider.ProviderEvent.ThinkingDelta { text } => (true, text.clone()),
+        _ => (false, ""),
+    }
+    if text.is_empty() || episode.unshown_is_thinking != is_thinking {
+        show_collected(mut episode, on_tick)?
+    }
+    if text.is_empty() {
+        if !on_tick(Option.Some(event.clone())) {
+            fail EpisodeError.Aborted
+        }
+        return
+    }
+    episode.unshown_is_thinking = is_thinking
+    episode.unshown.push(text)
+}
+
+/// Take a line of the reply. One that cannot be read is skipped.
+priv fn take_readable_line(
+    mut episode: Episode,
+    mut process: ClaudeProcess,
+    mut bridge: Bridge,
+    mut is_interrupted: bool,
+    line: view InboxLine,
+    on_tick: Option<pi_provider.ProviderEvent> -> bool,
+) -> Option<TurnEnd> fails { EpisodeError } {
+    take_reply_line(mut episode, mut process, mut bridge, mut is_interrupted, line, on_tick) catch {
+        std.json.Bad { .. } => Option.None,
+        _ => ?,
+    }
+}
+
+/// Read the CLI's turn until it calls a tool or ends.
+priv fn read_turn(mut pool: Pool, mut episode: Episode, mut process: ClaudeProcess, mut bridge: Bridge, on_tick: Option<pi_provider.ProviderEvent> -> bool) -> TurnEnd needs { std.sys.Process, std.sys.Clock } fails { EpisodeError } {
+    let started_ms = clock_ms()
+    let is_interrupted = false
+    while true {
+        while process.inbox_start < process.inbox.len() {
+            let line = std.mem.replace(mut process.inbox[process.inbox_start], InboxLine { kind: .Event, text: std.bytes.Bytes.new() })
+            process.inbox_start += 1
+            let taken = try take_readable_line(mut episode, mut process, mut bridge, mut is_interrupted, line, on_tick)
+            match taken {
+                Result.Ok(ended) => if ended is .Some(end) {
+                    show_collected(mut episode, on_tick)?
+                    return end
+                },
+                Result.Err(error) => {
+                    show_collected(mut episode, on_tick)?
+                    fail error.clone()
+                },
+            }
+        }
+        show_collected(mut episode, on_tick)?
+        let now_ms = clock_ms()
+        if process.has_ended && (process.exit.is_some() || now_ms - process.ended_at_ms >= EXIT_REPORT_MS) {
+            fail EpisodeError.Failed { message: exit_message(process) }
+        }
+        if now_ms.saturating_sub(std.num.max<u64>(started_ms, process.last_output_ms)) >= episode.silence_limit_ms {
+            fail EpisodeError.Stalled { message: stalled(episode.silence_limit_ms) }
+        }
+        step(mut pool, mut episode, mut process, on_tick)?
+    }
+    TurnEnd.Finished
+}
+
+priv fn check_limit(limit: view RateLimit, allows_credits: bool) fails { EpisodeError } {
+    if limit.is_charged && !allows_credits {
+        fail EpisodeError.Failed { message: usage_credits_charge(limit) }
+    }
+}
+
+priv fn take_reply_line(
+    mut episode: Episode,
+    mut process: ClaudeProcess,
+    mut bridge: Bridge,
+    mut is_interrupted: bool,
+    line: view InboxLine,
+    on_tick: Option<pi_provider.ProviderEvent> -> bool,
+) -> Option<TurnEnd> fails { std.json.Bad, EpisodeError } {
+    let root = std.json.Cursor.new(line.text)
+    match line.kind {
+        LineKind.Record => if !is_interrupted { record_blocks(mut bridge, root)? },
+        LineKind.Limit => check_limit(read_rate_limit(root)?, episode.allows_credits)?,
+        LineKind.Event => {
+            if is_interrupted {
+                return Option.None
+            }
+            let event = root.field("event")?
+            if bridge_event(mut bridge, event)? is .Some(shown) {
+                show(mut episode, shown, on_tick)?
+            }
+            if (event.opt_str("type")? ?? "") == "message_stop" {
+                let mismatch = stream_mismatch(bridge)
+                if !mismatch.is_empty() {
+                    fail EpisodeError.Failed { message: "The Claude CLI's stream was inconsistent: $mismatch. Retry the request." }
+                }
+                if bridge.blocks.find_index({ block => block.kind == .Call }).is_some() {
+                    if process.signature.holds_calls {
+                        return Option.Some(TurnEnd.HandedOver)
+                    }
+                    is_interrupted = true
+                    let _ = send_control(mut process, "{\"subtype\":\"interrupt\"}")
+                }
+            }
+        },
+        LineKind.Result => {
+            let failure = result_failure(root)?
+            if !failure.is_empty() && !is_interrupted {
+                fail EpisodeError.Failed { message: failure }
+            }
+            let turn = TokenCounts {}
+            if process_counts(root)? is .Some(totals) {
+                turn = remaining_counts(totals, process.process_totals)
+                process.process_totals = totals
+            } else if root.opt_field("usage")? is .Some(usage) && usage.kind()? is .Object {
+                turn = merged_counts(usage, turn)?
+            }
+            let billed = largest_counts(remaining_counts(turn, process.turn_reported), used_counts(bridge))
+            if finish_turn(mut bridge, root.opt_str("result")? ?? "", Option.Some(billed)) is .Some(shown) {
+                show(mut episode, shown, on_tick)?
+            }
+            return Option.Some(if is_interrupted { TurnEnd.Interrupted } else { TurnEnd.Finished })
+        },
+    }
+    Option.None
+}
+
+priv fn stage_prompt(mut client: ClaudeClient, session_id: str, prompt: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { EpisodeError } {
+    try {
+        if client.prompt_folder.is_empty() {
+            let folder = std.path.join(std.sys.temp_dir(), "pi-claude-${std.enc.hex_str(std.sys.Random.bytes(FOLDER_RANDOM_BYTES)?)}")
+            std.sys.Fs.create_dir_mode(folder, PROMPT_FOLDER_MODE)?
+            client.prompt_folder = folder
+        }
+        let path = std.path.join(client.prompt_folder, "system-prompt-$session_id.txt")
+        client.prompt_files.push(path.clone())
+        write_private_file(path, prompt)?
+        path
+    } catch {
+        std.sys.IoError { kind, .. } => fail EpisodeError.Failed { message: "pi-claude-cli could not stage the system prompt for the Claude CLI (${kind.message()})." },
+        std.os.Errno { .. } => fail EpisodeError.Failed { message: "pi-claude-cli could not create its private temporary directory." },
+    }
+}
+
+priv fn remove_prompts(mut client: ClaudeClient) needs { std.sys.Fs } {
+    for path in std.mem.replace(mut client.prompt_files, []) {
+        std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+/// Learn the installed version once, while the app stays responsive.
+priv fn check_version(mut client: ClaudeClient, on_tick: Option<pi_provider.ProviderEvent> -> bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { EpisodeError } {
+    find_cli(mut client)
+    if client.program.is_empty() {
+        fail EpisodeError.Failed { message: NOT_INSTALLED }
+    }
+    if is_restricted() {
+        fail EpisodeError.Failed { message: RESTRICTED }
+    }
+    if client.version.is_none() {
+        let is_running = true
+        match move start_probe(client.installation, client.program, .Version, clock_ms()) {
+            Option.Some(probe) => {
+                let is_over = false
+                while !is_over && is_running {
+                    is_over = pump_probe(mut probe, clock_ms(), LIVE_WAIT_NS)
+                    is_running = on_tick(Option.None)
+                }
+                client.version = find_version(release_probe(move probe).output)
+            },
+            Option.None => fail EpisodeError.Failed { message: NOT_INSTALLED },
+        }
+        if !is_running {
+            fail EpisodeError.Aborted
+        }
+    }
+    if !(client.version is .Some(version) && is_at_least(version, OLDEST_SUPPORTED)) {
+        let found = std.mem.replace(mut client.version, Option.None)
+        fail EpisodeError.Failed { message: too_old(found) }
+    }
+}
+
+priv fn launch(mut client: ClaudeClient, episode: view Episode) -> ClaudeProcess needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { EpisodeError } {
+    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail EpisodeError.Failed { message: "pi-claude-cli could not create a session id." } }
+    let prompt_file = stage_prompt(mut client, id.text(), launch_prompt(episode.signature.prompt))?
+    let child = try {
+        spawn_command(client.program, launch_arguments(episode.signature, episode.thinking, id.text(), prompt_file), launch_environment(client.installation)?, episode.signature.folder)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail EpisodeError.Failed { message: "The Claude CLI could not be started: ${kind.message()}" },
+        std.Malformed { .. } => fail EpisodeError.Failed { message: "The Claude CLI could not be started: the environment is not valid" },
+    }
+    let children: Vec<std.sys.IoChild> = Vec.new_linear()
+    children.push_linear(move child)
+    ClaudeProcess {
+        children,
+        signature: episode.signature.clone(),
+        thinking: episode.thinking.clone(),
+        tools_json: episode.tools_json.clone(),
+        takes_messages: client.version is .Some(version) && is_at_least(version, OLDEST_STRUCTURED_IMPORT),
+        session_id: episode.session_id.clone(),
+        last_output_ms: clock_ms(),
+    }
+}
+
+priv fn retire_held(mut client: ClaudeClient, mut held: Vec<ClaudeProcess>) needs { std.sys.Process, std.sys.Clock } {
+    let taken = std.mem.replace(mut held, Vec.new_linear())
+    Vec.drain_with(move taken) { move process => retire(mut client.pool, move process, clock_ms()) }
+}
+
+/// Get a process that knows the history and has started on the new part of it.
+priv fn begin_turn(mut client: ClaudeClient, mut episode: Episode, mut held: Vec<ClaudeProcess>, on_tick: Option<pi_provider.ProviderEvent> -> bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { EpisodeError } {
+    if !episode.session_id.is_empty() {
+        let parked = take_parked(mut client.pool, episode.session_id)
+        Vec.drain_with(move parked) { move process => held.push_linear(move process) }
+    }
+    let mode = StartMode.Fresh
+    if held.len_linear() > 0 {
+        pump_process(mut held[0], clock_ms(), 0)
+        mode = start_mode(held[0], episode.signature, episode.messages)
+        if mode != .Fresh && held[0].limit is .Some(limit) {
+            check_limit(limit, episode.allows_credits)?
+        }
+        if mode != .Fresh && !apply_tools(mut client.pool, mut episode, mut held[0], on_tick)? {
+            mode = .Fresh
+        }
+        if mode == .Turn && !apply_thinking(mut client.pool, mut episode, mut held[0], on_tick)? {
+            mode = .Fresh
+        }
+    }
+    let start = delta_start(episode.messages)
+    if mode == .Results {
+        for message in episode.messages[start..] {
+            answer_call(mut held[0], message)
+        }
+        return
+    }
+    if mode == .Turn {
+        let frames: Vec<Frame> = if held[0].takes_messages { structured_frames(episode.messages[start..], episode.signature.model) ?? [] } else { [] }
+        let line = if frames.len() == 1 { frame_line(frames[0], episode.signature.model, false) } else { user_line(flat_content(episode.messages[start..]), false) }
+        start_turn(mut held[0], line)
+        return
+    }
+    retire_held(mut client, mut held)
+    held.push_linear(launch(mut client, episode)?)
+    if held[0].takes_messages && structured_frames(episode.messages, episode.signature.model) is .Some(frames) {
+        if import_frames(mut client.pool, mut episode, mut held[0], frames, on_tick)? {
+            return
+        }
+        retire_held(mut client, mut held)
+        held.push_linear(launch(mut client, episode)?)
+    }
+    start_turn(mut held[0], user_line(flat_content(episode.messages), false))
+}
+
+priv fn serve(mut client: ClaudeClient, mut episode: Episode, mut held: Vec<ClaudeProcess>, mut bridge: Bridge, on_tick: Option<pi_provider.ProviderEvent> -> bool) -> TurnEnd needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { EpisodeError } {
+    check_version(mut client, on_tick)?
+    begin_turn(mut client, mut episode, mut held, on_tick)?
+    bridge.reply.provider_thinking_level = thinking_level_sent(episode.traits, held[0].thinking)
+    let end = read_turn(mut client.pool, mut episode, mut held[0], mut bridge, on_tick)?
+    if bridge.stop_reason is .Error {
+        fail EpisodeError.Failed { message: bridge.stop_error.clone() }
+    }
+    end
+}
+
+/// Keep the process for the session's next call, or end it when nothing can continue it.
+priv fn settle(mut client: ClaudeClient, episode: view Episode, mut held: Vec<ClaudeProcess>, bridge: view Bridge, end: TurnEnd) needs { std.sys.Process, std.sys.Clock } {
+    if episode.session_id.is_empty() || end == .Interrupted {
+        retire_held(mut client, mut held)
+        return
+    }
+    let hasher = std.hash.Blake3.new()
+    for message in episode.messages {
+        hash_message(mut hasher, message)
+    }
+    hash_message(mut hasher, pi_provider.ProviderMessage { role: .Assistant, content: bridge.text.clone(), tool_calls: bridge.calls.clone() })
+    let taken = std.mem.replace(mut held, Vec.new_linear())
+    Vec.drain_with(move taken) { move process =>
+        process.acknowledged = Option.Some(Checkpoint { count: episode.messages.len() + 1, hash: hasher.finish() })
+        process.turn_reported = if end == .HandedOver { added_counts(process.turn_reported, used_counts(bridge)) } else { TokenCounts {} }
+        park(mut client.pool, move process, clock_ms())
+    }
+}
+
+/// Serve one model call. `on_tick` gets each event, and is called at short intervals while there is none.
+/// Returning false stops the call.
+pub fn ClaudeClient.stream(
+    mut client: ClaudeClient,
+    config: view pi_provider.ProviderConfig,
+    move request: pi_provider.ProviderRequest,
+    folder: str,
+    on_tick: Option<pi_provider.ProviderEvent> -> bool,
+) -> pi_provider.ProviderStreamResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let traits = config.model_traits()
+    let bridge = new_bridge(config.model.id, [tool.name.clone() for tool in request.tools], request.thinking_level)
+    let episode = Episode {
+        signature: Signature { model: config.model.id.clone(), prompt: folded_prompt(request), folder: folder.clone(), holds_calls: !request.session_id.is_empty() },
+        session_id: request.session_id.clone(),
+        tools_json: listed_tools(request.tools),
+        thinking: wanted_thinking(config.model.supports_reasoning, traits, request.thinking_level, request.thinking_budgets),
+        traits,
+        allows_credits: usage_credits_allowed(),
+        last_tick_ms: clock_ms(),
+    }
+    if request.timeout_ms > 0 && request.timeout_ms != pi_provider.DEFAULT_TIMEOUT_MS {
+        episode.silence_limit_ms = request.timeout_ms
+    }
+    episode.messages = std.mem.replace(mut request.messages, [])
+    episode.messages.retain { message => !(message.role is .System) }
+    let held: Vec<ClaudeProcess> = Vec.new_linear()
+    let outcome = try serve(mut client, mut episode, mut held, mut bridge, on_tick)
+    let reply = pi_provider.ProviderStreamResult {
+        usage: reply_usage(bridge),
+        stop_reason: bridge.stop_reason,
+        text: bridge.text.clone(),
+        thinking: bridge.thinking.clone(),
+        reply: bridge.reply.clone(),
+    }
+    match outcome {
+        Result.Ok(end) => {
+            settle(mut client, episode, mut held, bridge, end)
+            reply.tool_calls = bridge.calls.clone()
+            if reply.stop_reason is .ToolCalls && reply.tool_calls.is_empty() {
+                reply.stop_reason = pi_provider.StopReason.Stop
+            }
+        },
+        Result.Err(error) => match error {
+            EpisodeError.Aborted => {
+                retire_held(mut client, mut held)
+                reply.status = pi_provider.ProviderStatus.Aborted
+                reply.stop_reason = pi_provider.StopReason.Aborted
+            },
+            EpisodeError.Failed { message } => {
+                retire_held(mut client, mut held)
+                fail_reply(mut reply, message)
+            },
+            EpisodeError.Stalled { message } => {
+                let stuck = std.mem.replace(mut held, Vec.new_linear())
+                Vec.drain_with(move stuck) { move process => release_process(move process) }
+                fail_reply(mut reply, message)
+            },
+        },
+    }
+    remove_prompts(mut client)
+    Vec.drain_with(move held) { move process => release_process(move process) }
+    reply
+}
+
+priv fn fail_reply(mut reply: pi_provider.ProviderStreamResult, message: str) {
+    reply.status = pi_provider.ProviderStatus.Failed
+    reply.stop_reason = pi_provider.StopReason.Error
+    reply.error_message = shown_error(message)
+    reply.retryable = pi_provider.is_retryable_error(reply.error_message)
+}

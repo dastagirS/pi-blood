@@ -1,0 +1,121 @@
+namespace pi_claude_cli
+
+priv const NOW: u64 = 1_800_000_000_000
+priv const HOUR: u64 = 3_600_000
+
+priv fn spec_of(id: str) -> pi_provider.ModelSpec {
+    pi_provider.ModelSpec { id: id.clone(), name: id.clone(), provider: PROVIDER_ID }
+}
+
+priv fn small_catalog() -> Vec<pi_provider.ModelSpec> {
+    [spec_of(id) for id in ["claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-opus-4-5", "claude-opus-5-5", "claude-sonnet-5"]]
+}
+
+priv fn small_account() -> Vec<AccountModel> {
+    [
+        AccountModel { value: "default", resolved: "claude-opus-5-5", name: "Default" },
+        AccountModel { value: "haiku", resolved: "claude-haiku-4-5-20251001", name: "Haiku" },
+        AccountModel { value: "claude-sonnet-5", resolved: "claude-sonnet-5", name: "Sonnet 5" },
+    ]
+}
+
+priv fn ids_of(specs: Vec<pi_provider.ModelSpec>) -> Vec<str> {
+    [spec.id.clone() for spec in specs]
+}
+
+test "the account's models are matched with the catalogue" {
+    assert ids_of(account_specs(small_catalog(), small_account())) == ["claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-opus-5-5", "claude-sonnet-5"]
+    assert account_specs(small_catalog(), [AccountModel { value: "opus" }, AccountModel { value: "default" }]).is_empty()
+    assert account_model_id(AccountModel { value: "claude-fable-5[1m]" }) == "claude-fable-5"
+    let account = small_account()
+    account.push(AccountModel { value: "claude-nova-9[1m]", resolved: "claude-nova-9[1m]", name: "Nova 9", thinks: true })
+    account.push(AccountModel { value: "newest", resolved: "claude-zeta-1", name: "Newest" })
+    let specs = account_specs(small_catalog(), account)
+    let nova = specs[4].clone()
+    assert nova.id == "claude-nova-9" && nova.name == "Nova 9" && nova.supports_reasoning && nova.context_window == LONG_CONTEXT
+    assert specs[5].name == "claude-zeta-1" && specs[5].context_window == UNKNOWN_CONTEXT && !specs[5].supports_reasoning
+    assert ids_of(catalog_specs()).contains("claude-haiku-4-5")
+}
+
+test "the answer to the model question is read and other lines are not" {
+    let line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"pcc-models","response":{"account":{"email":"x"},"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default","supportsEffort":true}]}}}"#
+    assert answered_models("noise\n{\"type\":\"system\"}\n$line\n") == Option.Some([AccountModel { value: "default", resolved: "claude-opus-5-5", name: "Default", thinks: true }])
+    assert answered_models("not json pcc-models").is_none()
+    assert answered_models(r#"{"type":"control_response","response":{"subtype":"success","request_id":"other"}}"#).is_none()
+    assert answered_models(r#"{"type":"control_response","response":{"subtype":"error","request_id":"pcc-models","error":"no"}}"#) == Option.Some([])
+    assert answered_models(r#"{"type":"control_response","response":{"subtype":"success","request_id":"pcc-models","response":{}}}"#) == Option.Some([])
+}
+
+test "a model the CLI leaves out stays for the grace time" {
+    let known = ModelList { models: [spec_of("a"), spec_of("b")], version: "2.1.299", checked_at_ms: NOW }
+    let first = merged_list(known, [spec_of("a")], "2.1.299", NOW)
+    assert ids_of(first.models) == ["a", "b"] && first.missing == [MissingModel { id: "b", since_ms: NOW }]
+    let later = merged_list(first, [spec_of("a")], "2.1.299", NOW + HOUR)
+    assert later.missing[0].since_ms == NOW
+    assert ids_of(merged_list(later, [spec_of("a")], "2.1.299", NOW + MISSING_GRACE_MS).models) == ["a"]
+    let back = merged_list(later, [spec_of("b"), spec_of("c")], "2.1.299", NOW + HOUR)
+    assert ids_of(back.models) == ["b", "c", "a"] && back.missing == [MissingModel { id: "a", since_ms: NOW + HOUR }]
+    later.missing[0].since_ms = NOW + 100 * HOUR
+    assert merged_list(later, [spec_of("a")], "2.1.299", NOW).missing[0].since_ms == NOW
+}
+
+test "a kept list is fresh for a day, for its CLI and until a grace time ends" {
+    let list = ModelList { models: [spec_of("a")], version: "2.1.299", checked_at_ms: NOW }
+    assert is_list_fresh(list, "2.1.299", NOW + 1_000) && !is_list_fresh(list, "2.1.300", NOW + 1_000)
+    assert !is_list_fresh(list, "2.1.299", NOW + MODELS_FRESH_MS) && !is_list_fresh(list, "2.1.299", NOW - 1)
+    list.missing = [MissingModel { id: "a", since_ms: NOW - MISSING_GRACE_MS + 2_000 }]
+    assert is_list_fresh(list, "2.1.299", NOW + 1_000) && !is_list_fresh(list, "2.1.299", NOW + 2_000)
+}
+
+test "a kept list is read back with today's catalogue" {
+    let list = ModelList { models: [spec_of("claude-sonnet-5"), unknown_model("claude-nova-9", AccountModel { value: "claude-nova-9", thinks: true })], missing: [MissingModel { id: "claude-nova-9", since_ms: 5 }], version: "2.1.299", checked_at_ms: NOW }
+    let changed = spec_of("claude-sonnet-5")
+    changed.context_window = 77
+    let read = decode_list(encode_list(list), [changed]) ?? ModelList {}
+    assert read.models[0].context_window == 77 && read.models[1] == list.models[1]
+    assert read.missing == list.missing && read.version == "2.1.299" && read.checked_at_ms == NOW
+    for text in ["", "{", "[]", "{\"checkedAt\":1}", "{\"checkedAt\":1,\"version\":\"x\",\"missing\":[],\"models\":[]}"] {
+        assert decode_list(text, []).is_none()
+    }
+}
+
+test "a refreshed list is described" {
+    let list = ModelList { models: [spec_of("a"), spec_of("b")] }
+    assert described_list(list) == "pi-claude-cli lists 2 models from Claude Code."
+    list.missing = [MissingModel { id: "b" }]
+    assert described_list(list) == "pi-claude-cli lists 1 model from Claude Code. Claude Code left out b, which stays listed until it has been missing for 2 hours."
+}
+
+test "a login is read without account details and kept for a day" {
+    let status = parse_login(r#"{"loggedIn":true,"subscriptionType":"max","email":"person@example.invalid"}"#, NOW)
+    assert status == (LoginStatus { state: .LoggedIn, plan: "max", checked_at_ms: NOW })
+    assert !encode_login(status).contains("example") && decode_login(encode_login(status), NOW + 1) == status
+    assert decode_login(encode_login(status), NOW + LOGIN_FRESH_MS) == (LoginStatus {}) && decode_login(encode_login(status), NOW - 1) == (LoginStatus {})
+    assert parse_login(r#"{"loggedIn":false,"subscriptionType":"max"}"#, NOW) == (LoginStatus { state: .LoggedOut, checked_at_ms: NOW })
+    for text in ["", "not json", "[]", r#"{"loggedIn":"yes"}"#] {
+        assert parse_login(text, NOW).state == .Unknown && decode_login(text, NOW) == (LoginStatus {})
+    }
+    assert described_login(false, status).level == .Error && described_login(true, status).text.contains("Claude max subscription")
+    assert described_login(true, LoginStatus { state: .LoggedOut }).text.contains("claude auth login")
+    assert described_login(true, LoginStatus {}).level == .Warning && described_login(true, LoginStatus { state: .LoggedIn }).text.contains("without a Claude subscription")
+}
+
+test "published versions are compared on the chosen channel" {
+    let published = parse_published(r#"{"stable":"2.1.311","latest":"2.1.326","next":"2.1.326"}"#)
+    assert published == Option.Some((numbered(326), Option.Some(numbered(311))))
+    let latest = numbered(326)
+    let state = UpdateState { checked_at_ms: NOW, latest: Option.Some(latest), stable: Option.Some(numbered(311)) }
+    let installed = numbered(312)
+    let found = compared_versions(installed, state, false) ?? UpdateCheck { installed, available: installed }
+    assert is_update_out(found) && !found.is_declined && version_text(found.available) == "2.1.326"
+    let on_stable = compared_versions(installed, state, true) ?? found
+    assert !is_update_out(on_stable) && on_stable.is_stable_channel
+    state.declined = Option.Some(latest)
+    let declined = compared_versions(installed, state, false) ?? found
+    assert declined.is_declined && decode_update(encode_update(state)) == state
+    assert compared_versions(installed, UpdateState {}, false).is_none()
+    assert parse_published(r#"{"stable":"2.1.311"}"#).is_none() && parse_published("<html>").is_none() && parse_published("[]").is_none()
+    assert parse_published(r#"{"latest":"2.1.326","stable":"soon"}"#) == Option.Some((latest, Option.None))
+    assert is_stable_channel(r#"{"autoUpdatesChannel":"stable"}"#) && !is_stable_channel("{}") && !is_stable_channel("no")
+    assert described_update(Option.None).text.contains("Could not tell") && described_update(Option.Some(found)).level == .Warning
+}

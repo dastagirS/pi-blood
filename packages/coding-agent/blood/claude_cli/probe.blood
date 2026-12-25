@@ -1,0 +1,130 @@
+namespace pi_claude_cli
+
+priv const PROBE_LIMIT_MS: u64 = 5_000
+priv const MODELS_LIMIT_MS: u64 = 10_000
+priv const MODELS_EXIT_GRACE_MS: u64 = 5_000
+priv const UPDATE_LIMIT_MS: u64 = 300_000
+priv const PROBE_OUTPUT_BYTES_MAX: u64 = 4_194_304
+priv const MODELS_REQUEST_ID: str = "pcc-models"
+
+@derive(Copy, Eq)
+priv enum ProbeKind { Version, Login, Models, Update }
+
+/// A short CLI process that is asked one thing. It ends in `release_probe`.
+priv struct Probe {
+    children: Vec<std.sys.IoChild>
+    kind: ProbeKind
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    errors: std.bytes.Bytes = std.bytes.Bytes.new()
+    deadline_ms: u64
+    has_answered: bool = false
+    has_ended: bool = false
+    exit: Option<std.sys.Exit> = Option.None
+}
+
+priv struct ProbeResult {
+    output: str = ""
+    errors: str = ""
+    is_ok: bool = false
+}
+
+priv fn probe_arguments(kind: ProbeKind) -> Vec<str> {
+    match kind {
+        ProbeKind.Version => ["--version"],
+        ProbeKind.Login => ["auth", "status"],
+        ProbeKind.Update => ["update"],
+        ProbeKind.Models => [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--tools",
+            "",
+            "--no-session-persistence",
+        ],
+    }
+}
+
+priv fn start_probe(installation: view Installation, program: str, kind: ProbeKind, now_ms: u64) -> Option<Probe> needs { std.sys.Process, std.sys.Env } {
+    let started: Result<std.sys.IoChild, bool> = try {
+        let environment = if kind == .Models { model_probe_environment(installation)? } else { command_environment(installation)? }
+        Result.Ok(spawn_command(program, probe_arguments(kind), environment, "")?)
+    } catch {
+        _ => Result.Err(false),
+    }
+    match move started {
+        Result.Ok(child) => {
+            if kind == .Models {
+                child.write_all("{\"type\":\"control_request\",\"request_id\":\"$MODELS_REQUEST_ID\",\"request\":{\"subtype\":\"initialize\"}}\n") catch { std.sys.IoError { .. } => () }
+            } else {
+                child.close_stdin()
+            }
+            let children: Vec<std.sys.IoChild> = Vec.new_linear()
+            children.push_linear(move child)
+            let limit_ms = match kind {
+                ProbeKind.Models => MODELS_LIMIT_MS,
+                ProbeKind.Update => UPDATE_LIMIT_MS,
+                _ => PROBE_LIMIT_MS,
+            }
+            Option.Some(Probe { children, kind, deadline_ms: now_ms + limit_ms })
+        },
+        Result.Err(_) => Option.None,
+    }
+}
+
+/// Read what a probe printed. Answers whether it is over.
+priv fn pump_probe(mut probe: Probe, now_ms: u64, wait_ns: u64) -> bool needs { std.sys.Process } {
+    for _ in 0..READ_STEPS_MAX {
+        let count = probe.children[0].read_stderr_within(mut probe.errors, 0) ?? 0
+        if count == 0 {
+            break
+        }
+        if probe.errors.len() > STDERR_BYTES_MAX {
+            probe.errors.consume(probe.errors.len() - STDERR_BYTES_MAX)
+        }
+    }
+    let wait = wait_ns
+    for _ in 0..READ_STEPS_MAX {
+        if probe.has_ended || probe.output.len() > PROBE_OUTPUT_BYTES_MAX {
+            break
+        }
+        let count = try {
+            probe.children[0].read_stdout_within(mut probe.output, wait)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut || kind is .WouldBlock || kind.is_interrupted() {
+                    break
+                }
+                0
+            },
+        }
+        wait = 0
+        if count == 0 {
+            probe.has_ended = true
+        }
+    }
+    if probe.kind == .Models && !probe.has_answered && answered_models(std.text.from_utf8_lossy(probe.output)).is_some() {
+        probe.has_answered = true
+        probe.children[0].close_stdin()
+        probe.deadline_ms = now_ms + MODELS_EXIT_GRACE_MS
+    }
+    if probe.exit.is_none() {
+        probe.exit = probe.children[0].try_wait() ?? Option.None
+    }
+    (probe.has_ended && probe.exit.is_some()) || now_ms >= probe.deadline_ms || probe.output.len() > PROBE_OUTPUT_BYTES_MAX
+}
+
+priv fn release_probe(move probe: Probe) -> ProbeResult needs { std.sys.Process } {
+    let is_ok = probe.exit is .Some(exit) && exit is .Code { code: 0 }
+    let result = ProbeResult { output: std.text.from_utf8_lossy(probe.output), errors: std.text.from_utf8_lossy(probe.errors), is_ok }
+    let Probe { children, .. } = move probe
+    Vec.drain_with(move children) { move child => std.sys.IoChild.abort(move child) }
+    result
+}

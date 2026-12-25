@@ -1,0 +1,99 @@
+namespace pi_node_extensions
+
+priv const FAKE_PI: str = "agent/install/releases/1/node_modules/@earendil-works/pi-coding-agent"
+priv const TEST_EXTENSION: str = r#"exports.default = (pi) => {
+	const tool = (name, execute) => pi.registerTool({ name, description: name, parameters: { type: "object", properties: {} }, execute });
+	tool("steps", async (id, input, signal, update) => { update({ content: [{ type: "text", text: "half" }] }); return { content: [{ type: "text", text: "whole" }] }; });
+	tool("wait", (id, input, signal) => new Promise((resolve, reject) => signal.addEventListener("abort", () => reject(new Error("stopped")))));
+	tool("ask", async (id, input, signal, update, ctx) => ({ content: [{ type: "text", text: String(await ctx.ui.confirm("Sure?", "Really")) }] }));
+	tool("crash", () => { setImmediate(() => { throw new Error("crashed on purpose"); }); return new Promise(() => {}); });
+	pi.on("tool_call", (event) => (event.input.command === "bad" ? { block: true, reason: "not allowed" } : undefined));
+};
+"#
+
+/// A pi folder that is just large enough for the host: no converter work and no argument checks.
+priv fn write_fake_pi(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$root/agent/install/current-version", "1\n")?
+    put("$root/$FAKE_PI/package.json", "{\"name\":\"@earendil-works/pi-coding-agent\",\"version\":\"1.0.0\"}")?
+    put("$root/$FAKE_PI/node_modules/jiti/package.json", "{\"name\":\"jiti\",\"main\":\"lib/jiti.cjs\"}")?
+    put("$root/$FAKE_PI/node_modules/jiti/lib/jiti.cjs", "")?
+    put("$root/$FAKE_PI/node_modules/jiti/dist/babel.cjs", "module.exports = ({ source }) => (source.includes(\"syntax error\") ? { error: new Error(\"Unexpected token\") } : { code: source });")?
+    put("$root/$FAKE_PI/../pi-ai/dist/utils/validation.js", "exports.validateToolArguments = (tool, call) => call.arguments;")?
+}
+
+priv fn test_host(root: str, files: Vec<(str, str)>) -> Host needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    write_fake_pi(root)?
+    let members: Vec<HostMember> = []
+    for (name, text) in files {
+        put("$root/$name", text)?
+        members.push(HostMember { index: members.len(), path: "$root/$name" })
+    }
+    host_start(HostSettings { cache_folder: "$root/cache", agent_dir: "$root/agent", workspace: root.clone() }, members, std.sys.Clock.now())?
+}
+
+priv fn next_event(mut host: Host) -> HostEvent needs { std.sys.Clock } {
+    for _round in 0..TEST_ROUNDS_MAX {
+        if host_poll(mut host, TEST_WAIT_NS, std.sys.Clock.now()) is .Some(event) {
+            if !(event is .Tell { name, .. } && name == "loading") { return event }
+        }
+    }
+    HostEvent.Ended { reason: "no message came" }
+}
+
+priv fn tool_params(name: str) -> str { "{\"extension\":0,\"name\":\"$name\",\"callId\":\"c\",\"input\":{}}" }
+
+test "a host loads extensions, reports a broken one and runs tools with progress and events" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = test_host(folder.path(), [("good.js", TEST_EXTENSION), ("bad.js", "syntax error")])?
+        defer host_release(move host)
+        let .Ready { extensions } = next_event(mut host) else { assert false; return }
+        let good = read_info(std.json.Cursor.new(std.bytes.of_str(extensions[0])))?
+        assert good.error == "" && good.tools.len() == 4 && good.listens()
+        assert read_info(std.json.Cursor.new(std.bytes.of_str(extensions[1])))?.error == "Unexpected token"
+        let steps = host_call(mut host, "tool", tool_params("steps"))
+        assert next_event(mut host) is .Progress { text, .. } && text == "half"
+        assert next_event(mut host) is .Result { id, result_json, .. } && steps == Option.Some(id) && result_json.contains("whole")
+        let _ = host_call(mut host, "event", "{\"event\":{\"type\":\"tool_call\",\"toolName\":\"bash\",\"input\":{\"command\":\"bad\"}}}")
+        assert next_event(mut host) is .Result { result_json, .. } && result_json.contains("\"block\":true") && result_json.contains("not allowed")
+    }
+}
+
+test "a question is answered and a cancelled tool ends while the host stays" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = test_host(folder.path(), [("good.js", TEST_EXTENSION)])?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        let _ = host_call(mut host, "tool", tool_params("ask"))
+        let .Ask { id, name, params_json, .. } = next_event(mut host) else { assert false; return }
+        assert name == "confirm" && params_json.contains("Sure?")
+        assert host_answer(mut host, id, Result.Ok("true"))
+        assert next_event(mut host) is .Result { result_json, .. } && result_json.contains("true")
+        let .Some(waiting) = host_call(mut host, "tool", tool_params("wait")) else { assert false; return }
+        host_cancel(mut host, waiting)
+        assert next_event(mut host) is .Result { error, .. } && error == "stopped"
+        assert host.phase is .Ready
+    }
+}
+
+test "a crash ends only the host and names the reason" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = test_host(folder.path(), [("good.js", TEST_EXTENSION)])?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        let _ = host_call(mut host, "tool", tool_params("crash"))
+        assert next_event(mut host) is .Ended { reason } && reason.contains("crashed on purpose")
+        assert host_call(mut host, "tool", tool_params("steps")).is_none()
+        assert host_poll(mut host, 0, std.sys.Clock.now()).is_none()
+    }
+}
+
+test "a failed start carries its reason and unknown messages are skipped" {
+    assert read_event("{\"type\":\"failed\",\"error\":\"pi was not found\"}")? is .Some(HostEvent.Ended { reason }) && reason == "pi was not found"
+    assert read_event("{\"type\":\"later\"}")?.is_none()
+}

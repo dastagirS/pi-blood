@@ -1,0 +1,453 @@
+namespace pi_claude_cli
+
+test "a held tool call is answered on the same process" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let asked = fake.ask("tool:read think")
+        assert asked.status is .Ok && asked.stop_reason is .ToolCalls && asked.tool_calls.len() == 1
+        assert asked.tool_calls[0].name == "read" && asked.tool_calls[0].arguments_json == "{\"path\":\"a.txt\"}"
+        fake.answer(asked.tool_calls[0], "CONTENT")
+        let done = fake.send()
+        assert done.error_message == ""
+        assert done.text == "TOOL-DONE CONTENT" && done.stop_reason is .Stop
+        assert fake.log("start").len() == 1 && fake.log("message").len() == 1
+        let after = fake.ask("next")
+        assert after.text == "FAKE-REPLY" && fake.log("start").len() == 1
+    }
+}
+
+test "several calls of one message are answered together and aliases map back" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let asked = fake.ask("tools:read,deploy.prod")
+        assert asked.tool_calls.len() == 2 && asked.tool_calls[1].name == "deploy.prod"
+        fake.answer(asked.tool_calls[1], "TWO")
+        fake.answer(asked.tool_calls[0], "ONE")
+        let done = fake.send()
+        assert done.text == "TOOL-DONE ONE|TWO" && fake.log("start").len() == 1
+    }
+}
+
+test "results that do not match the held calls start a new process with the whole history" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let asked = fake.ask("tools:read,deploy.prod")
+        fake.answer(asked.tool_calls[0], "ONE")
+        let done = fake.send()
+        assert done.status is .Ok && fake.log("start").len() == 2
+        fake.settle()
+        assert fake.client.process_ids().len() == 1
+        let imported = fake.log("message")
+        assert imported[imported.len() - 1].contains("No result provided")
+    }
+}
+
+test "a result the CLI would shorten is imported whole" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let asked = fake.ask("tool:read")
+        fake.answer(asked.tool_calls[0], std.text.repeat("x", RESULT_UNITS_MAX + 1))
+        let done = fake.send()
+        assert done.status is .Ok && fake.log("start").len() == 2
+    }
+}
+
+test "changed history, prompt or model starts a new process and only then" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let _ = fake.ask("one")
+        fake.messages[0].content = "edited"
+        let _ = fake.ask("two")
+        assert fake.log("start").len() == 2
+        fake.prompt = "OTHER PROMPT"
+        let _ = fake.ask("three")
+        assert fake.log("start").len() == 3
+        fake.config.apply_model(pi_provider.ModelSpec { id: "claude-sonnet-5", name: "x", provider: PROVIDER_ID })
+        let _ = fake.ask("four")
+        assert fake.log("start").len() == 4
+        let _ = fake.ask("five")
+        assert fake.log("start").len() == 4
+        fake.settle()
+        assert fake.client.process_ids().len() == 1
+    }
+}
+
+test "a reply of another provider starts a new process" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let _ = fake.ask("one")
+        fake.messages.push(pi_provider.ProviderMessage { content: "elsewhere" })
+        fake.messages.push(pi_provider.ProviderMessage { role: .Assistant, content: "foreign", reply: pi_provider.ReplyDetails { api: "openai-responses", provider: "openai" } })
+        let _ = fake.ask("two")
+        assert fake.log("start").len() == 2
+    }
+}
+
+test "a new process gets the history as messages with its signed thinking" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let _ = fake.ask("think")
+        let asked = fake.ask("tool:read")
+        fake.answer(asked.tool_calls[0], "CONTENT")
+        let _ = fake.send()
+        let known = fake.log("message").len()
+        fake.client.forget_history()
+        let _ = fake.ask("later")
+        let lines = fake.log("message")
+        assert lines.len() == known + 7
+        assert lines[known].contains("\"held\":true") && lines[known].contains("think")
+        assert lines[known + 1].contains("\"model\":\"$FAKE_MODEL\"")
+        assert lines[known + 1].contains("{\"type\":\"thinking\",\"thinking\":\"FAKE-THOUGHT\",\"signature\":\"FAKE-SIGNATURE\"}")
+        assert lines[known + 3].contains("\"type\":\"tool_use\"") && lines[known + 4].contains("\"type\":\"tool_result\"")
+        assert lines[known + 6].contains("\"held\":false") && lines[known + 6].contains("later")
+    }
+}
+
+test "a CLI that answers a held message gets the history as text" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let _ = fake.ask("one")
+        fake.client.forget_history()
+        fake.write("query-held", "1")?
+        let done = fake.ask("two")
+        assert done.status is .Ok && done.text == "FAKE-REPLY"
+        assert fake.log("start").len() == 3
+        let lines = fake.log("message")
+        assert lines[lines.len() - 1].contains("USER:") && lines[lines.len() - 1].contains("ASSISTANT:")
+    }
+}
+
+test "a CLI older than the import gets the history as text and a too old one is refused" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let _ = fake.ask("one")
+        fake.client.forget_history()
+        fake.client.version = Option.None
+        fake.write("version", "2.1.291")?
+        let _ = fake.ask("two")
+        let lines = fake.log("message")
+        assert lines[lines.len() - 1].contains("ASSISTANT:") && !lines[lines.len() - 1].contains("\"held\":true")
+        fake.client.forget_history()
+        fake.client.version = Option.None
+        fake.write("version", "2.1.264")?
+        let refused = fake.ask("three")
+        assert refused.status is .Failed && !refused.retryable
+        assert refused.error_message == "pi-claude-cli requires Claude Code 2.1.265+ (found 2.1.264). Update Claude Code."
+    }
+}
+
+test "no system message is lost without a relay" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        fake.messages.push(pi_provider.ProviderMessage { role: .System, content: "FIRST RULE" })
+        let _ = fake.ask("one")
+        fake.messages.push(pi_provider.ProviderMessage { role: .System, content: "SECOND RULE" })
+        let _ = fake.ask("two")
+        fake.messages.push(pi_provider.ProviderMessage { role: .System, content: "LAST RULE" })
+        let _ = fake.send()
+        let starts = fake.log("start")
+        assert starts.len() == 3
+        assert starts[2].contains("PI PROMPT\\n\\nFIRST RULE\\n\\nSECOND RULE\\n\\nLAST RULE\\n\\nTools are supplied")
+        for line in fake.log("message") {
+            assert !line.contains("RULE")
+        }
+    }
+}
+
+test "changed tools and thinking are applied to the running process" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let _ = fake.ask("one")
+        fake.tools.push(fake_tool("write"))
+        fake.level = pi_provider.ThinkingLevel.High
+        let _ = fake.ask("two")
+        assert fake.log("start").len() == 1
+        let listed = fake.log("tools")
+        assert listed.len() == 2 && listed[1].contains("\"name\":\"write\"") && !listed[0].contains("\"name\":\"write\"")
+        assert listed[0].contains("\"_meta\":{\"anthropic/maxResultSizeChars\":500000}")
+        let controls = std.text.join(fake.log("control"), "")
+        assert controls.contains("\"max_thinking_tokens\":16384") && controls.contains("\"effortLevel\":\"high\"")
+        fake.write("ignore-tools", "1")?
+        fake.tools.push(fake_tool("grep"))
+        let done = fake.ask("three")
+        assert done.status is .Ok && fake.log("start").len() == 2
+        fake.write("refuse-control", "1")?
+        fake.level = pi_provider.ThinkingLevel.Low
+        let _ = fake.ask("four")
+        assert fake.log("start").len() == 3
+    }
+}
+
+test "tools change while a call is held" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let asked = fake.ask("tool:read")
+        fake.tools.push(fake_tool("write"))
+        fake.answer(asked.tool_calls[0], "CONTENT")
+        let done = fake.send()
+        assert done.text == "TOOL-DONE CONTENT" && fake.log("start").len() == 1 && fake.log("tools").len() == 2
+    }
+}
+
+test "a call without a session is interrupted at a tool call and keeps no process" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        fake.session_id = ""
+        let asked = fake.ask("tool:read")
+        assert asked.status is .Ok && asked.stop_reason is .ToolCalls && asked.tool_calls.len() == 1
+        fake.settle()
+        assert fake.client.process_ids().is_empty() && fake.log("results").is_empty()
+        let _ = fake.ask("one")
+        fake.settle()
+        assert fake.client.process_ids().is_empty()
+    }
+}
+
+test "stopping ends the call at once in every state" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        fake.stop_after_ms = 100
+        for text in ["silent", "hang", "hang stubborn"] {
+            let started_ms = clock_ms()
+            let stopped = fake.ask(text)
+            assert stopped.status is .Aborted && stopped.stop_reason is .Aborted
+            assert clock_ms() - started_ms < 1_500
+        }
+        fake.write("start-delay", "5000")?
+        assert fake.ask("one").status is .Aborted
+        fake.write("start-delay", "0")?
+        fake.write("version-delay", "5000")?
+        fake.client.version = Option.None
+        let started_ms = clock_ms()
+        assert fake.ask("two").status is .Aborted && clock_ms() - started_ms < 1_500
+        fake.settle()
+        assert fake.client.process_ids().is_empty()
+        fake.stop_after_ms = std.u64.MAX
+        fake.write("version-delay", "0")?
+        assert fake.ask("again").text == "FAKE-REPLY"
+    }
+}
+
+test "a silent CLI is stopped after the timeout but control traffic counts as life" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        fake.config.timeout_ms = 400
+        assert fake.ask("chatter").text == "CHATTER-DONE"
+        let stalled_reply = fake.ask("silent")
+        assert stalled_reply.status is .Failed && stalled_reply.retryable
+        assert stalled_reply.error_message.starts_with("Claude CLI stalled: it timed out after 0 seconds without output")
+        assert fake.client.process_ids().is_empty()
+    }
+}
+
+test "a crash reports the exit code and what the CLI printed" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let crashed = fake.ask("die")
+        assert crashed.status is .Failed && crashed.error_message == "Claude CLI exited with code 3: fake: simulated crash"
+        let _ = fake.messages.pop()?
+        assert fake.ask("again").text == "FAKE-REPLY"
+        fake.settle()
+        let ids = fake.client.process_ids()
+        std.sys.Process.kill(ids[0], std.sys.SIGKILL)?
+        std.sys.Clock.sleep(std.time.millis(100))
+        fake.settle()
+        assert fake.client.process_ids().is_empty()
+        assert fake.ask("once more").text == "FAKE-REPLY" && fake.log("start").len() == 3
+    }
+}
+
+test "errors carry the text retries and compaction look for" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let overflow = fake.ask("overflow")
+        assert overflow.status is .Failed && !overflow.retryable
+        assert overflow.error_message == "context_length_exceeded: prompt is too long: 214315 tokens > 200000 maximum"
+        let busy = fake.ask("busy-once")
+        assert busy.status is .Failed && busy.retryable && busy.error_message == "API Error: 529 Overloaded."
+        let refused = fake.ask("refuse")
+        assert refused.status is .Failed && refused.error_message == "FAKE-REFUSAL" && !refused.retryable
+        let mismatched = fake.ask("mismatch")
+        assert mismatched.status is .Failed && mismatched.error_message.contains("block 1 (text) of the stream differs")
+        let cut = fake.ask("cut-off")
+        assert cut.status is .Ok && cut.stop_reason is .Length && cut.text == "half"
+        assert fake.ask("late-text").text == "ONLY IN RESULT"
+    }
+}
+
+test "a call charged to usage credits stops the turn unless it is allowed" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let charged = fake.ask("overage")
+        assert charged.status is .Failed && !charged.retryable && charged.error_message.starts_with("Claude billing:")
+        let _ = fake.messages.pop()?
+        let asked = fake.ask("tool:read overage")
+        assert asked.stop_reason is .ToolCalls
+        fake.answer(asked.tool_calls[0], "CONTENT")
+        let stopped = fake.send()
+        assert stopped.status is .Failed && stopped.error_message.starts_with("Claude billing:")
+        assert fake.log("results").is_empty()
+        std.sys.Env.Test.set(USAGE_CREDITS_ENV, "1")
+        fake.messages = []
+        assert fake.ask("overage").status is .Ok
+    }
+}
+
+test "usage counts each part of a turn once" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let asked = fake.ask("tool:read")
+        assert asked.usage.input_tokens == 5 && asked.usage.output_tokens == 3 && asked.usage.cache_read_tokens == 100 && asked.usage.cache_write_tokens == 7
+        fake.answer(asked.tool_calls[0], "CONTENT")
+        let done = fake.send()
+        assert done.usage == asked.usage
+        let next = fake.ask("next")
+        assert next.usage == asked.usage && next.usage.cost_usd > 0.0
+    }
+}
+
+test "the CLI gets no override of the login and no settings of its own" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        for name in OVERRIDE_VARIABLES {
+            std.sys.Env.Test.set(name, "leak")
+        }
+        std.sys.Env.Test.set("CLAUDE_CODE_EXTRA_BODY", "leak")
+        std.sys.Env.Test.set("CLAUDE_CODE_RETRY_WATCHDOG", "leak")
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
+        fake.client.installation = read_installation()
+        let _ = fake.ask("one")
+        let start = fake.log("start")[0].clone()
+        assert !start.contains("leak") && start.contains("\"CLAUDE_CONFIG_DIR\":\"/cfg\"")
+        for wanted in ["\"--tools\",\"\"", "\"--setting-sources\",\"\"", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands", "\"DISABLE_COMPACT\":\"1\"", "\"CLAUDE_CODE_MAX_RETRIES\":\"0\"", "\"MAX_MCP_OUTPUT_TOKENS\":\"999999999\""] {
+            assert start.contains(wanted)
+        }
+        std.sys.Env.Test.set("CLAUDE_CODE_SAFE_MODE", "1")
+        assert fake.ask("two").error_message == RESTRICTED
+    }
+}
+
+test "prompt files are private and gone after the call" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let _ = fake.ask("one")
+        assert std.sys.Fs.stat(fake.client.prompt_folder)?.mode & 0o777 == 0o700
+        assert std.sys.Fs.list(fake.client.prompt_folder)?.is_empty()
+    }
+}
+
+test "at most four processes wait and idle ones end" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        for index in 0..5 {
+            fake.session_id = "s$index"
+            fake.messages = []
+            let _ = fake.ask(if index == 0 { "tool:read" } else { "one" })
+        }
+        fake.settle()
+        assert fake.client.process_ids().len() == PARKED_MAX
+        let sessions = [fake.client.pool.parked[index].session_id.clone() for index in 0..PARKED_MAX]
+        assert sessions.contains("s0") && !sessions.contains("s1")
+        for index in 0..PARKED_MAX {
+            let waits_ms = fake.client.pool.parked[index].idle_until_ms - fake.client.pool.parked[index].parked_at_ms
+            assert waits_ms == (if fake.client.pool.parked[index].session_id == "s0" { CALL_IDLE_MS } else { TURN_IDLE_MS })
+            fake.client.pool.parked[index].idle_until_ms = 0
+        }
+        fake.settle()
+        assert fake.client.process_ids().is_empty()
+    }
+}
+
+test "a missing CLI is reported and hides the models" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        std.sys.Env.Test.set(COMMAND_ENV, "/nonexistent/claude")
+        fake.client.installation = read_installation()
+        let missing = fake.ask("one")
+        assert missing.status is .Failed && missing.error_message == NOT_INSTALLED && !missing.retryable
+        assert fake.client.take_changed() && !fake.client.provider().is_configured
+    }
+}
+
+test "text that waits is shown in one piece and none of it is lost" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let fake = open_fake(folder.path())?
+        defer close_fake(move fake)
+        let long = fake.ask("long:200000")
+        assert long.status is .Ok && long.text.len() >= 200_000 && fake.shown == long.text
+        assert fake.ticks < 1_000
+        let crashed = fake.ask("think")
+        assert crashed.thinking == "FAKE-THOUGHT" && fake.shown == "FAKE-REPLY"
+    }
+}

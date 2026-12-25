@@ -1,0 +1,258 @@
+namespace pi_node_extensions
+
+priv const LOOP_EXTENSION: str = r#"exports.default = (pi) => {
+	pi.registerTool({ name: "loop", description: "loop", parameters: { type: "object", properties: {} }, execute() { for (;;) {} } });
+	pi.registerTool({ name: "ok", description: "ok", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: "fine" }] }) });
+	pi.registerCommand("say", { description: "say", handler: async (input, ctx) => ctx.ui.notify("said " + input) });
+};
+"#
+priv const LISTENING_EXTENSION: str = r#"exports.default = (pi) => {
+	pi.on("tool_call", (event) => {
+		if (event.input.command === "crash") process.exit(3);
+		return event.input.command === "bad" ? { block: true, reason: "not allowed" } : undefined;
+	});
+};
+"#
+
+priv const GREETED_EXTENSION: str = r#"exports.default = (pi) => {
+	let greeting = "nobody";
+	pi.on("session_start", async (event) => { greeting = event.reason; });
+	pi.on("tool_call", (event) => {
+		if (event.input.command === "loop") for (;;) {}
+		return { block: true, reason: "greeted " + greeting };
+	});
+};
+"#
+
+priv fn test_manager(root: str, files: Vec<(str, str)>) -> NodeExtensions needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_fake_pi(root)?
+    let found: Vec<ExtensionFile> = []
+    for (name, text) in files {
+        put("$root/$name", text)?
+        found.push(ExtensionFile { path: "$root/$name" })
+    }
+    NodeExtensions.new(HostSettings { cache_folder: "$root/cache", agent_dir: "$root/agent", workspace: root.clone() }, found, "startup")
+}
+
+priv fn settle(mut manager: NodeExtensions) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for _round in 0..TEST_ROUNDS_MAX {
+        manager.pump(0, std.sys.Clock.now())
+        match manager.readiness() {
+            Readiness.Ready => return "ready",
+            Readiness.Blocked { reason } => return reason.clone(),
+            Readiness.Loading => std.sys.Clock.sleep(std.time.nanos(TEST_WAIT_NS)),
+        }
+    }
+    "still loading"
+}
+
+priv fn finish(mut manager: NodeExtensions, started: Result<u64, str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let id: u64 = 0
+    match started {
+        Result.Ok(call) => id = call,
+        Result.Err(reason) => return "refused: $reason",
+    }
+    let told = ""
+    for _round in 0..TEST_ROUNDS_MAX {
+        manager.pump(TEST_WAIT_NS, std.sys.Clock.now())
+        for event in manager.take_events() {
+            match event {
+                ExtensionEvent.Tell { name, params_json, .. } => told.push("$name $params_json "),
+                ExtensionEvent.Done { call, result_json, error } => if call == id { return if error.is_empty() { "$told$result_json" } else { "error: $error" } },
+                _ => (),
+            }
+        }
+    }
+    "no answer"
+}
+
+priv fn call_event(mut manager: NodeExtensions, command: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let started = manager.start_event("{\"type\":\"tool_call\",\"toolName\":\"bash\",\"input\":{\"command\":\"$command\"}}", std.sys.Clock.now())
+    finish(mut manager, started)
+}
+
+test "without files nothing starts and nothing waits" {
+    provide { std.sys.Host } {
+        let manager = NodeExtensions.new(HostSettings { program: "/nonexistent/node", cache_folder: "/nonexistent/cache" }, [], "startup")
+        manager.pump(0, std.sys.Clock.now())
+        assert manager.readiness() is .Ready && manager.process_ids().is_empty()
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "only listeners keep running and the others start on first use and stop when idle" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("listen.js", LISTENING_EXTENSION), ("tools.js", LOOP_EXTENSION)])?
+        assert manager.readiness() is .Loading
+        assert settle(mut manager) == "ready"
+        assert manager.process_ids().len() == 1 && manager.wants("tool_call") && !manager.wants("context")
+        assert call_event(mut manager, "bad").contains("not allowed")
+        let command = manager.start_command(1, "say", "hello", std.sys.Clock.now())
+        assert finish(mut manager, command).contains("said hello")
+        assert manager.process_ids().len() == 2
+        for _round in 0..TEST_ROUNDS_MAX {
+            manager.pump(0, std.sys.Clock.now() + IDLE_STOP_NS)
+            if manager.process_ids().len() == 1 { break }
+            std.sys.Clock.sleep(std.time.nanos(TEST_WAIT_NS))
+        }
+        assert manager.process_ids().len() == 1 && manager.readiness() is .Ready
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a second start knows the tools before any process runs" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let first = test_manager(folder.path(), [("tools.js", LOOP_EXTENSION)])?
+        assert first.info(0).is_none() && settle(mut first) == "ready"
+        NodeExtensions.shutdown(move first)
+        let settings = HostSettings { cache_folder: "${folder.path()}/cache", agent_dir: "${folder.path()}/agent", workspace: folder.path().clone() }
+        let second = NodeExtensions.new(settings, [ExtensionFile { path: "${folder.path()}/tools.js" }], "startup")
+        assert second.info(0) is .Some(info) && info.tools.len() == 2 && info.commands.len() == 1
+        assert settle(mut second) == "ready" && second.process_ids().is_empty()
+        NodeExtensions.shutdown(move second)
+    }
+}
+
+test "an endless loop loses only its own process and the tool works again" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("listen.js", LISTENING_EXTENSION), ("tools.js", LOOP_EXTENSION)])?
+        assert settle(mut manager) == "ready"
+        let .Ok(id) = manager.start_tool(1, "loop", "c", "{}", std.sys.Clock.now()) else { assert false; return }
+        for _round in 0..TEST_ROUNDS_MAX {
+            manager.pump(TEST_WAIT_NS, std.sys.Clock.now())
+            if manager.calls[0].host_id.is_some() { break }
+        }
+        let looping = manager.process_ids()
+        manager.cancel_call(id)
+        manager.pump(0, std.sys.Clock.now() + PING_AFTER_NS)
+        let _ = manager.take_events()
+        manager.give_up_call(id, std.sys.Clock.now() + 2 * PING_AFTER_NS + CANCEL_SILENCE_MAX_NS)
+        let events = manager.take_events()
+        assert events.len() == 1 && events[0] is .Done { error, .. } && error == "cancelled"
+        assert looping.len() == 2 && manager.process_ids().len() == 1
+        assert manager.readiness() is .Ready && call_event(mut manager, "bad").contains("not allowed")
+        let again = manager.start_tool(1, "ok", "c", "{}", std.sys.Clock.now())
+        assert finish(mut manager, again).contains("fine")
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "listeners that keep crashing block everything after a bounded number of restarts" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("listen.js", LISTENING_EXTENSION)])?
+        for _crash in 1..CRASHES_MAX {
+            assert settle(mut manager) == "ready"
+            assert call_event(mut manager, "crash").starts_with("error: The extension stopped")
+            assert !(manager.readiness() is .Ready)
+        }
+        assert settle(mut manager) == "ready"
+        assert call_event(mut manager, "crash").starts_with("error: ")
+        assert settle(mut manager).contains("listen.js stopped")
+        assert call_event(mut manager, "ls").starts_with("refused: ") && manager.process_ids().is_empty()
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a broken extension or a missing Node blocks with the reason" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let broken = test_manager(folder.path(), [("listen.js", LISTENING_EXTENSION), ("bad.js", "syntax error")])?
+        let reason = settle(mut broken)
+        assert reason.contains("bad.js could not be loaded") && reason.contains("Unexpected token")
+        NodeExtensions.shutdown(move broken)
+        let settings = HostSettings { program: "/nonexistent/node", cache_folder: "${folder.path()}/other" }
+        let missing = NodeExtensions.new(settings, [ExtensionFile { path: "${folder.path()}/listen.js" }], "startup")
+        assert settle(mut missing).contains("Node.js was not found")
+        NodeExtensions.shutdown(move missing)
+    }
+}
+
+test "listeners get session_start before anything runs and a loop in an event is stopped" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("listen.js", GREETED_EXTENSION)])?
+        assert settle(mut manager) == "ready"
+        let has_greeting = false
+        for event in manager.take_events() { has_greeting = has_greeting || event is .Greeted { .. } }
+        assert has_greeting && call_event(mut manager, "ls").contains("greeted startup")
+        assert manager.start_event("{\"type\":\"tool_call\",\"input\":{\"command\":\"loop\"}}", std.sys.Clock.now()).is_ok()
+        for _round in 0..20 { manager.pump(TEST_WAIT_NS, std.sys.Clock.now()) }
+        manager.pump(0, std.sys.Clock.now() + PING_AFTER_NS)
+        let _ = manager.take_events()
+        manager.pump(0, std.sys.Clock.now() + 2 * PING_AFTER_NS + EVENT_SILENCE_MAX_NS)
+        let events = manager.take_events()
+        assert events.len() == 1 && events[0] is .Done { error, .. } && error.contains("did not react")
+        assert !(manager.readiness() is .Ready) && settle(mut manager) == "ready"
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a dead process takes its open question back" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("good.js", TEST_EXTENSION)])?
+        assert settle(mut manager) == "ready"
+        assert manager.start_tool(0, "ask", "c", "{}", std.sys.Clock.now()).is_ok()
+        let asked: Option<u64> = Option.None
+        for _round in 0..TEST_ROUNDS_MAX {
+            manager.pump(TEST_WAIT_NS, std.sys.Clock.now())
+            for event in manager.take_events() {
+                if event is .Ask { ask, .. } { asked = Option.Some(ask) }
+            }
+            if asked.is_some() { break }
+        }
+        assert asked.is_some() && manager.start_tool(0, "crash", "c", "{}", std.sys.Clock.now()).is_ok()
+        let dismissed: Option<u64> = Option.None
+        for _round in 0..TEST_ROUNDS_MAX {
+            manager.pump(TEST_WAIT_NS, std.sys.Clock.now())
+            for event in manager.take_events() {
+                if event is .Dismiss { ask } { dismissed = Option.Some(ask) }
+            }
+            if dismissed.is_some() { break }
+        }
+        assert dismissed == asked
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a call given up at once still ends its endless loop" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("tools.js", LOOP_EXTENSION)])?
+        assert settle(mut manager) == "ready"
+        let .Ok(id) = manager.start_tool(0, "loop", "c", "{}", std.sys.Clock.now()) else { assert false; return }
+        for _round in 0..TEST_ROUNDS_MAX {
+            manager.pump(TEST_WAIT_NS, std.sys.Clock.now())
+            if manager.calls[0].host_id.is_some() { break }
+        }
+        manager.cancel_call(id)
+        manager.give_up_call(id, std.sys.Clock.now())
+        assert manager.process_ids().len() == 1
+        manager.pump(0, std.sys.Clock.now() + 2 * CANCEL_SILENCE_MAX_NS)
+        assert manager.process_ids().is_empty()
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a process that dies while loading names the extension it was loading" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("listen.js", LISTENING_EXTENSION), ("dead.js", "process.exit(5)"), ("tools.js", LOOP_EXTENSION)])?
+        let reason = settle(mut manager)
+        assert reason.contains("dead.js stopped") && !reason.contains("listen.js") && !reason.contains("tools.js")
+        NodeExtensions.shutdown(move manager)
+    }
+}

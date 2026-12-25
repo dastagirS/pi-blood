@@ -1,0 +1,189 @@
+namespace pi_claude_cli
+
+priv const HISTORY_MODEL: str = "claude-haiku-4-5"
+
+priv fn said(text: str) -> pi_provider.ProviderMessage {
+    pi_provider.ProviderMessage { content: text.clone() }
+}
+
+priv fn replied(text: str, calls: Vec<pi_provider.ProviderToolCall>) -> pi_provider.ProviderMessage {
+    pi_provider.ProviderMessage { role: .Assistant, content: text.clone(), tool_calls: calls.clone(), reply: pi_provider.ReplyDetails { api: PROVIDER_ID, provider: PROVIDER_ID, model: HISTORY_MODEL } }
+}
+
+priv fn called(id: str) -> pi_provider.ProviderToolCall {
+    pi_provider.ProviderToolCall { id: id.clone(), name: "read", arguments_json: "{\"p\":1}" }
+}
+
+priv fn returned(id: str, text: str, is_error: bool = false) -> pi_provider.ProviderMessage {
+    pi_provider.ProviderMessage { role: .Tool, content: text.clone(), tool_call_id: id.clone(), tool_name: "read", is_error }
+}
+
+priv fn frame_texts(messages: Vec<pi_provider.ProviderMessage>, model: str = HISTORY_MODEL) -> Vec<str> {
+    let frames = structured_frames(messages, model) ?? return []
+    let texts: Vec<str> = []
+    for frame in frames {
+        let content = std.bytes.Bytes.new()
+        push_frame_content(mut content, frame)
+        texts.push("${if frame.is_user { "u" } else { "a" }}[${content.to_str() ?? ""}]")
+    }
+    texts
+}
+
+test "a history is replayed as messages with real calls and results" {
+    let pictured = said("and this")
+    pictured.images = [pi_provider.ProviderImage { mime_type: "image/png", data: "QUJD" }]
+    let texts = frame_texts([
+        said("look at this"),
+        pictured,
+        replied("reading", [called("toolu_01a")]),
+        returned("toolu_01a", "ENOENT", true),
+        replied("it is missing", []),
+        said("thanks"),
+    ])
+    assert texts == [
+        r#"u[{"type":"text","text":"look at this"},{"type":"text","text":"and this"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]"#,
+        r#"a[{"type":"text","text":"reading"},{"type":"tool_use","id":"toolu_01a","name":"mcp__custom-tools__read","input":{"p":1}}]"#,
+        r#"u[{"type":"tool_result","content":"ENOENT","is_error":true,"tool_use_id":"toolu_01a"}]"#,
+        r#"a[{"type":"text","text":"it is missing"}]"#,
+        r#"u[{"type":"text","text":"thanks"}]"#,
+    ]
+}
+
+test "a call id Claude rejects is mapped alike on the call and its result" {
+    let foreign = "call_${std.text.repeat("x", 80)}|fc_1"
+    let texts = frame_texts([said("go"), replied("", [called(foreign)]), returned(foreign, "file")])
+    let mapped = derived_call_id(foreign, 0)
+    assert is_wire_safe(mapped, CLAUDE_NAME_LIMIT)
+    assert texts[1].contains("\"id\":\"$mapped\"") && texts[2].contains("\"tool_use_id\":\"$mapped\"")
+}
+
+test "missing results are answered before the next text and late results stay as records" {
+    let missing = frame_texts([said("go"), replied("", [called("toolu_a"), called("toolu_b")]), returned("toolu_b", "only this"), said("never mind")])
+    assert missing[2] == r#"u[{"tool_use_id":"toolu_b","type":"tool_result","content":[{"type":"text","text":"only this"}]},{"tool_use_id":"toolu_a","type":"tool_result","content":[{"type":"text","text":"No result provided"}],"is_error":true},{"type":"text","text":"never mind"}]"#
+    let late = frame_texts([said("go"), returned("toolu_a", "late"), said("again")])
+    assert late == [r#"u[{"type":"text","text":"go"},{"type":"text","text":"TOOL RESULT (read, id=toolu_a, error=false):"},{"type":"text","text":"late"},{"type":"text","text":"again"}]"#]
+}
+
+test "arguments that are no object become one and empty text is left out" {
+    let broken = called("toolu_a")
+    broken.arguments_json = "{\"broken"
+    let texts = frame_texts([said("go"), replied("", [broken]), returned("toolu_a", ""), said("")])
+    assert texts[1] == r#"a[{"type":"tool_use","id":"toolu_a","name":"mcp__custom-tools__read","input":{}}]"#
+    assert texts[2] == r#"u[{"tool_use_id":"toolu_a","type":"tool_result","content":"(mcp__custom-tools__read completed with no output)"}]"#
+}
+
+test "a history that messages cannot express is declined" {
+    assert frame_texts([]).is_empty()
+    assert frame_texts([said("go"), replied("a", [])]).is_empty()
+    assert frame_texts([replied("a", []), said("b")]).is_empty()
+    assert frame_texts([said("go"), replied("a", []), replied("b", []), said("c")]).is_empty()
+}
+
+test "import lines hold a message or start the turn and name the model" {
+    let frame = Frame {}
+    push_text_block(mut frame.blocks, "hi")
+    assert frame_line(frame, HISTORY_MODEL, true).to_str()? == r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]},"shouldQuery":false}"#
+    assert frame_line(frame, HISTORY_MODEL, false).to_str()? == r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#
+    frame.is_user = false
+    assert frame_line(frame, HISTORY_MODEL, false).to_str()? == r#"{"type":"assistant","message":{"role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"hi"}]}}"#
+}
+
+test "the text import labels every message and leaves thinking out" {
+    let reply = replied("reading", [called("call-1")])
+    reply.thinking = "never replayed"
+    let text = flat_content([said("look"), reply, returned("call-1", "ENOENT", true)]).to_str()?
+    assert text == r#"{"type":"text","text":"USER:"},{"type":"text","text":"look"},{"type":"text","text":"ASSISTANT:"},{"type":"text","text":"reading"},{"type":"text","text":"TOOL CALL read id=call-1: {\"p\":1}"},{"type":"text","text":"TOOL RESULT (read, id=call-1, error=true):"},{"type":"text","text":"ENOENT"}"#
+}
+
+test "the history hash ignores thinking and changes with anything the model sees" {
+    let history = [said("hello"), replied("hi", [called("c")]), returned("c", "file")]
+    let base = history_checkpoint(history, 3)
+    let same = history.clone()
+    same[1].thinking = "other"
+    same[1].reply.response_id = "msg"
+    assert history_checkpoint(same, 3) == base
+    let edited = history.clone()
+    edited[0].content = "hello, edited"
+    let failed = history.clone()
+    failed[2].is_error = true
+    let argued = history.clone()
+    argued[1].tool_calls[0].arguments_json = "{\"p\":2}"
+    let pictured = history.clone()
+    pictured[2].images = [pi_provider.ProviderImage { mime_type: "image/png", data: "QUJD" }]
+    for changed in [edited, failed, argued, pictured] {
+        assert history_checkpoint(changed, 3) != base
+    }
+    assert history_checkpoint(history, 2) != base
+}
+
+priv fn signed_reply() -> pi_provider.ProviderMessage {
+    let reply = replied("First.Second.", [called("toolu_a")])
+    reply.thinking = "summary"
+    reply.reply.blocks = [
+        pi_provider.ReplyBlock { kind: .Thinking, signature: "OPAQUE", redacted: true },
+        pi_provider.ReplyBlock { kind: .Text, length: 6 },
+        pi_provider.ReplyBlock { kind: .Thinking, length: 7, signature: "SIG" },
+        pi_provider.ReplyBlock { kind: .Text, length: 7 },
+        pi_provider.ReplyBlock { kind: .Thinking, signature: "HIDDEN" },
+        pi_provider.ReplyBlock { kind: .ToolCall },
+    ]
+    reply
+}
+
+test "signed thinking goes back in place to the model that signed it" {
+    let texts = frame_texts([said("go"), signed_reply(), returned("toolu_a", "x")])
+    assert texts[1] == r#"a[{"type":"redacted_thinking","data":"OPAQUE"},{"type":"text","text":"First."},{"type":"thinking","thinking":"summary","signature":"SIG"},{"type":"text","text":"Second."},{"type":"thinking","thinking":"","signature":"HIDDEN"},{"type":"tool_use","id":"toolu_a","name":"mcp__custom-tools__read","input":{"p":1}}]"#
+}
+
+test "thinking loses its signature for another model, provider or an edited reply" {
+    let other_model = frame_texts([said("go"), signed_reply(), returned("toolu_a", "x")], "claude-opus-5-5")
+    let foreign = signed_reply()
+    foreign.reply.api = "anthropic-messages"
+    let edited = signed_reply()
+    edited.content = "First.Edited"
+    for texts in [other_model, frame_texts([said("go"), foreign, returned("toolu_a", "x")]), frame_texts([said("go"), edited, returned("toolu_a", "x")])] {
+        assert !texts[1].contains("SIG") && !texts[1].contains("OPAQUE") && !texts[1].contains("HIDDEN")
+        assert texts[1].contains(r#"{"type":"text","text":"summary"}"#)
+    }
+}
+
+test "a held result keeps text, images and the error flag" {
+    let failed = returned("c", "a", true)
+    failed.images = [pi_provider.ProviderImage { mime_type: "image/png", data: "QUJD" }]
+    assert held_result(failed) == r#"{"content":[{"type":"text","text":"a"},{"type":"image","data":"QUJD","mimeType":"image/png"}],"isError":true}"#
+    assert held_result(returned("c", "")) == r#"{"content":[{"type":"text","text":""}]}"#
+}
+
+test "errors are sent trimmed, without images, and never empty" {
+    let failed = returned("c", "\n  failed\n\n", true)
+    failed.images = [pi_provider.ProviderImage { mime_type: "image/png", data: "QUJD" }]
+    let out = std.bytes.Bytes.new()
+    push_result_block(mut out, "c", failed)
+    assert out.to_str()? == r#"{"type":"tool_result","content":"failed","is_error":true,"tool_use_id":"c"}"#
+    let empty = std.bytes.Bytes.new()
+    push_result_block(mut empty, "c", returned("c", " \n", true))
+    assert empty.to_str()?.contains(EMPTY_ERROR)
+}
+
+test "only results the CLI passes on whole answer a held call" {
+    assert is_taken_whole(returned("c", std.text.repeat("x", RESULT_UNITS_MAX)))
+    assert !is_taken_whole(returned("c", std.text.repeat("x", RESULT_UNITS_MAX + 1)))
+    assert is_taken_whole(returned("c", std.text.repeat("é", RESULT_UNITS_MAX)))
+    let pictured = returned("c", std.text.repeat("x", RESULT_UNITS_MAX + 1))
+    pictured.images = [pi_provider.ProviderImage { mime_type: "image/png", data: "QUJD" }]
+    assert is_taken_whole(pictured)
+    assert is_taken_whole(returned("c", "\n${std.text.repeat("x", ERROR_UNITS_MAX)}\n", true))
+    assert !is_taken_whole(returned("c", std.text.repeat("x", ERROR_UNITS_MAX + 1), true))
+}
+
+test "every system message is folded into the prompt in order" {
+    let request = pi_provider.ProviderRequest { system_prompt: "base" }
+    request.messages = [
+        pi_provider.ProviderMessage { role: .System, content: "one" },
+        said("hello"),
+        pi_provider.ProviderMessage { role: .System, content: "" },
+        pi_provider.ProviderMessage { role: .System, content: "two" },
+    ]
+    assert folded_prompt(request) == "base\n\none\n\ntwo"
+    assert launch_prompt("PI").starts_with("PI\n\n") && launch_prompt("PI").contains(TOOL_PREFIX)
+}

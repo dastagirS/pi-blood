@@ -1,0 +1,545 @@
+namespace pi_coding_agent
+
+priv const NODE_REQUEST_PREFIX: str = "extension:"
+priv const NODE_WAIT_NS: u64 = 16_000_000
+priv const NODE_NOTICE_BYTES_MAX: u64 = 4_096
+priv const NODE_LOST: str = "The extensions are no longer tracked. Type /reload to start them again."
+priv const NODE_YES: str = "yes"
+priv const NODE_OFF_OPTIONS: [str; 2] = ["--no-extensions", "-ne"]
+
+pub struct NodeExtensionsFeature {
+    pub handle: u64 = 0
+    pub working_message: str = ""
+    pub statuses: Map<str, str> = Map.new<str, str>()
+    priv dialogs: Vec<NodeDialog> = Vec.new<NodeDialog>()
+    priv messages: Vec<NodeMessage> = Vec.new<NodeMessage>()
+    priv idle_asks: Vec<u64> = Vec.new<u64>()
+    priv reported: Vec<str> = Vec.new<str>()
+    pub tools: Vec<NodeTool> = Vec.new<NodeTool>()
+    pub commands: Vec<NodeCommand> = Vec.new<NodeCommand>()
+    pub tool_choices: Map<str, bool> = Map.new<str, bool>()
+    pub watched: Map<u64, str> = Map.new<u64, str>()
+    pub run_text: str = ""
+    pub run_prompt: Option<str> = Option.None
+    pub request_text: str = ""
+    pub turn_index: u64 = 0
+    pub is_round_open: bool = false
+    priv is_trusted: bool = false
+    priv wants_reload: bool = false
+    priv is_stale: bool = false
+    priv restart_reason: str = ""
+    priv place: NodePlace = NodePlace {}
+}
+
+@derive(Eq)
+priv struct NodePlace {
+    session_id: str = ""
+    message_count: u64 = 0
+    message_id: u64 = 0
+    compaction_count: u64 = 0
+}
+
+priv struct NodeDialog {
+    ask: u64
+    kind: str
+    params: std.json.Value
+    source: str
+    is_shown: bool = false
+}
+
+priv struct NodeMessage {
+    custom_type: str
+    text: str
+    starts_turn: bool
+    is_shown: bool = true
+}
+
+priv fn json_string(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    out.into_str_lossy()
+}
+
+priv fn json_strings(texts: Vec<str>) -> str {
+    "[${std.text.join([json_string(text) for text in texts], ",")}]"
+}
+
+priv fn param_text(params: view std.json.Value, name: str) -> str {
+    if params.get_view(name) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+priv fn param_flag(params: view std.json.Value, name: str) -> bool {
+    if params.get_view(name) is .Some(value) { value.as_bool() ?? false } else { false }
+}
+
+priv fn param_texts(params: view std.json.Value, name: str) -> Vec<str> {
+    let texts = Vec.new<str>()
+    let .Some(list) = params.get_view(name) else { return texts }
+    for index in 0..list.len() {
+        if list.at_view(index) is .Some(item) && item.as_str() is .Some(text) { texts.push(text) }
+    }
+    texts
+}
+
+priv fn node_notice(text: str) -> str {
+    pi_agent_mcp.clean_text(text[0..text.floor_char_boundary(std.num.min(text.len(), NODE_NOTICE_BYTES_MAX))])
+}
+
+priv fn CodingApp.node_places(app: view CodingApp) -> pi_node_extensions.ExtensionPlaces needs { std.sys.Fs, std.sys.Env } {
+    let settings: view pi_agent_settings.Settings = app.settings_feature.settings
+    pi_node_extensions.ExtensionPlaces {
+        agent_dir: pi_provider.auth_dir(),
+        workspace: resolved_path(app.config.workspace_root),
+        home: std.sys.Env.var("HOME") ?? "",
+        is_trusted: app.resources_feature.project_trusted,
+        user_entries: settings.texts(.Global, "extensions"),
+        project_entries: settings.texts(.Project, "extensions"),
+        user_packages: settings.scope_json(.Global, "packages"),
+        project_packages: settings.scope_json(.Project, "packages"),
+        built_in: [provider.id.clone() for provider in app.config.provider.external],
+    }
+}
+
+priv fn CodingApp.node_state(app: view CodingApp) -> str {
+    let model: view pi_provider.ModelSpec = app.config.provider.model
+    let state = std.json.Writer.new()
+    state.begin_object()
+    state.field_str("sessionId", app.session.id)
+    state.field_str("sessionName", app.session.name)
+    state.field_str("sessionDir", app.store.directory)
+    state.field_u64("createdAt", app.session.created_at_ms)
+    state.field_bool("idle", !app.busy)
+    state.field_bool("trusted", app.resources_feature.project_trusted)
+    state.field_str("thinkingLevel", pi_provider.ThinkingLevel.name(app.current_thinking_level()))
+    state.key("model")
+    state.begin_object()
+    state.field_str("provider", model.provider)
+    state.field_str("id", model.id)
+    state.field_str("name", model.name)
+    state.field_u64("contextWindow", model.context_window)
+    state.field_u64("maxTokens", model.max_output_tokens)
+    state.field_bool("reasoning", model.supports_reasoning)
+    state.end_object()
+    state.end_object()
+    state.finish()
+}
+
+pub fn CodingApp.start_node_extensions(mut app: CodingApp, reason: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    app.node_extensions_feature.is_trusted = app.resources_feature.project_trusted
+    app.node_extensions_feature.place = app.node_place()
+    let options = std.os.args()
+    for name in NODE_OFF_OPTIONS {
+        if options.contains(name) { return }
+    }
+    let places = app.node_places()
+    let found = pi_node_extensions.find_extensions(places)
+    for problem in found.problems { app.report_node_problem(problem) }
+    if found.files.is_empty() { return }
+    let settings = pi_node_extensions.HostSettings {
+        cache_folder: std.path.join(places.agent_dir, "cache/node-extensions"),
+        agent_dir: places.agent_dir.clone(),
+        workspace: places.workspace.clone(),
+        state_json: app.node_state(),
+    }
+    match move std.hot.try_box_new<pi_node_extensions.NodeExtensions>(pi_node_extensions.NodeExtensions.new(settings, found.files, reason)) {
+        Result.Ok(handle) => {
+            app.node_extensions_feature.handle = handle
+            app.node_extensions_feature.is_stale = true
+            app.refresh_node_registry()
+        },
+        Result.Err(back) => {
+            pi_node_extensions.NodeExtensions.shutdown(move back)
+            app.ui.add_error_message("Extensions could not start")
+        },
+    }
+}
+
+pub fn CodingApp.stop_node_extensions(mut app: CodingApp) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if app.node_extensions_feature.handle == 0 { return }
+    match move std.hot.try_box_into_inner<pi_node_extensions.NodeExtensions>(app.node_extensions_feature.handle) {
+        Option.Some(manager) => pi_node_extensions.NodeExtensions.shutdown(move manager),
+        Option.None => (),
+    }
+    for dialog in app.node_extensions_feature.dialogs {
+        if dialog.is_shown && app.ui.overlay_request_id == "$NODE_REQUEST_PREFIX${dialog.ask}" { app.ui.close_overlay() }
+    }
+    app.node_extensions_feature = NodeExtensionsFeature { reported: app.node_extensions_feature.reported.clone(), is_stale: true, is_trusted: app.node_extensions_feature.is_trusted }
+}
+
+/// Ends the extensions with `session_shutdown` and starts them again without holding up the screen.
+pub fn CodingApp.restart_node_extensions(mut app: CodingApp, reason: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if app.node_extensions_feature.handle == 0 {
+        app.start_node_extensions(reason)
+        return
+    }
+    app.node_extensions_feature.restart_reason = reason.clone()
+    app.node_extensions_feature.place = app.node_place()
+    app.node_extensions_feature.is_trusted = app.resources_feature.project_trusted
+    let now_ns = std.sys.Clock.now()
+    let _ = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, ()>(app.node_extensions_feature.handle) { mut manager => manager.begin_shutdown(reason, now_ns) }
+}
+
+pub fn CodingApp.reload_node_extensions(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    app.node_extensions_feature.reported.clear()
+    app.restart_node_extensions("reload")
+}
+
+priv fn CodingApp.finish_node_restart(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let reason = app.node_extensions_feature.restart_reason.clone()
+    if reason.is_empty() { return }
+    let is_closed = std.hot.try_with_box<pi_node_extensions.NodeExtensions, bool>(app.node_extensions_feature.handle) { manager => manager.is_closed() } ?? true
+    if !is_closed { return }
+    app.stop_node_extensions()
+    app.start_node_extensions(reason)
+}
+
+priv fn CodingApp.node_place(app: view CodingApp) -> NodePlace {
+    let count = app.session.messages.len()
+    NodePlace {
+        session_id: app.session.id.clone(),
+        message_count: count,
+        message_id: if count > 0 { app.session.messages[count - 1].id } else { 0 },
+        compaction_count: app.session.compactions.len(),
+    }
+}
+
+/// Notices another session, a move in the tree and a compaction by comparing with the last look.
+priv fn CodingApp.follow_node_session(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let place = app.node_place()
+    let last = std.mem.replace(mut app.node_extensions_feature.place, place.clone())
+    if last == place { return }
+    if last.session_id != place.session_id {
+        app.restart_node_extensions(if place.message_count == 0 { "new" } else { "resume" })
+        return
+    }
+    let stays = last.message_count == 0 || (place.message_count >= last.message_count && app.session.messages[last.message_count - 1].id == last.message_id)
+    if !stays {
+        app.send_node_event("session_tree", ",\"newLeafId\":\"${pi_coding_core.session_id_hex(place.message_id)}\",\"oldLeafId\":\"${pi_coding_core.session_id_hex(last.message_id)}\"")
+    } else if place.compaction_count > last.compaction_count {
+        app.send_node_event("session_compact", ",\"fromExtension\":false,\"reason\":\"manual\",\"willRetry\":false")
+    }
+}
+
+pub fn CodingApp.report_missing_part(mut app: CodingApp, source: str, name: str) {
+    app.report_node_problem("Extension $source uses $name, which does not work in this app yet. The rest of the extension stays on.")
+}
+
+pub fn CodingApp.report_node_problem(mut app: CodingApp, text: str) {
+    if app.node_extensions_feature.reported.contains(text) { return }
+    app.node_extensions_feature.reported.push(text.clone())
+    app.ui.add_error_message(node_notice(text))
+}
+
+pub fn CodingApp.pump_node_extensions(mut app: CodingApp, wait_ns: u64) -> Vec<pi_node_extensions.ExtensionEvent> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let state = app.node_state()
+    let events = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, Vec<pi_node_extensions.ExtensionEvent>>(app.node_extensions_feature.handle) { mut manager =>
+        manager.set_state(state)
+        manager.pump(wait_ns, now_ns)
+        manager.take_events()
+    } ?? []
+    for event in events {
+        if event is .Changed {
+            app.refresh_node_registry()
+            app.node_extensions_feature.is_stale = true
+        }
+    }
+    events
+}
+
+pub fn CodingApp.node_readiness(app: view CodingApp) -> pi_node_extensions.Readiness {
+    if app.node_extensions_feature.handle == 0 { return pi_node_extensions.Readiness.Ready }
+    std.hot.try_with_box<pi_node_extensions.NodeExtensions, pi_node_extensions.Readiness>(app.node_extensions_feature.handle) { manager => manager.readiness() }
+        ?? pi_node_extensions.Readiness.Blocked { reason: NODE_LOST.clone() }
+}
+
+pub fn CodingApp.node_source(app: view CodingApp, extension: u64) -> str {
+    let file = std.hot.try_with_box<pi_node_extensions.NodeExtensions, Option<pi_node_extensions.ExtensionFile>>(app.node_extensions_feature.handle) { manager => manager.file(extension) } ?? Option.None
+    if file is .Some(found) { home_relative(found.path, app.chrome_feature.home) } else { "" }
+}
+
+priv fn CodingApp.answer_node_ask(mut app: CodingApp, ask: u64, answer: Result<str, str>) {
+    let _ = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, bool>(app.node_extensions_feature.handle) { mut manager => manager.answer(ask, answer) }
+}
+
+pub fn CodingApp.accept_node_event(mut app: CodingApp, event: view pi_node_extensions.ExtensionEvent) needs { std.sys.Fs, std.sys.Clock } {
+    match event {
+        .Ask { ask, extension, name, params_json } => app.accept_node_ask(ask, extension, name, std.json.Value.parse(params_json) ?? std.json.Value.Null),
+        .Tell { extension, name, params_json } => app.accept_node_tell(extension, name, std.json.Value.parse(params_json) ?? std.json.Value.Null),
+        .Dismiss { ask } => app.dismiss_node_dialog(ask),
+        .Greeted { result_json, error } => app.report_node_errors("session_start", result_json, error),
+        .Done { call, result_json, error } => {
+            let .Some(label) = app.node_extensions_feature.watched.shift_remove(call) else { return }
+            if label.starts_with("/") && !error.is_empty() {
+                app.ui.add_error_message("$label failed: ${node_notice(error)}")
+            } else {
+                app.report_node_errors(label, result_json, error)
+            }
+        },
+        .Progress { .. } | .Changed => (),
+    }
+}
+
+pub fn CodingApp.report_node_errors(mut app: CodingApp, event: str, result_json: str, error: str) {
+    if !error.is_empty() { app.report_node_problem("Extension error in $event: $error") }
+    let result = std.json.Value.parse(result_json) ?? std.json.Value.Null
+    let .Some(errors) = result.get_view("errors") else { return }
+    for index in 0..errors.len() {
+        let .Some(item) = errors.at_view(index) else { continue }
+        let extension = if item.get_view("extension") is .Some(number) { number.as_u64() ?? 0 } else { 0 }
+        app.report_node_problem("Extension \"${app.node_source(extension)}\" error in $event: ${param_text(item, "message")}")
+    }
+}
+
+priv fn CodingApp.accept_node_tell(mut app: CodingApp, extension: u64, name: str, params: std.json.Value) needs { std.sys.Clock } {
+    let now_ms = pi_tui.runtime_now_ms()
+    match name {
+        "notify" => {
+            let text = node_notice(param_text(params, "message"))
+            match param_text(params, "kind") {
+                "warning" => app.ui.add_warning_message(text),
+                "error" => app.ui.add_error_message(text),
+                _ => app.ui.show_status(text),
+            }
+        },
+        "working" => {
+            app.node_extensions_feature.working_message = node_notice(param_text(params, "message")).replace("\n", " ")
+            if app.busy {
+                let label = app.node_extensions_feature.working_message.clone()
+                app.set_activity(if label.is_empty() { WORKING_ACTIVITY } else { label }, now_ms)
+            }
+        },
+        "status" => {
+            let key = param_text(params, "key")
+            let text = node_notice(param_text(params, "text")).replace("\n", " ")
+            if text.is_empty() { let _ = app.node_extensions_feature.statuses.shift_remove(key) } else { app.node_extensions_feature.statuses.insert(key, text) }
+            app.refresh_chrome()
+        },
+        "editorText" => app.ui.set_editor_text(param_text(params, "text")),
+        "sendMessage" => app.node_extensions_feature.messages.push(NodeMessage { custom_type: param_text(params, "customType"), text: param_text(params, "text"), starts_turn: param_flag(params, "triggerTurn"), is_shown: param_flag(params, "display") }),
+        "sendUserMessage" => app.node_extensions_feature.messages.push(NodeMessage { custom_type: "", text: param_text(params, "text"), starts_turn: true }),
+        "missing" => app.report_missing_part(app.node_source(extension), param_text(params, "name")),
+        "error" => app.report_node_problem("Extension \"${app.node_source(extension)}\" error in ${param_text(params, "event")}: ${param_text(params, "message")}"),
+        "abort" => if app.busy { app.abort_requested = true },
+        "shutdown" => app.finish_exit(0),
+        "reload" => app.node_extensions_feature.wants_reload = true,
+        _ => (),
+    }
+}
+
+priv fn CodingApp.accept_node_ask(mut app: CodingApp, ask: u64, extension: u64, name: str, params: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let answer: Result<str, str> = match name {
+        "confirm" | "select" | "input" | "editor" => {
+            app.node_extensions_feature.dialogs.push(NodeDialog { ask, kind: name.clone(), params: params.clone(), source: app.node_source(extension) })
+            app.show_node_dialog()
+            return
+        },
+        "waitForIdle" => {
+            app.node_extensions_feature.idle_asks.push(ask)
+            return
+        },
+        "editorText" => Result.Ok(json_string(app.ui.editor_text())),
+        "systemPrompt" => Result.Ok(json_string(app.effective_system_prompt())),
+        "contextUsage" => Result.Ok(app.node_context_usage()),
+        "appendEntry" => app.append_node_entry(params),
+        "session" => app.node_session(params),
+        "entryField" => app.node_entry_message(params),
+        _ => app.node_registry_answer(name, params),
+    }
+    app.answer_node_ask(ask, answer)
+}
+
+priv fn CodingApp.node_context_usage(app: view CodingApp) -> str {
+    let window = app.config.provider.model.context_window
+    match app.context_use() {
+        .Some(tokens) => "{\"tokens\":$tokens,\"contextWindow\":$window,\"percent\":${if window > 0 { tokens * 100 / window } else { 0 }}}",
+        .None => "{\"tokens\":null,\"contextWindow\":$window,\"percent\":null}",
+    }
+}
+
+priv fn CodingApp.append_node_entry(mut app: CodingApp, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let data = if params.get_view("data") is .Some(value) { value.encode() } else { "null" }
+    match app.add_session_custom_entry(param_text(params, "customType"), data, unix_ms()) {
+        .Ok(_) => Result.Ok("null"),
+        .Err(reason) => Result.Err("The entry could not be saved: $reason"),
+    }
+}
+
+priv fn CodingApp.session_entries_after(mut app: CodingApp, known: u64) -> Result<(Vec<str>, str), str> needs { std.sys.Fs } {
+    let read = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<(Vec<str>, str), str>>(app.session_feature.writer) { mut writer =>
+        try { Result.Ok((writer.entries_after(known)?, pi_coding_core.session_id_hex(writer.leaf()))) } catch { error => Result.Err(error.message()) }
+    }
+    match move read {
+        Option.Some(result) => result,
+        Option.None => Result.Err(WRITER_LOST.clone()),
+    }
+}
+
+priv fn CodingApp.session_entry_message(mut app: CodingApp, id: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let read = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<str, str>>(app.session_feature.writer) { mut writer =>
+        try { Result.Ok(writer.entry_message(id)?) } catch { error => Result.Err(error.message()) }
+    }
+    match move read {
+        Option.Some(result) => result,
+        Option.None => Result.Err(WRITER_LOST.clone()),
+    }
+}
+
+priv fn CodingApp.node_session(mut app: CodingApp, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let is_same = param_text(params, "session") == app.session.id
+    let known = if params.get_view("known") is .Some(count) && is_same { count.as_u64() ?? 0 } else { 0 }
+    let head = "{\"session\":${json_string(app.session.id)},\"reset\":${!is_same}"
+    app.persist_session()
+    if !app.holds_session(app.session.id) {
+        if app.session.messages.is_empty() { return Result.Ok("$head,\"leaf\":\"\",\"entries\":[]}") }
+        return Result.Err("The session is not saved, so its entries cannot be read")
+    }
+    match app.session_entries_after(known) {
+        .Ok((entries, leaf)) => Result.Ok("$head,\"leaf\":${json_string(leaf)},\"entries\":[${std.text.join(entries, ",")}]}"),
+        .Err(reason) => Result.Err(reason.clone()),
+    }
+}
+
+priv fn CodingApp.node_entry_message(mut app: CodingApp, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(id) = pi_coding_core.session_id_from_hex(param_text(params, "place")) else { return Result.Err("The entry is not in the session") }
+    app.session_entry_message(id)
+}
+
+pub fn CodingApp.show_node_dialog(mut app: CodingApp) {
+    if !(app.ui.overlay_kind is .None) || app.node_extensions_feature.dialogs.is_empty() { return }
+    app.node_extensions_feature.dialogs[0].is_shown = true
+    let dialog = app.node_extensions_feature.dialogs[0].clone()
+    let id = "$NODE_REQUEST_PREFIX${dialog.ask}"
+    let title = node_notice(param_text(dialog.params, "title"))
+    let details = "From extension ${dialog.source}"
+    match dialog.kind {
+        "confirm" => app.ui.show_picker(pi_coding_ui.UiPicker {
+            id,
+            title,
+            details: "${node_notice(param_text(dialog.params, "message"))}\n\n$details",
+            options: [pi_coding_ui.UiPickerOption { value: NODE_YES, label: "Yes" }, pi_coding_ui.UiPickerOption { value: "no", label: "No" }],
+        }),
+        "select" => {
+            let options = param_texts(dialog.params, "options")
+            app.ui.show_picker(pi_coding_ui.UiPicker {
+                id,
+                title,
+                details,
+                options: [pi_coding_ui.UiPickerOption { value: option.clone(), label: node_notice(option) } for option in options],
+            })
+        },
+        "input" => app.ui.show_input(pi_coding_ui.UiInputRequest { id, title, details: "${node_notice(param_text(dialog.params, "placeholder"))}\n$details".trim() }),
+        _ => app.ui.show_editor(pi_coding_ui.UiEditorRequest { id, title, description: details, value: param_text(dialog.params, "value") }),
+    }
+}
+
+priv fn CodingApp.dismiss_node_dialog(mut app: CodingApp, ask: u64) {
+    let place = app.node_extensions_feature.dialogs.find_index({ dialog => dialog.ask == ask }) ?? app.node_extensions_feature.dialogs.len()
+    if place == app.node_extensions_feature.dialogs.len() { return }
+    let dialog = app.node_extensions_feature.dialogs.remove(place) catch { std.NotFound { .. } => return }
+    if dialog.is_shown && app.ui.overlay_request_id == "$NODE_REQUEST_PREFIX$ask" {
+        app.ui.close_overlay()
+        app.ui.focus_editor()
+    }
+}
+
+pub fn CodingApp.answer_node_request(mut app: CodingApp, request_id: str, answer: Option<str>) -> bool {
+    if !request_id.starts_with(NODE_REQUEST_PREFIX) { return false }
+    let ask = std.num.parse_u64(request_id[NODE_REQUEST_PREFIX.len()..].clone()) ?? 0
+    let place = app.node_extensions_feature.dialogs.find_index({ dialog => dialog.ask == ask }) ?? app.node_extensions_feature.dialogs.len()
+    if place == app.node_extensions_feature.dialogs.len() { return true }
+    let dialog = app.node_extensions_feature.dialogs.remove(place) catch { std.NotFound { .. } => return true }
+    let result = if dialog.kind == "confirm" {
+        if answer == Option.Some(NODE_YES) { "true" } else { "false" }
+    } else if answer is .Some(text) {
+        json_string(text)
+    } else {
+        "null"
+    }
+    app.answer_node_ask(ask, Result.Ok(result))
+    app.ui.focus_editor()
+    app.show_node_dialog()
+    true
+}
+
+pub fn CodingApp.answer_node_event(mut app: CodingApp, event: pi_coding_ui.UiEvent) {
+    let _ = match event {
+        .PickerSelected { picker_id, value } => app.answer_node_request(picker_id, Option.Some(value.clone())),
+        .InputSubmitted { input_id, value } => app.answer_node_request(input_id, Option.Some(value.clone())),
+        .PickerCancelled { picker_id } => app.answer_node_request(picker_id, Option.None),
+        .InputCancelled { input_id } => app.answer_node_request(input_id, Option.None),
+        _ => false,
+    }
+}
+
+pub fn CodingApp.poll_node_extensions(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if !app.busy && (app.node_extensions_feature.is_trusted != app.resources_feature.project_trusted || app.node_extensions_feature.wants_reload) {
+        app.node_extensions_feature.wants_reload = false
+        app.reload_node_extensions()
+    }
+    if app.node_extensions_feature.is_stale && !app.busy {
+        app.node_extensions_feature.is_stale = false
+        app.load_app_resources()
+    }
+    if app.node_extensions_feature.handle == 0 { return }
+    app.follow_node_session()
+    app.finish_node_restart()
+    for event in app.pump_node_extensions(0) { app.accept_node_event(event) }
+    app.show_node_dialog()
+    if app.node_readiness() is .Blocked { reason } { app.report_node_problem("$reason\nNo tool runs and nothing is sent to the model until this is fixed. Fix or remove the extension, then type /reload. To work without extensions, start with -ne.") }
+    if !app.busy {
+        for ask in std.mem.replace(mut app.node_extensions_feature.idle_asks, Vec.new<u64>()) { app.answer_node_ask(ask, Result.Ok("null")) }
+        app.deliver_node_message()
+    }
+}
+
+/// Adds messages of extensions once the agent is idle, one turn at a time.
+priv fn CodingApp.deliver_node_message(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let messages = std.mem.replace(mut app.node_extensions_feature.messages, Vec.new<NodeMessage>())
+    let starts_turn = false
+    for message in messages {
+        if starts_turn {
+            app.node_extensions_feature.messages.push(message.clone())
+            continue
+        }
+        starts_turn = message.starts_turn
+        if message.custom_type.is_empty() {
+            app.record_user_prompt(message.text, pi_tui.runtime_now_ms())
+        } else {
+            app.add_node_message(message.custom_type, message.text, message.is_shown)
+        }
+    }
+    if starts_turn { app.run_agent_turn(pi_tui.runtime_now_ms()) }
+}
+
+/// Waits until the listening extensions are ready. Returns why nothing may go past them, or nothing once they are ready.
+pub fn CodingApp.wait_for_node_extensions(mut app: CodingApp) -> Option<str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let activity = app.activity.clone()
+    let has_waited = false
+    let outcome: Option<str> = Option.None
+    loop {
+        if app.node_extensions_feature.handle == 0 { break }
+        match app.node_readiness() {
+            .Ready => break,
+            .Blocked { reason } => {
+                outcome = Option.Some(reason.clone())
+                break
+            },
+            .Loading => (),
+        }
+        if !has_waited && app.busy { app.set_activity("$NODE_LOADING... ${app.cancel_hint()}", pi_tui.runtime_now_ms()) }
+        has_waited = true
+        app.finish_node_restart()
+        for event in app.pump_node_extensions(NODE_WAIT_NS) { app.accept_node_event(event) }
+        app.show_node_dialog()
+        let _ = app.refresh_dimensions()
+        if !app.stream_tick(pi_tui.runtime_now_ms()) {
+            outcome = Option.Some(ABORTED_REPLY.clone())
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(NODE_WAIT_NS))
+    }
+    if has_waited && app.busy { app.set_activity(activity, pi_tui.runtime_now_ms()) }
+    if !app.busy { app.abort_requested = app.exit_requested }
+    outcome
+}

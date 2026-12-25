@@ -1,0 +1,453 @@
+namespace pi_claude_cli
+
+priv const RESULT_TAIL_BYTES: u64 = 60
+priv const COMPARED_VALUES_MAX: u64 = 1_000_000
+priv const HEX_ESCAPE_LENGTH: u64 = 6
+
+@derive(Copy, Eq)
+priv enum BlockKind { Text, Thinking, Call }
+
+/// A content block of the API message that is being streamed.
+priv struct OpenBlock {
+    kind: BlockKind
+    index: u64
+    is_open: bool = true
+    text: str = ""
+    call_index: u64 = 0
+    reply_index: u64 = 0
+}
+
+/// A block as the CLI recorded it, to check the stream against.
+priv struct RecordedBlock {
+    is_call: bool = false
+    text: str = ""
+    id: str = ""
+    name: str = ""
+    input_json: str = "{}"
+}
+
+/// Collects one reply from the CLI's stream events.
+priv struct Bridge {
+    tool_names: Vec<str> = Vec.new<str>()
+    text: str = ""
+    thinking: str = ""
+    calls: Vec<pi_provider.ProviderToolCall> = Vec.new<pi_provider.ProviderToolCall>()
+    reply: pi_provider.ReplyDetails = pi_provider.ReplyDetails {}
+    stop_reason: pi_provider.StopReason = pi_provider.StopReason.Stop
+    stop_error: str = ""
+    blocks: Vec<OpenBlock> = Vec.new<OpenBlock>()
+    recorded: Vec<RecordedBlock> = Vec.new<RecordedBlock>()
+    message_id: str = ""
+    message_count: u64 = 0
+    earlier: TokenCounts = TokenCounts {}
+    current: TokenCounts = TokenCounts {}
+    context: TokenCounts = TokenCounts {}
+    earlier_long_write: u64 = 0
+    long_write: u64 = 0
+    billed: Option<TokenCounts> = Option.None
+}
+
+priv fn new_bridge(model_id: str, tool_names: Vec<str>, level: Option<pi_provider.ThinkingLevel>) -> Bridge {
+    Bridge {
+        tool_names: tool_names.clone(),
+        reply: pi_provider.ReplyDetails {
+            api: PROVIDER_ID.clone(),
+            provider: PROVIDER_ID.clone(),
+            model: model_id.clone(),
+            thinking_level: if level is .Some(known) { pi_provider.ThinkingLevel.name(known) } else { "" },
+        },
+    }
+}
+
+/// Everything the reply has used so far.
+priv fn used_counts(bridge: view Bridge) -> TokenCounts {
+    bridge.billed ?? added_counts(bridge.earlier, bridge.current)
+}
+
+/// Usage for the app: the prompt of the last model call, which is what fills the context, and the price of everything.
+priv fn reply_usage(bridge: view Bridge) -> pi_provider.TokenUsage {
+    let used = used_counts(bridge)
+    let shown = if bridge.context == (TokenCounts {}) { used } else { bridge.context }
+    pi_provider.TokenUsage {
+        input_tokens: shown.input,
+        output_tokens: used.output,
+        cache_read_tokens: shown.cache_read,
+        cache_write_tokens: shown.cache_write,
+        cost_usd: list_price(bridge.reply.model, used, bridge.earlier_long_write + bridge.long_write),
+    }
+}
+
+priv fn take_usage(mut bridge: Bridge, usage: std.json.Cursor) fails { std.json.Bad } {
+    if !(usage.kind()? is .Object) {
+        return
+    }
+    bridge.current = merged_counts(usage, bridge.current)?
+    if usage.opt_field("cache_creation")? is .Some(split) && split.kind()? is .Object {
+        bridge.long_write = split.opt_u64("ephemeral_1h_input_tokens")? ?? bridge.long_write
+    }
+    if bridge.current.input + bridge.current.cache_read + bridge.current.cache_write > 0 {
+        bridge.context = bridge.current
+    }
+}
+
+priv fn start_message(mut bridge: Bridge, event: std.json.Cursor) fails { std.json.Bad } {
+    bridge.earlier = added_counts(bridge.earlier, bridge.current)
+    bridge.current = TokenCounts {}
+    bridge.earlier_long_write += bridge.long_write
+    bridge.long_write = 0
+    bridge.message_count += 1
+    bridge.blocks = []
+    bridge.recorded = []
+    bridge.message_id = ""
+    if bridge.message_count > 1 {
+        drop_signatures(mut bridge)
+    }
+    let .Some(message) = event.opt_field("message")? else { return }
+    bridge.message_id = message.opt_str("id")? ?? ""
+    if !bridge.message_id.is_empty() {
+        bridge.reply.response_id = bridge.message_id.clone()
+    }
+    if message.opt_field("usage")? is .Some(usage) {
+        take_usage(mut bridge, usage)?
+    }
+}
+
+/// A reply of several API messages cannot be given back as one, so its thinking keeps no signature.
+priv fn drop_signatures(mut bridge: Bridge) {
+    bridge.reply.blocks.retain { block => !(block.kind is .Thinking) || block.length > 0 }
+    for block in mut bridge.reply.blocks {
+        if block.kind is .Thinking {
+            block.signature = ""
+        }
+    }
+}
+
+priv fn open_reply_block(mut bridge: Bridge, kind: pi_provider.ReplyBlockKind) -> u64 {
+    bridge.reply.blocks.push(pi_provider.ReplyBlock { kind })
+    bridge.reply.blocks.len() - 1
+}
+
+priv fn start_block(mut bridge: Bridge, event: std.json.Cursor) -> Option<pi_provider.ProviderEvent> fails { std.json.Bad } {
+    let block = event.field("content_block")?
+    let index = event.opt_u64("index")? ?? 0
+    match block.opt_str("type")? ?? "" {
+        "text" => {
+            let reply_index = open_reply_block(mut bridge, .Text)
+            bridge.blocks.push(OpenBlock { kind: .Text, index, reply_index })
+        },
+        "thinking" => {
+            let reply_index = open_reply_block(mut bridge, .Thinking)
+            bridge.blocks.push(OpenBlock { kind: .Thinking, index, reply_index })
+        },
+        "redacted_thinking" => {
+            let data = block.opt_str("data")? ?? ""
+            if !data.is_empty() && bridge.message_count <= 1 {
+                bridge.reply.blocks.push(pi_provider.ReplyBlock { kind: .Thinking, signature: data, redacted: true })
+            }
+        },
+        "tool_use" => {
+            let claude_name = block.opt_str("name")? ?? ""
+            if !is_pi_tool(claude_name) {
+                return Option.None
+            }
+            let call = pi_provider.ProviderToolCall { id: block.opt_str("id")? ?? "", name: pi_tool_name(bridge.tool_names, claude_name), arguments_json: "" }
+            let call_index = bridge.calls.len()
+            let reply_index = open_reply_block(mut bridge, .ToolCall)
+            bridge.calls.push(call.clone())
+            bridge.blocks.push(OpenBlock { kind: .Call, index, call_index, reply_index })
+            return Option.Some(pi_provider.ProviderEvent.ToolCallDelta { index: call_index, id: call.id, name: call.name, arguments_delta: "" })
+        },
+        _ => (),
+    }
+    Option.None
+}
+
+priv fn open_position(bridge: view Bridge, event: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    let index = event.opt_u64("index")? ?? 0
+    bridge.blocks.find_index { block => block.is_open && block.index == index }
+}
+
+priv fn grow_block(mut bridge: Bridge, event: std.json.Cursor) -> Option<pi_provider.ProviderEvent> fails { std.json.Bad } {
+    let .Some(position) = open_position(bridge, event)? else { return Option.None }
+    let delta = event.field("delta")?
+    let kind = bridge.blocks[position].kind
+    let reply_index = bridge.blocks[position].reply_index
+    match delta.opt_str("type")? ?? "" {
+        "text_delta" => {
+            let text = delta.opt_str("text")? ?? ""
+            if kind == .Text && !text.is_empty() {
+                bridge.text.push(text)
+                bridge.blocks[position].text.push(text)
+                bridge.reply.blocks[reply_index].length += text.len()
+                return Option.Some(pi_provider.ProviderEvent.TextDelta { text })
+            }
+        },
+        "thinking_delta" => {
+            let text = delta.opt_str("thinking")? ?? ""
+            if kind == .Thinking && !text.is_empty() {
+                bridge.thinking.push(text)
+                bridge.reply.blocks[reply_index].length += text.len()
+                return Option.Some(pi_provider.ProviderEvent.ThinkingDelta { text })
+            }
+        },
+        "signature_delta" => if kind == .Thinking && bridge.message_count <= 1 {
+            bridge.reply.blocks[reply_index].signature.push(delta.opt_str("signature")? ?? "")
+        },
+        "input_json_delta" => {
+            let part = delta.opt_str("partial_json")? ?? ""
+            if kind == .Call {
+                let call_index = bridge.blocks[position].call_index
+                bridge.calls[call_index].arguments_json.push(part)
+                return Option.Some(pi_provider.ProviderEvent.ToolCallDelta { index: call_index, id: "", name: "", arguments_delta: part })
+            }
+        },
+        _ => (),
+    }
+    Option.None
+}
+
+priv fn stop_block(mut bridge: Bridge, event: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(position) = open_position(bridge, event)? else { return }
+    bridge.blocks[position].is_open = false
+    if bridge.blocks[position].kind == .Call {
+        let call_index = bridge.blocks[position].call_index
+        if bridge.calls[call_index].arguments_json.trim_view().is_empty() {
+            bridge.calls[call_index].arguments_json = "{}"
+        }
+    }
+}
+
+priv fn stop_message(mut bridge: Bridge, event: std.json.Cursor) fails { std.json.Bad } {
+    if event.opt_field("delta")? is .Some(delta) && delta.opt_str("stop_reason")? is .Some(reason) {
+        let explanation = ""
+        if delta.opt_field("stop_details")? is .Some(details) && details.kind()? is .Object {
+            explanation = details.opt_str("explanation")? ?? ""
+        }
+        bridge.stop_error = ""
+        bridge.stop_reason = match reason {
+            "tool_use" => pi_provider.StopReason.ToolCalls,
+            "max_tokens" | "model_context_window_exceeded" => pi_provider.StopReason.Length,
+            "refusal" => {
+                bridge.stop_error = if explanation.is_empty() { "The model refused to complete the request" } else { explanation }
+                pi_provider.StopReason.Error
+            },
+            "sensitive" => {
+                bridge.stop_error = "Provider stopped with: sensitive"
+                pi_provider.StopReason.Error
+            },
+            _ => pi_provider.StopReason.Stop,
+        }
+    }
+    if event.opt_field("usage")? is .Some(usage) {
+        take_usage(mut bridge, usage)?
+    }
+}
+
+/// Take one event of the model's stream and answer what to show.
+priv fn bridge_event(mut bridge: Bridge, event: std.json.Cursor) -> Option<pi_provider.ProviderEvent> fails { std.json.Bad } {
+    match event.opt_str("type")? ?? "" {
+        "message_start" => start_message(mut bridge, event)?,
+        "content_block_start" => return start_block(mut bridge, event)?,
+        "content_block_delta" => return grow_block(mut bridge, event)?,
+        "content_block_stop" => stop_block(mut bridge, event)?,
+        "message_delta" => stop_message(mut bridge, event)?,
+        _ => (),
+    }
+    Option.None
+}
+
+/// Keep the CLI's own record of blocks of the current message.
+priv fn record_blocks(mut bridge: Bridge, line: std.json.Cursor) fails { std.json.Bad } {
+    let message = line.field("message")?
+    let id = message.opt_str("id")? ?? ""
+    if id.is_empty() || id != bridge.message_id {
+        return
+    }
+    let items = message.field("content")?
+    while items.next_elem()? is .Some(item) {
+        match item.opt_str("type")? ?? "" {
+            "text" => {
+                let text = (item.opt_str("text")? ?? "").trim()
+                if !text.is_empty() {
+                    bridge.recorded.push(RecordedBlock { text })
+                }
+            },
+            "tool_use" => {
+                let name = item.opt_str("name")? ?? ""
+                if is_pi_tool(name) {
+                    let input_json = if item.opt_field("input")? is .Some(input) { std.text.from_utf8_lossy(input.raw()?) } else { "{}" }
+                    bridge.recorded.push(RecordedBlock { is_call: true, id: item.opt_str("id")? ?? "", name, input_json })
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv struct JsonPart {
+    json: str
+    path: str
+}
+
+priv fn hex_value(text: str, at: u64) -> Option<u32> {
+    if at + HEX_ESCAPE_LENGTH > text.len() || text.byte(at) != '\\' || text.byte(at + 1) != 'u' {
+        return Option.None
+    }
+    let value: u32 = 0
+    for offset in 2..HEX_ESCAPE_LENGTH {
+        let .Some(digit) = std.enc.hex_nibble(text.byte(at + offset)) else { return Option.None }
+        value = value * 16 + digit.to_u32()
+    }
+    Option.Some(value)
+}
+
+/// Decode literal `\uXXXX` text once, as the CLI does in its record. Control characters, lone surrogates and `\\` stay.
+priv fn decoded_escapes(text: str) -> str {
+    if !text.contains("\\u") {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte != '\\' {
+            out.push_byte(byte)
+            at += 1
+            continue
+        }
+        if at + 1 < text.len() && text.byte(at + 1) == '\\' {
+            out.push_str("\\\\")
+            at += 2
+            continue
+        }
+        let .Some(unit) = hex_value(text, at) else {
+            out.push_byte(byte)
+            at += 1
+            continue
+        }
+        let decoded: Option<u32> = Option.None
+        let used = HEX_ESCAPE_LENGTH
+        if unit >= 0xD800 && unit < 0xDC00 {
+            if hex_value(text, at + HEX_ESCAPE_LENGTH) is .Some(low) && low >= 0xDC00 && low < 0xE000 {
+                decoded = Option.Some(ASTRAL_START + (unit - 0xD800) * 0x400 + (low - 0xDC00))
+                used = HEX_ESCAPE_LENGTH * 2
+            }
+        } else if unit > 0x1F && !(unit >= 0x7F && unit <= 0x9F) && !(unit >= 0xDC00 && unit < 0xE000) {
+            decoded = Option.Some(unit)
+        }
+        if decoded is .Some(code_point) {
+            let character = ""
+            std.text.push_char(mut character, std.text.Char(code_point))
+            out.push_str(character)
+        } else {
+            out.push_str(text[at..at + used])
+        }
+        at += used
+    }
+    out.into_str_lossy()
+}
+
+/// Every value of a JSON text with its path, sorted, so that key order and spacing do not matter.
+priv fn json_values(source: str, decodes_escapes: bool) -> Vec<str> fails { std.json.Bad } {
+    let values: Vec<str> = []
+    let waiting: Vec<JsonPart> = [JsonPart { json: source.clone(), path: "" }]
+    let taken: u64 = 0
+    while waiting.len() > 0 && taken < COMPARED_VALUES_MAX {
+        taken += 1
+        let part = waiting.pop() catch { std.NotFound { .. } => break }
+        let value = std.json.Cursor.new(part.json)
+        match value.kind()? {
+            std.json.Kind.Null => values.push("${part.path}=null"),
+            std.json.Kind.Bool => values.push("${part.path}=${value.as_bool()?}"),
+            std.json.Kind.Number => values.push("${part.path}=#${value.as_f64()?}"),
+            std.json.Kind.Str => {
+                let text = value.as_str()?
+                values.push("${part.path}=\"${if decodes_escapes { decoded_escapes(text) } else { text }}")
+            },
+            std.json.Kind.Array => {
+                values.push("${part.path}=[")
+                let position: u64 = 0
+                while value.next_elem()? is .Some(item) {
+                    waiting.push(JsonPart { json: std.text.from_utf8_lossy(item.raw()?), path: "${part.path}/$position" })
+                    position += 1
+                }
+            },
+            std.json.Kind.Object => {
+                values.push("${part.path}={")
+                while value.next_field()? is .Some(field) {
+                    waiting.push(JsonPart { json: std.text.from_utf8_lossy(field.value.raw()?), path: "${part.path}/${std.json.encode<str>(field.key_str()?)}" })
+                }
+            },
+        }
+    }
+    values.sort()
+    values
+}
+
+priv fn same_input(streamed: str, recorded: str) -> bool {
+    if streamed == recorded || !is_json_object(streamed) {
+        return true
+    }
+    try {
+        let wanted = json_values(recorded, false)?
+        json_values(streamed, false)? == wanted || json_values(streamed, true)? == wanted
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// How the streamed message differs from the CLI's record of it, or nothing.
+priv fn stream_mismatch(bridge: view Bridge) -> str {
+    let streamed: Vec<u64> = []
+    for position in 0..bridge.blocks.len() {
+        let kind = bridge.blocks[position].kind
+        if kind == .Call || (kind == .Text && !bridge.blocks[position].text.trim_view().is_empty()) {
+            streamed.push(position)
+        }
+    }
+    if bridge.recorded.len() > streamed.len() {
+        return "the stream carried ${streamed.len()} of the ${bridge.recorded.len()} blocks the Claude CLI recorded"
+    }
+    for number in 0..bridge.recorded.len() {
+        let expected: view RecordedBlock = bridge.recorded[number]
+        let actual: view OpenBlock = bridge.blocks[streamed[number]]
+        let is_same = if expected.is_call {
+            if actual.kind == .Call {
+                let call: view pi_provider.ProviderToolCall = bridge.calls[actual.call_index]
+                call.id == expected.id && call.name == pi_tool_name(bridge.tool_names, expected.name) && same_input(call.arguments_json, expected.input_json)
+            } else {
+                false
+            }
+        } else {
+            actual.kind == .Text && actual.text.trim() == expected.text
+        }
+        if !is_same {
+            return "block ${number + 1} (${if expected.is_call { "tool_use" } else { "text" }}) of the stream differs from the Claude CLI's record of it"
+        }
+    }
+    ""
+}
+
+/// Take the end of the turn: what it is billed, and the final text if the stream did not carry it.
+priv fn finish_turn(mut bridge: Bridge, result: str, billed: Option<TokenCounts>) -> Option<pi_provider.ProviderEvent> {
+    bridge.billed = billed
+    let text = result.trim()
+    if text.is_empty() {
+        return Option.None
+    }
+    let start = std.text.floor_char_boundary(text, text.len() - std.num.min<u64>(text.len(), RESULT_TAIL_BYTES))
+    let shown: Vec<str> = []
+    let at: u64 = 0
+    for block in bridge.reply.blocks {
+        if block.kind is .Text {
+            shown.push(bridge.text[at..at + block.length].clone())
+            at += block.length
+        }
+    }
+    if std.text.join(shown, "\n").contains(text[start..]) {
+        return Option.None
+    }
+    bridge.text.push(text)
+    bridge.reply.blocks.push(pi_provider.ReplyBlock { kind: .Text, length: text.len() })
+    Option.Some(pi_provider.ProviderEvent.TextDelta { text })
+}

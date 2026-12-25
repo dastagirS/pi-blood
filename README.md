@@ -6,7 +6,7 @@
 
 <p align="center">
   The Pi coding agent, rewritten as one native program in <a href="https://blood-lang.org">Blood</a>.<br>
-  No Node.js. Small, quick to start, and light on memory in very long sessions.
+  Small, quick to start, and light on memory in very long sessions.
 </p>
 
 Pi Blood is a terminal coding agent. You give it a task, and it reads files, edits them and runs commands in your project, using the AI model you choose.
@@ -19,38 +19,48 @@ It is an unofficial rewrite of Pi, which is written in TypeScript. The aim is th
 
 | | Pi 1.11.0 | Pi Blood | |
 |---|---:|---:|---:|
-| Start until the editor shows | 298 ms | **112 ms** | 2.7x faster |
-| Memory when idle | 96 MB | **5 MB** | 19x less |
-| Size on disk | 165 MB, plus Node.js | **10 MB** | 16x smaller |
+| Start until the editor shows | 719 ms | **78 ms** | 9x faster |
+| Start with 13 extensions | 630 ms | **59 ms** | 11x faster |
+| Memory when idle | 109 MB | **5 MB** | 21x less |
+| Memory when idle with 13 extensions | 167 MB | **29 MB** | 6x less |
+| Memory after a long reply and 1,000 file reads | 424 MB | **89 MB** | 5x less |
+| Show a fast reply sent in 5,000 pieces | 235 ms | **54 ms** | 4x faster |
+| 1,000 file reads asked for by the model | 861 ms | **762 ms** | 1.1x faster |
+| Size on disk | 165 MB, plus Node.js | **11 MB** | 15x smaller |
 
 The difference grows with the length of the session:
 
-| Text session | | Pi 1.11.0 | Pi Blood | |
+| Session with messages of mixed sizes | | Pi 1.11.0 | Pi Blood | |
 |---|---|---:|---:|---:|
-| **200 MB**, long messages | Memory | 3,281 MB | **69 MB** | 48x less |
-| | Open with `/resume` | 22.5 s | **0.9 s** | 24x faster |
-| **100 MB**, mixed sizes | Memory | 1,969 MB | **41 MB** | 48x less |
-| | Open with `/resume` | 11.6 s | **0.5 s** | 23x faster |
-| **50 MB**, 400-byte messages | Memory | 1,730 MB | **120 MB** | 14x less |
-| | Open with `/resume` | 6.6 s | **0.4 s** | 16x faster |
+| **200 MB** | Memory | 3,655 MB | **74 MB** | 49x less |
+| | Open with `/resume` | 24.3 s | **3.8 s** | 6x faster |
+| **100 MB** | Memory | 2,022 MB | **44 MB** | 46x less |
+| | Open with `/resume` | 13.7 s | **1.9 s** | 7x faster |
+| **10 MB** | Memory | 374 MB | **16 MB** | 23x less |
+| | Open with `/resume` | 1.5 s | **0.2 s** | 10x faster |
+
+These are Pi's own session files, which Pi Blood converts to its format when it first opens them. Its own sessions open faster: 0.5 s for 100 MB of the same kind of text.
+
+Two things are not better. A key press reaches the screen in 1 to 2 ms in both, and Pi Blood uses up to 1% of a CPU core while idle, where Pi uses none.
 
 <details>
 <summary>How this was measured</summary>
 
-- Apple M3 with 16 GB of memory, macOS 27.2.1, on 25 December 2026. The machine was in normal use.
-- Pi 1.11.0 from npm on Node.js 26.13.0, and a release build of Pi Blood at commit `802d846b5`.
-- Both ran in fullscreen mode in a 120x40 terminal, offline, with an empty agent folder and no extensions.
-- Start and idle memory are medians of 11 runs. Each session figure is from one run.
-- The sessions are generated from real source code and documentation. They are far longer than most real sessions.
-- Memory is the footprint macOS reports, a few seconds after the session is on screen.
-- Page Up feels the same in both, with a median of 6 ms or less in every session.
+- Apple M3 with 16 GB of memory, macOS 27.2.1, on 25 December 2026. The machine was in normal use, so times vary between runs. Pi's start median was between 474 and 719 ms, and Pi Blood's between 60 and 78 ms.
+- Pi 1.11.0 from npm on Node.js 26.13.0, and a release build of Pi Blood from the commit that added this table.
+- Both ran in fullscreen mode in a 120x40 terminal, offline, against the same mock model on the same machine. The runs alternated between the two apps.
+- Figures are medians: 9 starts without extensions, 5 with them, and 3 runs of everything else.
+- The 13 extensions are one user's own. Pi Blood runs them in separate Node.js processes, which are included in its memory. Some of what they do is not supported yet, so Pi does a little more work here.
+- The sessions are generated from real source code and documentation. They are far longer than most real sessions. The 0.5 s figure is from one run.
+- Memory is the footprint macOS reports for the app and all its processes, a few seconds after the work is done.
+- Claude Code, which the `pi-claude-cli` provider starts, is not included. It adds about 40 MB.
 
 </details>
 
 ## What makes it lighter
 
 - **Text is held once.** The session and the screen share one copy of each message, and older text is compressed in memory. Every compressed piece is checked before the original is dropped.
-- **Only what you see is drawn.** Messages far from the visible part cost almost nothing until you scroll to them.
+- **Only what you see is drawn.** The screen is redrawn at most every 16 ms, however fast a reply arrives. Messages far from the visible part cost almost nothing until you scroll to them.
 - **Search works in steps.** Matches appear while it is still searching, and you can keep typing. On the 200 MB session it uses about 125 MB. A full search there takes about 13 seconds.
 - **Saving only appends.** Sessions are stored in a compact binary log, so a save writes only what is new.
 - **Quitting is instant.** The chat is not printed to the terminal when you leave. `/resume` brings it back.
@@ -63,14 +73,16 @@ The difference grows with the length of the session:
 - MCP servers, skills, prompt templates, themes, custom key bindings and `models.json`.
 - API keys and sign-in with `/login`.
 - Images in terminals that support them.
+- Pi's TypeScript and JavaScript extensions, in separate Node.js processes that start only when there are extensions. They need Node.js 22.19 or newer and an installed Pi. `-ne` starts without them. See [what works](packages/coding-agent/blood/node_extensions/README.md#extension-api).
+- Claude through an installed and signed-in Claude Code, with the built-in [`pi-claude-cli`](packages/coding-agent/blood/claude_cli/README.md) provider.
 
 ## What is missing
 
 - **Screen:** it follows Pi's layout, but does not match it everywhere. Code blocks have one colour, and 16 rows of Pi's `/settings` are left out because they would do nothing here.
-- **Extensions:** Pi's TypeScript extensions do not run.
+- **Extensions:** they cannot draw their own screens or widgets, or add model providers. Some events are missing.
 - **Input:** queued follow-up messages and the external editor.
 - **Model lists** are not downloaded from the providers in the background.
-- **Testing:** everything was developed and measured on macOS. Providers and sign-in were tested against local mock servers, not real accounts. Images were tested only in a simulated terminal. Linux and Windows are untested.
+- **Testing:** everything was developed and measured on macOS. Providers and sign-in were tested against local mock servers, not real accounts, except for a few short messages through Claude Code. Images were tested only in a simulated terminal. Linux and Windows are untested.
 
 Blood itself is in early pre-alpha, and its cryptography and TLS have not been audited. Keep that in mind before you use Pi Blood with keys that matter.
 

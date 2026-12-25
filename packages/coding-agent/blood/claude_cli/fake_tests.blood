@@ -1,0 +1,153 @@
+namespace pi_claude_cli
+
+priv const FAKE_PROGRAM: str = "coding-agent/blood/claude_cli/test/fake-claude.mjs"
+priv const FAKE_MODEL: str = "claude-haiku-4-5"
+priv const FAKE_ROUNDS_MAX: u64 = 2_000
+priv const FAKE_PAUSE_MS: i64 = 5
+
+bundle FakeHost = {
+    std.sys.SystemFs,
+    std.sys.SystemProcess,
+    std.sys.Env.Test,
+    std.sys.Clock.Live,
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Empty,
+    http.LiteralLookup
+}
+
+/// A fake CLI with a folder of its own, and what the caller of the client keeps.
+pub struct Fake {
+    root: str = ""
+    client: ClaudeClient
+    config: pi_provider.ProviderConfig = pi_provider.ProviderConfig {}
+    messages: Vec<pi_provider.ProviderMessage> = Vec.new<pi_provider.ProviderMessage>()
+    tools: Vec<pi_provider.ProviderToolSpec> = Vec.new<pi_provider.ProviderToolSpec>()
+    prompt: str = "PI PROMPT"
+    session_id: str = "s1"
+    level: pi_provider.ThinkingLevel = pi_provider.ThinkingLevel.Medium
+    shown: str = ""
+    ticks: u64 = 0
+    stop_after_ms: u64 = std.u64.MAX
+    stop_at_text: str = ""
+}
+
+priv fn fake_environment(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let search_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    std.sys.Env.Test.set("PATH", search_path)
+    std.sys.Env.Test.set("HOME", "$root/home")
+    std.sys.Env.Test.set("TMPDIR", root)
+    std.sys.Env.Test.set("FAKE_CLAUDE_DIR", root)
+    std.sys.Env.Test.set(COMMAND_ENV, std.path.resolve(FAKE_PROGRAM)?)
+}
+
+priv fn open_fake(root: str) -> Fake needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock } fails { std.sys.IoError } {
+    fake_environment(root)?
+    let fake = Fake { root: root.clone(), client: ClaudeClient.new(), tools: [fake_tool("read"), fake_tool("deploy.prod")] }
+    fake.config.register_external(fake.client.provider())
+    fake.config.apply_model(pi_provider.ModelSpec { id: FAKE_MODEL, name: FAKE_MODEL, provider: PROVIDER_ID })
+    fake
+}
+
+priv fn close_fake(move fake: Fake) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let Fake { client, .. } = move fake
+    ClaudeClient.close(move client)
+}
+
+priv fn fake_tool(name: str) -> pi_provider.ProviderToolSpec {
+    pi_provider.ProviderToolSpec { name: name.clone(), description: "About $name", parameters_json: "{\"type\":\"object\",\n\"properties\":{}}" }
+}
+
+pub fn Fake.ask(mut fake: Fake, text: str) -> pi_provider.ProviderStreamResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    fake.messages.push(pi_provider.ProviderMessage { content: text.clone() })
+    fake.send()
+}
+
+pub fn Fake.answer(mut fake: Fake, call: view pi_provider.ProviderToolCall, text: str) {
+    fake.messages.push(pi_provider.ProviderMessage { role: .Tool, content: text.clone(), tool_call_id: call.id.clone(), tool_name: call.name.clone() })
+}
+
+pub fn Fake.send(mut fake: Fake) -> pi_provider.ProviderStreamResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let request = pi_provider.ProviderRequest {
+        messages: fake.messages.clone(),
+        tools: fake.tools.clone(),
+        system_prompt: fake.prompt.clone(),
+        session_id: fake.session_id.clone(),
+        thinking_level: Option.Some(fake.level),
+        timeout_ms: fake.config.timeout_ms,
+    }
+    let started_ms = clock_ms()
+    let shown = ""
+    let ticks: u64 = 0
+    let stop_after_ms = fake.stop_after_ms
+    let stop_at_text = fake.stop_at_text.clone()
+    let result = fake.client.stream(fake.config, request, fake.root) { event =>
+        ticks += 1
+        if event is .Some(received) && received is .TextDelta { text } {
+            shown.push(text)
+        }
+        clock_ms() - started_ms < stop_after_ms && (stop_at_text.is_empty() || !shown.contains(stop_at_text))
+    }
+    fake.shown = shown
+    fake.ticks = ticks
+    if result.status is .Ok {
+        fake.messages.push(pi_provider.ProviderMessage {
+            role: .Assistant,
+            content: result.text.clone(),
+            thinking: result.thinking.clone(),
+            tool_calls: result.tool_calls.clone(),
+            reply: result.reply.clone(),
+        })
+    }
+    result
+}
+
+/// Lines the fake wrote about one kind of event.
+pub fn Fake.log(fake: view Fake, event: str) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for line in read_state("${fake.root}/log.jsonl").lines() {
+        if line.starts_with("{\"event\":\"$event\"") {
+            lines.push(line.clone())
+        }
+    }
+    lines
+}
+
+pub fn Fake.write(fake: view Fake, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${fake.root}/$name", text)?
+}
+
+/// Poll the background work until nothing is left of it.
+pub fn Fake.settle(mut fake: Fake) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    for _ in 0..FAKE_ROUNDS_MAX {
+        fake.client.poll(clock_ms())
+        if fake.client.jobs.is_empty() && fake.client.current.is_none() && fake.client.start_at_ms.is_none() && fake.client.pool.closing.len_linear() == 0 {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(FAKE_PAUSE_MS))
+    }
+}
+
+priv fn is_running(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { code } => code != std.os.ESRCH }
+}
+
+test "a second turn runs on the same process" {
+    provide { FakeHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let fake = open_fake(root)?
+        let first = fake.ask("hello")
+        assert first.error_message == ""
+        assert first.status is .Ok && first.text == "FAKE-REPLY" && fake.shown == "FAKE-REPLY"
+        let second = fake.ask("again")
+        assert second.status is .Ok && second.text == "FAKE-REPLY"
+        assert fake.log("start").len() == 1 && fake.log("turn").len() == 2
+        let ids = fake.client.process_ids()
+        assert ids.len() == 1 && is_running(ids[0])
+        close_fake(move fake)
+        assert !is_running(ids[0])
+    }
+}

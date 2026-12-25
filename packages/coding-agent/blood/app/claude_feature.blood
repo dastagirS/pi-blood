@@ -1,0 +1,217 @@
+namespace pi_coding_agent
+
+priv const CLAUDE_UPDATE_REQUEST: str = "claude:update"
+priv const CLAUDE_UPDATE_YES: str = "yes"
+priv const CLAUDE_BUSY: str = "Claude Code is not available"
+
+pub struct ClaudeFeature {
+    priv handle: u64 = 0,
+    priv is_started: bool = false,
+    priv history: ClaudeHistory = ClaudeHistory {},
+}
+
+@derive(Eq)
+priv struct ClaudeHistory {
+    session_id: str = ""
+    model: str = ""
+    compactions: u64 = 0
+    message_count: u64 = 0
+    last_message_id: u64 = 0
+}
+
+pub fn claude_commands() -> Vec<pi_coding_ui.UiCommand> {
+    [
+        pi_coding_ui.UiCommand { name: "pi-claude-cli-status", description: "Check that Claude Code is installed, logged in and up to date" },
+        pi_coding_ui.UiCommand { name: "pi-claude-cli-update", description: "Update Claude Code (`claude update`) when a newer version is out" },
+        pi_coding_ui.UiCommand { name: "pi-claude-cli-models", description: "Ask Claude Code again which models your account offers" },
+    ]
+}
+
+priv fn CodingApp.keep_claude(mut app: CodingApp, move client: pi_claude_cli.ClaudeClient) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match move std.hot.try_box_put<pi_claude_cli.ClaudeClient>(app.claude_feature.handle, move client) {
+        Option.Some(back) => {
+            pi_claude_cli.ClaudeClient.close(move back)
+            app.claude_feature.handle = 0
+        },
+        Option.None => (),
+    }
+}
+
+pub fn CodingApp.start_claude(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let client = pi_claude_cli.ClaudeClient.new()
+    app.config.provider.register_external(client.provider())
+    match move std.hot.try_box_new<pi_claude_cli.ClaudeClient>(move client) {
+        Result.Ok(handle) => app.claude_feature.handle = handle,
+        Result.Err(back) => pi_claude_cli.ClaudeClient.close(move back),
+    }
+    if app.config.provider.is_external() {
+        let model = app.config.provider.model.clone()
+        if model.id.is_empty() {
+            for listed in pi_provider.available_models(app.config.provider.external) {
+                if listed.provider == app.config.provider.provider_id && model.id.is_empty() {
+                    model = listed.clone()
+                }
+            }
+        }
+        app.config.provider.apply_model(model)
+        app.session.model = app.config.provider.model.clone()
+    }
+}
+
+priv fn CodingApp.forget_replaced_history(mut app: CodingApp, mut client: pi_claude_cli.ClaudeClient) needs { std.sys.Process, std.sys.Clock } {
+    let messages: view Vec<pi_coding_core.ConversationMessage> = app.session.messages
+    let known: view ClaudeHistory = app.claude_feature.history
+    let current = ClaudeHistory {
+        session_id: app.session.id.clone(),
+        model: model_key(app.config.provider.model),
+        compactions: app.session.compactions.len(),
+        message_count: messages.len(),
+        last_message_id: if messages.is_empty() { 0 } else { messages[messages.len() - 1].id },
+    }
+    let is_extended = known.session_id == current.session_id
+        && known.model == current.model
+        && known.compactions == current.compactions
+        && known.message_count <= current.message_count
+        && (known.message_count == 0 || messages[known.message_count - 1].id == known.last_message_id)
+    if !is_extended {
+        client.forget_history()
+    }
+    app.claude_feature.history = current
+}
+
+pub fn CodingApp.pump_claude(mut app: CodingApp) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if app.claude_feature.handle == 0 {
+        return
+    }
+    match move std.hot.try_box_take<pi_claude_cli.ClaudeClient>(app.claude_feature.handle) {
+        Option.Some(client) => {
+            client.pump()
+            app.keep_claude(move client)
+        },
+        Option.None => (),
+    }
+}
+
+pub fn CodingApp.poll_claude(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if app.claude_feature.handle == 0 {
+        return
+    }
+    match move std.hot.try_box_take<pi_claude_cli.ClaudeClient>(app.claude_feature.handle) {
+        Option.Some(client) => {
+            app.forget_replaced_history(mut client)
+            let is_used = app.config.provider.is_external()
+            if !app.claude_feature.is_started || (is_used && !client.is_checked()) {
+                app.claude_feature.is_started = true
+                client.check_later(is_used, now_ms)
+            }
+            client.poll(now_ms)
+            if client.take_changed() {
+                app.config.provider.register_external(client.provider())
+                app.chrome_feature.is_stale = true
+            }
+            let notices = client.take_notices()
+            let offer = client.offer()
+            app.keep_claude(move client)
+            for notice in notices {
+                match notice.level {
+                    pi_claude_cli.NoticeLevel.Info => app.ui.add_system_message(notice.text),
+                    pi_claude_cli.NoticeLevel.Warning => app.ui.add_warning_message(notice.text),
+                    pi_claude_cli.NoticeLevel.Error => app.ui.add_error_message(notice.text),
+                }
+            }
+            if offer is .Some(update) && !app.busy && app.ui.overlay_kind is .None && (update.is_requested || app.ui.editor_is_blank()) {
+                app.ui.show_picker(pi_coding_ui.UiPicker {
+                    id: CLAUDE_UPDATE_REQUEST,
+                    title: "Update Claude Code?",
+                    details: "${update.text}\n\nRun `claude update` now?",
+                    options: [
+                        pi_coding_ui.UiPickerOption { value: CLAUDE_UPDATE_YES, label: "Yes" },
+                        pi_coding_ui.UiPickerOption { value: "no", label: "No" },
+                    ],
+                })
+            }
+        },
+        Option.None => (),
+    }
+}
+
+pub fn CodingApp.stop_claude(mut app: CodingApp) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if app.claude_feature.handle == 0 {
+        return
+    }
+    match move std.hot.try_box_into_inner<pi_claude_cli.ClaudeClient>(app.claude_feature.handle) {
+        Option.Some(client) => pi_claude_cli.ClaudeClient.close(move client),
+        Option.None => (),
+    }
+    app.claude_feature.handle = 0
+}
+
+pub fn CodingApp.run_claude_command(mut app: CodingApp, name: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if name != "pi-claude-cli-status" && name != "pi-claude-cli-update" && name != "pi-claude-cli-models" {
+        return false
+    }
+    match move std.hot.try_box_take<pi_claude_cli.ClaudeClient>(app.claude_feature.handle) {
+        Option.Some(client) => {
+            match name {
+                "pi-claude-cli-status" => client.request_status(),
+                "pi-claude-cli-update" => client.request_update(),
+                _ => client.request_models(),
+            }
+            app.keep_claude(move client)
+        },
+        Option.None => app.ui.add_error_message(CLAUDE_BUSY),
+    }
+    true
+}
+
+pub fn CodingApp.answer_claude_request(mut app: CodingApp, answer: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    app.ui.focus_editor()
+    match move std.hot.try_box_take<pi_claude_cli.ClaudeClient>(app.claude_feature.handle) {
+        Option.Some(client) => {
+            client.answer_offer(answer == Option.Some(CLAUDE_UPDATE_YES))
+            app.keep_claude(move client)
+        },
+        Option.None => (),
+    }
+}
+
+priv fn claude_unavailable() -> pi_provider.ProviderStreamResult {
+    pi_provider.ProviderStreamResult { status: pi_provider.ProviderStatus.Failed, stop_reason: pi_provider.StopReason.Error, error_message: CLAUDE_BUSY }
+}
+
+pub fn CodingApp.stream_claude_reply(mut app: CodingApp, move request: pi_provider.ProviderRequest) -> pi_provider.ProviderStreamResult needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    match move std.hot.try_box_take<pi_claude_cli.ClaudeClient>(app.claude_feature.handle) {
+        Option.Some(client) => {
+            app.forget_replaced_history(mut client)
+            let config = app.config.provider.clone()
+            let folder = resolved_path(app.config.workspace_root)
+            let result = client.stream(config, move request, folder) { (event: Option<pi_provider.ProviderEvent>) -> bool =>
+                let _ = app.refresh_dimensions()
+                let tick_ms = pi_tui.runtime_now_ms()
+                match event {
+                    Option.Some(received) => app.consume_provider_event(received, tick_ms),
+                    Option.None => app.stream_tick(tick_ms),
+                }
+            }
+            app.keep_claude(move client)
+            result
+        },
+        Option.None => claude_unavailable(),
+    }
+}
+
+pub fn CodingApp.stream_claude_summary(mut app: CodingApp, move request: pi_provider.ProviderRequest) -> pi_provider.ProviderStreamResult needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    match move std.hot.try_box_take<pi_claude_cli.ClaudeClient>(app.claude_feature.handle) {
+        Option.Some(client) => {
+            let config = app.config.provider.clone()
+            let folder = resolved_path(app.config.workspace_root)
+            let result = client.stream(config, move request, folder) { (_event: Option<pi_provider.ProviderEvent>) -> bool =>
+                let _ = app.refresh_dimensions()
+                app.stream_tick(pi_tui.runtime_now_ms())
+            }
+            app.keep_claude(move client)
+            result
+        },
+        Option.None => claude_unavailable(),
+    }
+}

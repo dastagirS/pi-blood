@@ -1,0 +1,125 @@
+namespace pi_claude_cli
+
+priv const SERVER_NAME: str = "custom-tools"
+priv const TOOL_PREFIX: str = "mcp__custom-tools__"
+priv const CLAUDE_NAME_LIMIT: u64 = 64
+priv const MCP_NAME_LIMIT: u64 = 45
+priv const NAME_HASH_BYTES: u64 = 4
+priv const NAME_HASH_DIGITS: u64 = 8
+priv const MAPPED_ID_PREFIX: str = "toolu_pi_"
+priv const MAPPED_ID_HASH_BYTES: u64 = 20
+priv const MAPPED_ID_ATTEMPTS_MAX: u64 = 64
+priv const ASTRAL_START: u32 = 65_536
+
+priv fn is_wire_byte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_' || byte == '-'
+}
+
+priv fn is_wire_safe(text: str, limit: u64) -> bool {
+    for index in 0..text.len() {
+        if !is_wire_byte(text.byte(index)) {
+            return false
+        }
+    }
+    text.len() > 0 && text.len() <= limit
+}
+
+/// Name of a tool on the in-band server: its own, or a stable alias when the CLI or the API would not take it.
+priv fn mcp_tool_name(name: str) -> str {
+    if is_wire_safe(name, MCP_NAME_LIMIT) {
+        return name.clone()
+    }
+    let stem = ""
+    for code_point in name.chars() {
+        if code_point < 128 && is_wire_byte(code_point.to_u8()) {
+            std.text.push_char(mut stem, code_point)
+        } else {
+            stem.push(if code_point >= ASTRAL_START { "__" } else { "_" })
+        }
+    }
+    let alias: str = stem[..std.num.min<u64>(stem.len(), MCP_NAME_LIMIT - NAME_HASH_DIGITS - 1)].clone()
+    if alias.is_empty() {
+        alias = "tool"
+    }
+    alias.push("_")
+    std.enc.push_hex(mut alias, std.crypto.sha256(name), NAME_HASH_BYTES)
+    alias
+}
+
+/// Name of a tool as the model sees it.
+priv fn claude_tool_name(name: str) -> str {
+    "$TOOL_PREFIX${mcp_tool_name(name)}"
+}
+
+priv fn is_pi_tool(claude_name: str) -> bool {
+    claude_name.starts_with(TOOL_PREFIX)
+}
+
+priv fn without_tool_prefix(claude_name: str) -> str {
+    if is_pi_tool(claude_name) { claude_name[TOOL_PREFIX.len()..].clone() } else { claude_name.clone() }
+}
+
+/// Own name of a tool the model called. A tool's real name wins over the alias of another.
+priv fn pi_tool_name(names: Vec<str>, claude_name: str) -> str {
+    let wanted = without_tool_prefix(claude_name)
+    if names.contains(wanted) {
+        return wanted
+    }
+    for name in names {
+        if mcp_tool_name(name) == wanted {
+            return name.clone()
+        }
+    }
+    wanted
+}
+
+/// Tool call ids as they are sent to Claude, by the ids in the history.
+priv struct ToolCallIds {
+    sent: Map<str, str> = Map.new<str, str>()
+}
+
+priv fn derived_call_id(id: str, attempt: u64) -> str {
+    let mapped: str = MAPPED_ID_PREFIX.clone()
+    std.enc.push_hex(mut mapped, std.crypto.sha256(if attempt == 0 { id.clone() } else { "$attempt:$id" }), MAPPED_ID_HASH_BYTES)
+    mapped
+}
+
+priv fn map_call_ids(ids: Vec<str>) -> ToolCallIds {
+    let map = ToolCallIds {}
+    let taken: Set<str> = Set.new<str>()
+    for id in ids {
+        if is_wire_safe(id, CLAUDE_NAME_LIMIT) {
+            let _ = taken.insert(id.clone())
+        }
+    }
+    for id in ids {
+        if is_wire_safe(id, CLAUDE_NAME_LIMIT) || map.sent.contains(id) {
+            continue
+        }
+        for attempt in 0..MAPPED_ID_ATTEMPTS_MAX {
+            let mapped = derived_call_id(id, attempt)
+            if taken.insert(mapped.clone()) {
+                map.sent.insert(id.clone(), mapped)
+                break
+            }
+        }
+    }
+    map
+}
+
+priv fn sent_call_id(ids: view ToolCallIds, id: str) -> str {
+    if is_wire_safe(id, CLAUDE_NAME_LIMIT) { id.clone() } else { ids.sent.lookup(id) ?? derived_call_id(id, 0) }
+}
+
+priv fn call_ids_of(messages: Vec<pi_provider.ProviderMessage>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for message in messages {
+        if message.role is .Tool {
+            ids.push(message.tool_call_id.clone())
+        }
+        for call in message.tool_calls {
+            ids.push(call.id.clone())
+        }
+    }
+    ids
+}

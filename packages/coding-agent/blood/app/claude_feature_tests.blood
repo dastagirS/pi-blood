@@ -1,0 +1,206 @@
+namespace pi_coding_agent
+
+priv const CLAUDE_FAKE: str = "coding-agent/blood/claude_cli/test/fake-claude.mjs"
+priv const CLAUDE_MODEL: str = "pi-claude-cli/claude-haiku-4-5"
+
+bundle ClaudeFeatureHost = {
+    std.sys.SystemFs,
+    std.sys.SystemProcess,
+    std.sys.Env.Test,
+    std.sys.Stdio.Null,
+    std.sys.Clock.Live,
+    std.sys.Poll.Test,
+    std.sys.Tty.Live,
+    std.sys.Net.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    http.LiteralLookup,
+    http.TlsNone,
+    tui_native.NativePlatform.Unavailable
+}
+
+priv fn claude_app(root: str) -> CodingApp needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let search_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for (name, value) in [("PATH", search_path), ("HOME", "$root/home"), ("TMPDIR", root.clone()), ("FAKE_CLAUDE_DIR", root.clone()), ("PI_OFFLINE", "1"), (pi_provider.BLOOD_AGENT_DIR_ENV, "$root/agent"), (pi_claude_cli.COMMAND_ENV, std.path.resolve(CLAUDE_FAKE)?)] {
+        std.sys.Env.Test.set(name, value)
+    }
+    std.sys.Fs.make_dir_all("$root/ws")?
+    std.sys.write_text("$root/ws/a.txt", "FILE-TEXT")?
+    let config = pi_coding_core.AppConfig.default("$root/ws")
+    config.session_dir = "$root/sessions"
+    config.session_id = "claude-test"
+    config.auto_approve = true
+    let app = CodingApp.new(pi_tui.Terminal.memory(120, 60), config, 1)
+    app.ui.screen.start(1)
+    app.start_claude()
+    app.apply_model_selection(CLAUDE_MODEL, 1)
+    app
+}
+
+priv fn claude_starts(root: str, event: str = "start") -> u64 needs { std.sys.Fs } {
+    let count: u64 = 0
+    for line in (std.sys.Fs.read_text("$root/log.jsonl") ?? "").lines() {
+        count += if line.starts_with("{\"event\":\"$event\"") { 1 } else { 0 }
+    }
+    count
+}
+
+test "a turn with a tool and the next prompt run on one Claude process" {
+    provide { ClaudeFeatureHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let app = claude_app(root)?
+        assert app.config.provider.is_external() && app.config.provider.model.context_window == 200_000
+        app.send_prompt("tool:read", 2)
+        assert app.last_assistant_text.starts_with("TOOL-DONE ") && app.last_assistant_text.contains("FILE-TEXT")
+        app.send_prompt("hello", 3)
+        assert app.last_assistant_text == "FAKE-REPLY" && claude_starts(root) == 1
+        app.stop_claude()
+        assert claude_starts(root, "exit") == 1
+    }
+}
+
+test "a new session, a compaction and another model retire the waiting process" {
+    provide { ClaudeFeatureHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let app = claude_app(root)?
+        app.send_prompt("hello", 2)
+        app.apply_model_selection("pi-claude-cli/claude-sonnet-5", 3)
+        app.send_prompt("hello", 4)
+        assert claude_starts(root) == 2
+        app.reset_to_new_session(5, true)
+        app.send_prompt("hello", 6)
+        assert claude_starts(root) == 3
+        app.session.record_compaction("SHORT", app.session.messages[app.session.messages.len() - 1].id, 10, 7)
+        app.send_prompt("hello", 8)
+        assert claude_starts(root) == 4 && app.last_assistant_text == "FAKE-REPLY"
+        app.stop_claude()
+        assert claude_starts(root, "exit") == 4
+    }
+}
+
+test "a passing Claude error is retried and an overflow compacts the session" {
+    provide { ClaudeFeatureHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let app = claude_app(root)?
+        std.sys.Fs.make_dir_all("$root/agent")?
+        std.sys.write_text("$root/agent/settings.json", "{\"retry\":{\"baseDelayMs\":1},\"compaction\":{\"keepRecentTokens\":10}}")?
+        app.settings_feature.settings.read(pi_provider.auth_dir())
+        app.send_prompt("busy-once", 2)
+        assert app.last_assistant_text == "FAKE-REPLY" && claude_starts(root, "turn") == 2
+        app.send_prompt("hello ${std.text.repeat("long words ", 200)}", 3)
+        app.send_prompt("overflow", 4)
+        assert app.session.compactions.len() == 1 && app.session.compactions[0].summary.contains("FAKE-SUMMARY")
+        app.stop_claude()
+    }
+}
+
+test "a saved session that used Claude opens with its provider" {
+    provide { ClaudeFeatureHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let app = claude_app(root)?
+        app.send_prompt("think", 2)
+        let id = app.session.id.clone()
+        app.reset_to_new_session(3, true)
+        app.poll_claude(3)
+        assert app.switch_session(id, 4)
+        assert app.config.provider.is_external() && app.session.model.id == "claude-haiku-4-5"
+        app.send_prompt("next", 5)
+        assert claude_starts(root) == 2
+        assert (std.sys.Fs.read_text("$root/log.jsonl") ?? "").contains("\"signature\":\"FAKE-SIGNATURE\"")
+        app.stop_claude()
+    }
+}
+
+test "tree, fork and clone continue with the history they show" {
+    provide { ClaudeFeatureHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let app = claude_app(root)?
+        app.send_prompt("first question", 2)
+        app.send_prompt("second question", 3)
+        assert claude_starts(root) == 1
+        assert app.run_session_command("tree", "", 20)
+        press_session_key(mut app, "\u{1b}[A", 1)
+        press_session_key(mut app, "\r", 1)
+        assert app.session.messages.len() == 2 && app.config.provider.is_external()
+        app.ui.clear_editor()
+        app.send_prompt("other question", 4)
+        assert app.last_assistant_text == "FAKE-REPLY" && claude_starts(root) == 2
+        assert app.run_session_command("clone", "", 21)
+        app.send_prompt("in the copy", 5)
+        assert app.last_assistant_text == "FAKE-REPLY" && claude_starts(root) == 3
+        assert app.run_session_command("fork", "", 22)
+        pick_session_option(mut app, 0)
+        app.ui.clear_editor()
+        app.send_prompt("in the fork", 6)
+        assert app.last_assistant_text == "FAKE-REPLY" && claude_starts(root) == 4 && app.config.provider.is_external()
+        let last = ""
+        for line in (std.sys.Fs.read_text("$root/log.jsonl") ?? "").lines() {
+            if line.starts_with("{\"event\":\"message\"") {
+                last.push(line)
+            }
+        }
+        assert last.contains("other question") && last.contains("in the fork")
+        app.stop_session()
+        app.stop_claude()
+        assert claude_starts(root, "exit") == 4
+    }
+}
+
+test "an imported pi session of this provider goes on with its signed thinking" {
+    provide { ClaudeFeatureHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let app = claude_app(root)?
+        let usage = r#""usage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}"#
+        let lines: Vec<str> = [
+            "{\"type\":\"session\",\"version\":3,\"id\":\"imported\",\"timestamp\":\"2026-01-02T03:04:05.678Z\",\"cwd\":\"$root/ws\"}",
+            r#"{"type":"model_change","id":"e0","parentId":null,"timestamp":"2026-01-02T03:04:05.678Z","provider":"pi-claude-cli","modelId":"claude-haiku-4-5"}"#,
+            r#"{"type":"message","id":"e1","parentId":"e0","timestamp":"2026-01-02T03:04:05.678Z","message":{"role":"user","content":"old question","timestamp":1}}"#,
+            "{\"type\":\"message\",\"id\":\"e2\",\"parentId\":\"e1\",\"timestamp\":\"2026-01-02T03:04:05.678Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"old thought\",\"thinkingSignature\":\"OLD-SIGNATURE\"},{\"type\":\"text\",\"text\":\"old answer\"}],\"api\":\"pi-claude-cli\",\"provider\":\"pi-claude-cli\",\"model\":\"claude-haiku-4-5\",$usage,\"stopReason\":\"stop\",\"timestamp\":2}}",
+        ]
+        std.sys.write_text("$root/old.jsonl", "${std.text.join(lines, "\n")}\n")?
+        let report = app.store.import_pi("$root/old.jsonl", pi_coding_core.PiImportOptions { model: pi_provider.faux_model() })?
+        assert app.switch_session(report.id, 4)
+        assert app.config.provider.is_external() && app.session.model.id == "claude-haiku-4-5" && app.session.model.context_window == 200_000
+        app.send_prompt("new question", 5)
+        assert app.last_assistant_text == "FAKE-REPLY"
+        let log = std.sys.Fs.read_text("$root/log.jsonl")?
+        assert log.contains("\"signature\":\"OLD-SIGNATURE\"") && log.contains("old question") && log.contains("new question")
+        app.stop_session()
+        app.stop_claude()
+    }
+}
+
+test "a user of another provider starts no Claude process but a login check" {
+    provide { ClaudeFeatureHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "claude-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let app = claude_app(root)?
+        app.apply_model_selection("faux", 1)
+        for now_ms in 0..200 {
+            app.poll_claude(now_ms * 50)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert claude_starts(root, "auth") == 1 && claude_starts(root, "version") == 0 && claude_starts(root) == 0
+        app.apply_model_selection(CLAUDE_MODEL, 2)
+        for now_ms in 200..500 {
+            app.poll_claude(now_ms * 50)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert claude_starts(root, "version") == 1
+        app.stop_claude()
+    }
+}

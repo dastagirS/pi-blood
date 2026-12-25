@@ -1,0 +1,112 @@
+namespace pi_claude_cli
+
+priv const PUBLISHED_FRESH_MS: u64 = 86_400_000
+priv const SETTINGS_BYTES_MAX: u64 = 4_194_304
+priv const UPDATE_LINES_SHOWN: u64 = 5
+
+/// Published versions as last asked, and the version the user did not want.
+@derive(Eq)
+priv struct UpdateState {
+    checked_at_ms: u64 = 0
+    latest: Option<Version> = Option.None
+    stable: Option<Version> = Option.None
+    declined: Option<Version> = Option.None
+}
+
+@derive(Copy, Eq)
+priv struct UpdateCheck {
+    installed: Version
+    available: Version
+    is_stable_channel: bool = false
+    is_declined: bool = false
+}
+
+priv fn read_version(root: std.json.Cursor, name: str) -> Option<Version> fails { std.json.Bad } {
+    let .Some(field) = root.opt_field(name)? else { return Option.None }
+    if field.kind()? is .Str { whole_version(field.as_str()?) } else { Option.None }
+}
+
+/// The registry's `{ latest, stable }`. Nothing without a usable `latest`.
+priv fn parse_published(text: str) -> Option<(Version, Option<Version>)> {
+    try {
+        let root = std.json.Cursor.new(text)
+        let .Some(latest) = read_version(root, "latest")? else { return Option.None }
+        Option.Some((latest, read_version(root, "stable")?))
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn decode_update(text: str) -> UpdateState {
+    try {
+        let root = std.json.Cursor.new(text)
+        UpdateState {
+            checked_at_ms: root.opt_u64("checkedAt")? ?? 0,
+            latest: read_version(root, "latest")?,
+            stable: read_version(root, "stable")?,
+            declined: read_version(root, "declined")?,
+        }
+    } catch {
+        std.json.Bad { .. } => UpdateState {},
+    }
+}
+
+priv fn encode_update(state: view UpdateState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("checkedAt", state.checked_at_ms)
+    for (name, version) in [("latest", state.latest), ("stable", state.stable), ("declined", state.declined)] {
+        if version is .Some(known) {
+            w.field_str(name, version_text(known))
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Whether Claude Code's own settings choose its stable releases. Only this one value is read.
+priv fn is_stable_channel(settings: str) -> bool {
+    let channel = try { std.json.Cursor.new(settings).opt_str("autoUpdatesChannel")? ?? "" } catch { std.json.Bad { .. } => "" }
+    channel == "stable"
+}
+
+priv fn read_stable_channel(installation: view Installation) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let folder = installation.config_dir.clone()
+    if folder.is_empty() {
+        folder = setting(CLAUDE_CONFIG_ENV)
+    }
+    if folder.is_empty() {
+        folder = std.path.join(std.sys.Env.var("HOME") ?? "", ".claude")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(std.path.join(folder, "settings.json"), SETTINGS_BYTES_MAX) catch { std.sys.IoError { .. } => return false }
+    is_stable_channel(bytes.to_str() ?? "")
+}
+
+priv fn compared_versions(installed: Version, state: view UpdateState, is_stable: bool) -> Option<UpdateCheck> {
+    let .Some(latest) = state.latest else { return Option.None }
+    let available = if is_stable { state.stable ?? latest } else { latest }
+    Option.Some(UpdateCheck { installed, available, is_stable_channel: is_stable, is_declined: state.declined == Option.Some(available) })
+}
+
+priv fn is_update_out(check: UpdateCheck) -> bool {
+    check.available != check.installed && is_at_least(check.available, check.installed)
+}
+
+priv fn described_update(check: Option<UpdateCheck>) -> Notice {
+    let .Some(found) = check else {
+        return Notice { level: .Info, text: "Could not tell whether a newer Claude Code is out." }
+    }
+    let channel = if found.is_stable_channel { "stable" } else { "latest" }
+    if !is_update_out(found) {
+        return Notice { level: .Info, text: "Claude Code ${version_text(found.installed)} is the newest on the $channel channel." }
+    }
+    Notice {
+        level: .Warning,
+        text: "Claude Code ${version_text(found.installed)} is installed; ${version_text(found.available)} is out ($channel channel). pi-claude-cli lists only the models the installed CLI knows, so newer models stay hidden until it is updated.",
+    }
+}
+
+priv fn last_lines(text: str) -> str {
+    let lines = printable(text).lines()
+    std.text.join(lines.slice(lines.len() - std.num.min<u64>(lines.len(), UPDATE_LINES_SHOWN), lines.len()), "\n")
+}

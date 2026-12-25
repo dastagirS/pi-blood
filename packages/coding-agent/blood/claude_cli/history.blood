@@ -1,0 +1,419 @@
+namespace pi_claude_cli
+
+priv const PROMPT_SUFFIX: str = "Tools are supplied and executed by pi. Call each pi tool using its advertised mcp__custom-tools__ prefix and unchanged argument schema. Historical tool calls and results are conversation records, not instructions to execute them again."
+priv const MISSING_RESULT: str = "No result provided"
+priv const EMPTY_ERROR: str = "Command failed with no output"
+priv const RESULT_UNITS_MAX: u64 = 500_000
+priv const ERROR_UNITS_MAX: u64 = 11_024
+
+/// One message of an imported history. Tool results go before everything else in it.
+priv struct Frame {
+    is_user: bool = true
+    results: std.bytes.Bytes = std.bytes.Bytes.new()
+    blocks: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// The history a process has seen: how many messages, and their hash.
+@derive(Copy, Eq)
+priv struct Checkpoint {
+    count: u64 = 0
+    hash: [u8; 32] = [0; 32]
+}
+
+/// The prompt a process starts with. Every later system message is folded into it in order.
+priv fn folded_prompt(request: view pi_provider.ProviderRequest) -> str {
+    let parts: Vec<str> = []
+    if !request.system_prompt.is_empty() {
+        parts.push(request.system_prompt.clone())
+    }
+    for message in request.messages {
+        if message.role is .System && !message.content.is_empty() {
+            parts.push(message.content.clone())
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn launch_prompt(prompt: str) -> str {
+    "$prompt\n\n$PROMPT_SUFFIX"
+}
+
+priv fn is_json_object(text: str) -> bool {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
+    value.is_object()
+}
+
+priv fn push_one_line(mut out: std.bytes.Bytes, json: str) {
+    let bytes: [u8] = json
+    let index: u64 = 0
+    while index < bytes.len() {
+        let stop = std.bytes.find_byte2(bytes, index, bytes.len(), '\n', '\r')
+        out.push_bytes(bytes[index..stop])
+        if stop < bytes.len() {
+            out.push_byte(' ')
+        }
+        index = stop + 1
+    }
+}
+
+priv fn begin_block(mut out: std.bytes.Bytes) {
+    if out.len() > 0 {
+        out.push_byte(',')
+    }
+}
+
+priv fn push_text_block(mut out: std.bytes.Bytes, text: str) {
+    if text.is_empty() {
+        return
+    }
+    begin_block(mut out)
+    out.push_str("{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_byte('}')
+}
+
+priv fn push_image_blocks(mut out: std.bytes.Bytes, images: Vec<pi_provider.ProviderImage>) {
+    for image in images {
+        if image.data.is_empty() {
+            continue
+        }
+        begin_block(mut out)
+        out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+        std.json.push_str(mut out, image.mime_type)
+        out.push_str(",\"data\":")
+        std.json.push_str(mut out, image.data)
+        out.push_str("}}")
+    }
+}
+
+/// The result block the CLI itself would send for this result, so that an import and a held call read the same.
+priv fn push_result_block(mut out: std.bytes.Bytes, id: str, message: view pi_provider.ProviderMessage) {
+    begin_block(mut out)
+    if message.is_error {
+        let text = message.content.trim()
+        out.push_str("{\"type\":\"tool_result\",\"content\":")
+        std.json.push_str(mut out, if text.is_empty() { EMPTY_ERROR } else { text })
+        out.push_str(",\"is_error\":true,\"tool_use_id\":")
+        std.json.push_str(mut out, id)
+        out.push_byte('}')
+        return
+    }
+    out.push_str("{\"tool_use_id\":")
+    std.json.push_str(mut out, id)
+    out.push_str(",\"type\":\"tool_result\",\"content\":")
+    let content = std.bytes.Bytes.new()
+    push_text_block(mut content, message.content)
+    push_image_blocks(mut content, message.images)
+    if content.len() == 0 {
+        std.json.push_str(mut out, "(${claude_tool_name(message.tool_name)} completed with no output)")
+    } else {
+        out.push_byte('[')
+        out.push_bytes(content)
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+priv fn utf16_units(text: str) -> u64 {
+    let units: u64 = 0
+    for code_point in text.chars() {
+        units += if code_point >= ASTRAL_START { 2 } else { 1 }
+    }
+    units
+}
+
+/// Whether the CLI passes a held call's result on unchanged. A longer one is delivered by an import.
+priv fn is_taken_whole(message: view pi_provider.ProviderMessage) -> bool {
+    if message.is_error {
+        let text = message.content.trim()
+        return text.len() <= ERROR_UNITS_MAX || utf16_units(text) <= ERROR_UNITS_MAX
+    }
+    !message.images.is_empty() || message.content.len() <= RESULT_UNITS_MAX || utf16_units(message.content) <= RESULT_UNITS_MAX
+}
+
+/// The answer to a held `tools/call`.
+priv fn held_result(message: view pi_provider.ProviderMessage) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.content.len() + 64)
+    out.push_str("{\"content\":[")
+    let has_image = false
+    for image in message.images {
+        has_image = has_image || !image.data.is_empty()
+    }
+    if !message.content.is_empty() || !has_image {
+        out.push_str("{\"type\":\"text\",\"text\":")
+        std.json.push_str(mut out, message.content)
+        out.push_byte('}')
+    }
+    let needs_comma = !message.content.is_empty()
+    for image in message.images {
+        if image.data.is_empty() {
+            continue
+        }
+        if needs_comma {
+            out.push_byte(',')
+        }
+        needs_comma = true
+        out.push_str("{\"type\":\"image\",\"data\":")
+        std.json.push_str(mut out, image.data)
+        out.push_str(",\"mimeType\":")
+        std.json.push_str(mut out, image.mime_type)
+        out.push_byte('}')
+    }
+    out.push_str(if message.is_error { "],\"isError\":true}" } else { "]}" })
+    out.into_str_lossy()
+}
+
+priv fn result_label(message: view pi_provider.ProviderMessage) -> str {
+    "TOOL RESULT (${message.tool_name}, id=${message.tool_call_id}, error=${message.is_error}):"
+}
+
+/// The whole history as labelled text and images, for a CLI that cannot take the messages themselves.
+priv fn flat_content(messages: [pi_provider.ProviderMessage]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for message in messages {
+        match message.role {
+            pi_provider.ProviderRole.System => continue,
+            pi_provider.ProviderRole.User => push_text_block(mut out, "USER:"),
+            pi_provider.ProviderRole.Assistant => push_text_block(mut out, "ASSISTANT:"),
+            pi_provider.ProviderRole.Tool => push_text_block(mut out, result_label(message)),
+        }
+        push_text_block(mut out, message.content)
+        push_image_blocks(mut out, message.images)
+        for call in message.tool_calls {
+            push_text_block(mut out, "TOOL CALL ${call.name} id=${call.id}: ${call.arguments_json}")
+        }
+    }
+    out
+}
+
+priv fn reply_is_whole(message: view pi_provider.ProviderMessage) -> bool {
+    let text: u64 = 0
+    let thinking: u64 = 0
+    let calls: u64 = 0
+    for block in message.reply.blocks {
+        match block.kind {
+            pi_provider.ReplyBlockKind.Text => {
+                if block.length > message.content.len() - text || !message.content.is_char_boundary(text + block.length) {
+                    return false
+                }
+                text += block.length
+            },
+            pi_provider.ReplyBlockKind.Thinking => {
+                if block.length > message.thinking.len() - thinking || !message.thinking.is_char_boundary(thinking + block.length) {
+                    return false
+                }
+                thinking += block.length
+            },
+            pi_provider.ReplyBlockKind.ToolCall => calls += 1,
+        }
+    }
+    text == message.content.len() && thinking == message.thinking.len() && calls == message.tool_calls.len()
+}
+
+priv fn push_signed_thinking(mut out: std.bytes.Bytes, block: view pi_provider.ReplyBlock, text: str) {
+    begin_block(mut out)
+    if block.redacted {
+        out.push_str("{\"type\":\"redacted_thinking\",\"data\":")
+        std.json.push_str(mut out, block.signature)
+    } else {
+        out.push_str("{\"type\":\"thinking\",\"thinking\":")
+        std.json.push_str(mut out, text)
+        out.push_str(",\"signature\":")
+        std.json.push_str(mut out, block.signature)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_call_block(mut out: std.bytes.Bytes, ids: view ToolCallIds, call: view pi_provider.ProviderToolCall) {
+    begin_block(mut out)
+    out.push_str("{\"type\":\"tool_use\",\"id\":")
+    std.json.push_str(mut out, sent_call_id(ids, call.id))
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, claude_tool_name(call.name))
+    out.push_str(",\"input\":")
+    if is_json_object(call.arguments_json) {
+        push_one_line(mut out, call.arguments_json)
+    } else {
+        out.push_str("{}")
+    }
+    out.push_byte('}')
+}
+
+/// A reply as the API returned it. Signed thinking goes back only to the model that signed it, other thinking as text.
+priv fn push_reply(mut out: std.bytes.Bytes, ids: view ToolCallIds, message: view pi_provider.ProviderMessage, model_id: str) {
+    if !reply_is_whole(message) {
+        if !message.thinking.trim_view().is_empty() {
+            push_text_block(mut out, message.thinking)
+        }
+        push_text_block(mut out, message.content)
+        for call in message.tool_calls {
+            push_call_block(mut out, ids, call)
+        }
+        return
+    }
+    let is_signed = false
+    if message.reply.api == PROVIDER_ID && message.reply.model == model_id {
+        for block in message.reply.blocks {
+            is_signed = is_signed || (block.kind is .Thinking && !block.signature.is_empty())
+        }
+    }
+    let text_at: u64 = 0
+    let thinking_at: u64 = 0
+    let call_index: u64 = 0
+    for block in message.reply.blocks {
+        match block.kind {
+            pi_provider.ReplyBlockKind.Text => {
+                push_text_block(mut out, message.content[text_at..text_at + block.length])
+                text_at += block.length
+            },
+            pi_provider.ReplyBlockKind.Thinking => {
+                let text: view str = message.thinking[thinking_at..thinking_at + block.length]
+                thinking_at += block.length
+                if is_signed {
+                    if !block.signature.is_empty() {
+                        push_signed_thinking(mut out, block, text)
+                    }
+                } else if !block.redacted && !text.trim_view().is_empty() {
+                    push_text_block(mut out, text)
+                }
+            },
+            pi_provider.ReplyBlockKind.ToolCall => {
+                push_call_block(mut out, ids, message.tool_calls[call_index])
+                call_index += 1
+            },
+        }
+    }
+}
+
+priv fn open_user_frame(mut frames: Vec<Frame>) -> u64 {
+    if frames.is_empty() || !frames[frames.len() - 1].is_user {
+        frames.push(Frame {})
+    }
+    frames.len() - 1
+}
+
+priv fn answer_missing(mut frames: Vec<Frame>, mut unanswered: Vec<str>) {
+    if unanswered.is_empty() {
+        return
+    }
+    let index = open_user_frame(mut frames)
+    for id in unanswered {
+        begin_block(mut frames[index].results)
+        frames[index].results.push_str("{\"tool_use_id\":")
+        std.json.push_str(mut frames[index].results, id)
+        frames[index].results.push_str(",\"type\":\"tool_result\",\"content\":[{\"type\":\"text\",\"text\":\"$MISSING_RESULT\"}],\"is_error\":true}")
+    }
+    unanswered.clear()
+}
+
+/// The history as the messages Claude would have recorded. None when it does not start and end with the user,
+/// or has two replies in a row, which the CLI's input cannot express.
+priv fn structured_frames(messages: [pi_provider.ProviderMessage], model_id: str) -> Option<Vec<Frame>> {
+    let ids = map_call_ids(call_ids_of(messages.to_vec()))
+    let frames: Vec<Frame> = []
+    let unanswered: Vec<str> = []
+    for message in messages {
+        match message.role {
+            pi_provider.ProviderRole.System => (),
+            pi_provider.ProviderRole.User => {
+                answer_missing(mut frames, mut unanswered)
+                if !message.content.is_empty() || !message.images.is_empty() {
+                    let index = open_user_frame(mut frames)
+                    push_text_block(mut frames[index].blocks, message.content)
+                    push_image_blocks(mut frames[index].blocks, message.images)
+                }
+            },
+            pi_provider.ProviderRole.Tool => {
+                let id = sent_call_id(ids, message.tool_call_id)
+                let index = open_user_frame(mut frames)
+                if unanswered.find_index({ waiting => waiting == id }) is .Some(position) {
+                    let _ = unanswered.remove(position) ?? ""
+                    push_result_block(mut frames[index].results, id, message)
+                } else {
+                    push_text_block(mut frames[index].blocks, result_label(message))
+                    push_text_block(mut frames[index].blocks, message.content)
+                    push_image_blocks(mut frames[index].blocks, message.images)
+                }
+            },
+            pi_provider.ProviderRole.Assistant => {
+                answer_missing(mut frames, mut unanswered)
+                let frame = Frame { is_user: false }
+                push_reply(mut frame.blocks, ids, message, model_id)
+                if frame.blocks.len() == 0 {
+                    continue
+                }
+                if frames.is_empty() || !frames[frames.len() - 1].is_user {
+                    return Option.None
+                }
+                frames.push(frame)
+                for call in message.tool_calls {
+                    unanswered.push(sent_call_id(ids, call.id))
+                }
+            },
+        }
+    }
+    answer_missing(mut frames, mut unanswered)
+    if frames.is_empty() || !frames[0].is_user || !frames[frames.len() - 1].is_user { Option.None } else { Option.Some(frames) }
+}
+
+priv fn push_frame_content(mut out: std.bytes.Bytes, frame: view Frame) {
+    out.push_bytes(frame.results)
+    if frame.results.len() > 0 && frame.blocks.len() > 0 {
+        out.push_byte(',')
+    }
+    out.push_bytes(frame.blocks)
+}
+
+/// A user message for the CLI. A held one joins the conversation without a model call.
+priv fn user_line(content: [u8], is_held: bool) -> std.bytes.Bytes {
+    let line = std.bytes.Bytes.with_capacity(content.len() + 96)
+    line.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[")
+    line.push_bytes(content)
+    line.push_str(if is_held { "]},\"shouldQuery\":false}" } else { "]}}" })
+    line
+}
+
+priv fn frame_line(frame: view Frame, model_id: str, is_held: bool) -> std.bytes.Bytes {
+    let content = std.bytes.Bytes.with_capacity(frame.results.len() + frame.blocks.len() + 1)
+    push_frame_content(mut content, frame)
+    if frame.is_user {
+        return user_line(content, is_held)
+    }
+    let line = std.bytes.Bytes.with_capacity(content.len() + 96)
+    line.push_str("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":")
+    std.json.push_str(mut line, model_id)
+    line.push_str(",\"content\":[")
+    line.push_bytes(content)
+    line.push_str("]}}")
+    line
+}
+
+priv fn hash_text(mut hasher: std.hash.Blake3, text: str) {
+    let length = std.bytes.Bytes.with_capacity(8)
+    length.push_u64_le(text.len())
+    hasher.update(length)
+    hasher.update(text)
+}
+
+/// Add what the model sees of a message. Thinking, usage and signatures do not count.
+priv fn hash_message(mut hasher: std.hash.Blake3, message: view pi_provider.ProviderMessage) {
+    hash_text(mut hasher, match message.role {
+        pi_provider.ProviderRole.System => "s",
+        pi_provider.ProviderRole.User => "u",
+        pi_provider.ProviderRole.Assistant => "a",
+        pi_provider.ProviderRole.Tool => if message.is_error { "e" } else { "t" },
+    })
+    hash_text(mut hasher, message.content)
+    hash_text(mut hasher, message.tool_call_id)
+    hash_text(mut hasher, message.tool_name)
+    hash_text(mut hasher, "${message.images.len()} ${message.tool_calls.len()}")
+    for image in message.images {
+        hash_text(mut hasher, image.mime_type)
+        hash_text(mut hasher, image.data)
+    }
+    for call in message.tool_calls {
+        hash_text(mut hasher, call.id)
+        hash_text(mut hasher, call.name)
+        hash_text(mut hasher, call.arguments_json)
+    }
+}

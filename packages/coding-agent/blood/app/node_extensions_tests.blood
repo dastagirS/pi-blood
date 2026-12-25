@@ -1,0 +1,123 @@
+namespace pi_coding_agent
+
+priv const NODE_TEST_PI: str = "agent/install/releases/1/node_modules/@earendil-works/pi-coding-agent"
+priv const NODE_TEST_GUARD: str = r#"exports.default = (pi) => {
+	pi.on("tool_call", (event) => {
+		if (event.toolName === "bash" && event.input.command === "forbidden") return { block: true, reason: "guard says no" };
+		if (event.toolName === "bash" && event.input.command === "echo first") event.input.command = "echo changed";
+		if (event.toolName === "edit") return { block: true, reason: JSON.stringify(event.input) };
+	});
+	pi.on("tool_result", (event) => {
+		const text = event.content[0].text;
+		if (text.includes("die")) process.exit(4);
+		return text.includes("secret") ? { content: [{ type: "text", text: "hidden" }] } : undefined;
+	});
+	pi.on("context_with_system", (event) => ({ messages: [...event.messages, { role: "system", content: "", sections: { rules: "Rule from an extension." } }] }));
+};
+"#
+priv const NODE_TEST_TOOLS: str = r#"exports.default = (pi) => {
+	const tool = (name) => pi.registerTool({ name, description: name + " of an extension", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: name + " ran" }] }) });
+	tool("read");
+	tool("own");
+	pi.registerTool({ name: "picture", description: "picture", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: "die" }, { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] }) });
+	pi.registerCommand("twin", { description: "one", handler: async () => {} });
+	pi.registerCommand("session", { description: "clash", handler: async () => {} });
+};
+"#
+
+priv fn node_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn node_app(root: str, search_path: str, files: Vec<(str, str)>) -> CodingApp needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    node_put("$root/agent/install/current-version", "1\n")?
+    node_put("$root/$NODE_TEST_PI/package.json", "{\"name\":\"@earendil-works/pi-coding-agent\",\"version\":\"1.0.0\"}")?
+    node_put("$root/$NODE_TEST_PI/node_modules/jiti/package.json", "{\"name\":\"jiti\",\"main\":\"lib/jiti.cjs\"}")?
+    node_put("$root/$NODE_TEST_PI/node_modules/jiti/lib/jiti.cjs", "")?
+    node_put("$root/$NODE_TEST_PI/node_modules/jiti/dist/babel.cjs", "module.exports = ({ source }) => (source.includes(\"syntax error\") ? { error: new Error(\"Unexpected token\") } : { code: source });")?
+    node_put("$root/$NODE_TEST_PI/../pi-ai/dist/utils/validation.js", "exports.validateToolArguments = (tool, call) => call.arguments;")?
+    for (name, text) in files { node_put("$root/agent/extensions/$name", text)? }
+    let app = mcp_app(root, search_path, "")?
+    app.config.auto_approve = true
+    app.start_node_extensions("startup")
+    app
+}
+
+priv fn node_call(mut app: CodingApp, name: str, arguments: str) -> str needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let _ = call_mcp(mut app, name, arguments, "")
+    last_result(app).output
+}
+
+test "listening extensions block, change and hide, and a dead one withholds the result" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("guard.js", NODE_TEST_GUARD)])?
+        assert node_call(mut app, "run_command", "{\"command\":\"forbidden\"}") == "guard says no"
+        assert node_call(mut app, "run_command", "{\"command\":\"echo first\"}").contains("changed")
+        assert node_call(mut app, "run_command", "{\"command\":\"echo secret\"}") == "hidden"
+        assert node_call(mut app, "edit", "{\"path\":\"a\",\"old_text\":\"b\",\"new_text\":\"c\"}") == "{\"path\":\"a\",\"edits\":[{\"oldText\":\"b\",\"newText\":\"c\"}]}"
+        assert app.prepare_node_request().is_none()
+        let prompt = "base"
+        app.add_node_context(mut prompt)
+        assert prompt == "base\n\nRule from an extension."
+        let withheld = node_call(mut app, "run_command", "{\"command\":\"echo die\"}")
+        assert withheld.starts_with("The output was withheld") && last_result(app).is_error
+        app.stop_node_extensions()
+    }
+}
+
+test "extension tools replace built-in ones and ask like them" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("a.js", NODE_TEST_TOOLS), ("b.js", NODE_TEST_TOOLS)])?
+        assert app.wait_for_node_extensions().is_none()
+        assert [spec.description.clone() for spec in app.turn_tools() if spec.name == "read"] == ["read of an extension"]
+        assert [command.invocation.clone() for command in app.node_extensions_feature.commands] == ["twin:1", "session:1", "twin:2", "session:2"]
+        assert node_call(mut app, "read", "{}") == "read ran"
+        app.config.auto_approve = false
+        assert !call_mcp(mut app, "own", "{}", "n") || last_result(app).output == "Tool call denied by user"
+        assert call_mcp(mut app, "own", "{}", "y") && last_result(app).output == "own ran"
+        app.stop_node_extensions()
+        assert [spec.description.clone() for spec in app.turn_tools() if spec.name == "read"] != ["read of an extension"]
+    }
+}
+
+test "a withheld result keeps the images of an extension tool back too" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("guard.js", NODE_TEST_GUARD), ("tools.js", NODE_TEST_TOOLS)])?
+        assert node_call(mut app, "picture", "{}").starts_with("The output was withheld")
+        assert app.session.messages[app.session.messages.len() - 1].images.is_empty()
+        app.stop_node_extensions()
+    }
+}
+
+test "a broken extension stops tools and requests" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("bad.js", "syntax error")])?
+        assert node_call(mut app, "run_command", "{\"command\":\"echo ran\"}").contains("bad.js could not be loaded")
+        assert app.prepare_node_request() is .Some(refused) && refused.status is .Failed && refused.error_message.starts_with("Nothing was sent")
+        app.stop_node_extensions()
+    }
+}
+
+test "without extensions there is no process and no file" {
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-app")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), "", [])?
+        assert app.node_extensions_feature.handle == 0 && app.prepare_node_request().is_none()
+        assert !std.sys.Fs.exists("${folder.path()}/agent/cache")?
+        assert app.turn_tools().len() == pi_agent_tools.tool_specs().len()
+    }
+}

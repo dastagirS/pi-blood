@@ -1,0 +1,356 @@
+namespace pi_claude_cli
+
+priv const START_DELAY_MS: u64 = 2_000
+priv const LOGIN_FILE: str = "auth-status"
+priv const MODELS_FILE: str = "models"
+priv const UPDATE_FILE: str = "cli-update"
+priv const NO_MODELS: str = "Claude Code could not be asked for your account's models; pi-claude-cli keeps the list it had. `/pi-claude-cli-status` shows what it finds."
+
+@derive(Copy, Eq)
+priv enum JobKind { Login, Version, Models, ConfirmModels, Published, Describe, Offer, Update, Verify }
+
+@derive(Copy, Eq)
+priv struct Job {
+    kind: JobKind
+    is_requested: bool = false
+}
+
+/// An update to ask the user about.
+@derive(Eq)
+pub struct UpdateOffer {
+    pub text: str = ""
+    pub is_requested: bool = false
+}
+
+/// The Claude Code CLI as a provider: its processes, login, models and version. It must end in `ClaudeClient.close`.
+pub struct ClaudeClient {
+    priv installation: Installation
+    priv program: str = ""
+    priv version: Option<Version> = Option.None
+    priv login: LoginStatus = LoginStatus {}
+    priv list: ModelList = ModelList {}
+    priv first_answer: Vec<pi_provider.ModelSpec> = Vec.new<pi_provider.ModelSpec>()
+    priv update: UpdateState = UpdateState {}
+    priv replaced_version: Option<Version> = Option.None
+    priv registry_url: str = REGISTRY_URL
+    priv jobs: Vec<Job> = Vec.new<Job>()
+    priv current: Option<Job> = Option.None
+    priv start_at_ms: Option<u64> = Option.None
+    priv is_used: bool = false
+    priv offer: Option<UpdateOffer> = Option.None
+    priv notices: Vec<Notice> = Vec.new<Notice>()
+    priv has_changed: bool = false
+    priv prompt_folder: str = ""
+    priv prompt_files: Vec<str> = Vec.new<str>()
+    priv pool: Pool
+    priv probes: Vec<Probe>
+    priv fetches: Vec<Fetch>
+}
+
+/// Reads what earlier starts kept. Starts no process.
+pub fn ClaudeClient.new() -> ClaudeClient needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let installation = read_installation()
+    let program = find_program(installation) ?? ""
+    let login = decode_login(read_state(state_file(LOGIN_FILE, installation)), wall_ms())
+    let list = decode_list(read_state(state_file(MODELS_FILE, installation)), catalog_specs()) ?? ModelList {}
+    let update = decode_update(read_state(state_file(UPDATE_FILE, installation)))
+    ClaudeClient { installation, program, login, list, update, pool: new_pool(), probes: Vec.new_linear(), fetches: Vec.new_linear() }
+}
+
+/// The provider for the app's model list. Without an installed and logged in CLI its models are hidden.
+pub fn ClaudeClient.provider(client: view ClaudeClient) -> pi_provider.ExternalProvider {
+    pi_provider.ExternalProvider {
+        id: PROVIDER_ID,
+        models: external_models(if client.list.models.is_empty() { catalog_specs() } else { client.list.models }),
+        is_configured: !client.program.is_empty() && client.login.state != .LoggedOut,
+        is_subscription: !client.login.plan.is_empty(),
+    }
+}
+
+pub fn ClaudeClient.take_changed(mut client: ClaudeClient) -> bool {
+    std.mem.replace(mut client.has_changed, false)
+}
+
+pub fn ClaudeClient.take_notices(mut client: ClaudeClient) -> Vec<Notice> {
+    std.mem.replace(mut client.notices, [])
+}
+
+pub fn ClaudeClient.offer(client: view ClaudeClient) -> Option<UpdateOffer> {
+    client.offer.clone()
+}
+
+/// Check the CLI in the background, a moment later. While the provider is not used, only a login older than a day is asked for.
+/// The first use also checks version, models and updates. Does nothing without an installed CLI.
+pub fn ClaudeClient.check_later(mut client: ClaudeClient, is_used: bool, now_ms: u64) {
+    if client.program.is_empty() || (!is_used && client.login.checked_at_ms > 0) {
+        return
+    }
+    client.is_used = is_used
+    client.start_at_ms = Option.Some(now_ms + START_DELAY_MS)
+}
+
+/// Whether the checks of a provider in use were started.
+pub fn ClaudeClient.is_checked(client: view ClaudeClient) -> bool {
+    client.is_used
+}
+
+pub fn ClaudeClient.request_status(mut client: ClaudeClient) {
+    client.jobs.append_move([Job { kind: .Login, is_requested: true }, Job { kind: .Version }, Job { kind: .Published, is_requested: true }, Job { kind: .Describe }])
+}
+
+pub fn ClaudeClient.request_models(mut client: ClaudeClient) {
+    client.jobs.append_move([Job { kind: .Version }, Job { kind: .Models, is_requested: true }])
+}
+
+pub fn ClaudeClient.request_update(mut client: ClaudeClient) {
+    client.jobs.append_move([Job { kind: .Version }, Job { kind: .Published, is_requested: true }, Job { kind: .Offer, is_requested: true }])
+}
+
+/// Take the user's answer to the offer. Only a yes runs `claude update`.
+pub fn ClaudeClient.answer_offer(mut client: ClaudeClient, is_accepted: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if client.offer.is_none() {
+        return
+    }
+    client.offer = Option.None
+    let .Some(check) = client.update_check() else { return }
+    if is_accepted {
+        client.notices.push(Notice { text: "Updating Claude Code to ${version_text(check.available)}…" })
+        client.jobs.push(Job { kind: .Update, is_requested: true })
+        return
+    }
+    client.update.declined = Option.Some(check.available)
+    let _ = write_state(state_file(UPDATE_FILE, client.installation), encode_update(client.update))
+    client.notices.push(Notice { text: "Claude Code ${version_text(check.available)} skipped. Run /pi-claude-cli-update or `claude update` to update later." })
+}
+
+/// Retire waiting processes, because the history they know was replaced.
+pub fn ClaudeClient.forget_history(mut client: ClaudeClient) needs { std.sys.Process, std.sys.Clock } {
+    retire_parked(mut client.pool, clock_ms())
+}
+
+/// Answers what waiting processes ask and moves ending ones on, also while a tool runs.
+pub fn ClaudeClient.pump(mut client: ClaudeClient) needs { std.sys.Process, std.sys.Clock } {
+    pump_pool(mut client.pool, clock_ms())
+}
+
+/// Ids of all running CLI processes that serve or served model calls.
+pub fn ClaudeClient.process_ids(client: view ClaudeClient) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for index in 0..client.pool.parked.len_linear() {
+        ids.push(client.pool.parked[index].children[0].pid().to_u64())
+    }
+    for index in 0..client.pool.closing.len_linear() {
+        ids.push(client.pool.closing[index].children[0].pid().to_u64())
+    }
+    ids
+}
+
+priv fn ClaudeClient.update_check(client: view ClaudeClient) -> Option<UpdateCheck> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(installed) = client.version else { return Option.None }
+    compared_versions(installed, client.update, read_stable_channel(client.installation))
+}
+
+/// Moves waiting processes and background checks forward. Never waits.
+pub fn ClaudeClient.poll(mut client: ClaudeClient, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    client.pump()
+    if client.start_at_ms is .Some(start_at_ms) && now_ms >= start_at_ms {
+        client.start_at_ms = Option.None
+        client.jobs.push(Job { kind: .Login })
+        if client.is_used {
+            client.jobs.append_move([Job { kind: .Version }, Job { kind: .Models }, Job { kind: .Published }, Job { kind: .Offer }])
+        }
+    }
+    let .Some(job) = client.current else {
+        if !client.jobs.is_empty() {
+            let next = client.jobs.remove(0) catch { std.NotFound { .. } => return }
+            client.start_job(next)
+        }
+        return
+    }
+    if client.probes.len_linear() > 0 {
+        if pump_probe(mut client.probes[0], clock_ms(), 0) {
+            let probe = client.probes.pop_linear() catch { std.NotFound { .. } => return }
+            client.current = Option.None
+            client.finish_probe(job, release_probe(move probe))
+        }
+    } else if client.fetches.len_linear() > 0 {
+        if pump_fetch(mut client.fetches[0], clock_ms()) {
+            let fetch = client.fetches.pop_linear() catch { std.NotFound { .. } => return }
+            client.current = Option.None
+            client.take_published(release_fetch(move fetch))
+        }
+    } else {
+        client.current = Option.None
+    }
+}
+
+priv fn ClaudeClient.start_job(mut client: ClaudeClient, job: Job) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    find_cli(mut client)
+    let kind: Option<ProbeKind> = match job.kind {
+        JobKind.Login => Option.Some(ProbeKind.Login),
+        JobKind.Version | JobKind.Verify => Option.Some(ProbeKind.Version),
+        JobKind.Models | JobKind.ConfirmModels => Option.Some(ProbeKind.Models),
+        JobKind.Update => Option.Some(ProbeKind.Update),
+        JobKind.Published => {
+            client.start_published(job.is_requested)
+            return
+        },
+        JobKind.Describe => {
+            client.notices.push(described_update(client.update_check()))
+            return
+        },
+        JobKind.Offer => {
+            client.offer_update(job.is_requested)
+            return
+        },
+    }
+    let .Some(wanted) = kind else { return }
+    if job.kind == .Models && !job.is_requested && (is_offline() || client.version.is_none() || is_list_fresh(client.list, client.known_version(), wall_ms())) {
+        return
+    }
+    let started: Option<Probe> = if client.program.is_empty() { Option.None } else { start_probe(client.installation, client.program, wanted, clock_ms()) }
+    match move started {
+        Option.Some(probe) => {
+            client.probes.push_linear(move probe)
+            client.current = Option.Some(job)
+        },
+        Option.None => client.finish_probe(job, ProbeResult {}),
+    }
+}
+
+priv fn find_cli(mut client: ClaudeClient) needs { std.sys.Env, std.sys.Fs } {
+    let program = find_program(client.installation) ?? ""
+    if program != client.program {
+        client.program = program
+        client.version = Option.None
+        client.has_changed = true
+    }
+}
+
+priv fn ClaudeClient.known_version(client: view ClaudeClient) -> str {
+    if client.version is .Some(version) { version_text(version) } else { "" }
+}
+
+priv fn ClaudeClient.finish_probe(mut client: ClaudeClient, job: Job, result: ProbeResult) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match job.kind {
+        JobKind.Login => {
+            if !client.program.is_empty() {
+                let status = parse_login(result.output, wall_ms())
+                client.has_changed = client.has_changed || status.state != client.login.state || status.plan != client.login.plan
+                client.login = status
+                let _ = write_state(state_file(LOGIN_FILE, client.installation), encode_login(client.login))
+            }
+            if job.is_requested {
+                client.notices.push(described_login(!client.program.is_empty(), client.login))
+            }
+        },
+        JobKind.Version => client.version = find_version(result.output),
+        JobKind.Models | JobKind.ConfirmModels => client.take_models(job, answered_models(result.output) ?? []),
+        JobKind.Update => {
+            client.replaced_version = client.version
+            if result.is_ok {
+                client.jobs.insert(0, Job { kind: .Verify, is_requested: true }) catch { std.NotFound { .. } => () }
+            } else {
+                client.report_failed_update("${result.output}\n${result.errors}")
+            }
+        },
+        JobKind.Verify => {
+            client.version = find_version(result.output)
+            if client.version == client.replaced_version {
+                client.report_failed_update("")
+                return
+            }
+            client.forget_history()
+            client.notices.push(Notice { text: "Claude Code updated to ${client.known_version()}." })
+            client.jobs.insert(0, Job { kind: .Models, is_requested: true }) catch { std.NotFound { .. } => () }
+        },
+        _ => (),
+    }
+}
+
+priv fn ClaudeClient.report_failed_update(mut client: ClaudeClient, output: str) {
+    let old = if client.replaced_version is .Some(version) { " ${version_text(version)}" } else { "" }
+    let shown = last_lines(output)
+    client.notices.push(Notice { level: .Error, text: "`claude update` did not update Claude Code$old. Run it in a terminal to see why.${if shown.is_empty() { "" } else { "\n$shown" }}" })
+}
+
+/// Take an answer to the model question. One that changes the list is asked for again, because the CLI answers from caches it fills later.
+priv fn ClaudeClient.take_models(mut client: ClaudeClient, job: Job, account: Vec<AccountModel>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let answered = account_specs(catalog_specs(), account)
+    let is_second = job.kind == .ConfirmModels
+    if is_second {
+        let first = std.mem.replace(mut client.first_answer, [])
+        if answered.is_empty() {
+            answered = first
+        }
+    }
+    if answered.is_empty() || client.version.is_none() {
+        if job.is_requested {
+            client.notices.push(Notice { level: .Warning, text: NO_MODELS })
+        }
+        return
+    }
+    let is_known = !client.list.models.is_empty() && client.list.version == client.known_version() && same_ids(answered, client.list.models)
+    if !is_second && !is_known {
+        client.first_answer = answered
+        client.jobs.insert(0, Job { kind: .ConfirmModels, is_requested: job.is_requested }) catch { std.NotFound { .. } => () }
+        return
+    }
+    client.list = merged_list(client.list, answered, client.known_version(), wall_ms())
+    client.has_changed = true
+    let _ = write_state(state_file(MODELS_FILE, client.installation), encode_list(client.list))
+    if job.is_requested {
+        client.notices.push(Notice { text: described_list(client.list) })
+    }
+}
+
+priv fn ClaudeClient.start_published(mut client: ClaudeClient, is_requested: bool) needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let now_ms = wall_ms()
+    let is_fresh = client.update.latest.is_some() && now_ms >= client.update.checked_at_ms && now_ms - client.update.checked_at_ms < PUBLISHED_FRESH_MS
+    if is_offline() || client.version.is_none() || (is_fresh && !is_requested) {
+        return
+    }
+    match move start_fetch(client.registry_url, clock_ms()) {
+        Option.Some(fetch) => {
+            client.fetches.push_linear(move fetch)
+            client.current = Option.Some(Job { kind: .Published, is_requested })
+        },
+        Option.None => (),
+    }
+}
+
+priv fn ClaudeClient.take_published(mut client: ClaudeClient, text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(published) = parse_published(text) else { return }
+    client.update.latest = Option.Some(published.0)
+    client.update.stable = published.1
+    client.update.checked_at_ms = wall_ms()
+    let _ = write_state(state_file(UPDATE_FILE, client.installation), encode_update(client.update))
+}
+
+priv fn ClaudeClient.offer_update(mut client: ClaudeClient, is_requested: bool) needs { std.sys.Env, std.sys.Fs } {
+    let check = client.update_check()
+    let is_out = check is .Some(found) && is_update_out(found)
+    if is_out {
+        if is_requested || !(check is .Some(found) && found.is_declined) {
+            client.offer = Option.Some(UpdateOffer { text: described_update(check).text, is_requested })
+        }
+    } else if is_requested {
+        client.notices.push(described_update(check))
+    }
+}
+
+/// Ends every process and removes temporary files. Asks first and kills what is left after a few seconds.
+pub fn ClaudeClient.close(move client: ClaudeClient) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    remove_prompts(mut client)
+    if !client.prompt_folder.is_empty() {
+        std.sys.Fs.remove_tree(client.prompt_folder) catch { std.sys.IoError { .. } => () }
+    }
+    let ClaudeClient { pool, probes, fetches, .. } = move client
+    Vec.drain_with(move probes) { move probe =>
+        let _ = release_probe(move probe)
+    }
+    Vec.drain_with(move fetches) { move fetch =>
+        let _ = release_fetch(move fetch)
+    }
+    close_pool(move pool)
+}

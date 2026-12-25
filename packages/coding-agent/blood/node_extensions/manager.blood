@@ -1,0 +1,538 @@
+namespace pi_node_extensions
+
+priv const CRASHES_MAX: u64 = 3
+priv const IDLE_STOP_NS: u64 = 300_000_000_000
+priv const CLOSING_LIMIT_NS: u64 = 2_000_000_000
+priv const MESSAGES_PER_PUMP_MAX: u64 = 256
+priv const CALLS_MAX: u64 = 64
+priv const PING_AFTER_NS: u64 = 1_000_000_000
+priv const EVENT_SILENCE_MAX_NS: u64 = 15_000_000_000
+priv const CANCEL_SILENCE_MAX_NS: u64 = 1_000_000_000
+priv const SHUTDOWN_ROUNDS_MAX: u64 = 400
+priv const SHUTDOWN_STEP_NS: u64 = 10_000_000
+
+pub enum Readiness {
+    Ready,
+    Loading,
+    Blocked { reason: str },
+}
+
+pub enum ExtensionEvent {
+    Ask { ask: u64, extension: u64, name: str, params_json: str },
+    Tell { extension: u64, name: str, params_json: str },
+    Progress { call: u64, text: str },
+    Done { call: u64, result_json: str, error: str },
+    Dismiss { ask: u64 },
+    Greeted { result_json: str, error: str },
+    Changed,
+}
+
+@derive(Copy, Eq)
+priv enum GroupKind { Scan, Listeners, Single }
+
+priv struct Slot {
+    file: ExtensionFile
+    info: Option<ExtensionInfo> = Option.None
+}
+
+priv struct Group {
+    kind: GroupKind
+    members: Vec<u64>
+    hosts: Vec<Host> = Vec.new_linear()
+    crashes: u64 = 0
+    problem: str = ""
+    used_ns: u64 = 0
+    heard_ns: u64 = 0
+    pinged_ns: Option<u64> = Option.None
+    greeting: Option<u64> = Option.None
+    is_greeted: bool = false
+    is_doubted: bool = false
+    loading: Option<u64> = Option.None
+    closing_call: Option<u64> = Option.None
+    closing_deadline_ns: Option<u64> = Option.None
+}
+
+priv struct ActiveCall {
+    id: u64
+    group: u64
+    name: str
+    params_json: str
+    host_id: Option<u64> = Option.None
+}
+
+@derive(Copy)
+priv struct OpenAsk {
+    id: u64
+    group: u64
+    host_id: u64
+}
+
+/// The TypeScript and JavaScript extensions of one session. It owns processes, so it must end in `NodeExtensions.shutdown`.
+pub struct NodeExtensions {
+    priv settings: HostSettings
+    priv slots: Vec<Slot>
+    priv groups: Vec<Group>
+    priv calls: Vec<ActiveCall> = []
+    priv asks: Vec<OpenAsk> = []
+    priv events: Vec<ExtensionEvent> = []
+    priv last_id: u64 = 0
+    priv is_grouped: bool = false
+    priv start_reason: str = "startup"
+    priv is_closing: bool = false
+}
+
+/// Recalls what is known about `files`. Processes start in `pump`.
+/// `reason` is what the listening extensions get with `session_start`.
+pub fn NodeExtensions.new(settings: HostSettings, files: Vec<ExtensionFile>, reason: str) -> NodeExtensions needs { std.sys.Fs } {
+    let slots = [Slot { file: file.clone(), info: recall(settings.cache_folder, file.path) } for file in files]
+    let unknown: Vec<u64> = []
+    for index in 0..slots.len() {
+        if slots[index].info.is_none() { unknown.push(index) }
+    }
+    let groups: Vec<Group> = Vec.new_linear()
+    if !unknown.is_empty() { groups.push_linear(Group { kind: GroupKind.Scan, members: unknown }) }
+    NodeExtensions { settings: settings.clone(), slots, groups, start_reason: reason.clone() }
+}
+
+priv fn group_extensions(mut manager: NodeExtensions) {
+    let listeners: Vec<u64> = []
+    let singles: Vec<u64> = []
+    for index in 0..manager.slots.len() {
+        if manager.slots[index].info is .Some(info) && info.error.is_empty() {
+            if info.listens() { listeners.push(index) } else { singles.push(index) }
+        }
+    }
+    if !listeners.is_empty() { manager.groups.push_linear(Group { kind: GroupKind.Listeners, members: listeners }) }
+    for index in singles { manager.groups.push_linear(Group { kind: GroupKind.Single, members: [index] }) }
+    manager.is_grouped = true
+}
+
+priv fn has_calls(manager: view NodeExtensions, group: u64) -> bool {
+    for call in manager.calls {
+        if call.group == group { return true }
+    }
+    false
+}
+
+/// Whether tools may run and requests may be sent. Extensions that listen can block or hide things, so nothing goes past them.
+pub fn NodeExtensions.readiness(manager: view NodeExtensions) -> Readiness {
+    for slot in manager.slots {
+        if slot.info is .Some(info) && !info.error.is_empty() {
+            return Readiness.Blocked { reason: "Extension ${slot.file.path} could not be loaded: ${info.error}" }
+        }
+    }
+    if manager.is_closing { return Readiness.Loading }
+    let is_ready = manager.is_grouped
+    for index in 0..manager.groups.len_linear() {
+        let group: view Group = manager.groups[index]
+        if group.kind is .Single { continue }
+        if !group.problem.is_empty() { return Readiness.Blocked { reason: group.problem.clone() } }
+        is_ready = is_ready && group.kind is .Listeners && group.is_greeted
+    }
+    if is_ready { Readiness.Ready } else { Readiness.Loading }
+}
+
+pub fn NodeExtensions.file(manager: view NodeExtensions, extension: u64) -> Option<ExtensionFile> {
+    if extension < manager.slots.len() { Option.Some(manager.slots[extension].file.clone()) } else { Option.None }
+}
+
+pub fn NodeExtensions.info(manager: view NodeExtensions, extension: u64) -> Option<ExtensionInfo> {
+    if extension < manager.slots.len() { manager.slots[extension].info.clone() } else { Option.None }
+}
+
+pub fn NodeExtensions.count(manager: view NodeExtensions) -> u64 { manager.slots.len() }
+
+pub fn NodeExtensions.take_events(mut manager: NodeExtensions) -> Vec<ExtensionEvent> { std.mem.replace(mut manager.events, []) }
+
+priv fn next_id(mut manager: NodeExtensions) -> u64 {
+    manager.last_id += 1
+    manager.last_id
+}
+
+priv fn add_call(mut manager: NodeExtensions, group: u64, name: str, params_json: str, now_ns: u64) -> Result<u64, str> {
+    if !manager.groups[group].problem.is_empty() { return Result.Err(manager.groups[group].problem.clone()) }
+    if manager.calls.len() >= CALLS_MAX { return Result.Err("too many extension calls are running") }
+    let id = next_id(mut manager)
+    manager.groups[group].used_ns = now_ns
+    manager.calls.push(ActiveCall { id, group, name: name.clone(), params_json: params_json.clone() })
+    Result.Ok(id)
+}
+
+priv fn group_of(manager: view NodeExtensions, extension: u64) -> Option<u64> {
+    for index in 0..manager.groups.len_linear() {
+        if !(manager.groups[index].kind is .Scan) && manager.groups[index].members.contains(extension) { return Option.Some(index) }
+    }
+    Option.None
+}
+
+/// Runs a tool. Its process starts now if it is not running.
+pub fn NodeExtensions.start_tool(mut manager: NodeExtensions, extension: u64, name: str, call_id: str, input_json: str, now_ns: u64) -> Result<u64, str> {
+    let .Some(group) = group_of(manager, extension) else { return Result.Err("The extension of $name is not loaded") }
+    add_call(mut manager, group, "tool", "{\"extension\":$extension,\"name\":${quoted(name)},\"callId\":${quoted(call_id)},\"input\":$input_json}", now_ns)
+}
+
+pub fn NodeExtensions.start_command(mut manager: NodeExtensions, extension: u64, name: str, argument: str, now_ns: u64) -> Result<u64, str> {
+    let .Some(group) = group_of(manager, extension) else { return Result.Err("The extension of /$name is not loaded") }
+    add_call(mut manager, group, "command", "{\"extension\":$extension,\"name\":${quoted(name)},\"input\":${quoted(argument)}}", now_ns)
+}
+
+/// Whether a listening extension wants events of this type.
+pub fn NodeExtensions.wants(manager: view NodeExtensions, event: str) -> bool {
+    for slot in manager.slots {
+        if slot.info is .Some(info) && info.error.is_empty() && info.listens() && info.events.contains(event) { return true }
+    }
+    false
+}
+
+/// Sends an event to the listening extensions.
+pub fn NodeExtensions.start_event(mut manager: NodeExtensions, event_json: str, now_ns: u64) -> Result<u64, str> {
+    for index in 0..manager.groups.len_linear() {
+        if manager.groups[index].kind is .Listeners { return add_call(mut manager, index, "event", "{\"event\":$event_json}", now_ns) }
+    }
+    Result.Err("no extension listens")
+}
+
+pub fn NodeExtensions.answer(mut manager: NodeExtensions, ask: u64, answer: Result<str, str>) -> bool {
+    let place = manager.asks.find_index({ open => open.id == ask }) ?? manager.asks.len()
+    if place == manager.asks.len() { return false }
+    let open = manager.asks.remove(place) catch { std.NotFound { .. } => return false }
+    if manager.groups[open.group].hosts.len_linear() == 0 { return false }
+    host_answer(mut manager.groups[open.group].hosts[0], open.host_id, answer)
+}
+
+/// Asks a call to stop. It still ends with `Done`; use `kill_call` when it does not.
+pub fn NodeExtensions.cancel_call(mut manager: NodeExtensions, id: u64) {
+    for call in manager.calls {
+        if call.id != id { continue }
+        if call.host_id is .Some(host_id) && manager.groups[call.group].hosts.len_linear() > 0 {
+            host_cancel(mut manager.groups[call.group].hosts[0], host_id)
+        }
+    }
+}
+
+priv fn drop_host(mut manager: NodeExtensions, index: u64) needs { std.sys.Process } {
+    let hosts = std.mem.replace(mut manager.groups[index].hosts, Vec.new_linear())
+    Vec.drain_with(move hosts) { move host => host_release(move host) }
+    manager.groups[index].closing_call = Option.None
+    manager.groups[index].closing_deadline_ns = Option.None
+    manager.groups[index].greeting = Option.None
+    manager.groups[index].is_greeted = false
+    manager.groups[index].pinged_ns = Option.None
+    manager.groups[index].is_doubted = false
+    manager.groups[index].loading = Option.None
+    let kept: Vec<OpenAsk> = []
+    for open in manager.asks {
+        if open.group == index { manager.events.push(ExtensionEvent.Dismiss { ask: open.id }) } else { kept.push(open) }
+    }
+    manager.asks = kept
+}
+
+priv fn fail_calls(mut manager: NodeExtensions, index: u64, reason: str, only_sent: bool) {
+    let kept: Vec<ActiveCall> = []
+    for call in manager.calls {
+        if call.group != index || (only_sent && call.host_id.is_none()) {
+            kept.push(call.clone())
+        } else {
+            manager.events.push(ExtensionEvent.Done { call: call.id, result_json: "null", error: reason.clone() })
+        }
+    }
+    manager.calls = kept
+}
+
+priv fn group_name(manager: view NodeExtensions, index: u64) -> str {
+    if manager.groups[index].loading is .Some(member) && member < manager.slots.len() { return "Extension ${manager.slots[member].file.path}" }
+    let names = [manager.slots[member].file.path.clone() for member in manager.groups[index].members]
+    if names.len() == 1 { "Extension ${names[0]}" } else { "The extensions ${std.text.join(names, ", ")}" }
+}
+
+priv fn host_ended(mut manager: NodeExtensions, index: u64, reason: str) needs { std.sys.Process } {
+    let was_closing = manager.groups[index].closing_call.is_some()
+    let name = group_name(manager, index)
+    drop_host(mut manager, index)
+    if was_closing { return }
+    manager.groups[index].crashes += 1
+    if manager.groups[index].crashes >= CRASHES_MAX || manager.groups[index].kind is .Scan {
+        manager.groups[index].problem = "$name stopped: $reason"
+    }
+    fail_calls(mut manager, index, "The extension stopped: $reason", manager.groups[index].problem.is_empty())
+}
+
+/// Gives up on a cancelled call. A process that still reacts stays and its late result is ignored. One that does not is killed, and starts again on the next use.
+pub fn NodeExtensions.give_up_call(mut manager: NodeExtensions, id: u64, now_ns: u64) needs { std.sys.Process } {
+    let place = manager.calls.find_index({ call => call.id == id }) ?? manager.calls.len()
+    if place == manager.calls.len() { return }
+    let call = manager.calls.remove(place) catch { std.NotFound { .. } => return }
+    manager.events.push(ExtensionEvent.Done { call: id, result_json: "null", error: "cancelled" })
+    if call.host_id.is_some() && manager.groups[call.group].hosts.len_linear() > 0 {
+        manager.groups[call.group].is_doubted = true
+        stop_doubted(mut manager, call.group, now_ns)
+    }
+}
+
+/// A process that got a cancelled call must answer a ping, or it is killed.
+priv fn stop_doubted(mut manager: NodeExtensions, index: u64, now_ns: u64) needs { std.sys.Process } {
+    if manager.groups[index].pinged_ns.is_none() {
+        host_ping(mut manager.groups[index].hosts[0])
+        manager.groups[index].pinged_ns = Option.Some(now_ns)
+    } else if silence_ns(manager.groups[index], now_ns) > CANCEL_SILENCE_MAX_NS {
+        drop_host(mut manager, index)
+        fail_calls(mut manager, index, "The extension did not react and was stopped", true)
+    }
+}
+
+priv fn silence_ns(group: view Group, now_ns: u64) -> u64 {
+    if group.pinged_ns is .Some(since_ns) { now_ns.saturating_sub(since_ns) } else { 0 }
+}
+
+/// What extensions can read without asking: the session, the model and whether the agent is idle.
+pub fn NodeExtensions.set_state(mut manager: NodeExtensions, state_json: str) {
+    if manager.settings.state_json == state_json { return }
+    manager.settings.state_json = state_json.clone()
+    for index in 0..manager.groups.len_linear() {
+        if manager.groups[index].hosts.len_linear() > 0 { host_state(mut manager.groups[index].hosts[0], state_json) }
+    }
+}
+
+priv fn start_host(mut manager: NodeExtensions, index: u64, now_ns: u64) needs { std.sys.Process, std.sys.Fs } {
+    let members = [HostMember { index: member, path: manager.slots[member].file.path.clone() } for member in manager.groups[index].members]
+    let problem: str = try {
+        let host = host_start(manager.settings, members, now_ns)?
+        manager.groups[index].hosts.push_linear(move host)
+        manager.groups[index].heard_ns = now_ns
+        ""
+    } catch {
+        std.sys.IoError { kind, path } => if kind is .NotFound && path == manager.settings.program {
+            "Node.js was not found. TypeScript and JavaScript extensions need Node.js 22.19 or newer."
+        } else {
+            "The extension process could not start: $path: ${kind.message()}"
+        },
+    }
+    if !problem.is_empty() {
+        manager.groups[index].problem = problem.clone()
+        fail_calls(mut manager, index, problem, false)
+    }
+}
+
+priv fn accept_info(mut manager: NodeExtensions, group: u64, json: str) needs { std.sys.Fs } {
+    let info = read_info(std.json.Cursor.new(std.bytes.of_str(json))) catch { std.json.Bad { .. } => return }
+    manager.events.push(ExtensionEvent.Changed)
+    if manager.groups[group].kind is .Single && (!info.error.is_empty() || info.listens()) {
+        manager.groups[group].problem = if info.error.is_empty() {
+            "Extension ${info.path} changed and now listens to events. Type /reload to use it."
+        } else {
+            "Extension ${info.path} could not be loaded: ${info.error}"
+        }
+        return
+    }
+    for slot in mut manager.slots {
+        if slot.file.path != info.path { continue }
+        if info.error.is_empty() {
+            remember(manager.settings.cache_folder, info.path, json) catch {
+                std.sys.IoError { kind, path } => manager.events.push(ExtensionEvent.Tell { extension: 0, name: "error", params_json: "{\"event\":\"remembering its tools\",\"message\":${quoted("$path: ${kind.message()}")}}" }),
+            }
+        }
+        slot.info = Option.Some(info.clone())
+    }
+}
+
+priv fn note_registration(mut manager: NodeExtensions, extension: u64, json: str) {
+    let info = read_info(std.json.Cursor.new(std.bytes.of_str(json))) catch { std.json.Bad { .. } => return }
+    if extension >= manager.slots.len() { return }
+    manager.slots[extension].info = Option.Some(info)
+    manager.events.push(ExtensionEvent.Changed)
+}
+
+priv fn finish_call(mut manager: NodeExtensions, group: u64, host_id: u64, result_json: str, error: str) {
+    if manager.groups[group].closing_call == Option.Some(host_id) {
+        manager.groups[group].closing_deadline_ns = Option.Some(0)
+        return
+    }
+    if manager.groups[group].greeting == Option.Some(host_id) {
+        manager.groups[group].greeting = Option.None
+        manager.groups[group].is_greeted = true
+        manager.events.push(ExtensionEvent.Greeted { result_json: result_json.clone(), error: error.clone() })
+        return
+    }
+    let place = manager.calls.find_index({ call => call.group == group && call.host_id == Option.Some(host_id) }) ?? manager.calls.len()
+    if place == manager.calls.len() { return }
+    let call = manager.calls.remove(place) catch { std.NotFound { .. } => return }
+    manager.events.push(ExtensionEvent.Done { call: call.id, result_json: result_json.clone(), error: error.clone() })
+}
+
+priv fn dismiss_ask(mut manager: NodeExtensions, group: u64, params_json: str) {
+    let host_id = std.json.Cursor.new(std.bytes.of_str(params_json)).u64_or("ask", 0) catch { std.json.Bad { .. } => 0 }
+    let place = manager.asks.find_index({ open => open.group == group && open.host_id == host_id }) ?? manager.asks.len()
+    if place == manager.asks.len() { return }
+    let open = manager.asks.remove(place) catch { std.NotFound { .. } => return }
+    manager.events.push(ExtensionEvent.Dismiss { ask: open.id })
+}
+
+priv fn accept_event(mut manager: NodeExtensions, group: u64, event: HostEvent) needs { std.sys.Fs, std.sys.Process } {
+    match event {
+        HostEvent.Ready { extensions } => {
+            manager.groups[group].loading = Option.None
+            for json in extensions { accept_info(mut manager, group, json) }
+            let problem = manager.groups[group].problem.clone()
+            if !problem.is_empty() {
+                drop_host(mut manager, group)
+                fail_calls(mut manager, group, problem, false)
+            }
+        },
+        HostEvent.Ended { reason } => host_ended(mut manager, group, reason),
+        HostEvent.Ask { id, extension, name, params_json } => {
+            let ask = next_id(mut manager)
+            manager.asks.push(OpenAsk { id: ask, group, host_id: id })
+            manager.events.push(ExtensionEvent.Ask { ask, extension, name: name.clone(), params_json: params_json.clone() })
+        },
+        HostEvent.Tell { extension, name, params_json } => match name {
+            "registered" => note_registration(mut manager, extension, params_json),
+            "dismiss" => dismiss_ask(mut manager, group, params_json),
+            "loading" => manager.groups[group].loading = Option.Some(extension),
+            _ => manager.events.push(ExtensionEvent.Tell { extension, name: name.clone(), params_json: params_json.clone() }),
+        },
+        HostEvent.Pong => manager.groups[group].is_doubted = false,
+        HostEvent.Progress { id, text } => for call in manager.calls {
+            if call.group == group && call.host_id == Option.Some(id) { manager.events.push(ExtensionEvent.Progress { call: call.id, text: text.clone() }) }
+        },
+        HostEvent.Result { id, result_json, error } => finish_call(mut manager, group, id, result_json, error),
+    }
+}
+
+priv fn send_waiting_calls(mut manager: NodeExtensions, index: u64) {
+    for call in mut manager.calls {
+        if call.group == index && call.host_id.is_none() {
+            call.host_id = host_call(mut manager.groups[index].hosts[0], call.name, call.params_json)
+        }
+    }
+}
+
+priv fn greet(mut manager: NodeExtensions, index: u64) {
+    if manager.groups[index].greeting.is_some() { return }
+    let event = "{\"event\":{\"type\":\"session_start\",\"reason\":${quoted(manager.start_reason)}}}"
+    manager.groups[index].greeting = host_call(mut manager.groups[index].hosts[0], "event", event)
+}
+
+priv fn has_watched_call(manager: view NodeExtensions, index: u64) -> bool {
+    if manager.groups[index].greeting.is_some() { return true }
+    for call in manager.calls {
+        if call.group == index && call.name != "tool" && call.host_id.is_some() { return true }
+    }
+    false
+}
+
+/// Asks a silent process whether it still reacts while something waits for it.
+priv fn watch_silence(mut manager: NodeExtensions, index: u64, now_ns: u64) needs { std.sys.Process } {
+    if manager.groups[index].is_doubted {
+        stop_doubted(mut manager, index, now_ns)
+        return
+    }
+    if manager.groups[index].pinged_ns.is_none() {
+        let is_waiting = manager.groups[index].greeting.is_some() || has_calls(manager, index)
+        if is_waiting && now_ns >= manager.groups[index].heard_ns + PING_AFTER_NS {
+            host_ping(mut manager.groups[index].hosts[0])
+            manager.groups[index].pinged_ns = Option.Some(now_ns)
+        }
+        return
+    }
+    if has_watched_call(manager, index) && silence_ns(manager.groups[index], now_ns) >= EVENT_SILENCE_MAX_NS {
+        host_ended(mut manager, index, "it did not react for ${EVENT_SILENCE_MAX_NS / 1_000_000_000} seconds")
+    }
+}
+
+priv fn begin_close(mut manager: NodeExtensions, index: u64, now_ns: u64, reason: str) {
+    let event = "{\"event\":{\"type\":\"session_shutdown\",\"reason\":${quoted(reason)}}}"
+    manager.groups[index].closing_call = Option.Some(host_call(mut manager.groups[index].hosts[0], "event", event) ?? 0)
+    manager.groups[index].closing_deadline_ns = Option.Some(now_ns + CLOSING_LIMIT_NS)
+}
+
+priv fn pump_group(mut manager: NodeExtensions, index: u64, wait_ns: u64, now_ns: u64) needs { std.sys.Fs, std.sys.Process } {
+    if manager.groups[index].hosts.len_linear() == 0 {
+        let is_needed = !(manager.groups[index].kind is .Single) || has_calls(manager, index)
+        if manager.is_closing || !is_needed || !manager.groups[index].problem.is_empty() { return }
+        start_host(mut manager, index, now_ns)
+    }
+    for step in 0..MESSAGES_PER_PUMP_MAX {
+        if manager.groups[index].hosts.len_linear() == 0 { return }
+        let .Some(event) = host_poll(mut manager.groups[index].hosts[0], if step == 0 { wait_ns } else { 0 }, now_ns) else { break }
+        manager.groups[index].heard_ns = now_ns
+        manager.groups[index].pinged_ns = Option.None
+        accept_event(mut manager, index, event)
+    }
+    if manager.groups[index].hosts.len_linear() == 0 { return }
+    if manager.groups[index].closing_deadline_ns is .Some(deadline_ns) {
+        if now_ns >= deadline_ns { drop_host(mut manager, index) }
+        return
+    }
+    if !(manager.groups[index].hosts[0].phase is .Ready) { return }
+    if manager.groups[index].kind is .Listeners && !manager.groups[index].is_greeted {
+        greet(mut manager, index)
+    } else {
+        send_waiting_calls(mut manager, index)
+    }
+    watch_silence(mut manager, index, now_ns)
+    if manager.groups[index].hosts.len_linear() == 0 { return }
+    if manager.groups[index].kind is .Single && !has_calls(manager, index) && now_ns >= manager.groups[index].used_ns + IDLE_STOP_NS {
+        begin_close(mut manager, index, now_ns, "quit")
+    }
+}
+
+priv fn is_scanned(manager: view NodeExtensions) -> bool {
+    for slot in manager.slots {
+        if slot.info.is_none() { return false }
+    }
+    true
+}
+
+/// Moves every process forward. Waits at most `wait_ns` for a message, and only while a call or the start is open.
+pub fn NodeExtensions.pump(mut manager: NodeExtensions, wait_ns: u64, now_ns: u64) needs { std.sys.Fs, std.sys.Process } {
+    if !manager.is_closing && !manager.is_grouped && is_scanned(manager) {
+        for index in 0..manager.groups.len_linear() { drop_host(mut manager, index) }
+        let scans = std.mem.replace(mut manager.groups, Vec.new_linear())
+        Vec.drain_with(move scans) { move group => release_group(move group) }
+        group_extensions(mut manager)
+    }
+    let waiting: Option<u64> = Option.None
+    for call in manager.calls {
+        if waiting.is_none() { waiting = Option.Some(call.group) }
+    }
+    for index in 0..manager.groups.len_linear() {
+        pump_group(mut manager, index, if waiting == Option.Some(index) { wait_ns } else { 0 }, now_ns)
+    }
+}
+
+priv fn release_group(move group: Group) needs { std.sys.Process } {
+    let Group { hosts, .. } = move group
+    Vec.drain_with(move hosts) { move host => host_release(move host) }
+}
+
+pub fn NodeExtensions.process_ids(manager: view NodeExtensions) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for index in 0..manager.groups.len_linear() {
+        if manager.groups[index].hosts.len_linear() > 0 { ids.push(manager.groups[index].hosts[0].process.children[0].pid().to_u64()) }
+    }
+    ids
+}
+
+/// Sends `session_shutdown` everywhere without waiting. Call `pump` until `is_closed`, then `shutdown`.
+pub fn NodeExtensions.begin_shutdown(mut manager: NodeExtensions, reason: str, now_ns: u64) needs { std.sys.Process } {
+    manager.is_closing = true
+    manager.calls.clear()
+    for index in 0..manager.groups.len_linear() {
+        if manager.groups[index].hosts.len_linear() == 0 || manager.groups[index].closing_call.is_some() { continue }
+        if manager.groups[index].hosts[0].phase is .Ready { begin_close(mut manager, index, now_ns, reason) } else { drop_host(mut manager, index) }
+    }
+}
+
+pub fn NodeExtensions.is_closed(manager: view NodeExtensions) -> bool { manager.is_closing && manager.process_ids().is_empty() }
+
+/// Ends everything. Waits up to two seconds for `session_shutdown` and kills what is left.
+pub fn NodeExtensions.shutdown(move manager: NodeExtensions) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !manager.is_closing { manager.begin_shutdown("quit", std.sys.Clock.now()) }
+    for _round in 0..SHUTDOWN_ROUNDS_MAX {
+        if manager.is_closed() { break }
+        manager.pump(0, std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.nanos(SHUTDOWN_STEP_NS))
+    }
+    let NodeExtensions { groups, .. } = move manager
+    Vec.drain_with(move groups) { move group => release_group(move group) }
+}

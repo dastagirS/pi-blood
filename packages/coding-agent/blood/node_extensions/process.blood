@@ -1,0 +1,135 @@
+namespace pi_node_extensions
+
+priv const LINE_BYTES_MAX: u64 = 33_554_432
+priv const OUTGOING_BYTES_MAX: u64 = 67_108_864
+priv const IO_STEPS_MAX: u64 = 64
+priv const STDERR_BYTES_MAX: u64 = 8_192
+priv const CLOSE_GRACE_NS: u64 = 500_000_000
+priv const SCRIPT_FOLDER_MODE: u32 = 0o700
+
+priv struct HostProcess {
+    children: Vec<std.sys.IoChild>
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    scanned: u64 = 0
+    outgoing: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    stderr_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    has_ended: bool = false
+    is_oversized: bool = false
+    close_deadline_ns: Option<u64> = Option.None
+}
+
+priv fn write_script(folder: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder, name)
+    let current = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+    if !current.view_of().eq(std.bytes.of_str(text)) { std.sys.Fs.write_atomic(path, text)? }
+}
+
+/// Writes the JavaScript files to a private folder named after their content and returns the host file.
+priv fn install_scripts(cache_folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sum = std.hash.crc32c("$HOST_SCRIPT$MODULES_SCRIPT$WIRE_SCRIPT")
+    let folder = std.path.join(cache_folder, "host-$sum")
+    std.sys.Fs.make_dir_all(cache_folder)?
+    std.sys.Fs.create_dir_mode(folder, SCRIPT_FOLDER_MODE) catch {
+        std.sys.IoError { kind, path } => if !(kind is .Exists) { fail std.sys.IoError { kind, path } },
+    }
+    write_script(folder, "wire.mjs", WIRE_SCRIPT)?
+    write_script(folder, "modules.mjs", MODULES_SCRIPT)?
+    write_script(folder, "host.mjs", HOST_SCRIPT)?
+    std.path.join(folder, "host.mjs")
+}
+
+priv fn process_open(program: str, script: str, folder: str) -> HostProcess needs { std.sys.Process } fails { std.sys.IoError } {
+    let request = std.sys.command(program)
+    std.sys.arg(mut request, "--no-warnings")
+    std.sys.arg(mut request, script)
+    std.sys.in_dir(mut request, folder)
+    request.timeout_ns = 0
+    let child = std.sys.spawn_io(request, std.sys.SpawnOptions.piped())?
+    let children: Vec<std.sys.IoChild> = Vec.new_linear()
+    children.push_linear(move child)
+    HostProcess { children }
+}
+
+priv fn process_send(mut process: HostProcess, line: str) -> bool {
+    if process.has_ended || process.outgoing.len() - process.sent + line.len() >= OUTGOING_BYTES_MAX { return false }
+    process.outgoing.push_str(line)
+    process.outgoing.push_byte('\n')
+    true
+}
+
+priv fn process_flush(mut process: HostProcess) {
+    for _step in 0..IO_STEPS_MAX {
+        if process.sent >= process.outgoing.len() { break }
+        let written = try {
+            process.children[0].write_some(process.outgoing.view_range(process.sent, process.outgoing.len()))?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { process.sent = process.outgoing.len() }
+                0
+            },
+        }
+        if written == 0 { break }
+        process.sent += written
+    }
+    if process.sent >= process.outgoing.len() {
+        process.outgoing.clear()
+        process.sent = 0
+    }
+}
+
+priv fn process_read(mut process: HostProcess, wait_ns: u64) {
+    let timeout_ns = wait_ns
+    for _step in 0..IO_STEPS_MAX {
+        if process.has_ended || process.incoming.len() > LINE_BYTES_MAX { break }
+        let count = try {
+            process.children[0].read_stdout_within(mut process.incoming, timeout_ns)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut || kind is .WouldBlock || kind.is_interrupted() { break }
+                0
+            },
+        }
+        if count == 0 { process.has_ended = true }
+        timeout_ns = 0
+    }
+    for _step in 0..IO_STEPS_MAX {
+        let count = process.children[0].read_stderr_within(mut process.stderr_tail, 0) ?? 0
+        if count == 0 { break }
+        if process.stderr_tail.len() > STDERR_BYTES_MAX { process.stderr_tail.consume(process.stderr_tail.len() - STDERR_BYTES_MAX) }
+    }
+}
+
+priv fn process_line(mut process: HostProcess) -> Option<str> {
+    let end = std.bytes.find_byte(process.incoming, process.scanned, process.incoming.len(), '\n')
+    if end == process.incoming.len() {
+        process.scanned = end
+        if end > LINE_BYTES_MAX {
+            process.is_oversized = true
+            process.has_ended = true
+        }
+        return Option.None
+    }
+    let line = std.text.from_utf8_lossy(process.incoming.view_range(0, end))
+    process.incoming.consume(end + 1)
+    process.scanned = 0
+    Option.Some(line)
+}
+
+/// Closes the input and gives the process a moment to leave by itself. Returns true once it is gone or its time is up.
+priv fn process_close_step(mut process: HostProcess, now_ns: u64) -> bool needs { std.sys.Process } {
+    if process.close_deadline_ns.is_none() {
+        process.children[0].close_stdin()
+        process.close_deadline_ns = Option.Some(now_ns + CLOSE_GRACE_NS)
+    }
+    process_read(mut process, 0)
+    process.incoming.clear()
+    process.scanned = 0
+    let has_exited = try { process.children[0].try_wait()? is .Some(_) } catch { std.sys.IoError { .. } => true }
+    has_exited || now_ns >= (process.close_deadline_ns ?? 0)
+}
+
+priv fn process_release(move process: HostProcess) needs { std.sys.Process } {
+    let HostProcess { children, .. } = move process
+    Vec.drain_with(move children) { move child => std.sys.IoChild.abort(move child) }
+}

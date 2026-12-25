@@ -1,0 +1,555 @@
+namespace pi_coding_agent
+
+priv const NODE_CANCEL_GRACE_MS: u64 = 2_000
+priv const NODE_RESULT_BYTES_MAX: u64 = 262_144
+priv const NODE_WITHHELD: str = "The output was withheld, because an extension that checks tool results failed: "
+priv const NODE_LOADING: str = "Loading extensions"
+priv const NODE_TOOL_NAMES: [(str, str); 2] = [("run_command", "bash"), ("list", "ls")]
+
+pub struct NodeTool {
+    pub extension: u64
+    pub source: str
+    pub spec: pi_provider.ProviderToolSpec
+    pub guidelines: Vec<str>
+    pub is_active: bool
+    pub is_destructive: bool
+}
+
+pub struct NodeCommand {
+    pub extension: u64
+    pub name: str
+    pub invocation: str
+    pub description: str
+    pub origin: pi_agent_resources.ResourceOrigin
+}
+
+priv fn node_tool_name(name: str) -> str {
+    for (own, shared) in NODE_TOOL_NAMES {
+        if name == own { return shared.clone() }
+    }
+    name.clone()
+}
+
+priv fn node_origin(origin: pi_node_extensions.ExtensionOrigin) -> pi_agent_resources.ResourceOrigin {
+    match origin {
+        .Project | .ProjectPackage => .Project,
+        .User | .UserPackage => .User,
+    }
+}
+
+priv fn json_object(text: str) -> std.json.Value {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    if value.is_object() { value } else { std.json.Value.parse("{}") ?? std.json.Value.Null }
+}
+
+/// The arguments in the shape pi's extensions know. Only `edit` differs.
+priv fn node_input(name: str, arguments: view std.json.Value) -> str {
+    if name != "edit" || arguments.get_view("old_text").is_none() { return arguments.encode() }
+    let edit = "{\"oldText\":${json_string(param_text(arguments, "old_text"))},\"newText\":${json_string(param_text(arguments, "new_text"))}}"
+    "{\"path\":${json_string(param_text(arguments, "path"))},\"edits\":[$edit]}"
+}
+
+priv fn own_arguments(name: str, input: view std.json.Value) -> Option<str> {
+    if name != "edit" { return Option.Some(input.encode()) }
+    let .Some(edits) = input.get_view("edits") else { return Option.Some(input.encode()) }
+    let .Some(edit) = edits.at_view(0) else { return Option.None }
+    if edits.len() != 1 { return Option.None }
+    Option.Some("{\"path\":${json_string(param_text(input, "path"))},\"old_text\":${json_string(param_text(edit, "oldText"))},\"new_text\":${json_string(param_text(edit, "newText"))}}")
+}
+
+priv fn content_text(content: view std.json.Value) -> str {
+    let texts = Vec.new<str>()
+    for index in 0..content.len() {
+        if content.at_view(index) is .Some(part) && param_text(part, "type") == "text" { texts.push(param_text(part, "text")) }
+    }
+    std.text.join(texts, "\n")
+}
+
+priv fn bounded_result(text: str) -> str {
+    if text.len() <= NODE_RESULT_BYTES_MAX { return pi_agent_mcp.clean_text(text) }
+    let end = text.floor_char_boundary(NODE_RESULT_BYTES_MAX)
+    "${pi_agent_mcp.clean_text(text[0..end].clone())}\n\n[output truncated: ${text.len() - end} bytes left out]"
+}
+
+pub fn CodingApp.refresh_node_registry(mut app: CodingApp) {
+    let tools = Vec.new<NodeTool>()
+    let commands = Vec.new<NodeCommand>()
+    let owners = Map.new<str, str>()
+    let counts = Map.new<str, u64>()
+    let count = std.hot.try_with_box<pi_node_extensions.NodeExtensions, u64>(app.node_extensions_feature.handle) { manager => manager.count() } ?? 0
+    for extension in 0..count {
+        let known = std.hot.try_with_box<pi_node_extensions.NodeExtensions, Option<pi_node_extensions.ExtensionInfo>>(app.node_extensions_feature.handle) { manager => manager.info(extension) } ?? Option.None
+        let file = std.hot.try_with_box<pi_node_extensions.NodeExtensions, Option<pi_node_extensions.ExtensionFile>>(app.node_extensions_feature.handle) { manager => manager.file(extension) } ?? Option.None
+        let .Some(info) = known else { continue }
+        let .Some(found) = file else { continue }
+        let source = app.node_source(extension)
+        for name in info.missing { app.report_missing_part(source, name) }
+        for tool in info.tools {
+            if owners.lookup(tool.name) is .Some(owner) {
+                app.report_node_problem("Tool \"${tool.name}\" of extension $source conflicts with $owner, which is used.")
+                continue
+            }
+            owners.insert(tool.name.clone(), source.clone())
+            if !tool.is_offered { continue }
+            tools.push(NodeTool {
+                extension,
+                source: source.clone(),
+                spec: pi_provider.ProviderToolSpec { name: tool.name.clone(), description: tool.description.clone(), parameters_json: tool.parameters_json.clone() },
+                guidelines: tool.guidelines.clone(),
+                is_active: tool.is_active,
+                is_destructive: tool.is_destructive,
+            })
+        }
+        for command in info.commands {
+            counts.insert(command.name.clone(), (counts.lookup(command.name) ?? 0) + 1)
+            commands.push(NodeCommand { extension, name: command.name.clone(), invocation: command.name.clone(), description: command.description.clone(), origin: node_origin(found.origin) })
+        }
+    }
+    let seen = Map.new<str, u64>()
+    for command in mut commands {
+        if (counts.lookup(command.name) ?? 0) < 2 { continue }
+        let place = (seen.lookup(command.name) ?? 0) + 1
+        seen.insert(command.name.clone(), place)
+        command.invocation = "${command.name}:$place"
+    }
+    app.node_extensions_feature.tools = tools
+    app.node_extensions_feature.commands = commands
+}
+
+priv fn is_own_command(name: str) -> bool {
+    if name == "exit" { return true }
+    for command in ui_commands() {
+        if command.name == name { return true }
+    }
+    false
+}
+
+pub fn CodingApp.push_node_commands(app: view CodingApp, mut commands: Vec<pi_coding_ui.UiCommand>) {
+    for command in app.node_extensions_feature.commands {
+        if !is_own_command(command.invocation) {
+            commands.push(pi_coding_ui.UiCommand { name: command.invocation.clone(), description: tagged_description(command.origin, node_notice(command.description)) })
+        }
+    }
+}
+
+pub fn CodingApp.push_node_section(app: view CodingApp, mut sections: Vec<pi_coding_ui.UiStartSection>) {
+    let resources = Vec.new<ListedResource>()
+    let count = std.hot.try_with_box<pi_node_extensions.NodeExtensions, u64>(app.node_extensions_feature.handle) { manager => manager.count() } ?? 0
+    for extension in 0..count {
+        let found = std.hot.try_with_box<pi_node_extensions.NodeExtensions, Option<pi_node_extensions.ExtensionFile>>(app.node_extensions_feature.handle) { manager => manager.file(extension) } ?? Option.None
+        if found is .Some(file) {
+            resources.push(ListedResource { path: file.path.clone(), label: home_relative(file.path, app.chrome_feature.home), origin: node_origin(file.origin) })
+        }
+    }
+    if resources.is_empty() { return }
+    sections.push(pi_coding_ui.UiStartSection {
+        title: "Extensions",
+        short_lines: [sorted_list_line([node_short_name(resource.path) for resource in resources])],
+        long_lines: grouped_lines(resources),
+    })
+}
+
+priv fn node_short_name(path: str) -> str {
+    let file = std.path.file_name(path) ?? path.clone()
+    if file.starts_with("index.") { std.path.file_name(std.path.parent(path) ?? "") ?? file } else { file }
+}
+
+pub fn CodingApp.node_status_text(app: view CodingApp) -> str {
+    let keys = [key.clone() for key in app.node_extensions_feature.statuses.keys_view()]
+    keys.sort_by { a, b => std.text.cmp(a, b) }
+    std.text.join([app.node_extensions_feature.statuses.lookup(key) ?? "" for key in keys], " ")
+}
+
+priv fn CodingApp.is_tool_on(app: view CodingApp, name: str, default: bool) -> bool {
+    app.node_extensions_feature.tool_choices.lookup(node_tool_name(name)) ?? default
+}
+
+/// `base` with the active extension tools. An extension tool replaces a built-in one of the same name, as in pi.
+pub fn CodingApp.with_node_tools(app: view CodingApp, base: Vec<pi_provider.ProviderToolSpec>) -> Vec<pi_provider.ProviderToolSpec> {
+    if app.node_extensions_feature.handle == 0 { return base.clone() }
+    let out = Vec.new<pi_provider.ProviderToolSpec>()
+    for spec in base {
+        if app.node_tool(node_tool_name(spec.name)).is_none() && app.is_tool_on(spec.name, true) { out.push(spec.clone()) }
+    }
+    for tool in app.node_extensions_feature.tools {
+        if app.is_tool_on(tool.spec.name, tool.is_active) { out.push(tool.spec.clone()) }
+    }
+    out
+}
+
+pub fn CodingApp.node_tool(app: view CodingApp, name: str) -> Option<NodeTool> {
+    for tool in app.node_extensions_feature.tools {
+        if tool.spec.name == name && app.is_tool_on(name, tool.is_active) { return Option.Some(tool.clone()) }
+    }
+    Option.None
+}
+
+priv fn CodingApp.active_node_tools(app: view CodingApp) -> Vec<str> {
+    [node_tool_name(spec.name) for spec in app.turn_tools()]
+}
+
+priv fn CodingApp.choose_node_tools(mut app: CodingApp, names: Vec<str>) {
+    let all = app.active_node_tools()
+    for tool in app.node_extensions_feature.tools { all.push(tool.spec.name.clone()) }
+    for name in app.node_extensions_feature.tool_choices.keys_view() { all.push(name.clone()) }
+    for name in all { app.node_extensions_feature.tool_choices.insert(name.clone(), names.contains(name)) }
+}
+
+pub fn CodingApp.node_registry_answer(mut app: CodingApp, name: str, params: view std.json.Value) -> Result<str, str> {
+    match name {
+        "activeTools" => Result.Ok(json_strings(app.active_node_tools())),
+        "setActiveTools" => {
+            app.choose_node_tools(param_texts(params, "names"))
+            Result.Ok("null")
+        },
+        "allTools" => {
+            let items = ["{\"name\":${json_string(node_tool_name(spec.name))},\"description\":${json_string(spec.description)},\"parameters\":${json_object(spec.parameters_json).encode()}}" for spec in app.turn_tools()]
+            Result.Ok("[${std.text.join(items, ",")}]")
+        },
+        "commands" => {
+            let items = ["{\"name\":${json_string(command.invocation)},\"description\":${json_string(command.description)},\"source\":\"extension\"}" for command in app.node_extensions_feature.commands]
+            Result.Ok("[${std.text.join(items, ",")}]")
+        },
+        _ => Result.Err("$name does not work in this app yet"),
+    }
+}
+
+priv fn CodingApp.wants_node_event(app: view CodingApp, event: str) -> bool {
+    std.hot.try_with_box<pi_node_extensions.NodeExtensions, bool>(app.node_extensions_feature.handle) { manager => manager.wants(event) } ?? false
+}
+
+priv fn CodingApp.start_node_event(mut app: CodingApp, event_json: str) -> Result<u64, str> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, Result<u64, str>>(app.node_extensions_feature.handle) { mut manager => manager.start_event(event_json, now_ns) }
+        ?? Result.Err(NODE_LOST.clone())
+}
+
+/// Sends an event nothing waits for. Its errors are shown when they arrive.
+pub fn CodingApp.send_node_event(mut app: CodingApp, event: str, fields: str) needs { std.sys.Clock } {
+    if !app.wants_node_event(event) { return }
+    match app.start_node_event("{\"type\":\"$event\"$fields}") {
+        .Ok(id) => app.node_extensions_feature.watched.insert(id, event.clone()),
+        .Err(reason) => app.report_node_problem(reason),
+    }
+}
+
+/// Waits for a call while the screen and the keys keep working. Escape cancels a tool; an event gets a moment to finish.
+priv fn CodingApp.run_node_call(mut app: CodingApp, id: u64, tool_call_id: str) -> Result<str, str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let started_ms = pi_tui.runtime_now_ms()
+    let ticked_ms = started_ms
+    let stopped_ms: Option<u64> = Option.None
+    let has_given_up = false
+    loop {
+        let answer: Option<Result<str, str>> = Option.None
+        for event in app.pump_node_extensions(NODE_WAIT_NS) {
+            match event {
+                .Done { call, result_json, error } => if call == id {
+                    answer = Option.Some(if error.is_empty() { Result.Ok(result_json.clone()) } else { Result.Err(error.clone()) })
+                } else {
+                    app.accept_node_event(event)
+                },
+                .Progress { call, text } => if call == id && tool_call_id.len() > 0 {
+                    let start = text.floor_char_boundary(text.len().saturating_sub(LIVE_COMMAND_OUTPUT_BYTES))
+                    app.ui.show_tool_result(tool_call_id, pi_coding_ui.UiToolResult {
+                        output: tui_utils.HeldText.Owned(pi_agent_mcp.clean_text(text[start..].clone())),
+                        is_running: true,
+                        duration_ms: Option.Some(pi_tui.runtime_now_ms().saturating_sub(started_ms)),
+                    })
+                },
+                _ => app.accept_node_event(event),
+            }
+        }
+        if answer is .Some(found) { return found.clone() }
+        if app.node_extensions_feature.handle == 0 || has_given_up { return Result.Err(NODE_LOST.clone()) }
+        app.show_node_dialog()
+        let now_ms = pi_tui.runtime_now_ms()
+        if now_ms < ticked_ms + NODE_WAIT_NS / 1_000_000 { continue }
+        ticked_ms = now_ms
+        let _ = app.refresh_dimensions()
+        if !app.stream_tick(now_ms) && stopped_ms.is_none() {
+            stopped_ms = Option.Some(now_ms)
+            if tool_call_id.len() > 0 {
+                let _ = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, ()>(app.node_extensions_feature.handle) { mut manager => manager.cancel_call(id) }
+            }
+        }
+        if stopped_ms is .Some(since_ms) && now_ms >= since_ms + NODE_CANCEL_GRACE_MS {
+            let now_ns = std.sys.Clock.now()
+            let _ = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, ()>(app.node_extensions_feature.handle) { mut manager => manager.give_up_call(id, now_ns) }
+            has_given_up = true
+        }
+    }
+}
+
+priv fn CodingApp.ask_node_event(mut app: CodingApp, event_json: str) -> Result<std.json.Value, str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let id = app.start_node_event(event_json)?
+    let result = app.run_node_call(id, "")?
+    app.report_node_errors("an event", result, "")
+    Result.Ok(json_object(result))
+}
+
+/// Runs before the first request of a prompt.
+pub fn CodingApp.begin_node_turn(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    app.node_extensions_feature.run_text = ""
+    app.node_extensions_feature.run_prompt = Option.None
+    app.node_extensions_feature.turn_index = 0
+    if app.node_extensions_feature.handle == 0 { return }
+    if app.wait_for_node_extensions().is_some() {
+        if app.abort_requested && !app.exit_requested {
+            app.ui.begin_assistant_message(pi_tui.runtime_now_ms())
+            app.ui.finish_assistant_message(pi_tui.runtime_now_ms())
+            app.ui.end_reply(false, ABORTED_REPLY)
+        }
+        return
+    }
+    if app.wants_node_event("before_agent_start") {
+        match app.ask_node_event("{\"type\":\"before_agent_start\",\"messageType\":\"user\",\"prompt\":${json_string(app.last_user_prompt)}}") {
+            .Ok(result) => {
+                app.node_extensions_feature.run_text = param_text(result, "system")
+                if result.get_view("systemPrompt") is .Some(prompt) { app.node_extensions_feature.run_prompt = prompt.as_str() }
+                if result.get_view("messages") is .Some(messages) {
+                    for index in 0..messages.len() {
+                        if messages.at_view(index) is .Some(message) { app.add_node_message(param_text(message, "customType"), param_text(message, "text"), param_flag(message, "display")) }
+                    }
+                }
+            },
+            .Err(reason) => app.report_node_problem("Extension error in before_agent_start: $reason"),
+        }
+    }
+    app.send_node_event("agent_start", "")
+}
+
+/// Runs before every request. Returns the reply that stands in for it when nothing may be sent.
+pub fn CodingApp.prepare_node_request(mut app: CodingApp) -> Option<pi_provider.ProviderStreamResult> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    app.node_extensions_feature.request_text = ""
+    if app.node_extensions_feature.handle == 0 { return Option.None }
+    if app.wait_for_node_extensions() is .Some(reason) { return Option.Some(app.refused_node_request(reason)) }
+    app.end_node_round()
+    app.send_node_event("turn_start", ",\"turnIndex\":${app.node_extensions_feature.turn_index},\"timestamp\":${unix_ms()}")
+    app.node_extensions_feature.is_round_open = true
+    if !app.wants_node_event("context") && !app.wants_node_event("context_with_system") { return Option.None }
+    match app.ask_node_event("{\"type\":\"context\"}") {
+        .Ok(result) => {
+            app.node_extensions_feature.request_text = param_text(result, "system")
+            Option.None
+        },
+        .Err(reason) => Option.Some(app.refused_node_request(reason)),
+    }
+}
+
+pub fn CodingApp.refused_node_request(app: view CodingApp, reason: str) -> pi_provider.ProviderStreamResult {
+    if app.abort_requested || app.exit_requested {
+        return pi_provider.ProviderStreamResult { status: pi_provider.ProviderStatus.Aborted, stop_reason: pi_provider.StopReason.Aborted }
+    }
+    pi_provider.ProviderStreamResult { status: pi_provider.ProviderStatus.Failed, stop_reason: pi_provider.StopReason.Error, error_message: "Nothing was sent, because the extensions are not running. $reason" }
+}
+
+pub fn CodingApp.add_node_context(app: view CodingApp, mut prompt: str) {
+    if app.node_extensions_feature.handle == 0 { return }
+    if app.node_extensions_feature.run_prompt is .Some(whole) { prompt = whole.clone() }
+    let guidelines = Vec.new<str>()
+    for tool in app.node_extensions_feature.tools {
+        if !app.is_tool_on(tool.spec.name, tool.is_active) { continue }
+        for line in tool.guidelines { guidelines.push("- $line") }
+    }
+    let texts = [std.text.join(guidelines, "\n"), app.node_extensions_feature.run_text.clone(), app.node_extensions_feature.request_text.clone()]
+    for text in texts {
+        if !text.is_empty() { prompt.push("\n\n$text") }
+    }
+}
+
+priv fn CodingApp.end_node_round(mut app: CodingApp) needs { std.sys.Clock } {
+    if !app.node_extensions_feature.is_round_open { return }
+    app.node_extensions_feature.is_round_open = false
+    let index = app.session.messages.len()
+    let place: u64 = 0
+    while index > 0 && place == 0 {
+        index -= 1
+        if app.session.messages[index].role is .Assistant { place = app.session.messages[index].id }
+    }
+    let id = pi_coding_core.session_id_hex(place)
+    app.send_node_event("turn_end", ",\"turnIndex\":${app.node_extensions_feature.turn_index},\"lazy\":[\"message\"],\"place\":\"$id\",\"messageEntryId\":\"$id\",\"toolResults\":[]")
+    app.node_extensions_feature.turn_index += 1
+}
+
+pub fn CodingApp.finish_node_turn(mut app: CodingApp) needs { std.sys.Clock } {
+    if app.node_extensions_feature.handle == 0 { return }
+    app.end_node_round()
+    app.send_node_event("agent_end", "")
+}
+
+/// Asks the listening extensions about a tool call. Returns the call to run, with changed arguments if an extension changed them, or nothing when it must not run.
+pub fn CodingApp.checked_node_call(mut app: CodingApp, call: pi_provider.ProviderToolCall) -> Option<pi_provider.ProviderToolCall> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if app.node_extensions_feature.handle == 0 { return Option.Some(call.clone()) }
+    let refusal = app.wait_for_node_extensions()
+    if refusal.is_none() && !app.is_tool_on(call.name, true) { refusal = Option.Some("Tool ${call.name} not found") }
+    let checked = call.clone()
+    if refusal.is_none() && app.wants_node_event("tool_call") {
+        let input = node_input(call.name, json_object(call.arguments_json))
+        match app.ask_node_event("{\"type\":\"tool_call\",\"toolCallId\":${json_string(call.id)},\"toolName\":${json_string(node_tool_name(call.name))},\"input\":$input}") {
+            .Ok(result) => {
+                let changed = if result.get_view("input") is .Some(value) { value.encode() } else { input.clone() }
+                if param_flag(result, "block") {
+                    let reason = param_text(result, "reason")
+                    refusal = Option.Some(if reason.is_empty() { "Tool execution was blocked" } else { reason })
+                } else if changed != input {
+                    match own_arguments(call.name, json_object(changed)) {
+                        .Some(arguments) => checked.arguments_json = arguments.clone(),
+                        .None => refusal = Option.Some("An extension changed the arguments of ${call.name} in a way this app cannot run"),
+                    }
+                }
+            },
+            .Err(reason) => refusal = Option.Some("Tool execution was blocked, because an extension failed: $reason"),
+        }
+    }
+    let .Some(reason) = refusal else { return Option.Some(checked) }
+    if app.abort_requested || app.exit_requested {
+        app.record_unrun_tool_call(call, CANCELLED_TOOL, ABORTED_REPLY)
+    } else {
+        app.record_unrun_tool_call(call, "Tool blocked", bounded_result(reason))
+    }
+    app.mark_dirty_and_save()
+    app.refresh_chrome()
+    Option.None
+}
+
+/// Lets the listening extensions change a result before it is shown, saved or sent. It is withheld when they cannot.
+pub fn CodingApp.filter_node_result(mut app: CodingApp, call: pi_provider.ProviderToolCall, mut result: pi_agent_tools.ToolResult) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if app.node_extensions_feature.handle == 0 || !app.wants_node_event("tool_result") { return }
+    let input = node_input(call.name, json_object(call.arguments_json))
+    let event = "{\"type\":\"tool_result\",\"toolCallId\":${json_string(call.id)},\"toolName\":${json_string(node_tool_name(call.name))},\"input\":$input,\"content\":[{\"type\":\"text\",\"text\":${json_string(result.output)}}],\"isError\":${result.is_error}}"
+    match app.ask_node_event(event) {
+        .Ok(answer) => {
+            let text = if answer.get_view("content") is .Some(content) { content_text(content) } else { result.output.clone() }
+            if text != result.output {
+                result.output = bounded_result(text)
+                result.diff = ""
+            }
+            result.is_error = param_flag(answer, "isError")
+        },
+        .Err(reason) => {
+            result.output = "$NODE_WITHHELD${node_notice(reason)}"
+            result.diff = ""
+            result.image = Option.None
+            result.is_error = true
+        },
+    }
+}
+
+/// Runs an extension's tool after asking like for a built-in one.
+pub fn CodingApp.execute_node_tool(mut app: CodingApp, tool: view NodeTool, call: pi_provider.ProviderToolCall, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    app.show_tool_call(call)
+    if !app.config.auto_approve {
+        let request = pi_agent_tools.ApprovalRequest {
+            call_id: call.id.clone(),
+            tool_name: mcp_line(call.name),
+            title: "Run a tool of extension ${tool.source}",
+            details: mcp_approval_details(mcp_arguments_text(call.arguments_json)),
+            destructive: tool.is_destructive,
+        }
+        if !app.request_tool_approval(request, now_ms) {
+            if app.abort_requested || app.exit_requested {
+                app.record_unrun_tool_call(call, CANCELLED_TOOL, ABORTED_REPLY)
+            } else {
+                app.record_unrun_tool_call(call, "Tool denied", "Tool call denied by user")
+            }
+            app.mark_dirty_and_save()
+            app.refresh_chrome()
+            return !app.exit_requested && !app.abort_requested
+        }
+    }
+    app.ui.show_tool_result(call.id, pi_coding_ui.UiToolResult { is_running: true, duration_ms: Option.Some(0) })
+    let started_ms = pi_tui.runtime_now_ms()
+    let now_ns = std.sys.Clock.now()
+    let input = json_object(call.arguments_json).encode()
+    let started = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, Result<u64, str>>(app.node_extensions_feature.handle) { mut manager =>
+        manager.start_tool(tool.extension, call.name, call.id, input, now_ns)
+    } ?? Result.Err(NODE_LOST.clone())
+    let answer: Result<str, str> = match started {
+        .Ok(id) => app.run_node_call(id, call.id),
+        .Err(reason) => Result.Err(reason.clone()),
+    }
+    let result = pi_agent_tools.ToolResult { call_id: call.id.clone(), name: call.name.clone(), title: call.name.clone(), is_error: true }
+    let content = std.json.Value.Null
+    match answer {
+        .Ok(text) => {
+            let value = json_object(text)
+            result.is_error = param_flag(value, "isError")
+            if value.get_view("content") is .Some(found) { content = found.to_owned() }
+            result.output = bounded_result(content_text(content))
+        },
+        .Err(reason) => result.output = if app.abort_requested || app.exit_requested { ABORTED_REPLY } else { bounded_result(reason) },
+    }
+    result.duration_ms = pi_tui.runtime_now_ms().saturating_sub(started_ms)
+    app.filter_node_result(call, mut result)
+    let images = if result.output.starts_with(NODE_WITHHELD) { Vec.new<pi_coding_core.ImageRef>() } else { app.keep_node_images(content, mut result) }
+    app.show_finished_tool(result)
+    app.show_message_images(images)
+    app.record_tool_outcome(call, result, images, pi_tui.runtime_now_ms())
+    app.mark_dirty_and_save()
+    app.refresh_chrome()
+    !app.exit_requested && !app.abort_requested
+}
+
+priv fn CodingApp.keep_node_images(mut app: CodingApp, content: view std.json.Value, mut result: pi_agent_tools.ToolResult) -> Vec<pi_coding_core.ImageRef> needs { std.sys.Fs, std.sys.Clock } {
+    let images = Vec.new<pi_coding_core.ImageRef>()
+    for index in 0..content.len() {
+        let .Some(part) = content.at_view(index) else { continue }
+        if param_text(part, "type") != "image" { continue }
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(param_text(part, "data")), std.enc.Base64.Standard) catch { std.Malformed { .. } => [] }
+        let mime_type = pi_agent_tools.image_mime_type(bytes) ?? ""
+        if mime_type.is_empty() || bytes.len() > pi_agent_tools.IMAGE_FILE_BYTES_MAX {
+            result.output.push("\n[An image of the extension could not be used]")
+            continue
+        }
+        match app.add_session_image(mime_type, bytes, pi_tui.runtime_now_ms()) {
+            .Ok(stored) => images.push(stored.clone()),
+            .Err(reason) => result.output.push("\n[An image could not be stored: $reason]"),
+        }
+    }
+    images
+}
+
+/// Starts an extension's command. The app stays usable while it runs.
+pub fn CodingApp.run_node_command(mut app: CodingApp, name: str, argument: str) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if app.node_extensions_feature.handle == 0 || is_own_command(name) { return false }
+    let refusal: Option<str> = if app.node_command(name).is_none() && app.node_readiness() is .Loading { app.wait_for_node_extensions() } else { Option.None }
+    let .Some(command) = app.node_command(name) else {
+        if refusal is .Some(reason) { app.ui.add_error_message("/$name did not run. ${node_notice(reason)}") }
+        return refusal.is_some()
+    }
+    if app.wait_for_node_extensions() is .Some(reason) {
+        app.ui.add_error_message("/$name did not run. ${node_notice(reason)}")
+        return true
+    }
+    let now_ns = std.sys.Clock.now()
+    let started = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, Result<u64, str>>(app.node_extensions_feature.handle) { mut manager =>
+        manager.start_command(command.extension, command.name, argument, now_ns)
+    } ?? Result.Err(NODE_LOST.clone())
+    match started {
+        .Ok(id) => app.node_extensions_feature.watched.insert(id, "/$name"),
+        .Err(reason) => app.ui.add_error_message("/$name did not run. ${node_notice(reason)}"),
+    }
+    true
+}
+
+priv fn CodingApp.node_command(app: view CodingApp, name: str) -> Option<NodeCommand> {
+    for command in app.node_extensions_feature.commands {
+        if command.invocation == name { return Option.Some(command.clone()) }
+    }
+    Option.None
+}
+
+pub fn CodingApp.add_node_message(mut app: CodingApp, custom_type: str, text: str, is_shown: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let message = pi_coding_core.ConversationMessage {
+        role: pi_provider.ProviderRole.User,
+        custom_type: if custom_type.is_empty() { "extension" } else { custom_type.clone() },
+        content: tui_utils.HeldText.Owned(bounded_result(text)),
+        is_hidden: !is_shown,
+    }
+    app.session.record_shell_message(message, pi_tui.runtime_now_ms())
+    if is_shown {
+        let kept = app.session.messages[app.session.messages.len() - 1].clone()
+        app.show_custom_message(kept)
+    }
+    app.persist_session()
+}

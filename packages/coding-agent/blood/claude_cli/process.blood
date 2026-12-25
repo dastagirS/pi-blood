@@ -1,0 +1,526 @@
+namespace pi_claude_cli
+
+priv const READ_STEPS_MAX: u64 = 64
+priv const WRITE_STEPS_MAX: u64 = 64
+priv const INBOX_LINES_MAX: u64 = 20_000
+priv const LINE_BYTES_MAX: u64 = 67_108_864
+priv const STDERR_BYTES_MAX: u64 = 65_536
+priv const STDERR_SHOWN_BYTES: u64 = 4_096
+priv const INTERRUPT_GRACE_MS: u64 = 2_000
+priv const EXIT_GRACE_MS: u64 = 500
+priv const EXIT_REPORT_MS: u64 = 500
+priv const PROTOCOL_VERSION: str = "2024-11-05"
+priv const METHOD_NOT_FOUND: str = "-32601"
+priv const RESULT_SIZE_META: str = "{\"anthropic/maxResultSizeChars\":500000}"
+priv const EMPTY_SCHEMA: str = "{\"type\":\"object\",\"properties\":{}}"
+priv const MCP_CONFIG: str = "{\"mcpServers\":{\"custom-tools\":{\"type\":\"sdk\",\"name\":\"custom-tools\"}}}"
+priv const TOOLS_DENIED: str = "Tool execution is unavailable in this environment."
+priv const CALL_UNMATCHED: str = "pi could not match this tool call to an assistant tool_use block"
+priv const TURN_OVER: str = "the turn ended before pi delivered this result."
+
+/// What a process was started with and cannot change.
+@derive(Eq)
+priv struct Signature {
+    model: str = ""
+    prompt: str = ""
+    folder: str = ""
+    holds_calls: bool = false
+}
+
+/// A tool call the model streamed. The CLI's request for it may come before or after the result.
+priv struct ExpectedCall {
+    id: str
+    name: str
+    result: Option<str> = Option.None
+    request_id: str = ""
+    rpc_id: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum LineKind { Event, Record, Limit, Result }
+
+priv struct InboxLine {
+    kind: LineKind
+    text: std.bytes.Bytes
+}
+
+@derive(Copy, Eq)
+priv enum HeldState { Idle, Waiting, Taken, Refused }
+
+@derive(Copy, Eq)
+priv enum ClosePhase { Open, Interrupting, StdinClosed, Finished }
+
+/// One running CLI. It owns a child process, so it must end in `release_process`.
+priv struct ClaudeProcess {
+    children: Vec<std.sys.IoChild>
+    signature: Signature
+    thinking: CliThinking
+    tools_json: str
+    takes_messages: bool
+    session_id: str = ""
+    parked_at_ms: u64 = 0
+    idle_until_ms: u64 = 0
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    outgoing: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    stderr_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    inbox: Vec<InboxLine> = Vec.new<InboxLine>()
+    inbox_start: u64 = 0
+    expected: Vec<ExpectedCall> = Vec.new<ExpectedCall>()
+    has_ended: bool = false
+    ended_at_ms: u64 = 0
+    exit: Option<std.sys.Exit> = Option.None
+    turn_active: bool = false
+    last_output_ms: u64 = 0
+    limit: Option<RateLimit> = Option.None
+    held: HeldState = HeldState.Idle
+    control_count: u64 = 0
+    awaited_control: str = ""
+    control_answer: Option<bool> = Option.None
+    has_listed_tools: bool = false
+    acknowledged: Option<Checkpoint> = Option.None
+    process_totals: TokenCounts = TokenCounts {}
+    turn_reported: TokenCounts = TokenCounts {}
+    close_phase: ClosePhase = ClosePhase.Open
+    close_deadline_ms: u64 = 0
+}
+
+priv fn quoted(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+/// The tools of a request as the in-band server lists them. A second tool of the same name is left out.
+priv fn listed_tools(tools: Vec<pi_provider.ProviderToolSpec>) -> str {
+    let out = std.bytes.Bytes.new()
+    let seen: Set<str> = Set.new<str>()
+    out.push_byte('[')
+    for tool in tools {
+        if !seen.insert(tool.name.clone()) {
+            continue
+        }
+        if out.len() > 1 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, mcp_tool_name(tool.name))
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, tool.description)
+        out.push_str(",\"inputSchema\":")
+        push_one_line(mut out, if is_json_object(tool.parameters_json) { tool.parameters_json } else { EMPTY_SCHEMA })
+        out.push_str(",\"_meta\":$RESULT_SIZE_META}")
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn launch_arguments(signature: view Signature, thinking: view CliThinking, session_id: str, prompt_file: str) -> Vec<str> {
+    let arguments: Vec<str> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--model",
+        signature.model.clone(),
+        "--permission-prompt-tool",
+        "stdio",
+        "--permission-mode",
+        "default",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--disable-slash-commands",
+        "--no-chrome",
+        "--tools",
+        "",
+        "--session-id",
+        session_id.clone(),
+        "--no-session-persistence",
+        "--system-prompt-file",
+        prompt_file.clone(),
+    ]
+    arguments.append_move(thinking_arguments(thinking))
+    arguments.push("--mcp-config")
+    arguments.push(MCP_CONFIG.clone())
+    arguments
+}
+
+priv fn spawn_command(program: str, arguments: Vec<str>, environment: Vec<str>, folder: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    for argument in arguments {
+        std.sys.arg(mut command, argument)
+    }
+    std.sys.in_dir(mut command, folder)
+    command.env = Option.Some(environment.clone())
+    command.timeout_ns = 0
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = false
+    std.sys.spawn_io(command, options)?
+}
+
+priv fn write_line(mut process: ClaudeProcess, line: [u8]) {
+    process.outgoing.push_bytes(line)
+    process.outgoing.push_byte('\n')
+}
+
+priv fn start_turn(mut process: ClaudeProcess, line: [u8]) {
+    process.turn_active = true
+    write_line(mut process, line)
+}
+
+priv fn respond(mut process: ClaudeProcess, request_id: str, response: str) {
+    write_line(mut process, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${quoted(request_id)},\"response\":$response}}")
+}
+
+priv fn respond_mcp(mut process: ClaudeProcess, request_id: str, rpc_id: str, outcome: str) {
+    respond(mut process, request_id, "{\"mcp_response\":{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,$outcome}}")
+}
+
+priv fn refuse_call(mut process: ClaudeProcess, request_id: str, rpc_id: str, message: str) {
+    respond_mcp(mut process, request_id, rpc_id, "\"result\":{\"content\":[{\"type\":\"text\",\"text\":${quoted(message)}}],\"isError\":true}")
+}
+
+/// Send a control request of our own and answer its id.
+priv fn send_control(mut process: ClaudeProcess, request: str) -> str {
+    process.control_count += 1
+    let id = "pcc-${process.control_count}"
+    write_line(mut process, "{\"type\":\"control_request\",\"request_id\":\"$id\",\"request\":$request}")
+    id
+}
+
+priv fn await_control(mut process: ClaudeProcess, request: str) {
+    process.control_answer = Option.None
+    process.awaited_control = send_control(mut process, request)
+}
+
+priv fn flush_process(mut process: ClaudeProcess) {
+    for _ in 0..WRITE_STEPS_MAX {
+        if process.sent >= process.outgoing.len() {
+            break
+        }
+        let written = try {
+            process.children[0].write_some(process.outgoing.view_range(process.sent, process.outgoing.len()))?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) && !kind.is_interrupted() {
+                    process.sent = process.outgoing.len()
+                }
+                0
+            },
+        }
+        if written == 0 {
+            break
+        }
+        process.sent += written
+    }
+    if process.sent >= process.outgoing.len() {
+        process.outgoing.clear()
+        process.sent = 0
+    }
+}
+
+/// Read what the process wrote, waiting at most `wait_ns` for the first of it.
+priv fn pump_process(mut process: ClaudeProcess, now_ms: u64, wait_ns: u64) {
+    flush_process(mut process)
+    for _ in 0..READ_STEPS_MAX {
+        let count = process.children[0].read_stderr_within(mut process.stderr_tail, 0) ?? 0
+        if count == 0 {
+            break
+        }
+        if process.stderr_tail.len() > STDERR_BYTES_MAX {
+            process.stderr_tail.consume(process.stderr_tail.len() - STDERR_BYTES_MAX)
+        }
+    }
+    let wait = wait_ns
+    let scanned = process.pending.len()
+    for _ in 0..READ_STEPS_MAX {
+        if process.has_ended || process.pending.len() > LINE_BYTES_MAX {
+            break
+        }
+        let count = try {
+            process.children[0].read_stdout_within(mut process.pending, wait)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut || kind is .WouldBlock || kind.is_interrupted() {
+                    break
+                }
+                0
+            },
+        }
+        wait = 0
+        if count == 0 {
+            process.has_ended = true
+            process.ended_at_ms = now_ms
+            process.turn_active = false
+        }
+    }
+    take_lines(mut process, scanned, now_ms)
+    if process.has_ended && process.exit.is_none() {
+        process.exit = process.children[0].try_wait() ?? Option.None
+    }
+    flush_process(mut process)
+}
+
+priv fn take_lines(mut process: ClaudeProcess, scanned: u64, now_ms: u64) {
+    if process.pending.len() == scanned {
+        return
+    }
+    let bytes = std.mem.replace(mut process.pending, std.bytes.Bytes.new())
+    let start: u64 = 0
+    let search = scanned
+    while search < bytes.len() {
+        let end = std.bytes.find_byte(bytes, search, bytes.len(), '\n')
+        if end == bytes.len() {
+            break
+        }
+        process.last_output_ms = now_ms
+        take_line(mut process, bytes.view_range(start, end)) catch { std.json.Bad { .. } => () }
+        start = end + 1
+        search = start
+    }
+    bytes.consume(start)
+    process.pending = bytes
+    if process.pending.len() > LINE_BYTES_MAX {
+        process.pending.clear()
+    }
+}
+
+priv fn keep_line(mut process: ClaudeProcess, kind: LineKind, line: [u8]) {
+    if process.inbox_start > 0 && process.inbox_start == process.inbox.len() {
+        process.inbox.clear()
+        process.inbox_start = 0
+    }
+    if process.inbox.len() - process.inbox_start >= INBOX_LINES_MAX {
+        process.inbox_start += 1
+    }
+    let text = std.bytes.Bytes.with_capacity(line.len())
+    text.push_bytes(line)
+    process.inbox.push(InboxLine { kind, text })
+}
+
+/// Handle one line of the CLI. Requests are answered here, whether or not a reply is being read.
+priv fn take_line(mut process: ClaudeProcess, line: [u8]) fails { std.json.Bad } {
+    if std.bytes.find_byte(line, 0, line.len(), '{') == line.len() {
+        return
+    }
+    let root = std.json.Cursor.new(line)
+    match root.opt_str("type")? ?? "" {
+        "stream_event" => {
+            if process.held == .Waiting {
+                process.held = .Refused
+                return
+            }
+            note_streamed_call(mut process, root.field("event")?)?
+            keep_line(mut process, .Event, line)
+        },
+        "assistant" => keep_line(mut process, .Record, line),
+        "rate_limit_event" => {
+            process.limit = Option.Some(read_rate_limit(root)?)
+            keep_line(mut process, .Limit, line)
+        },
+        "result" => {
+            if process.held == .Waiting {
+                process.held = .Taken
+                return
+            }
+            process.turn_active = false
+            keep_line(mut process, .Result, line)
+            for call in std.mem.replace(mut process.expected, []) {
+                if !call.request_id.is_empty() {
+                    refuse_call(mut process, call.request_id, call.rpc_id, TURN_OVER)
+                }
+            }
+        },
+        "control_response" => {
+            let response = root.field("response")?
+            if !process.awaited_control.is_empty() && response.field("request_id")?.as_str()? == process.awaited_control {
+                process.awaited_control = ""
+                process.control_answer = Option.Some(response.field("subtype")?.as_str()? == "success")
+            }
+        },
+        "control_request" => take_request(mut process, root.field("request_id")?.as_str()?, root.field("request")?)?,
+        _ => (),
+    }
+}
+
+priv fn note_streamed_call(mut process: ClaudeProcess, event: std.json.Cursor) fails { std.json.Bad } {
+    if (event.opt_str("type")? ?? "") != "content_block_start" {
+        return
+    }
+    let block = event.field("content_block")?
+    let name = block.opt_str("name")? ?? ""
+    if (block.opt_str("type")? ?? "") == "tool_use" && is_pi_tool(name) {
+        process.expected.push(ExpectedCall { id: block.opt_str("id")? ?? "", name: without_tool_prefix(name) })
+    }
+}
+
+priv fn take_request(mut process: ClaudeProcess, request_id: str, request: std.json.Cursor) fails { std.json.Bad } {
+    match request.opt_str("subtype")? ?? "" {
+        "can_use_tool" => {
+            if process.signature.holds_calls && is_pi_tool(request.field("tool_name")?.as_str()?) {
+                let input = if request.opt_field("input")? is .Some(value) { std.text.from_utf8_lossy(value.raw()?) } else { "{}" }
+                respond(mut process, request_id, "{\"behavior\":\"allow\",\"updatedInput\":$input}")
+            } else {
+                respond(mut process, request_id, "{\"behavior\":\"deny\",\"message\":\"$TOOLS_DENIED\"}")
+            }
+        },
+        "mcp_message" => take_mcp(mut process, request_id, request.field("server_name")?.as_str()? == SERVER_NAME, request.field("message")?)?,
+        _ => (),
+    }
+}
+
+priv fn take_mcp(mut process: ClaudeProcess, request_id: str, is_own: bool, message: std.json.Cursor) fails { std.json.Bad } {
+    let method = message.opt_str("method")? ?? ""
+    if method == "notifications/cancelled" {
+        if message.opt_field("params")? is .Some(params) && params.opt_field("requestId")? is .Some(cancelled) {
+            let rpc_id = std.text.from_utf8_lossy(cancelled.raw()?)
+            process.expected.retain { call => call.request_id.is_empty() || call.rpc_id != rpc_id }
+        }
+        respond_mcp(mut process, request_id, "0", "\"result\":{}")
+        return
+    }
+    let .Some(id) = message.opt_field("id")? else {
+        respond_mcp(mut process, request_id, "0", "\"result\":{}")
+        return
+    }
+    let rpc_id = std.text.from_utf8_lossy(id.raw()?)
+    match method {
+        "initialize" => respond_mcp(mut process, request_id, rpc_id, "\"result\":{\"protocolVersion\":\"$PROTOCOL_VERSION\",\"capabilities\":{\"tools\":{\"listChanged\":true}},\"serverInfo\":{\"name\":\"$SERVER_NAME\",\"version\":\"1.0.0\"}}"),
+        "tools/list" => {
+            respond_mcp(mut process, request_id, rpc_id, "\"result\":{\"tools\":${if is_own { process.tools_json } else { "[]" }}}")
+            process.has_listed_tools = true
+        },
+        "tools/call" => take_tool_call(mut process, request_id, rpc_id, message),
+        _ => respond_mcp(mut process, request_id, rpc_id, "\"error\":{\"code\":$METHOD_NOT_FOUND,\"message\":${quoted("Method not supported: $method")}}"),
+    }
+}
+
+/// Hold a tool call open until its result is there. A call the model did not stream is refused at once.
+priv fn take_tool_call(mut process: ClaudeProcess, request_id: str, rpc_id: str, message: std.json.Cursor) {
+    let (name, tagged_id): (str, str) = try {
+        let params = message.field("params")?
+        let tag = if params.opt_field("_meta")? is .Some(meta) { meta.opt_str("claudecode/toolUseId")? ?? "" } else { "" }
+        (params.field("name")?.as_str()?, tag)
+    } catch {
+        std.json.Bad { .. } => {
+            refuse_call(mut process, request_id, rpc_id, "malformed tool call")
+            return
+        },
+    }
+    if !process.signature.holds_calls {
+        refuse_call(mut process, request_id, rpc_id, TOOLS_DENIED)
+        return
+    }
+    let found: Option<u64> = if tagged_id.is_empty() && process.expected.len() == 1 {
+        Option.Some(0)
+    } else {
+        process.expected.find_index { call => !tagged_id.is_empty() && call.id == tagged_id }
+    }
+    let .Some(index) = found else {
+        refuse_call(mut process, request_id, rpc_id, CALL_UNMATCHED)
+        return
+    }
+    if process.expected[index].name != name {
+        refuse_call(mut process, request_id, rpc_id, "pi refused this tool call: tool_use ${process.expected[index].id} asked for \"${process.expected[index].name}\", not \"$name\"")
+        return
+    }
+    process.expected[index].request_id = request_id.clone()
+    process.expected[index].rpc_id = rpc_id.clone()
+    answer_ready_calls(mut process)
+}
+
+priv fn answer_ready_calls(mut process: ClaudeProcess) {
+    for call in std.mem.replace(mut process.expected, []) {
+        if call.result is .Some(result) && !call.request_id.is_empty() {
+            respond_mcp(mut process, call.request_id, call.rpc_id, "\"result\":$result")
+        } else {
+            process.expected.push(call.clone())
+        }
+    }
+}
+
+priv fn answer_call(mut process: ClaudeProcess, message: view pi_provider.ProviderMessage) {
+    for call in mut process.expected {
+        if call.id == message.tool_call_id {
+            call.result = Option.Some(held_result(message))
+        }
+    }
+    answer_ready_calls(mut process)
+}
+
+/// Whether the process waits for exactly these results, each once.
+priv fn awaits_results(process: view ClaudeProcess, results: [pi_provider.ProviderMessage]) -> bool {
+    if process.has_ended || !process.turn_active || results.is_empty() {
+        return false
+    }
+    let supplied: Set<str> = Set.new<str>()
+    for message in results {
+        if !supplied.insert(message.tool_call_id.clone()) {
+            return false
+        }
+    }
+    let waiting: u64 = 0
+    for call in process.expected {
+        if call.result.is_some() {
+            continue
+        }
+        if !supplied.contains(call.id) {
+            return false
+        }
+        waiting += 1
+    }
+    waiting == supplied.len()
+}
+
+priv fn exit_message(process: view ClaudeProcess) -> str {
+    let code = match process.exit {
+        Option.Some(exit) => match exit {
+            std.sys.Exit.Code { code } => "code $code",
+            _ => "no exit code",
+        },
+        Option.None => "no exit code",
+    }
+    let tail = printable(std.text.from_utf8_lossy(process.stderr_tail))
+    if tail.is_empty() {
+        return "Claude CLI exited unexpectedly with $code"
+    }
+    let start = tail.floor_char_boundary(tail.len() - std.num.min<u64>(tail.len(), STDERR_SHOWN_BYTES))
+    "Claude CLI exited with $code: ${tail[start..]}"
+}
+
+/// Move a retired process one step towards its end. Answers whether it is over.
+priv fn close_step(mut process: ClaudeProcess, now_ms: u64) -> bool needs { std.sys.Process } {
+    if process.close_phase == .Open {
+        if process.turn_active && !process.has_ended {
+            let _ = send_control(mut process, "{\"subtype\":\"interrupt\"}")
+            process.close_phase = .Interrupting
+            process.close_deadline_ms = now_ms + INTERRUPT_GRACE_MS
+        } else {
+            process.close_phase = .Interrupting
+        }
+    }
+    if process.close_phase != .Finished {
+        pump_process(mut process, now_ms, 0)
+        process.inbox.clear()
+        process.inbox_start = 0
+    }
+    if process.close_phase == .Interrupting && (!process.turn_active || process.has_ended || now_ms >= process.close_deadline_ms) {
+        process.children[0].close_stdin()
+        process.close_phase = .StdinClosed
+        process.close_deadline_ms = now_ms + EXIT_GRACE_MS
+    }
+    if process.close_phase == .StdinClosed {
+        let has_exited = try { process.children[0].try_wait()?.is_some() } catch { std.sys.IoError { .. } => true }
+        if has_exited || now_ms >= process.close_deadline_ms {
+            process.close_phase = .Finished
+        }
+    }
+    process.close_phase == .Finished
+}
+
+priv fn release_process(move process: ClaudeProcess) needs { std.sys.Process } {
+    let ClaudeProcess { children, .. } = move process
+    Vec.drain_with(move children) { move child => std.sys.IoChild.abort(move child) }
+}

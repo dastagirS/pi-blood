@@ -1,0 +1,112 @@
+namespace pi_claude_cli
+
+priv const THINKING_DISPLAY: str = "summarized"
+priv const THINKING_BUDGET_MIN: u64 = 1_024
+priv const EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+
+/// The thinking a CLI process runs with.
+@derive(Eq)
+priv enum CliThinking {
+    Default,
+    Disabled,
+    Enabled { budget_tokens: u64, effort: str },
+}
+
+priv fn thinking_budget(level: pi_provider.ThinkingLevel, budgets: pi_provider.ThinkingBudgets) -> u64 {
+    let (custom, usual): (Option<u64>, u64) = match level {
+        pi_provider.ThinkingLevel.Off | pi_provider.ThinkingLevel.Minimal => (budgets.minimal, 1_024),
+        pi_provider.ThinkingLevel.Low => (budgets.low, 2_048),
+        pi_provider.ThinkingLevel.Medium => (budgets.medium, 8_192),
+        _ => (budgets.high, 16_384),
+    }
+    std.num.max<u64>(custom ?? usual, THINKING_BUDGET_MIN)
+}
+
+priv fn thinking_effort(traits: view pi_provider.ModelTraits, level: pi_provider.ThinkingLevel) -> str {
+    if traits.level_value(level) is .Mapped(value) {
+        for effort in EFFORTS {
+            if effort == value {
+                return value.clone()
+            }
+        }
+    }
+    match level {
+        pi_provider.ThinkingLevel.Off | pi_provider.ThinkingLevel.Minimal | pi_provider.ThinkingLevel.Low => "low",
+        pi_provider.ThinkingLevel.Medium => "medium",
+        _ => "high",
+    }
+}
+
+/// The thinking a request asks for. A request without a level asks for none.
+priv fn wanted_thinking(
+    supports_reasoning: bool,
+    traits: view pi_provider.ModelTraits,
+    level: Option<pi_provider.ThinkingLevel>,
+    budgets: pi_provider.ThinkingBudgets,
+) -> CliThinking {
+    if !supports_reasoning {
+        return CliThinking.Default
+    }
+    let wanted = level ?? pi_provider.ThinkingLevel.Off
+    if wanted is .Off {
+        return if traits.level_value(pi_provider.ThinkingLevel.Off) is .Hidden { CliThinking.Default } else { CliThinking.Disabled }
+    }
+    CliThinking.Enabled { budget_tokens: thinking_budget(wanted, budgets), effort: thinking_effort(traits, wanted) }
+}
+
+/// Traits of a model through the CLI: an adaptive model has no `minimal`, which would send what `low` sends.
+priv fn cli_model_traits(id: str) -> pi_provider.ModelTraits {
+    let traits = pi_provider.catalog_model_traits("anthropic", id)
+    if traits.force_adaptive_thinking {
+        let entries: Vec<pi_provider.ThinkingLevelEntry> = match traits.level_map {
+            Option.Some(known) => known.clone(),
+            Option.None => [],
+        }
+        entries.retain { entry => entry.level != pi_provider.ThinkingLevel.Minimal }
+        entries.push(pi_provider.ThinkingLevelEntry { level: pi_provider.ThinkingLevel.Minimal, value: Option.None })
+        traits.level_map = Option.Some(entries)
+    }
+    traits
+}
+
+/// The effort a reply ran at, on models that take one.
+priv fn thinking_level_sent(traits: view pi_provider.ModelTraits, thinking: view CliThinking) -> str {
+    if traits.level_value(pi_provider.ThinkingLevel.Minimal) is .Hidden && thinking is .Enabled { effort, .. } { effort.clone() } else { "" }
+}
+
+priv fn thinking_arguments(thinking: view CliThinking) -> Vec<str> {
+    match thinking {
+        CliThinking.Default => [],
+        CliThinking.Disabled => ["--thinking", "disabled"],
+        CliThinking.Enabled { budget_tokens, effort } => [
+            "--max-thinking-tokens",
+            "$budget_tokens",
+            "--effort",
+            effort.clone(),
+            "--thinking-display",
+            THINKING_DISPLAY.clone(),
+        ],
+    }
+}
+
+/// Control requests that move a running process to other thinking. None when only a new process can.
+priv fn thinking_controls(applied: view CliThinking, wanted: view CliThinking) -> Option<Vec<str>> {
+    if applied == wanted {
+        return Option.Some([])
+    }
+    match wanted {
+        CliThinking.Default => Option.None,
+        CliThinking.Disabled => Option.Some([r#"{"subtype":"set_max_thinking_tokens","max_thinking_tokens":0}"#]),
+        CliThinking.Enabled { budget_tokens, effort } => {
+            let (old_budget, old_effort): (u64, str) = if applied is .Enabled { budget_tokens: known, effort: named } { (known, named.clone()) } else { (0, "") }
+            let controls: Vec<str> = []
+            if old_budget != budget_tokens {
+                controls.push("{\"subtype\":\"set_max_thinking_tokens\",\"max_thinking_tokens\":$budget_tokens,\"thinking_display\":\"$THINKING_DISPLAY\"}")
+            }
+            if old_effort != effort {
+                controls.push("{\"subtype\":\"apply_flag_settings\",\"settings\":{\"effortLevel\":\"$effort\"}}")
+            }
+            Option.Some(controls)
+        },
+    }
+}

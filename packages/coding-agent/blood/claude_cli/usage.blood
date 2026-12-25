@@ -1,0 +1,107 @@
+namespace pi_claude_cli
+
+priv const TOKENS_PER_MILLION: f64 = 1_000_000.0
+priv const LONG_WRITE_FACTOR: f64 = 2.0
+priv const MODEL_USAGE_MAX: u64 = 1_024
+
+/// The four token counters every usage report has.
+@derive(Copy, Eq)
+priv struct TokenCounts {
+    input: u64 = 0
+    output: u64 = 0
+    cache_read: u64 = 0
+    cache_write: u64 = 0
+}
+
+priv fn added_counts(a: TokenCounts, b: TokenCounts) -> TokenCounts {
+    TokenCounts {
+        input: a.input.saturating_add(b.input),
+        output: a.output.saturating_add(b.output),
+        cache_read: a.cache_read.saturating_add(b.cache_read),
+        cache_write: a.cache_write.saturating_add(b.cache_write),
+    }
+}
+
+priv fn remaining_counts(a: TokenCounts, b: TokenCounts) -> TokenCounts {
+    TokenCounts {
+        input: a.input.saturating_sub(b.input),
+        output: a.output.saturating_sub(b.output),
+        cache_read: a.cache_read.saturating_sub(b.cache_read),
+        cache_write: a.cache_write.saturating_sub(b.cache_write),
+    }
+}
+
+priv fn largest_counts(a: TokenCounts, b: TokenCounts) -> TokenCounts {
+    TokenCounts {
+        input: std.num.max<u64>(a.input, b.input),
+        output: std.num.max<u64>(a.output, b.output),
+        cache_read: std.num.max<u64>(a.cache_read, b.cache_read),
+        cache_write: std.num.max<u64>(a.cache_write, b.cache_write),
+    }
+}
+
+/// Counters of a `usage` object laid over earlier ones. Missing and null counters keep the earlier value.
+priv fn merged_counts(usage: std.json.Cursor, known: TokenCounts) -> TokenCounts fails { std.json.Bad } {
+    TokenCounts {
+        input: usage.opt_u64("input_tokens")? ?? known.input,
+        output: usage.opt_u64("output_tokens")? ?? known.output,
+        cache_read: usage.opt_u64("cache_read_input_tokens")? ?? known.cache_read,
+        cache_write: usage.opt_u64("cache_creation_input_tokens")? ?? known.cache_write,
+    }
+}
+
+/// Sum of all models in `modelUsage`, which counts from the start of the process.
+priv fn process_counts(result: std.json.Cursor) -> Option<TokenCounts> fails { std.json.Bad } {
+    let .Some(models) = result.opt_field("modelUsage")? else { return Option.None }
+    if !(models.kind()? is .Object) {
+        return Option.None
+    }
+    let total: Option<TokenCounts> = Option.None
+    let fields: std.json.Cursor = models
+    for _ in 0..MODEL_USAGE_MAX {
+        let .Some(field) = fields.next_field()? else { break }
+        let counts = TokenCounts {
+            input: field.value.opt_u64("inputTokens")? ?? 0,
+            output: field.value.opt_u64("outputTokens")? ?? 0,
+            cache_read: field.value.opt_u64("cacheReadInputTokens")? ?? 0,
+            cache_write: field.value.opt_u64("cacheCreationInputTokens")? ?? 0,
+        }
+        total = Option.Some(added_counts(total ?? TokenCounts {}, counts))
+    }
+    total
+}
+
+/// List price of a reply. Cache writes that last an hour cost twice the input price.
+priv fn list_price(model_id: str, counts: TokenCounts, long_write: u64) -> f64 {
+    let .Some(model) = pi_provider.find_catalog_model("anthropic", model_id) else { return 0.0 }
+    let long_tokens = std.num.min<u64>(long_write, counts.cache_write)
+    let short_tokens = counts.cache_write - long_tokens
+    (counts.input.to_f64() * model.input_cost_per_million
+        + counts.output.to_f64() * model.output_cost_per_million
+        + counts.cache_read.to_f64() * model.cache_read_cost_per_million
+        + short_tokens.to_f64() * model.cache_write_cost_per_million
+        + long_tokens.to_f64() * model.input_cost_per_million * LONG_WRITE_FACTOR) / TOKENS_PER_MILLION
+}
+
+/// The account's limit status after a model call.
+@derive(Eq)
+priv struct RateLimit {
+    status: str = ""
+    window: str = ""
+    is_charged: bool = false
+}
+
+priv fn read_rate_limit(line: std.json.Cursor) -> RateLimit fails { std.json.Bad } {
+    let info = line.field("rate_limit_info")?
+    RateLimit {
+        status: info.opt_str("status")? ?? "",
+        window: info.opt_str("rateLimitType")? ?? "",
+        is_charged: info.opt_bool("isUsingOverage")? ?? false,
+    }
+}
+
+priv fn usage_credits_charge(limit: view RateLimit) -> str {
+    let status = if limit.status.is_empty() { "unknown" } else { limit.status }
+    let window = if limit.window.is_empty() { "" } else { ", ${limit.window}" }
+    "Claude billing: this request was charged to Claude usage credits instead of your plan limits (rate limit status $status$window). pi stopped so further requests are not charged. To stay on plan limits only, turn off usage credits at claude.ai/settings/usage. To allow usage credits, set $USAGE_CREDITS_ENV=1."
+}
