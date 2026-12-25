@@ -1,4 +1,5 @@
 import { Modules, findPi } from "./modules.mjs";
+import { Providers } from "./providers.mjs";
 import { ask, askNow, listen, PROTOCOL, send, sendDirect, tell } from "./wire.mjs";
 
 console.log = console.info = console.debug = console.error;
@@ -13,6 +14,7 @@ const ahead = new Map();
 let lastPosition = -1;
 const SENT_EVENTS = new Set(["session_start", "session_shutdown", "session_tree", "session_compact", "before_agent_start", "agent_start", "agent_end", "turn_start", "turn_end", "tool_call", "tool_result", "context", "context_with_system"]);
 let modules;
+let providers;
 let state = {};
 let cwd = process.cwd();
 
@@ -33,6 +35,7 @@ function describe(extension) {
 		tools: [...extension.tools.values()].map(describeTool),
 		commands: [...extension.commands].map(([name, command]) => ({ name, description: command.description ?? "" })),
 		events: [...extension.handlers.keys()], missing: [...extension.missing],
+		providers: extension.providers, environment: providers.variables(),
 	};
 }
 
@@ -40,6 +43,16 @@ function flushChanges() {
 	for (const extension of [...changed]) {
 		changed.delete(extension);
 		sendDirect({ type: "tell", extension: extension.index, name: "registered", params: describe(extension) });
+	}
+}
+
+async function noteProviders(extension) {
+	try {
+		extension.providers = await providers.describe(extension.index);
+		changed.add(extension);
+		flushChanges();
+	} catch (cause) {
+		tell(extension.index, "error", { event: "registerProvider", message: messageOf(cause) });
 	}
 }
 
@@ -267,6 +280,14 @@ function createApi(extension) {
 			extension.commands.set(name, command);
 			if (extension.isLoaded) changed.add(extension);
 		},
+		registerProvider(provider, config) {
+			providers.register(extension.index, provider, config);
+			if (extension.isLoaded) void noteProviders(extension);
+		},
+		unregisterProvider(id) {
+			providers.unregister(extension.index, id);
+			if (extension.isLoaded) void noteProviders(extension);
+		},
 		registerFlag: (name, options) => extension.flags.set(name, options.default),
 		getFlag: (name) => extension.flags.get(name),
 		sendMessage: act((message, options) => tell(extension.index, "sendMessage", {
@@ -299,7 +320,7 @@ function createApi(extension) {
 }
 
 async function loadExtension({ path, index }) {
-	const extension = { path, index, error: "", files: [], tools: new Map(), commands: new Map(), handlers: new Map(), flags: new Map(), missing: new Set(), isLoaded: false };
+	const extension = { path, index, error: "", files: [], tools: new Map(), commands: new Map(), handlers: new Map(), flags: new Map(), missing: new Set(), providers: [], isLoaded: false };
 	extension.ui = createUi(extension);
 	extension.sessionManager = createSessionManager(extension);
 	extensions.push(extension);
@@ -308,11 +329,12 @@ async function loadExtension({ path, index }) {
 		const factory = (await modules.load(path)).default;
 		if (typeof factory !== "function") throw new Error(`Extension does not export a valid factory function: ${path}`);
 		await factory(createApi(extension));
+		extension.providers = await providers.describe(index);
 	} catch (cause) {
 		extension.error = messageOf(cause) || "unknown error";
 		for (const part of [extension.tools, extension.commands, extension.handlers]) part.clear();
 	}
-	extension.files = modules.takeFiles(path);
+	extension.files = modules.takeFiles(path, extension.providers.length > 0 ? providers.files() : []);
 	extension.isLoaded = true;
 	return extension;
 }
@@ -413,6 +435,10 @@ const calls = {
 		const result = await tool.execute(callId, checked, signal, onUpdate, createContext(extension, signal));
 		return { content: result.content ?? [], isError: result.isError === true };
 	},
+	async model(params, signal, id) {
+		await providers.stream(params, signal, (event) => send({ type: "progress", id, text: JSON.stringify(event) }));
+		return {};
+	},
 	async command({ extension: index, name, input }, signal) {
 		const extension = extensions.find((one) => one.index === index);
 		const command = extension?.commands.get(name);
@@ -429,6 +455,7 @@ async function start(message) {
 		process.env.PI_CODING_AGENT_DIR = message.agentDir;
 		state = message.state;
 		modules = new Modules({ piFolder: findPi(message.agentDir), agentDir: message.agentDir, cacheFolder: message.cacheFolder });
+		providers = new Providers(modules, message.agentDir);
 		const loaded = [];
 		for (const entry of message.extensions) loaded.push(describe(await loadExtension(entry)));
 		changed.clear();

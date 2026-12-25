@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 
-const names = ["host", "modules", "wire"];
+const names = ["host", "modules", "providers", "wire"];
 const parts = names.map((name) => {
 	const text = readFileSync(new URL(`./${name}.mjs`, import.meta.url), "utf8");
 	if (text.includes('"##')) throw new Error(`${name}.mjs contains the end mark of a raw string`);

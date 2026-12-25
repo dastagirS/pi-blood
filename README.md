@@ -79,7 +79,7 @@ Two things are not better. A key press reaches the screen in 1 to 2 ms in both, 
 ## What is missing
 
 - **Screen:** it follows Pi's layout, but does not match it everywhere. Code blocks have one colour, and 16 rows of Pi's `/settings` are left out because they would do nothing here.
-- **Extensions:** they cannot draw their own screens or widgets, or add model providers. Some events are missing.
+- **Extensions:** they cannot draw their own screens or widgets. Models they add work, but their lists are not updated from the network. Some events are missing.
 - **Input:** queued follow-up messages and the external editor.
 - **Model lists** are not downloaded from the providers in the background.
 - **Testing:** everything was developed and measured on macOS. Providers and sign-in were tested against local mock servers, not real accounts, except for a few short messages through Claude Code. Images were tested only in a simulated terminal. Linux and Windows are untested.

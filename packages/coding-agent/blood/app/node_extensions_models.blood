@@ -1,0 +1,151 @@
+namespace pi_coding_agent
+
+pub struct NodeProvider {
+    pub id: str
+    pub extension: u64
+}
+
+/// A saved model that no provider offers yet, because the extensions are still loading.
+pub struct NodeModelWait {
+    provider: str
+    model_id: str
+    replaces: str
+}
+
+/// Offers the models of extensions like those of built-in providers.
+pub fn CodingApp.register_node_providers(mut app: CodingApp, found: Vec<(u64, pi_provider.ExternalProvider)>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let providers = Vec.new<NodeProvider>()
+    let known = [provider.id.clone() for provider in app.node_extensions_feature.providers]
+    let in_use = app.config.provider.model.provider.clone()
+    let applies = false
+    for (extension, provider) in found {
+        let is_own = known.contains(provider.id)
+        let is_taken = [other.id.clone() for other in providers].contains(provider.id) || (!is_own && [other.id.clone() for other in app.config.provider.external].contains(provider.id))
+        if is_taken {
+            app.report_node_problem("The provider ${provider.id} of extension ${app.node_source(extension)} is already offered by another one, which is used.")
+            continue
+        }
+        applies = applies || (provider.id == in_use && !app.config.provider.is_external())
+        providers.push(NodeProvider { id: provider.id.clone(), extension })
+        app.config.provider.register_external(provider.clone())
+    }
+    if known.is_empty() && providers.is_empty() { return }
+    let is_loading = app.node_readiness() is .Loading
+    for provider in app.node_extensions_feature.providers {
+        if [other.id.clone() for other in providers].contains(provider.id) { continue }
+        if is_loading { providers.push(provider.clone()) } else { app.config.provider.unregister_external(provider.id) }
+    }
+    app.node_extensions_feature.providers = providers
+    if applies {
+        app.config.provider.apply_model(app.config.provider.model.clone())
+        app.session.model = app.config.provider.model.clone()
+    }
+    app.models_feature.available = pi_provider.available_models(app.config.provider.external)
+    app.chrome_feature.is_stale = true
+}
+
+/// Keeps a saved model that is not known yet until the extensions are loaded. Returns false when no extension can offer it.
+pub fn CodingApp.waits_for_node_model(mut app: CodingApp, provider: str, model_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if node_extensions_are_off() || pi_provider.provider_profile(provider).is_some() { return false }
+    let places = app.node_places()
+    places.is_trusted = true
+    if pi_node_extensions.find_extensions(places).files.is_empty() { return false }
+    app.node_extensions_feature.waiting_model = Option.Some(NodeModelWait { provider: provider.clone(), model_id: model_id.clone(), replaces: model_key(app.config.provider.model) })
+    true
+}
+
+/// Applies the saved model once its provider is there, or reports it once every extension is loaded.
+pub fn CodingApp.restore_node_model(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(waiting) = app.node_extensions_feature.waiting_model.clone() else { return }
+    if model_key(app.config.provider.model) != waiting.replaces {
+        app.node_extensions_feature.waiting_model = Option.None
+        return
+    }
+    let level = app.session.thinking_level.clone()
+    if app.restore_default_model(waiting.provider, waiting.model_id) {
+        app.node_extensions_feature.waiting_model = Option.None
+        app.session.thinking_level = if app.session.messages.is_empty() { pi_provider.ThinkingLevel.name(app.preferred_node_level()) } else { level }
+    } else if !(app.node_readiness() is .Loading) {
+        app.node_extensions_feature.waiting_model = Option.None
+        app.report_lost_model(waiting.provider, waiting.model_id)
+    }
+}
+
+priv fn CodingApp.preferred_node_level(mut app: CodingApp) -> pi_provider.ThinkingLevel {
+    app.session.thinking_level = ""
+    app.current_thinking_level()
+}
+
+pub fn CodingApp.serves_node_model(app: view CodingApp, provider: str) -> bool {
+    app.node_model_owner(provider).is_some()
+}
+
+priv fn CodingApp.node_model_owner(app: view CodingApp, provider: str) -> Option<u64> {
+    for known in app.node_extensions_feature.providers {
+        if known.id == provider { return Option.Some(known.extension) }
+    }
+    Option.None
+}
+
+priv fn node_stream_options(config: view pi_provider.ProviderConfig, request: view pi_provider.ProviderRequest) -> str {
+    let options = std.json.Writer.new()
+    options.begin_object()
+    options.field_str("sessionId", request.session_id)
+    options.field_u64("maxRetries", config.max_retries)
+    options.key("thinkingBudgets")
+    options.begin_object()
+    let budgets = request.thinking_budgets
+    for (name, budget) in [("minimal", budgets.minimal), ("low", budgets.low), ("medium", budgets.medium), ("high", budgets.high)] {
+        if budget is .Some(tokens) { options.field_u64(name, tokens) }
+    }
+    options.end_object()
+    options.end_object()
+    options.finish()
+}
+
+/// Streams a reply through the extension that registered the provider. A summary is not shown.
+pub fn CodingApp.stream_node_model(mut app: CodingApp, request: pi_provider.ProviderRequest, is_shown: bool) -> pi_provider.ProviderStreamResult needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let config = app.config.provider.clone()
+    let reply = pi_provider.ExternalReply.new(config, request)
+    let extension = app.node_model_owner(config.provider_id) ?? 0
+    let .Some(body) = pi_provider.external_request_json(config, request) else { return reply.finish("The request could not be written as JSON", false) }
+    let options = node_stream_options(config, request)
+    let now_ns = std.sys.Clock.now()
+    let started = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, Result<u64, str>>(app.node_extensions_feature.handle) { mut manager =>
+        manager.start_model(extension, config.provider_id, body, options, now_ns)
+    } ?? Result.Err(NODE_LOST.clone())
+    let id: u64 = match started {
+        .Ok(call) => call,
+        .Err(reason) => return reply.finish(reason, false),
+    }
+    let ticked_ms: u64 = 0
+    let is_running = true
+    while is_running {
+        let ending: Option<str> = Option.None
+        for event in app.pump_node_extensions(NODE_WAIT_NS) {
+            match event {
+                .Progress { call, text } => if call == id {
+                    for part in reply.accept(text) {
+                        if is_shown && is_running { is_running = app.consume_provider_event(part, pi_tui.runtime_now_ms()) }
+                    }
+                },
+                .Done { call, error, .. } => if call == id { ending = Option.Some(error.clone()) } else { app.accept_node_event(event) },
+                _ => app.accept_node_event(event),
+            }
+        }
+        if ending is .Some(error) { return reply.finish(error, app.abort_requested || app.exit_requested) }
+        if app.node_extensions_feature.handle == 0 { return reply.finish(NODE_LOST, false) }
+        app.show_node_dialog()
+        let now_ms = pi_tui.runtime_now_ms()
+        if now_ms < ticked_ms + NODE_WAIT_NS / 1_000_000 { continue }
+        ticked_ms = now_ms
+        let _ = app.refresh_dimensions()
+        is_running = app.stream_tick(now_ms) && is_running
+    }
+    let stopped_ns = std.sys.Clock.now()
+    let _ = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, ()>(app.node_extensions_feature.handle) { mut manager =>
+        manager.cancel_call(id)
+        manager.give_up_call(id, stopped_ns)
+    }
+    reply.finish("", true)
+}

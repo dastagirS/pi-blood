@@ -131,6 +131,7 @@ const TRANSCRIPT = "utils/transcript.js";
 const TEXT = "utils/text.js";
 const AI_FILES = {
 	getCurrentSystemPrompt: TRANSCRIPT, getCurrentSystemMessage: TRANSCRIPT, getCurrentTools: TRANSCRIPT, getInitialSystemMessage: TRANSCRIPT,
+	createAssistantMessageEventStream: "utils/event-stream.js", envApiKeyAuth: "auth/helpers.js", formatUserAgent: "utils/identity.js",
 	contentText: TEXT, getSystemMessageText: TEXT, renderSystemMessageUpdate: TEXT, validateToolArguments: "utils/validation.js",
 };
 const RESULT_GUARDS = { isBashToolResult: "bash", isPowerShellToolResult: "powershell", isReadToolResult: "read", isEditToolResult: "edit", isWriteToolResult: "write", isGrepToolResult: "grep", isFindToolResult: "find", isLsToolResult: "ls" };
@@ -139,6 +140,7 @@ export class Modules {
 	constructor({ piFolder, agentDir, cacheFolder }) {
 		this.piFolder = piFolder;
 		this.cacheFolder = cacheFolder;
+		this.aiFolder = join(dirname(piFolder), "pi-ai", "dist");
 		this.loaded = new Map();
 		this.files = new Set([join(piFolder, "package.json")]);
 		this.piRequire = createRequire(join(piFolder, "package.json"));
@@ -151,8 +153,7 @@ export class Modules {
 
 	standIns(agentDir) {
 		const inPi = (file) => this.piRequire(join(this.piFolder, "dist", file));
-		const aiFolder = join(dirname(this.piFolder), "pi-ai", "dist");
-		const inAi = (file) => (existsSync(join(aiFolder, file)) ? this.piRequire(join(aiFolder, file)) : undefined);
+		const inAi = (file) => (existsSync(join(this.aiFolder, file)) ? this.aiFile(file) : undefined);
 		const real = (specifier) => () => this.piRequire(this.nativePath(specifier));
 		const types = lazyModule(typeBuilders, {}, undefined, () => real("typebox")().Type);
 		const guards = Object.fromEntries(Object.entries(RESULT_GUARDS).map(([name, tool]) => [name, (event) => event.toolName === tool]));
@@ -277,8 +278,8 @@ export class Modules {
 		return this.piRequire(converter);
 	}
 
-	takeFiles(entry) {
-		const files = [...this.files];
+	takeFiles(entry, others) {
+		const files = [...this.files, ...others];
 		let folder = dirname(entry);
 		for (let step = 0; step < PARENTS_MAX && dirname(folder) !== folder; step += 1) {
 			if (isFile(join(folder, "package.json"))) {
@@ -289,9 +290,13 @@ export class Modules {
 		}
 		this.files = new Set([join(this.piFolder, "package.json")]);
 		return files.map((path) => {
-			const stat = statSync(path, { bigint: true });
-			return { path, size: Number(stat.size), modified: String(stat.mtimeNs) };
+			const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+			return { path, size: Number(stat?.size ?? 0), modified: String(stat?.mtimeNs ?? "") };
 		});
+	}
+
+	aiFile(name) {
+		return this.piRequire(join(this.aiFolder, name));
 	}
 
 	piFile(name) {

@@ -28,7 +28,7 @@ One JSON object per line in both directions, protocol 1. Nothing in it depends o
 | From the app | From the extension process |
 | --- | --- |
 | `start` with folders, state and extensions | `ready` or `failed` |
-| `call` of an `event`, `tool` or `command` | `progress`, `result` |
+| `call` of an `event`, `tool`, `command` or `model` | `progress`, `result` |
 | `answer` to an `ask` | `ask`: dialogs, session entries, active tools, entries to save |
 | `cancel`, `state`, `ping` | `tell`: notices, status, messages, new registrations; `pong` |
 
@@ -53,14 +53,15 @@ Session entries are sent once, without message text. The text follows when an ex
 | `registerFlag`, `getFlag` | differs: only the default value, the app has no such options |
 | `getArgumentCompletions`, `promptSnippet` | ignored |
 | `ctx.modelRegistry`, `compact`, `executeTool`, `newSession`, `fork`, `navigateTree`, `switchSession` | missing: throws a clear error |
-| All other events, `registerShortcut`, `setModel`, `setThinkingLevel`, `setSessionName`, `setLabel`, `registerMcpServer` | missing: named once on the screen |
+| All other events, `registerShortcut`, `setModel`, `setThinkingLevel`, `setSessionName`, `setLabel`, `registerMcpServer` | missing: counted in one line at the start, named there after Ctrl+O |
 | `ui.custom`, `setWidget`, `setFooter`, `setHeader`, `setEditorComponent`, all renderers | missing |
-| `registerProvider`, virtual models | missing |
+| `registerProvider`, `unregisterProvider` | works for chat models: model list, key from the environment or `auth.json`, replies, tools, thinking, summaries |
+| Providers of extensions | differs: `auth.json` and `models-store.json` are only read, no list is fetched from the network, `/login` does not offer them, `models.json` does not change them, expired OAuth logins are not renewed |
+| Virtual models | missing |
 
-What the last two need:
+What custom drawing needs:
 
-- Custom drawing: the process renders lines for a width, the app shows them and sends keys and mouse events back. It needs pi's real `pi-tui` in memory, theme colours, and a place in `ui` for foreign lines. Widgets need the same without keys.
-- Model providers: the model list, sign-in and the reply stream as messages, and a provider in `provider` that reads them.
+- The process renders lines for a width, the app shows them and sends keys and mouse events back. It needs pi's real `pi-tui` in memory, theme colours, and a place in `ui` for foreign lines. Widgets need the same without keys.
 
 A package function without a stand-in loads pi's real one, at the price of memory. pi's whole package takes about 96 MB.
 
@@ -71,7 +72,7 @@ The files in `js` are embedded in `scripts.blood`. After a change run `node codi
 ## Removing it
 
 1. Delete the folder `node_extensions`.
-2. Delete `app/node_extensions_feature.blood`, `app/node_extensions_turn.blood`, `app/node_extensions_tests.blood`, `core/session_entries.blood` and `core/session_entries_tests.blood`.
+2. Delete `app/node_extensions_feature.blood`, `app/node_extensions_turn.blood`, `app/node_extensions_models.blood`, `app/node_extensions_tests.blood`, `core/session_entries.blood` and `core/session_entries_tests.blood`.
 3. Delete these lines:
 
 | File | Lines with |
@@ -82,6 +83,8 @@ The files in `js` are embedded in `scripts.blood`. After a change run `node codi
 | `app/state.blood` | `node_extensions_feature` |
 | `app/features.blood` | `start_node_extensions`, `poll_node_extensions`, `stop_node_extensions`, `run_node_command`, `answer_node_request` |
 | `app/resources_feature.blood` | `push_node_commands`, `reload_node_extensions` |
+| `app/settings_feature.blood` | `waits_for_node_model` |
+| `app/external_feature.blood` | `serves_node_model` |
 | `app/startup_sections.blood` | `push_node_section` |
 | `app/chrome_feature.blood` | `node_status_text` |
 | `app/compaction_feature.blood` | `add_node_context`, `wait_for_node_extensions` |

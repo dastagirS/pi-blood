@@ -46,3 +46,50 @@ test "a reply belongs to one provider api and model" {
     assert !reply_from_provider(config, reply)
     assert !reply_from_provider(ProviderConfig {}, ReplyDetails {})
 }
+
+priv fn external_test_config() -> ProviderConfig needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let config = ProviderConfig {}
+    config.register_external(ExternalProvider { id: "own", is_configured: true })
+    config.apply_model(ModelSpec { id: "m", name: "M", provider: "own", api: ProviderApi.OpenAiCompletions, input_cost_per_million: 1.0 })
+    config
+}
+
+test "a reply of another package is read from events with its blocks and usage" {
+    provide { std.sys.Host } {
+        let reply = ExternalReply.new(external_test_config(), ProviderRequest {})
+        let shown = ""
+        for json in [
+            r#"{"type":"start"}"#,
+            r#"{"type":"thinking_start","contentIndex":0}"#,
+            r#"{"type":"thinking_delta","contentIndex":0,"delta":"hm"}"#,
+            r#"{"type":"text_start","contentIndex":1}"#,
+            r#"{"type":"text_delta","contentIndex":1,"delta":"hi"}"#,
+            r#"{"type":"thinking_end","contentIndex":0,"content":"hm","contentSignature":"sig"}"#,
+            r#"{"type":"text_end","contentIndex":1,"content":"hi"}"#,
+            r#"{"type":"toolcall_start","contentIndex":2,"id":"c1","toolName":"read"}"#,
+            r#"{"type":"toolcall_end","contentIndex":2,"toolCall":{"id":"c1","name":"read","arguments":{"path":"a"}}}"#,
+            r#"{"type":"done","reason":"toolUse","usage":{"input":1000000,"output":2,"cacheRead":0,"cacheWrite":0}}"#,
+            r#"{"type":"text_delta","contentIndex":1,"delta":"late"}"#,
+        ] {
+            for event in reply.accept(json) {
+                if event is .TextDelta { text } { shown.push(text) }
+            }
+        }
+        let result = reply.finish("", false)
+        assert shown == "hi" && result.text == "hi" && result.thinking == "hm" && result.status is .Ok && result.stop_reason is .ToolCalls
+        assert result.tool_calls.len() == 1 && result.tool_calls[0].arguments_json == "{\"path\":\"a\"}"
+        assert result.reply.api == "openai-completions" && result.reply.provider == "own" && result.reply.blocks[0].signature == "sig"
+        assert result.usage.input_tokens == 1_000_000 && result.usage.cost_usd == 1.0
+    }
+}
+
+test "a reply of another package without a proper end fails or was stopped" {
+    provide { std.sys.Host } {
+        let config = external_test_config()
+        let lost = ExternalReply.new(config, ProviderRequest {}).finish("", false)
+        assert lost.status is .Failed && lost.retryable && lost.error_message.contains("without a terminal event")
+        let refused = ExternalReply.new(config, ProviderRequest {}).finish("No API key", false)
+        assert refused.status is .Failed && !refused.retryable && refused.error_message == "No API key"
+        assert ExternalReply.new(config, ProviderRequest {}).finish("", true).status is .Aborted
+    }
+}

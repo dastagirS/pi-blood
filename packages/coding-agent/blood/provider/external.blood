@@ -80,3 +80,95 @@ priv fn apply_external_model(mut c: ProviderConfig, model: view ModelSpec) -> bo
     c.traits = Option.Some(chosen.traits.clone())
     true
 }
+
+/// Forget a provider of another package.
+pub fn ProviderConfig.unregister_external(mut c: ProviderConfig, id: str) {
+    c.external.retain { known => known.id != id }
+}
+
+/// Read a provider with its models from JSON in pi's model format.
+pub fn read_external_provider(source: std.json.Cursor) -> ExternalProvider fails { std.json.Bad } {
+    let provider = ExternalProvider { id: source.field("id")?.as_str()?, is_configured: source.bool_or("configured", false)? }
+    let models = source.field("models")?
+    while models.next_elem()? is .Some(model) {
+        let spec = ModelSpec {
+            id: model.field("id")?.as_str()?,
+            provider: provider.id.clone(),
+            api: provider_api_from_name(model.str_or("api", "")?),
+            context_window: model.u64_or("contextWindow", CONFIG_CONTEXT_WINDOW)?,
+            max_output_tokens: model.u64_or("maxTokens", CONFIG_MAX_TOKENS)?,
+            supports_reasoning: model.bool_or("reasoning", false)?,
+        }
+        spec.name = model.str_or("name", spec.id)?
+        if model.opt_field("cost")? is .Some(cost) {
+            spec.input_cost_per_million = cost.f64_or("input", 0.0)?
+            spec.output_cost_per_million = cost.f64_or("output", 0.0)?
+        }
+        if model.opt_field("input")? is .Some(input) {
+            let kinds = input
+            while kinds.next_elem()? is .Some(kind) { spec.supports_images = spec.supports_images || kind.as_str()? == "image" }
+        }
+        let traits = ModelTraits {}
+        if model.opt_field("thinkingLevelMap")? is .Some(map) { merge_level_map(mut traits, map)? }
+        provider.models.push(ExternalModel { spec, traits })
+    }
+    provider
+}
+
+/// The request in pi's message format, for a provider that another package serves.
+pub fn external_request_json(config: view ProviderConfig, request: view ProviderRequest) -> Option<str> {
+    try { Option.Some(pi_messages_encode_request(config, request)?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+/// A reply that another package reads as events in pi's message format.
+pub struct ExternalReply {
+    priv state: PiMessagesStreamState
+    priv input_cost: f64
+    priv output_cost: f64
+    priv ending: Option<ExternalEnding> = Option.None
+}
+
+priv struct ExternalEnding {
+    status: ProviderStatus
+    stop_reason: StopReason
+    message: str = ""
+    retryable: bool = false
+}
+
+pub fn ExternalReply.new(config: view ProviderConfig, request: view ProviderRequest) -> ExternalReply {
+    let reply = new_reply(config, request, "")
+    reply.api = provider_api_name(config.model.api)
+    ExternalReply { state: PiMessagesStreamState { reply }, input_cost: config.model.input_cost_per_million, output_cost: config.model.output_cost_per_million }
+}
+
+/// Take one event as JSON and return what to show. Nothing is taken after the end of the reply.
+pub fn ExternalReply.accept(mut reply: ExternalReply, json: str) -> Vec<ProviderEvent> {
+    let events: Vec<ProviderEvent> = []
+    if reply.ending.is_some() { return events }
+    let dispatch = pi_messages_handle_sse_data(mut reply.state, json, reply.input_cost, reply.output_cost, { event =>
+        events.push(event.clone())
+        true
+    })
+    match dispatch {
+        PiMessagesDispatch.Continue | PiMessagesDispatch.CallbackStopped => (),
+        PiMessagesDispatch.TerminalDone => reply.ending = Option.Some(ExternalEnding { status: .Ok, stop_reason: reply.state.stop_reason }),
+        PiMessagesDispatch.TerminalError { aborted: true, message } => reply.ending = Option.Some(ExternalEnding { status: .Aborted, stop_reason: .Aborted, message }),
+        PiMessagesDispatch.TerminalError { message, .. } => reply.ending = Option.Some(ExternalEnding { status: .Failed, stop_reason: .Error, retryable: is_retryable_error(message), message }),
+        PiMessagesDispatch.Error { message, retryable } => reply.ending = Option.Some(ExternalEnding { status: .Failed, stop_reason: .Error, message, retryable }),
+    }
+    events
+}
+
+/// The whole reply. Without a proper end it failed with `reason`, or was stopped when `is_aborted`.
+pub fn ExternalReply.finish(move reply: ExternalReply, reason: str, is_aborted: bool) -> ProviderStreamResult {
+    let ExternalReply { state, ending, .. } = move reply
+    let end = if is_aborted {
+        ExternalEnding { status: .Aborted, stop_reason: .Aborted }
+    } else if ending is .Some(known) {
+        known
+    } else {
+        let message = if reason.is_empty() { "${state.reply.provider} stream ended without a terminal event" } else { reason.clone() }
+        ExternalEnding { status: .Failed, stop_reason: .Error, retryable: reason.is_empty() || is_retryable_error(reason), message }
+    }
+    pi_messages_finish_state_attempt(move state, end.status, end.stop_reason, end.message, end.retryable, 0).result
+}

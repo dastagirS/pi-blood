@@ -1,6 +1,7 @@
 namespace pi_node_extensions
 
 priv const HOST_SCRIPT: str = r##"import { Modules, findPi } from "./modules.mjs";
+import { Providers } from "./providers.mjs";
 import { ask, askNow, listen, PROTOCOL, send, sendDirect, tell } from "./wire.mjs";
 
 console.log = console.info = console.debug = console.error;
@@ -15,6 +16,7 @@ const ahead = new Map();
 let lastPosition = -1;
 const SENT_EVENTS = new Set(["session_start", "session_shutdown", "session_tree", "session_compact", "before_agent_start", "agent_start", "agent_end", "turn_start", "turn_end", "tool_call", "tool_result", "context", "context_with_system"]);
 let modules;
+let providers;
 let state = {};
 let cwd = process.cwd();
 
@@ -35,6 +37,7 @@ function describe(extension) {
 		tools: [...extension.tools.values()].map(describeTool),
 		commands: [...extension.commands].map(([name, command]) => ({ name, description: command.description ?? "" })),
 		events: [...extension.handlers.keys()], missing: [...extension.missing],
+		providers: extension.providers, environment: providers.variables(),
 	};
 }
 
@@ -42,6 +45,16 @@ function flushChanges() {
 	for (const extension of [...changed]) {
 		changed.delete(extension);
 		sendDirect({ type: "tell", extension: extension.index, name: "registered", params: describe(extension) });
+	}
+}
+
+async function noteProviders(extension) {
+	try {
+		extension.providers = await providers.describe(extension.index);
+		changed.add(extension);
+		flushChanges();
+	} catch (cause) {
+		tell(extension.index, "error", { event: "registerProvider", message: messageOf(cause) });
 	}
 }
 
@@ -269,6 +282,14 @@ function createApi(extension) {
 			extension.commands.set(name, command);
 			if (extension.isLoaded) changed.add(extension);
 		},
+		registerProvider(provider, config) {
+			providers.register(extension.index, provider, config);
+			if (extension.isLoaded) void noteProviders(extension);
+		},
+		unregisterProvider(id) {
+			providers.unregister(extension.index, id);
+			if (extension.isLoaded) void noteProviders(extension);
+		},
 		registerFlag: (name, options) => extension.flags.set(name, options.default),
 		getFlag: (name) => extension.flags.get(name),
 		sendMessage: act((message, options) => tell(extension.index, "sendMessage", {
@@ -301,7 +322,7 @@ function createApi(extension) {
 }
 
 async function loadExtension({ path, index }) {
-	const extension = { path, index, error: "", files: [], tools: new Map(), commands: new Map(), handlers: new Map(), flags: new Map(), missing: new Set(), isLoaded: false };
+	const extension = { path, index, error: "", files: [], tools: new Map(), commands: new Map(), handlers: new Map(), flags: new Map(), missing: new Set(), providers: [], isLoaded: false };
 	extension.ui = createUi(extension);
 	extension.sessionManager = createSessionManager(extension);
 	extensions.push(extension);
@@ -310,11 +331,12 @@ async function loadExtension({ path, index }) {
 		const factory = (await modules.load(path)).default;
 		if (typeof factory !== "function") throw new Error(`Extension does not export a valid factory function: ${path}`);
 		await factory(createApi(extension));
+		extension.providers = await providers.describe(index);
 	} catch (cause) {
 		extension.error = messageOf(cause) || "unknown error";
 		for (const part of [extension.tools, extension.commands, extension.handlers]) part.clear();
 	}
-	extension.files = modules.takeFiles(path);
+	extension.files = modules.takeFiles(path, extension.providers.length > 0 ? providers.files() : []);
 	extension.isLoaded = true;
 	return extension;
 }
@@ -415,6 +437,10 @@ const calls = {
 		const result = await tool.execute(callId, checked, signal, onUpdate, createContext(extension, signal));
 		return { content: result.content ?? [], isError: result.isError === true };
 	},
+	async model(params, signal, id) {
+		await providers.stream(params, signal, (event) => send({ type: "progress", id, text: JSON.stringify(event) }));
+		return {};
+	},
 	async command({ extension: index, name, input }, signal) {
 		const extension = extensions.find((one) => one.index === index);
 		const command = extension?.commands.get(name);
@@ -431,6 +457,7 @@ async function start(message) {
 		process.env.PI_CODING_AGENT_DIR = message.agentDir;
 		state = message.state;
 		modules = new Modules({ piFolder: findPi(message.agentDir), agentDir: message.agentDir, cacheFolder: message.cacheFolder });
+		providers = new Providers(modules, message.agentDir);
 		const loaded = [];
 		for (const entry of message.extensions) loaded.push(describe(await loadExtension(entry)));
 		changed.clear();
@@ -595,6 +622,7 @@ const TRANSCRIPT = "utils/transcript.js";
 const TEXT = "utils/text.js";
 const AI_FILES = {
 	getCurrentSystemPrompt: TRANSCRIPT, getCurrentSystemMessage: TRANSCRIPT, getCurrentTools: TRANSCRIPT, getInitialSystemMessage: TRANSCRIPT,
+	createAssistantMessageEventStream: "utils/event-stream.js", envApiKeyAuth: "auth/helpers.js", formatUserAgent: "utils/identity.js",
 	contentText: TEXT, getSystemMessageText: TEXT, renderSystemMessageUpdate: TEXT, validateToolArguments: "utils/validation.js",
 };
 const RESULT_GUARDS = { isBashToolResult: "bash", isPowerShellToolResult: "powershell", isReadToolResult: "read", isEditToolResult: "edit", isWriteToolResult: "write", isGrepToolResult: "grep", isFindToolResult: "find", isLsToolResult: "ls" };
@@ -603,6 +631,7 @@ export class Modules {
 	constructor({ piFolder, agentDir, cacheFolder }) {
 		this.piFolder = piFolder;
 		this.cacheFolder = cacheFolder;
+		this.aiFolder = join(dirname(piFolder), "pi-ai", "dist");
 		this.loaded = new Map();
 		this.files = new Set([join(piFolder, "package.json")]);
 		this.piRequire = createRequire(join(piFolder, "package.json"));
@@ -615,8 +644,7 @@ export class Modules {
 
 	standIns(agentDir) {
 		const inPi = (file) => this.piRequire(join(this.piFolder, "dist", file));
-		const aiFolder = join(dirname(this.piFolder), "pi-ai", "dist");
-		const inAi = (file) => (existsSync(join(aiFolder, file)) ? this.piRequire(join(aiFolder, file)) : undefined);
+		const inAi = (file) => (existsSync(join(this.aiFolder, file)) ? this.aiFile(file) : undefined);
 		const real = (specifier) => () => this.piRequire(this.nativePath(specifier));
 		const types = lazyModule(typeBuilders, {}, undefined, () => real("typebox")().Type);
 		const guards = Object.fromEntries(Object.entries(RESULT_GUARDS).map(([name, tool]) => [name, (event) => event.toolName === tool]));
@@ -741,8 +769,8 @@ export class Modules {
 		return this.piRequire(converter);
 	}
 
-	takeFiles(entry) {
-		const files = [...this.files];
+	takeFiles(entry, others) {
+		const files = [...this.files, ...others];
 		let folder = dirname(entry);
 		for (let step = 0; step < PARENTS_MAX && dirname(folder) !== folder; step += 1) {
 			if (isFile(join(folder, "package.json"))) {
@@ -753,9 +781,13 @@ export class Modules {
 		}
 		this.files = new Set([join(this.piFolder, "package.json")]);
 		return files.map((path) => {
-			const stat = statSync(path, { bigint: true });
-			return { path, size: Number(stat.size), modified: String(stat.mtimeNs) };
+			const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+			return { path, size: Number(stat?.size ?? 0), modified: String(stat?.mtimeNs ?? "") };
 		});
+	}
+
+	aiFile(name) {
+		return this.piRequire(join(this.aiFolder, name));
 	}
 
 	piFile(name) {
@@ -764,6 +796,144 @@ export class Modules {
 
 	validate(tool, toolArguments) {
 		return this.virtual.get("pi-ai").validateToolArguments(tool, { type: "toolCall", id: "", name: tool.name, arguments: toolArguments });
+	}
+}
+"##
+
+priv const PROVIDERS_SCRIPT: str = r##"import { readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+const NO_CONFIG = { getProvider: () => undefined };
+
+function endOf(event, message) {
+	return {
+		type: event.type, reason: event.reason, usage: message.usage, errorMessage: message.errorMessage,
+		responseId: message.responseId, responseModel: message.responseModel, providerThinkingLevel: message.providerThinkingLevel,
+	};
+}
+
+function wireEvent(event) {
+	const { type, contentIndex, partial } = event;
+	const block = partial?.content[contentIndex];
+	switch (type) {
+		case "start":
+		case "text_start":
+		case "thinking_start":
+			return { type, contentIndex };
+		case "text_delta":
+		case "thinking_delta":
+		case "toolcall_delta":
+			return { type, contentIndex, delta: event.delta };
+		case "text_end":
+			return { type, contentIndex, content: event.content, contentSignature: block?.textSignature };
+		case "thinking_end":
+			return { type, contentIndex, content: event.content, contentSignature: block?.thinkingSignature, redacted: block?.redacted };
+		case "toolcall_start":
+			return { type, contentIndex, id: block?.id ?? "", toolName: block?.name ?? "" };
+		case "toolcall_end":
+			return { type, contentIndex, toolCall: event.toolCall };
+		case "done":
+			return endOf(event, event.message);
+		case "error":
+			return endOf(event, event.error);
+		default:
+			return undefined;
+	}
+}
+
+export class Providers {
+	constructor(modules, agentDir) {
+		this.modules = modules;
+		this.authFile = join(agentDir, "auth.json");
+		this.storeFile = join(agentDir, "models-store.json");
+		this.owners = new Map();
+		this.environment = new Map();
+	}
+
+	get models() {
+		if (this.known) return this.known;
+		const { ReadOnlyAuthStorage } = this.modules.piFile("core/auth-storage.js");
+		this.known = this.modules.aiFile("models.js").createModels({
+			credentials: new ReadOnlyAuthStorage(this.authFile),
+			modelsStore: this.catalogs(),
+			authContext: { env: async (name) => this.variable(name), fileExists: async (path) => statSync(path, { throwIfNoEntry: false }) !== undefined },
+		});
+		return this.known;
+	}
+
+	catalogs() {
+		const entries = new Map();
+		const stored = () => {
+			try {
+				return JSON.parse(readFileSync(this.storeFile, "utf8"));
+			} catch (cause) {
+				if (cause.code === "ENOENT") return {};
+				throw new Error(`${this.storeFile} cannot be read: ${cause.message}`);
+			}
+		};
+		return {
+			read: async (id) => entries.get(id) ?? stored()[id],
+			write: async (id, entry) => { entries.set(id, entry); },
+			delete: async (id) => { entries.delete(id); },
+		};
+	}
+
+	variable(name) {
+		const value = process.env[name]?.trim() ? process.env[name] : undefined;
+		this.environment.set(name, value !== undefined);
+		return value;
+	}
+
+	register(owner, provider, config) {
+		const id = typeof provider === "string" ? provider : provider.id;
+		const holder = this.owners.get(id);
+		if (holder !== undefined && holder !== owner) throw new Error(`The provider ${id} is already registered by another extension`);
+		if (typeof provider !== "string") {
+			this.models.setProvider(provider);
+		} else {
+			if (!config) throw new Error("Provider config is required when registering by name");
+			const base = this.modules.aiFile("providers/all.js").builtinProviders().find((one) => one.id === id);
+			this.models.setProvider(this.modules.piFile("core/provider-composer.js").composeModelProvider(id, base, NO_CONFIG, config));
+		}
+		this.owners.set(id, owner);
+	}
+
+	unregister(owner, id) {
+		if (this.owners.get(id) !== owner) return;
+		this.owners.delete(id);
+		this.models.deleteProvider(id);
+	}
+
+	async describe(owner) {
+		const ids = [...this.owners].filter(([, holder]) => holder === owner).map(([id]) => id);
+		if (ids.length === 0) return [];
+		const { errors } = await this.models.refresh({ allowNetwork: false, providers: ids });
+		for (const [id, cause] of errors) console.error(`The model list of ${id} could not be restored: ${cause.message}`);
+		return Promise.all(ids.map(async (id) => ({
+			id,
+			configured: (await this.models.checkAuth(id)) !== undefined,
+			models: this.models.getProvider(id).getModels().map(({ name, reasoning, input, contextWindow, maxTokens, cost, thinkingLevelMap, api, ...model }) => ({
+				id: model.id, name, api, reasoning, input, contextWindow, maxTokens, cost: { input: cost?.input ?? 0, output: cost?.output ?? 0 }, ...(thinkingLevelMap && { thinkingLevelMap }),
+			})),
+		})));
+	}
+
+	files() {
+		return this.owners.size > 0 ? [this.authFile, this.storeFile] : [];
+	}
+
+	variables() {
+		return [...this.environment].map(([name, set]) => ({ name, set }));
+	}
+
+	async stream({ provider, request, options }, signal, onEvent) {
+		const model = this.models.getModel(provider, request.model);
+		if (!model) throw new Error(`The extension no longer offers the model ${provider}/${request.model}`);
+		const messages = request.context.messages.map((message) => (message.role === "assistant" && message.provider === provider && message.model === model.id ? { ...message, api: model.api } : message));
+		for await (const event of this.models.streamSimple(model, { messages }, { ...request.options, ...options, signal })) {
+			const wired = wireEvent(event);
+			if (wired) onEvent(wired);
+		}
 	}
 }
 "##

@@ -17,6 +17,9 @@ pub struct NodeExtensionsFeature {
     priv messages: Vec<NodeMessage> = Vec.new<NodeMessage>()
     priv idle_asks: Vec<u64> = Vec.new<u64>()
     priv reported: Vec<str> = Vec.new<str>()
+    pub gaps: Vec<NodeGap> = Vec.new<NodeGap>()
+    pub providers: Vec<NodeProvider> = Vec.new<NodeProvider>()
+    pub waiting_model: Option<NodeModelWait> = Option.None
     pub tools: Vec<NodeTool> = Vec.new<NodeTool>()
     pub commands: Vec<NodeCommand> = Vec.new<NodeCommand>()
     pub tool_choices: Map<str, bool> = Map.new<str, bool>()
@@ -31,6 +34,11 @@ pub struct NodeExtensionsFeature {
     priv is_stale: bool = false
     priv restart_reason: str = ""
     priv place: NodePlace = NodePlace {}
+}
+
+pub struct NodeGap {
+    pub source: str
+    pub parts: Vec<str>
 }
 
 @derive(Eq)
@@ -87,7 +95,7 @@ priv fn node_notice(text: str) -> str {
     pi_agent_mcp.clean_text(text[0..text.floor_char_boundary(std.num.min(text.len(), NODE_NOTICE_BYTES_MAX))])
 }
 
-priv fn CodingApp.node_places(app: view CodingApp) -> pi_node_extensions.ExtensionPlaces needs { std.sys.Fs, std.sys.Env } {
+pub fn CodingApp.node_places(app: view CodingApp) -> pi_node_extensions.ExtensionPlaces needs { std.sys.Fs, std.sys.Env } {
     let settings: view pi_agent_settings.Settings = app.settings_feature.settings
     pi_node_extensions.ExtensionPlaces {
         agent_dir: pi_provider.auth_dir(),
@@ -98,7 +106,7 @@ priv fn CodingApp.node_places(app: view CodingApp) -> pi_node_extensions.Extensi
         project_entries: settings.texts(.Project, "extensions"),
         user_packages: settings.scope_json(.Global, "packages"),
         project_packages: settings.scope_json(.Project, "packages"),
-        built_in: [provider.id.clone() for provider in app.config.provider.external],
+        built_in: [provider.id.clone() for provider in app.config.provider.external if !app.serves_node_model(provider.id)],
     }
 }
 
@@ -126,13 +134,18 @@ priv fn CodingApp.node_state(app: view CodingApp) -> str {
     state.finish()
 }
 
+pub fn node_extensions_are_off() -> bool needs { std.sys.Env } {
+    let options = std.os.args()
+    for name in NODE_OFF_OPTIONS {
+        if options.contains(name) { return true }
+    }
+    false
+}
+
 pub fn CodingApp.start_node_extensions(mut app: CodingApp, reason: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     app.node_extensions_feature.is_trusted = app.resources_feature.project_trusted
     app.node_extensions_feature.place = app.node_place()
-    let options = std.os.args()
-    for name in NODE_OFF_OPTIONS {
-        if options.contains(name) { return }
-    }
+    if node_extensions_are_off() { return }
     let places = app.node_places()
     let found = pi_node_extensions.find_extensions(places)
     for problem in found.problems { app.report_node_problem(problem) }
@@ -148,6 +161,7 @@ pub fn CodingApp.start_node_extensions(mut app: CodingApp, reason: str) needs { 
             app.node_extensions_feature.handle = handle
             app.node_extensions_feature.is_stale = true
             app.refresh_node_registry()
+            app.restore_node_model()
         },
         Result.Err(back) => {
             pi_node_extensions.NodeExtensions.shutdown(move back)
@@ -165,7 +179,7 @@ pub fn CodingApp.stop_node_extensions(mut app: CodingApp) needs { std.sys.Fs, st
     for dialog in app.node_extensions_feature.dialogs {
         if dialog.is_shown && app.ui.overlay_request_id == "$NODE_REQUEST_PREFIX${dialog.ask}" { app.ui.close_overlay() }
     }
-    app.node_extensions_feature = NodeExtensionsFeature { reported: app.node_extensions_feature.reported.clone(), is_stale: true, is_trusted: app.node_extensions_feature.is_trusted }
+    app.node_extensions_feature = NodeExtensionsFeature { reported: app.node_extensions_feature.reported.clone(), is_stale: true, is_trusted: app.node_extensions_feature.is_trusted, providers: app.node_extensions_feature.providers.clone(), waiting_model: app.node_extensions_feature.waiting_model.clone() }
 }
 
 /// Ends the extensions with `session_shutdown` and starts them again without holding up the screen.
@@ -223,7 +237,15 @@ priv fn CodingApp.follow_node_session(mut app: CodingApp) needs { std.sys.Fs, st
 }
 
 pub fn CodingApp.report_missing_part(mut app: CodingApp, source: str, name: str) {
-    app.report_node_problem("Extension $source uses $name, which does not work in this app yet. The rest of the extension stays on.")
+    for gap in mut app.node_extensions_feature.gaps {
+        if gap.source != source { continue }
+        if gap.parts.contains(name) { return }
+        gap.parts.push(name.clone())
+        app.refresh_startup()
+        return
+    }
+    app.node_extensions_feature.gaps.push(NodeGap { source: source.clone(), parts: [name.clone()] })
+    app.refresh_startup()
 }
 
 pub fn CodingApp.report_node_problem(mut app: CodingApp, text: str) {
@@ -232,7 +254,7 @@ pub fn CodingApp.report_node_problem(mut app: CodingApp, text: str) {
     app.ui.add_error_message(node_notice(text))
 }
 
-pub fn CodingApp.pump_node_extensions(mut app: CodingApp, wait_ns: u64) -> Vec<pi_node_extensions.ExtensionEvent> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn CodingApp.pump_node_extensions(mut app: CodingApp, wait_ns: u64) -> Vec<pi_node_extensions.ExtensionEvent> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
     let state = app.node_state()
     let events = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, Vec<pi_node_extensions.ExtensionEvent>>(app.node_extensions_feature.handle) { mut manager =>
@@ -243,6 +265,7 @@ pub fn CodingApp.pump_node_extensions(mut app: CodingApp, wait_ns: u64) -> Vec<p
     for event in events {
         if event is .Changed {
             app.refresh_node_registry()
+            app.restore_node_model()
             app.node_extensions_feature.is_stale = true
         }
     }
@@ -493,6 +516,7 @@ pub fn CodingApp.poll_node_extensions(mut app: CodingApp) needs { std.sys.Stdio,
         app.node_extensions_feature.is_stale = false
         app.load_app_resources()
     }
+    app.restore_node_model()
     if app.node_extensions_feature.handle == 0 { return }
     app.follow_node_session()
     app.finish_node_restart()
