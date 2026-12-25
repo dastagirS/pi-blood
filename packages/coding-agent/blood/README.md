@@ -92,7 +92,7 @@ node packages/coding-agent/blood/screen-compare/compare.mjs --known --summary
 ```
 
 - Names such as `model` or `reply` run only those scenarios. `--list` shows all of them.
-- `--known` ignores context percentages and hints for features this app does not have.
+- `--known` ignores the logo, context percentages and hints for features this app does not have.
 - `--size 80x24`, `--theme light` and `--blood <path>` change the window, the theme and the app. `--show` prints both screens.
 - Everything runs in a temporary folder, never in `~/.pi`.
 

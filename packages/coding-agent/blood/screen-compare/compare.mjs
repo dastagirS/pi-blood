@@ -118,12 +118,15 @@ const missing = [
 	"! to run bash", "!! to run bash (no context)", "ctrl+g for external editor", "option+enter to queue follow-up", "option+up to edit all queued messages",
 ];
 const shellHint = "! bash · ";
+const logo = /^ (?:▀▀█ |█▀█ |█▀ █) /;
+const blank = { text: " ", foreground: "default", background: "default", flags: "" };
 
 function knownRows(shot, isPi) {
 	const rows = [];
 	for (const cells of shot.cells) {
 		const at = isPi ? rowText(cells).indexOf(shellHint) : -1;
-		const kept = at < 0 ? cells : [...cells.slice(0, at), ...cells.slice(at + shellHint.length), ...cells.slice(-shellHint.length)];
+		let kept = at < 0 ? cells : [...cells.slice(0, at), ...cells.slice(at + shellHint.length), ...cells.slice(-shellHint.length)];
+		if (logo.test(rowText(kept))) kept = [kept[0], blank, blank, blank, blank, ...kept.slice(5)];
 		if (isPi && missing.includes(rowText(kept).trim())) {
 			if (rowText(kept).trim() === missing[0] && rows.at(-1)?.text === "") rows.pop();
 			continue;

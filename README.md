@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="Pi Blood logo" src="assets/brand/pi-blood-logo-3d-transparent.png" width="240">
+  <img alt="Pi Blood logo" src="assets/brand/pi-blood-logo.svg" width="240">
 </p>
 
 <h1 align="center">Pi Blood</h1>
