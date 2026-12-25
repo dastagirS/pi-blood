@@ -124,6 +124,7 @@ pub enum UiOverlayKind { None, Settings, Approval, Picker, Input, Editor, Tree }
 pub enum UiEvent {
     SubmitPrompt { text: str },
     AbortRequested,
+    ShellStopRequested,
     QuitRequested,
     ModelSelected { model_id: str },
     SettingChanged { id: str, value: str },
@@ -150,6 +151,7 @@ priv const ROOT_EDITOR: u64 = 3
 priv const ROOT_FOOTER: u64 = 4
 
 priv const EDITOR_ROWS_MIN: u64 = 3
+priv const HIDDEN_THINKING_ROWS: u64 = 2
 priv const AUTOCOMPLETE_ROWS_DEFAULT: u64 = 5
 priv const WORKING_LABEL: str = "Working"
 priv const SELECT_MAX_VISIBLE: u64 = 10
@@ -199,6 +201,7 @@ priv enum TranscriptItem {
     Success { text: str },
     Startup,
     Tool(std.Box<ToolCard>),
+    Shell(std.Box<UiShellRun>),
 }
 
 priv struct ItemTexts {
@@ -230,6 +233,11 @@ pub struct CodingUi {
         Option.None,
         tui_colors.ColorMode.Ansi256,
     ),
+    priv shell_running: bool = false,
+    priv shell_border: bool = false,
+    priv shell_left_text: str = "",
+    priv pending_shells: Vec<UiShellRun> = Vec.new<UiShellRun>(),
+    priv shell_loader: pi_tui.LoaderComp = pi_tui.LoaderComp.new("", Option.None, Option.None, tui_colors.ColorMode.Ansi256),
     priv commands: Vec<UiCommand> = Vec.new<UiCommand>(),
     priv command_arguments: Vec<UiCommandArguments> = Vec.new<UiCommandArguments>(),
     priv file_entries: Vec<pi_tui.FileEntry> = Vec.new<pi_tui.FileEntry>(),
@@ -254,6 +262,8 @@ pub struct CodingUi {
     pub key_platform: KeyPlatform = KeyPlatform.Linux,
     priv cleared_at_ms: Option<u64> = Option.None,
     priv tools_expanded: bool = false,
+    priv flipped_blocks: Set<u64> = Set.new<u64>(),
+    priv flipped_thinking: Set<u64> = Set.new<u64>(),
     priv has_links: bool = false,
     priv shown_bug_hint: bool = false,
     pub last_input_ms: u64 = 0,
@@ -345,6 +355,7 @@ pub fn CodingUi.set_show_thinking(mut ui: CodingUi, enabled: bool) {
         return
     }
     ui.show_thinking = enabled
+    ui.flipped_thinking.clear()
     for index in 0..ui.transcript.len() {
         if ui.transcript[index] is TranscriptItem.Assistant { state: ReplyState { thinks: true, .. }, .. } {
             show_transcript_item(mut ui, index)
@@ -361,8 +372,10 @@ pub fn CodingUi.set_tools_expanded(mut ui: CodingUi, expanded: bool) {
         return
     }
     ui.tools_expanded = expanded
+    ui.dirty = ui.dirty || !ui.pending_shells.is_empty()
+    ui.flipped_blocks.clear()
     for index in 0..ui.transcript.len() {
-        if ui.transcript[index] is TranscriptItem.Tool(_) | TranscriptItem.Note { .. } | TranscriptItem.Startup {
+        if ui.transcript[index] is TranscriptItem.Tool(_) | TranscriptItem.Shell(_) | TranscriptItem.Note { .. } | TranscriptItem.Startup {
             show_transcript_item(mut ui, index)
         }
     }
@@ -537,7 +550,7 @@ pub fn CodingUi.apply_theme(mut ui: CodingUi, theme: UiTheme) {
     let has_links = ui.has_links
     let _ = update_transcript(mut ui) { mut list => list.set_style(transcript_style(theme, has_links)) }
     for index in 0..ui.transcript.len() {
-        if ui.transcript[index] is TranscriptItem.Tool(_) | TranscriptItem.Note { .. } | TranscriptItem.Facts { .. } | TranscriptItem.Images { .. } | TranscriptItem.Success { .. } | TranscriptItem.Startup {
+        if ui.transcript[index] is TranscriptItem.Tool(_) | TranscriptItem.Shell(_) | TranscriptItem.Note { .. } | TranscriptItem.Facts { .. } | TranscriptItem.Images { .. } | TranscriptItem.Success { .. } | TranscriptItem.Startup {
             show_transcript_item(mut ui, index)
         }
     }
@@ -616,6 +629,8 @@ pub fn CodingUi.set_busy(mut ui: CodingUi, active: bool, label: str, now_ms: u64
 
 pub fn CodingUi.clear_transcript(mut ui: CodingUi) {
     ui.transcript = Vec.new<TranscriptItem>()
+    ui.flipped_blocks.clear()
+    ui.flipped_thinking.clear()
     ui.active_assistant = Option.None
     let list = pi_tui.ListComp.new(transcript_style(ui.theme, ui.has_links))
     replace_root_component(mut ui, transcript_path(), pi_tui.Component.List(list))
@@ -625,12 +640,14 @@ pub fn CodingUi.clear_transcript(mut ui: CodingUi) {
 }
 
 pub fn CodingUi.clear_editor(mut ui: CodingUi) {
+    ui.shell_left_text = ""
     ui.editor.set_text("")
     ui.editor.reset_pending()
     mark_dirty(mut ui)
 }
 
 pub fn CodingUi.set_editor_text(mut ui: CodingUi, text: str) {
+    ui.shell_left_text = ""
     ui.editor.set_text(text)
     ui.editor.reset_pending()
     mark_dirty(mut ui)
@@ -649,7 +666,8 @@ pub fn CodingUi.insert_editor_paths(mut ui: CodingUi, paths: Vec<str>) {
     let after = line[cursor.col..]
     let lead = if before.len() > 0 && before.trim_end().len() == before.len() { " " } else { "" }
     let trail = if after.len() > 0 && after.trim_start().len() == after.len() { " " } else { "" }
-    ui.insert_editor_text("$lead${std.text.join(paths, "\n")}$trail")
+    let joined = if ui.is_shell_mode() { std.text.join([shell_quoted(path) for path in paths], " ") } else { std.text.join(paths, "\n") }
+    ui.insert_editor_text("$lead$joined$trail")
 }
 
 pub fn CodingUi.focus_editor(mut ui: CodingUi) {
@@ -697,10 +715,17 @@ pub fn CodingUi.handle_input(mut ui: CodingUi, data: str, now_ms: u64) -> bool {
             return true
         }
     }
-    let pasted: Option<str> = if ui.busy { Option.None } else { pasted_image_path(data) }
+    let pasted: Option<str> = if ui.busy || ui.is_shell_mode() { Option.None } else { pasted_image_path(data) }
     let editor_before: Option<pi_tui.EditorComp> = if pasted.is_some() { Option.Some(ui.editor.clone()) } else { Option.None }
     let handled = ui.screen.handle_input(data, now_ms)
+    flip_clicked(mut ui)
     sync_from_screen(mut ui)
+    if ui.shell_left_text.len() > 0 && ui.editor.get_text() != ui.shell_left_text {
+        ui.shell_left_text = ""
+    }
+    if ui.is_shell_mode() != ui.shell_border {
+        mark_dirty(mut ui)
+    }
     if pasted is .Some(text) && editor_before is .Some(before) {
         ui.pasted_path = Option.Some(PastedPath {
             text: text.clone(),
@@ -712,7 +737,9 @@ pub fn CodingUi.handle_input(mut ui: CodingUi, data: str, now_ms: u64) -> bool {
         Option.Some(text) => {
             ui.pasted_path = Option.None
             if text.len() > 0 {
-                ui.editor.add_to_history(text)
+                if !ui.shell_running || parse_shell_input(text).is_none() {
+                    ui.editor.add_to_history(text)
+                }
                 push_event(mut ui, UiEvent.SubmitPrompt { text: text.clone() })
             }
             rebuild_root(mut ui)
@@ -745,6 +772,10 @@ priv fn handle_app_key(mut ui: CodingUi, data: str, now_ms: u64) -> bool {
         }
         if ui.busy {
             push_event(mut ui, UiEvent.AbortRequested)
+        } else if ui.shell_running {
+            push_event(mut ui, UiEvent.ShellStopRequested)
+        } else if ui.is_shell_mode() {
+            ui.clear_editor()
         } else if ui.editor.get_text().trim().len() == 0 {
             push_event(mut ui, UiEvent.KeyAction { action: "app.interrupt" })
         }
@@ -758,11 +789,10 @@ priv fn handle_app_key(mut ui: CodingUi, data: str, now_ms: u64) -> bool {
         return false
     }
     if ui.key_matches(data, "app.clear") {
-        if ui.cleared_at_ms is .Some(cleared_at_ms) && now_ms < cleared_at_ms + CLEAR_TWICE_MS {
+        if is_second_clear(mut ui, now_ms) {
             push_event(mut ui, UiEvent.QuitRequested)
         } else {
             ui.clear_editor()
-            ui.cleared_at_ms = Option.Some(now_ms)
         }
         return true
     }
@@ -773,6 +803,14 @@ priv fn handle_app_key(mut ui: CodingUi, data: str, now_ms: u64) -> bool {
         }
     }
     false
+}
+
+priv fn is_second_clear(mut ui: CodingUi, now_ms: u64) -> bool {
+    let is_second = ui.cleared_at_ms is .Some(cleared_at_ms) && now_ms < cleared_at_ms + CLEAR_TWICE_MS
+    if !is_second {
+        ui.cleared_at_ms = Option.Some(now_ms)
+    }
+    is_second
 }
 
 pub fn CodingUi.advance(mut ui: CodingUi, now_ms: u64) -> bool {
@@ -796,6 +834,9 @@ pub fn CodingUi.advance(mut ui: CodingUi, now_ms: u64) -> bool {
     if !(ui.overlay_kind is UiOverlayKind.None)
         && (ui.panel_rows != ui.screen.terminal.rows || ui.panel_columns != ui.screen.terminal.cols) {
         draw_panel(mut ui)
+        activity = true
+    }
+    if advance_shell_loader(mut ui, now_ms) {
         activity = true
     }
     if advance_panel_loader(mut ui, now_ms) {
@@ -898,11 +939,15 @@ priv fn stack_entry(component: pi_tui.Component, basis: pi_tui.StackBasis, grow:
 }
 
 priv fn build_attachments(ui: view CodingUi) -> pi_tui.Component {
-    if ui.attachments.len() == 0 {
-        return pi_tui.Component.spacer(0)
+    let children = Vec.new<pi_tui.Component>()
+    if !ui.pending_shells.is_empty() {
+        children.push(pending_shell_list(ui))
     }
-    let names = std.text.join(ui.attachments, ", ")
-    styled_text("Attached: ${names} · /image clear removes them", 1, 0, token_style(ui.theme.accent, ui.theme), ui.theme)
+    if ui.attachments.len() > 0 {
+        let names = std.text.join(ui.attachments, ", ")
+        children.push(styled_text("Attached: ${names} · /image clear removes them", 1, 0, token_style(ui.theme.accent, ui.theme), ui.theme))
+    }
+    if children.is_empty() { pi_tui.Component.spacer(0) } else { pi_tui.Component.vstack(children) }
 }
 
 pub fn CodingUi.set_image_width(mut ui: CodingUi, cells: u64) {
@@ -998,9 +1043,9 @@ priv fn transcript_list_item(ui: view CodingUi, item: view TranscriptItem, index
                 background: Option.Some(block_index(TranscriptStyle.UserBlock)),
             }
         },
-        TranscriptItem.Assistant { text, thinking, state } => reply_item(text, thinking, state, ui.show_thinking),
+        TranscriptItem.Assistant { text, thinking, state } => reply_item(text, thinking, state, ui.show_thinking != ui.flipped_thinking.contains(index)),
         TranscriptItem.System { .. } => pi_tui.ListItem { gap: 1 },
-        TranscriptItem.Note { note, text, range } => note_item(ui, note.view(), text, range),
+        TranscriptItem.Note { note, text, range } => note_item(ui, note.view(), text, range, ui.tools_expanded != ui.flipped_blocks.contains(index)),
         TranscriptItem.Error { text } => notice_item("Error: ${text}", TranscriptStyle.Error, 1),
         TranscriptItem.Warning { text } => notice_item("Warning: ${text}", TranscriptStyle.Warning, 1),
         TranscriptItem.Line { text } => notice_item(text, TranscriptStyle.Dim, 1),
@@ -1015,7 +1060,8 @@ priv fn transcript_list_item(ui: view CodingUi, item: view TranscriptItem, index
         TranscriptItem.Status { text } => status_item(text),
         TranscriptItem.Success { text } => success_item(text, ui.theme),
         TranscriptItem.Startup => startup_item(ui),
-        TranscriptItem.Tool(card) => tool_item(ui, card.view()),
+        TranscriptItem.Shell(run) => shell_run_item(ui, run.view()),
+        TranscriptItem.Tool(card) => tool_item(ui, card.view(), ui.tools_expanded != ui.flipped_blocks.contains(index)),
     }
 }
 
@@ -1133,6 +1179,45 @@ priv fn show_transcript_item(mut ui: CodingUi, index: u64) {
     mount_texts(mut ui.transcript[index], mut shown)
     let _ = update_transcript(mut ui) { mut list =>
         list.update_item(index) { mut item => std.mem.swap(mut item, mut shown) }
+    }
+}
+
+pub fn CodingUi.forget_clicked_blocks(mut ui: CodingUi) {
+    let clicked = ui.flipped_blocks.items()
+    clicked.append_move(ui.flipped_thinking.items())
+    ui.flipped_blocks.clear()
+    ui.flipped_thinking.clear()
+    for index in clicked {
+        show_transcript_item(mut ui, index)
+    }
+}
+
+priv fn flip_clicked(mut ui: CodingUi) {
+    let .Some(index) = ui.screen.take_clicked_item() else {
+        return
+    }
+    let is_reply = ui.transcript[index] is TranscriptItem.Assistant { .. }
+    if is_reply {
+        flip(mut ui.flipped_thinking, index)
+    } else {
+        flip(mut ui.flipped_blocks, index)
+    }
+    show_transcript_item(mut ui, index)
+    let top = ui.screen.viewport_top()
+    let first_row = update_transcript(mut ui) { mut list => list.first_row(index) } ?? top
+    if first_row >= top || ui.screen.primary_scroll_view().following_end {
+        return
+    }
+    let is_hidden = is_reply && ui.show_thinking == ui.flipped_thinking.contains(index)
+    let rows = if is_hidden { HIDDEN_THINKING_ROWS } else { update_transcript(mut ui) { mut list => list.item_rows(index).len() } ?? 0 }
+    if top + 1 >= first_row + rows {
+        ui.screen.scroll_by(first_row.to_i64() - top.to_i64())
+    }
+}
+
+priv fn flip(mut flipped: Set<u64>, index: u64) {
+    if !flipped.remove(index) {
+        let _ = flipped.insert(index)
     }
 }
 

@@ -45,14 +45,26 @@ Defaults to the deterministic faux provider with no network access or credential
 | `PI_CODING_MAX_RETRIES` / `PI_PROVIDER_MAX_RETRIES` | Retry count override |
 | `PI_TUI_WRITE_LOG` | Optional file path or directory for terminal write logging |
 
-Requests select the transport from the resolved model API: OpenAI-compatible sends `stream: true` with `stream_options.include_usage`; each other driver serializes its native request and parses native SSE/EventStream events, assembling text, thinking, tool calls, usage, and terminal reasons. Retryable failures retry before any output event is emitted. `/models` lists the catalog plus discovered models; `/models refresh` fetches `<baseUrl>/models` (or the provider-specific endpoint), caches the result under `models-cache/` in the agent folder, and falls back to that cache when refresh fails.
+Requests select the transport from the resolved model API: OpenAI-compatible sends `stream: true` with `stream_options.include_usage`; each other driver serializes its native request and parses native SSE/EventStream events, assembling text, thinking, tool calls, usage, and terminal reasons. Retryable failures retry before any output event is emitted. A reply that ends without a finish reason is an error, and its tool calls never run. For OpenAI-compatible servers that never send one, set `"compat": { "supportsFinishReason": false }` in `models.json`. `/models` lists the catalog plus discovered models; `/models refresh` fetches `<baseUrl>/models` (or the provider-specific endpoint), caches the result under `models-cache/` in the agent folder, and falls back to that cache when refresh fails.
 
 ## Tools and approval
 
 - `list` and `read` are read-only and run without approval.
 - `write`, `edit`, and `run_command` require confirmation unless `PI_CODING_AUTO_APPROVE=1` or auto-approve is enabled in settings.
+- At the question, No or `n` refuses only that tool. Escape and Ctrl+C refuse it and stop the turn; Ctrl+C twice or Ctrl+D quits. MCP tools ask the same question.
+- Tool calls of a reply cut off at the output token limit never run and never ask. Each gets an error result, and the model can send them again.
+- Commands you type yourself with `!` or `!!` run without a question (see below). Tool calls cannot start them.
 - File paths are lexically confined to the configured workspace; symlink escapes are rejected.
 - Command execution and file reads are bounded; tool output/diffs are recorded in the session.
+
+## Shell mode
+
+- `!command` runs in the workspace folder. The model sees the command and its output with the next request.
+- `!!command` runs the same way, but the model never gets it. It is saved in the session and included in exports.
+- Escape stops the command and its child processes. During a reply, the first Escape stops the reply and the next one the command.
+- Only one command runs at a time. A command typed during a reply starts at once, and its result is added when the reply ends.
+- Output over 2,000 lines or 50 KB is cut to its end, and the full output is kept in a private file in the temporary folder.
+- `shellPath` and `shellCommandPrefix` in `settings.json` apply to typed commands only. Without `shellPath`, Windows uses `cmd`, not Git Bash as the TypeScript pi does.
 
 ## Session persistence
 

@@ -1,0 +1,123 @@
+namespace pi_coding_core
+
+priv fn shell_run(command: str, is_excluded: bool) -> ShellRun {
+    ShellRun { command: command.clone(), exit_code: .Some(0), is_excluded, at_ms: 1_700_000_000_123 }
+}
+
+priv fn shell_session(id: str) -> AgentSession {
+    let session = sample_session(id)
+    session.record_user_message("question", 101)
+    session.record_shell_message(shell_message(shell_run("echo `a`\nb", false), "Command exited with code 7\n```\nend\n"), 102)
+    let failed = shell_run("make secret", true)
+    failed.exit_code = .Some(3)
+    failed.is_truncated = true
+    failed.full_output_path = "/tmp/pi-bash-1.log"
+    session.record_shell_message(shell_message(failed, "hidden output"), 103)
+    session.record_shell_message(shell_message(ShellRun { command: "sleep 9", is_cancelled: true, at_ms: 1_700_000_000_125 }, ""), 104)
+    session.record_user_message("after", 105)
+    session
+}
+
+test "shell results use pi's wording for the model" {
+    let done = shell_message(shell_run("ls", false), "a\nb\n")
+    assert done.content.text() == "Ran `ls`\n```\na\nb\n\n```"
+    if done.shell is .Some(run) {
+        let text = done.content.text()
+        assert text[run.view().output_start..run.view().output_end] == "a\nb\n"
+    } else {
+        assert false
+    }
+    let failed = ShellRun { command: "x", exit_code: .Some(2), is_truncated: true }
+    assert shell_message(failed, "").content.text() == "Ran `x`\n(no output)\n\nCommand exited with code 2\n\n[Output truncated]"
+    failed.full_output_error = "disk full"
+    assert shell_message(failed, "").content.text().ends_with("\n\n[Output truncated. Could not save the full output: disk full]")
+    failed.full_output_path = "/t.log"
+    failed.is_cancelled = true
+    assert shell_message(failed, "o").content.text() == "Ran `x`\n```\no\n```\n\n(command cancelled)\n\n[Output truncated. Full output: /t.log]"
+}
+
+test "shell runs survive save reload clone and continue in both formats" {
+    provide { std.sys.MemFs } {
+        for format in [SessionFormat.Binary, SessionFormat.Jsonl] {
+            let store = SessionStore.with_format("/s", format)
+            let id = if format is .Binary { "one" } else { "two" }
+            let session = shell_session(id)
+            let _ = store.try_save(session)?
+            let _ = store.clone_session(id, "${id}-copy", 500)?
+            for name in [id.clone(), "${id}-copy"] {
+                let loaded = store.try_load(name)?
+                assert loaded.messages.len() == 5
+                for index in 0..5u64 {
+                    assert loaded.messages[index].id == session.messages[index].id
+                    assert loaded.messages[index].content.text() == session.messages[index].content.text()
+                    assert loaded.messages[index].is_excluded() == (index == 2)
+                    assert loaded.messages[index].is_sent() == (index != 2)
+                }
+                if loaded.messages[2].shell is .Some(kept) && session.messages[2].shell is .Some(written) {
+                    assert kept.view() == written.view()
+                } else {
+                    assert false
+                }
+                loaded.record_user_message("continued", 600)
+                let _ = store.try_save(loaded)?
+                assert store.try_load(name)?.messages.len() == 6
+                assert store.tree(name, 800)?.entries.len() == 6
+            }
+        }
+    }
+}
+
+test "a session that ends with an excluded run is saved once" {
+    provide { std.sys.MemFs } {
+        let store = SessionStore.new("/s")
+        let session = chat_session("last", 2)
+        session.record_shell_message(shell_message(shell_run("ls", true), "x"), 200)
+        let _ = store.try_save(session)?
+        let loaded = store.try_load("last")?
+        assert loaded.leaf() == session.leaf()
+        assert store.try_save(loaded)? == 0
+    }
+}
+
+test "the tree and the entry text show the command of a shell run" {
+    provide { std.sys.MemFs } {
+        let store = SessionStore.new("/s")
+        let session = shell_session("one")
+        let _ = store.try_save(session)?
+        let entries = store.tree("one", 800)?.entries
+        for (index, command) in [(1u64, "echo `a`\nb"), (2u64, "make secret"), (3u64, "sleep 9")] {
+            assert entries[index].kind == SessionTreeKind.Shell && entries[index].text == command
+            assert store.entry_text("one", entries[index].id)? == command
+        }
+        assert store.stats("one")?.total_messages == 5
+    }
+}
+
+test "exported shell runs equal what pi writes and come back the same" {
+    provide { std.sys.MemFs } {
+        for format in [SessionFormat.Binary, SessionFormat.Jsonl] {
+            let store = SessionStore.with_format("/s", format)
+            let id = if format is .Binary { "one" } else { "two" }
+            let session = shell_session(id)
+            let _ = store.try_save(session)?
+            let _ = store.write_pi_jsonl(id, "/$id.jsonl", .CurrentBranch, 1)?
+            let text = std.sys.Fs.read_text("/$id.jsonl")?
+            for wanted in [
+                r#""timestamp":"2023-11-14T22:13:20.123Z","message":{"role":"bashExecution","command":"echo `a`\nb","output":"Command exited with code 7\n```\nend\n","exitCode":0,"cancelled":false,"truncated":false,"timestamp":1700000000123,"excludeFromContext":false}}"#,
+                r#""message":{"role":"bashExecution","command":"make secret","output":"hidden output","exitCode":3,"cancelled":false,"truncated":true,"fullOutputPath":"/tmp/pi-bash-1.log","timestamp":1700000000123,"excludeFromContext":true}}"#,
+                r#""message":{"role":"bashExecution","command":"sleep 9","output":"","cancelled":true,"truncated":false,"timestamp":1700000000125,"excludeFromContext":false}}"#,
+            ] {
+                assert text.contains(wanted)
+            }
+            let report = store.import_pi("/$id.jsonl", PiImportOptions { id: "$id-back" })?
+            assert report.skipped == 0 && report.unknown == 0
+            let back = store.try_load("$id-back")?
+            assert [message.content.text() for message in back.messages] == [message.content.text() for message in session.messages]
+            assert back.messages[2].is_excluded() && !back.messages[1].is_excluded()
+            let _ = store.write_pi_jsonl("$id-back", "/$id-back.jsonl", .CurrentBranch, 1)?
+            let first = [line.clone() for line in std.text.split(text, "\n") if line.contains("bashExecution")]
+            let again = [line.clone() for line in std.text.split(std.sys.Fs.read_text("/$id-back.jsonl")?, "\n") if line.contains("bashExecution")]
+            assert first.len() == 3 && first == again
+        }
+    }
+}

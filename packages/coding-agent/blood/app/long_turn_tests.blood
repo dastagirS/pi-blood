@@ -1,0 +1,217 @@
+namespace pi_coding_agent
+
+priv const LONG_TURN_ROUNDS: u64 = 40
+priv const LONG_TURN_REQUESTS_MAX: u64 = 200
+priv const LONG_TURN_FILE_TOKENS: u64 = 2_000
+priv const LONG_TURN_STOP: str = "stop the test server"
+priv const LONG_TURN_CALL: str = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#
+
+@derive(Copy, Eq)
+priv struct LongTurnRequests {
+    turns: u64 = 0
+    summaries: u64 = 0
+}
+
+priv fn long_turn_overflow() -> str {
+    let body = "{\"error\":{\"message\":\"prompt is too long: 213462 tokens > 200000 maximum\"}}"
+    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn long_turn_serve(listener: std.os.Fd, tool_rounds: u64, overflows: bool, summary_overflows: bool) -> LongTurnRequests needs { std.sys.Net, std.sys.Clock } {
+    let seen = LongTurnRequests {}
+    let idle: u64 = 0
+    while idle < LOGIN_TEST_ROUNDS && seen.turns + seen.summaries < LONG_TURN_REQUESTS_MAX {
+        let stopped = try {
+            let peer = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.set_nonblocking(peer, false)?
+            let received = std.bytes.Bytes.new()
+            for _ in 0..LOGIN_TEST_ROUNDS {
+                if login_request_is_whole(received) || std.sys.Net.recv_upto(peer, mut received, 65_536)? == 0 {
+                    break
+                }
+            }
+            idle = 0
+            let text = std.text.from_utf8_lossy(received.view_of())
+            if text.contains(LONG_TURN_STOP) {
+                true
+            } else {
+                let reply = if text.contains("context summarization assistant") {
+                    seen.summaries += 1
+                    if summary_overflows { long_turn_overflow() } else { order_reply(ORDER_END) }
+                } else {
+                    seen.turns += 1
+                    if overflows { long_turn_overflow() } else { order_reply(if seen.turns <= tool_rounds { LONG_TURN_CALL } else { ORDER_END }) }
+                }
+                std.sys.Net.send(peer, reply)?
+                false
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                idle += 1
+                std.sys.Clock.sleep(std.time.Duration { ns: LOGIN_TEST_PAUSE_NS })
+                false
+            },
+        }
+        if stopped {
+            return seen
+        }
+    }
+    seen
+}
+
+priv fn long_turn_stop(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.send(peer, "POST / HTTP/1.1\r\nContent-Length: ${LONG_TURN_STOP.len()}\r\n\r\n$LONG_TURN_STOP")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn long_turn_app(port: u16, context_window: u64) -> CodingApp needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } {
+    let app = login_app(LOGIN_TEST_ROOT)
+    app.config.provider = pi_provider.ProviderConfig {
+        kind: pi_provider.ProviderKind.OpenAiCompatible,
+        provider_id: "openai",
+        api: pi_provider.ProviderApi.OpenAiCompletions,
+        model: pi_provider.ModelSpec { id: "m", name: "m", provider: "openai", api: pi_provider.ProviderApi.OpenAiCompletions, context_window },
+        base_url: "http://127.0.0.1:$port",
+        api_key: "test",
+    }
+    app
+}
+
+priv fn long_turn_results(session: view pi_coding_core.AgentSession) -> u64 {
+    let count: u64 = 0
+    for message in session.messages {
+        if message.role is .Tool && !message.is_error {
+            count += 1
+        }
+    }
+    count
+}
+
+test "a turn goes on for as many tool rounds as the model asks for" {
+    provide { LoginFeatureHost } {
+        let listener = login_gateway()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let app = long_turn_app(port, 200_000)
+        std.sys.Fs.make_dir_all("$LOGIN_TEST_ROOT/ws")?
+        std.sys.write_text("$LOGIN_TEST_ROOT/ws/a.txt", "one")?
+        app.record_user_prompt("go", 2)
+        scope {
+            let server = fork { long_turn_serve(listener, LONG_TURN_ROUNDS, false, false) }
+            app.run_agent_turn(3)
+            let stopped = long_turn_stop(port)
+            assert std.tasks.Task.join_ok(move server) == LongTurnRequests { turns: LONG_TURN_ROUNDS + 1 }
+            assert stopped
+        }
+        assert long_turn_results(app.session) == LONG_TURN_ROUNDS
+        assert app.last_assistant_text == "done" && !app.busy
+        assert app.store.try_load(app.session.id)?.messages.len() == app.session.messages.len()
+    }
+}
+
+test "a full context is compacted inside a long turn and the turn goes on" {
+    provide { LoginFeatureHost } {
+        let listener = login_gateway()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let app = long_turn_app(port, 32_000)
+        std.sys.Fs.make_dir_all("$LOGIN_TEST_ROOT/ws")?
+        std.sys.write_text("$LOGIN_TEST_ROOT/ws/a.txt", std.text.repeat("abc\n", LONG_TURN_FILE_TOKENS))?
+        app.record_user_prompt("go", 2)
+        scope {
+            let server = fork { long_turn_serve(listener, LONG_TURN_ROUNDS, false, false) }
+            app.run_agent_turn(3)
+            let stopped = long_turn_stop(port)
+            let seen = std.tasks.Task.join_ok(move server)
+            assert stopped
+            assert seen.turns == LONG_TURN_ROUNDS + 1
+            assert seen.summaries >= 2 && seen.summaries < LONG_TURN_ROUNDS / 2
+        }
+        assert app.session.compactions.len() >= 2
+        assert long_turn_results(app.session) == LONG_TURN_ROUNDS
+        assert app.last_assistant_text == "done"
+        let saved = app.store.try_load(app.session.id)?
+        assert saved.compactions == app.session.compactions
+        assert saved.messages.len() == app.session.messages.len()
+    }
+}
+
+test "a provider that always reports a context overflow gets a fixed number of requests" {
+    for (summary_overflows, turns, summaries, compactions, notice) in [
+        (false, 2u64, 2u64, 1u64, "Context overflow recovery failed after one compact-and-retry"),
+        (true, 1u64, 1u64, 0u64, "Compaction failed: "),
+    ] {
+        provide { LoginFeatureHost } {
+            let listener = login_gateway()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let app = long_turn_app(port, 200_000)
+            add_turns(mut app, COMPACTION_TEST_TURNS, COMPACTION_TEST_TURN_TOKENS)
+            app.record_user_prompt("go", 20)
+            scope {
+                let server = fork { long_turn_serve(listener, 0, true, summary_overflows) }
+                app.run_agent_turn(21)
+                let stopped = long_turn_stop(port)
+                assert std.tasks.Task.join_ok(move server) == LongTurnRequests { turns, summaries }
+                assert stopped
+            }
+            assert app.session.compactions.len() == compactions
+            assert !app.busy
+            let _ = app.ui.screen.terminal.take_output()
+            let _ = app.ui.screen.render_now(true, 22)
+            assert app.ui.screen.terminal.take_output().contains(notice)
+        }
+    }
+}
+
+test "automatic compaction is tried again after an overflow was recovered" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Error)
+        add_turns(mut app, 12, COMPACTION_TEST_TURN_TOKENS)
+        app.begin_busy("Thinking", 20)
+        app.compact_before_request()
+        assert app.session.compactions.is_empty()
+        app.config.provider.faux_scenario = pi_provider.FauxScenario.Auto
+        assert app.finish_provider_round(overflow_result())
+        assert app.session.compactions.len() == 1
+        for _ in 0..COMPACTION_TEST_TURNS {
+            let result = result_using(190_000)
+            result.text = std.text.repeat("abcd", COMPACTION_TEST_TURN_TOKENS)
+            assert !app.finish_provider_round(result)
+            let _ = app.session.record_assistant_result(result, 21)
+        }
+        app.compact_before_request()
+        assert app.session.compactions.len() == 2
+    }
+}
+
+test "a reply cut off at the token limit does not allow another overflow recovery" {
+    provide { CompactionTestHost } {
+        let app = compaction_app(pi_provider.FauxScenario.Auto)
+        add_turns(mut app, COMPACTION_TEST_TURNS, COMPACTION_TEST_TURN_TOKENS)
+        app.begin_busy("Thinking", 20)
+        assert app.finish_provider_round(overflow_result())
+        let cut = result_using(30_000)
+        cut.stop_reason = pi_provider.StopReason.Length
+        cut.text = std.text.repeat("abcd", COMPACTION_TEST_TURN_TOKENS)
+        for _ in 0..COMPACTION_TEST_TURNS {
+            assert !app.finish_provider_round(cut)
+            let _ = app.session.record_assistant_result(cut, 21)
+        }
+        assert !app.finish_provider_round(overflow_result())
+        assert app.session.compactions.len() == 1
+    }
+}

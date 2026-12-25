@@ -35,12 +35,344 @@ priv fn approval_run(answer: str, auto_approve: bool) -> (bool, str, bool) needs
 }
 
 test "a tool runs only after yes" {
-    for (answer, auto_approve, runs) in [("n", false, false), ("\u{03}", false, false), ("y", false, true), ("", true, true)] {
+    for (answer, auto_approve, runs) in [("n", false, false), ("y", false, true), ("", true, true)] {
         provide { ModelsTestHost } {
             std.sys.Fs.make_dir_all("/ws")?
             let (exists, output, is_closed) = approval_run(answer, auto_approve)
             assert exists == runs && is_closed
             assert output.contains("denied by user") == !runs
+        }
+    }
+}
+
+priv const QUESTION_SERVER_STOP: str = "stop the test server"
+priv const QUESTION_TITLE: str = "Allow "
+priv const QUESTION_REQUESTS_MAX: u64 = 20
+priv const KITTY_ESCAPE: str = "\u{1b}[27u"
+
+priv shareable service QuestionKeys {
+    fn note_output(text: str)
+    fn is_due() -> bool
+    fn take() -> str
+    fn asked() -> u64
+}
+
+priv struct QuestionScript {
+    is_open: bool = false
+    asked: u64 = 0
+}
+
+priv layer QuestionKeys.Script(keys: Vec<str>): QuestionKeys {
+    let state: std.sync.Mutex<QuestionScript> = std.sync.Mutex.new(QuestionScript {})
+
+    fn note_output(text: str) {
+        state.with { mut script =>
+            if text.contains(QUESTION_TITLE) && !script.is_open {
+                script.is_open = true
+                script.asked += 1
+            }
+        }
+    }
+
+    fn is_due() -> bool {
+        state.with { mut script => script.is_open }
+    }
+
+    fn take() -> str {
+        let position = state.with { mut script =>
+            script.is_open = false
+            script.asked
+        }
+        if position > 0 && position <= keys.len() { keys[position - 1].clone() } else { "n" }
+    }
+
+    fn asked() -> u64 {
+        state.with { mut script => script.asked }
+    }
+}
+
+priv layer QuestionStdio: std.sys.Stdio needs { std.sys.Stdio, QuestionKeys } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        QuestionKeys.note_output(std.text.from_utf8_lossy(bytes))
+    }
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let keys = QuestionKeys.take()
+        into.push_str(keys)
+        keys.len()
+    }
+    ..
+}
+
+priv layer QuestionPoll(readable_fd: i32): std.sys.Poll needs { std.sys.Poll, QuestionKeys } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if fd != 0 {
+            std.sys.Poll.register(mut p, fd, token, interest)?
+        } else if QuestionKeys.is_due() {
+            std.sys.Poll.register(mut p, readable_fd, token, interest)?
+        }
+    }
+    ..
+}
+
+priv struct QuestionRun {
+    requests: Vec<str> = Vec.new<str>()
+    results: Vec<(str, str, bool)> = Vec.new<(str, str, bool)>()
+    stored_arguments: Vec<str> = Vec.new<str>()
+    asked: u64 = 0
+    exits: bool = false
+    editor: str = ""
+    saved_messages: u64 = 0
+    messages: u64 = 0
+    wrote_file: bool = false
+    screen: str = ""
+    stored_calls: u64 = 0
+    saved_replies: Vec<str> = Vec.new<str>()
+    saved_error: str = ""
+}
+
+priv fn question_calls(names: Vec<(str, str)>, finish: str) -> str {
+    let calls = Vec.new<str>()
+    for index in 0..names.len() {
+        let arguments = std.json.Value.Str(names[index].1.clone()).encode()
+        calls.push("{\"index\":$index,\"id\":\"c$index\",\"type\":\"function\",\"function\":{\"name\":\"${names[index].0}\",\"arguments\":$arguments}}")
+    }
+    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[${std.text.join(calls, ",")}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$finish\"}]}\n\ndata: [DONE]\n\n"
+    order_reply(body)
+}
+
+priv fn question_serve(listener: std.os.Fd, first_reply: str) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let requests = Vec.new<str>()
+    let idle: u64 = 0
+    while idle < LOGIN_TEST_ROUNDS && requests.len() < QUESTION_REQUESTS_MAX {
+        let is_stopped = try {
+            let peer = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.set_nonblocking(peer, false)?
+            let received = std.bytes.Bytes.new()
+            for _ in 0..LOGIN_TEST_ROUNDS {
+                if login_request_is_whole(received) || std.sys.Net.recv_upto(peer, mut received, 65_536)? == 0 {
+                    break
+                }
+            }
+            idle = 0
+            let text = std.text.from_utf8_lossy(received.view_of())
+            if text.contains(QUESTION_SERVER_STOP) {
+                true
+            } else {
+                requests.push(text[(std.text.find(text, "\r\n\r\n") ?? 0) + 4..text.len()].clone())
+                std.sys.Net.send(peer, if requests.len() == 1 { first_reply.clone() } else { order_reply(ORDER_END) })?
+                false
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                idle += 1
+                std.sys.Clock.sleep(std.time.Duration { ns: LOGIN_TEST_PAUSE_NS })
+                false
+            },
+        }
+        if is_stopped {
+            return requests
+        }
+    }
+    requests
+}
+
+priv fn question_run(first_reply: str, keys: Vec<str>, auto_approve: bool, later_key: str, next_prompt: str) -> QuestionRun needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { std.sys.IoError } {
+    let run = QuestionRun {}
+    let listener = login_gateway()?
+    defer std.sys.Net.close_quiet(move listener)
+    let keyboard = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move keyboard)
+    let typing = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(keyboard)?), Option.None)?
+    defer std.sys.Net.close_quiet(move typing)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Fs.make_dir_all("$LOGIN_TEST_ROOT/ws")?
+    let keyboard_fd = keyboard.borrow().raw_fd()
+    provide { QuestionKeys.Script(keys.clone()), QuestionStdio, QuestionPoll(keyboard_fd) } {
+        let app = long_turn_app(port, 200_000)
+        app.config.auto_approve = auto_approve
+        app.record_user_prompt("go", 2)
+        scope {
+            let server = fork { question_serve(listener, first_reply) }
+            app.run_agent_turn(3)
+            if later_key.len() > 0 {
+                let _ = app.ui.handle_input(later_key, pi_tui.runtime_now_ms())
+                app.consume_ui_events(pi_tui.runtime_now_ms())
+            }
+            for message in app.session.messages {
+                if message.role is .Tool {
+                    run.results.push((message.tool_call_id.clone(), message.content.text(), message.is_error))
+                }
+                for call in message.tool_calls {
+                    run.stored_arguments.push(call.arguments_json.clone())
+                }
+            }
+            run.screen = drawn_session(mut app)
+            if next_prompt.len() > 0 {
+                app.submit_prompt(next_prompt, pi_tui.runtime_now_ms())
+            }
+            let _ = long_turn_stop(port)
+            run.requests = std.tasks.Task.join_ok(move server)
+        }
+        run.asked = QuestionKeys.asked()
+        run.exits = app.exit_requested
+        run.editor = app.ui.editor_text()
+        run.messages = app.session.messages.len()
+        run.saved_messages = app.store.load(app.session.id).map({ move session => session.messages.len() }) ?? 0
+        for message in app.store.load(app.session.id).map({ move session => session.messages.clone() }) ?? Vec.new<pi_coding_core.ConversationMessage>() {
+            run.stored_calls += message.tool_calls.len()
+            if message.role is .Assistant {
+                run.saved_replies.push(message.content.text())
+                if message.stop_reason is .Error {
+                    run.saved_error.push(message.error.text())
+                }
+            }
+        }
+        run.wrote_file = std.sys.Fs.exists("$LOGIN_TEST_ROOT/ws/a.txt")?
+    }
+    run
+}
+
+priv fn three_calls(first_name: str, finish: str) -> str {
+    question_calls([
+        (first_name.clone(), "{\"path\":\"a.txt\",\"content\":\"one\"}"),
+        ("run_command", "{\"command\":\"touch b.txt\"}"),
+        ("write", "{\"path\":\"a.txt\",\"content\":\"two\"}"),
+    ], finish)
+}
+
+priv fn answered_calls(request: str) -> Vec<str> fails { std.json.Bad } {
+    let called = Vec.new<str>()
+    let answered = Vec.new<str>()
+    let messages = std.json.Cursor.new(request).opt_field("messages")? ?? return answered
+    while messages.next_elem()? is .Some(message) {
+        if message.opt_field("tool_calls")? is .Some(calls) {
+            let listed = calls
+            while listed.next_elem()? is .Some(call) {
+                called.push(call.str_or("id", "")?)
+                let function = call.opt_field("function")? ?? continue
+                if !std.json.Value.parse(function.str_or("arguments", "")?)?.is_object() {
+                    called.push("broken arguments")
+                }
+            }
+        }
+        if message.str_or("role", "")? == "tool" {
+            answered.push(message.str_or("tool_call_id", "")?)
+        }
+    }
+    assert called == answered
+    answered
+}
+
+test "escape and ctrl+c at the question stop the turn and answer every call" {
+    let aborted = [("c0", "Operation aborted", true), ("c1", "Operation aborted", true), ("c2", "Operation aborted", true)]
+    for name in ["write", "mcp__m__echo"] {
+        for key in ["\u{1b}", KITTY_ESCAPE, "\u{03}"] {
+            provide { LoginFeatureHost } {
+                let run = question_run(three_calls(name, "tool_calls"), [key.clone()], false, "", "")?
+                assert run.requests.len() == 1 && run.asked == 1
+                assert run.results == aborted
+                assert !run.wrote_file && !run.exits
+                assert run.saved_messages == run.messages && run.messages == 5
+            }
+        }
+    }
+}
+
+test "the prompt after a stopped question sends a result for every call" {
+    for name in ["write", "mcp__m__echo"] {
+        provide { LoginFeatureHost } {
+            let run = question_run(three_calls(name, "tool_calls"), ["\u{1b}"], false, "", "and now")?
+            assert run.requests.len() == 2 && run.asked == 1 && !run.wrote_file
+            assert answered_calls(run.requests[1])? == ["c0", "c1", "c2"]
+            assert run.requests[1].contains("and now")
+            assert run.saved_messages == run.messages && run.messages == 7
+        }
+    }
+}
+
+test "no refuses one tool and the turn goes on" {
+    for name in ["write", "mcp__m__echo"] {
+        for key in ["n", "\u{1b}[B\r"] {
+            provide { LoginFeatureHost } {
+                let run = question_run(three_calls(name, "tool_calls"), [key.clone(), key.clone(), key.clone()], false, "", "")?
+                assert run.requests.len() == 2 && run.asked == 3
+                assert run.results.len() == 3 && !run.wrote_file && !run.exits
+                for result in run.results {
+                    assert result.1 == "Tool call denied by user" && result.2
+                }
+                assert answered_calls(run.requests[1])? == ["c0", "c1", "c2"]
+            }
+        }
+    }
+}
+
+test "a second ctrl+c and ctrl+d at the question quit" {
+    for name in ["write", "mcp__m__echo"] {
+        for (keys, later_key) in [("\u{03}\u{03}", ""), ("\u{03}", "\u{03}"), ("\u{04}", "")] {
+            provide { LoginFeatureHost } {
+                let run = question_run(three_calls(name, "tool_calls"), [keys.clone()], false, later_key, "")?
+                assert run.exits && run.requests.len() == 1 && run.asked == 1
+                assert run.results.len() == 3 && !run.wrote_file
+                assert run.saved_messages == run.messages
+            }
+        }
+    }
+}
+
+test "keys that come with the stop never answer a question" {
+    for keys in ["${KITTY_ESCAPE}y", "\u{03}y", "${KITTY_ESCAPE}y\r"] {
+        provide { LoginFeatureHost } {
+            let run = question_run(three_calls("write", "tool_calls"), [keys.clone()], false, "", "")?
+            assert run.requests.len() == 1 && run.asked == 1
+            assert !run.wrote_file && !run.exits && run.editor == "y"
+        }
+    }
+}
+
+test "tool calls of a reply cut off at the token limit are refused without a question" {
+    let calls: Vec<(str, str)> = [
+        ("write", "{\"path\":\"a.txt\",\"content\":\"one\"}"),
+        ("mcp__m__echo", "{}"),
+        ("write", "{\"path\":\"a.txt\",\"content\":\"on"),
+    ]
+    for auto_approve in [false, true] {
+        provide { LoginFeatureHost } {
+            let run = question_run(question_calls(calls, "length"), [], auto_approve, "", "")?
+            assert run.asked == 0 && !run.wrote_file && !run.exits
+            assert run.results.len() == 3
+            for index in 0..3 {
+                assert run.results[index] == ("c$index", "Tool call \"${calls[index].0}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.", true)
+            }
+            assert run.stored_arguments == [calls[0].1.clone(), "{}", "{}"]
+            assert run.requests.len() == 2
+            assert answered_calls(run.requests[1])? == ["c0", "c1", "c2"]
+            assert run.saved_messages == run.messages
+        }
+    }
+}
+
+test "no tool call of a reply that did not end properly runs or asks and the next prompt or retry is valid" {
+    let call = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"half an answer","tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"write","arguments":"{\"path\":\"a.txt\",\"content\":\"one\"}"}}]}}]}"#
+    let cases: Vec<(str, str)> = [
+        ("", "Stream ended without finish_reason"),
+        ("content_filter", "Provider finish_reason: content_filter"),
+        ("network_error", "Provider finish_reason: network_error"),
+        ("weird", "Provider finish_reason: weird"),
+    ]
+    for (reason, message) in cases {
+        for (next_prompt, auto_approve, user_messages) in [("go on", false, 2u64), ("go on", true, 2u64), ("/retry", false, 1u64)] {
+            provide { LoginFeatureHost } {
+                let ending = if reason.is_empty() { "" } else { "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$reason\"}]}\n\n" }
+                let run = question_run(order_reply("$call\n\n$ending"), ["y"], auto_approve, "", next_prompt)?
+                assert run.asked == 0 && !run.wrote_file && run.results == []
+                assert run.screen.split("half an answer").len() == 2 && run.screen.contains(message)
+                assert run.stored_calls == 0 && run.saved_replies == ["half an answer", "done"]
+                assert run.saved_error == message
+                assert run.saved_messages == run.messages && run.messages == user_messages + 2
+                assert run.requests.len() == 2 && answered_calls(run.requests[1])? == []
+                assert run.requests[1].split("\"role\":\"user\"").len() == user_messages + 1 && !run.requests[1].contains("half an answer")
+            }
         }
     }
 }

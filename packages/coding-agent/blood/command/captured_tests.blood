@@ -1,0 +1,119 @@
+namespace pi_agent_command
+
+priv fn capture(command: str) -> CapturedOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } fails { CommandStartError } {
+    let running = CapturedCommand.start(CommandRequest { command: command.clone(), cwd: "/" })?
+    for _ in 0..TEST_POLLS_MAX {
+        let _ = running.poll(TEST_WAIT_MS)
+        if !running.is_running() { break }
+    }
+    CapturedCommand.finish(move running)
+}
+
+test "escape sequences and control characters are removed as in pi" {
+    for (raw, clean) in [
+        ("plain", "plain"),
+        ("\u{1b}[31mred\u{1b}[0m", "red"),
+        ("\u{1b}[2Aabcm", "abcm"),
+        ("\u{1b}[?25lhidden\u{1b}[?25h", "hidden"),
+        ("\u{1b}[<35;59;1Mmouse", "mouse"),
+        ("\u{1b}=12", "12"),
+        ("\u{1b}]0;title\u{7}after", "after"),
+        ("\u{1b}]8;;http://a\u{1b}\\link\u{1b}]8;;\u{1b}\\", "link"),
+        ("\u{9b}1mbold", "bold"),
+        ("a\r\nb\rc\u{0}\u{8}d", "a\nbcd"),
+        ("t\tu\u{fff9}v\u{e9}", "t\tuv\u{e9}"),
+    ] {
+        assert clean_output(raw) == clean
+    }
+}
+
+test "an escape sequence is held back until it is complete" {
+    let cases: Vec<(str, u64)> = [("ab", 2), ("ab\u{1b}", 2), ("ab\u{1b}[3", 2), ("ab\u{1b}[31m", 7), ("ab\u{1b}]0;x", 2), ("ab\u{1b}]0;x\u{7}", 8)]
+    for (text, start) in cases {
+        assert unfinished_escape_start(text) == start
+    }
+}
+
+test "many unfinished strings are cleaned in linear time" {
+    provide { std.sys.Clock.Live } {
+        let start_ns = std.sys.Clock.now()
+        let _ = clean_output(std.text.repeat("\u{1b}]", 1_000_000))
+        assert elapsed_ms(start_ns) < 5_000
+    }
+}
+
+test "the end of a long text keeps whole lines and at most the limits" {
+    let lines = std.text.join(["$index" for index in 1..3_001], "\n")
+    let short = end_of_text("a\nb\n")
+    assert short == OutputEnd { text: "a\nb\n" }
+    let by_lines = end_of_text("$lines\n")
+    assert by_lines.is_truncated && by_lines.text.starts_with("1001\n") && by_lines.text.ends_with("\n3000")
+    let whole = std.text.repeat("x\n", 2_000)
+    assert !end_of_text(whole).is_truncated
+    assert end_of_text("${whole}y").text.len() == 3_999
+    let wide = end_of_text("first\n${std.text.repeat("\u{20AC}", 20_000)}\n\n")
+    assert wide.is_truncated && wide.text.ends_with("\u{20AC}\n") && wide.text.len() <= CAPTURED_BYTES_MAX && wide.text.len() > CAPTURED_BYTES_MAX - 4
+    let after_long = end_of_text("${std.text.repeat("z", 60_000)}\nlast")
+    assert after_long.is_truncated && after_long.text == "last"
+    assert end_of_text("") == OutputEnd {}
+}
+
+test "a captured command reports its output and exit code" {
+    provide { std.sys.Host } {
+        let done = capture("printf '\\033[1mhi\\033[0m\\r\\n'; exit 3")?
+        assert done.state is .Exited { exit_code: 3 }
+        assert done.output == "hi\n" && !done.is_truncated && done.full_output_path.is_empty()
+        assert capture("kill -TERM $$$$")?.state is .Exited { exit_code: 143 }
+    }
+}
+
+test "long output is cut and saved whole in a private file" {
+    provide { std.sys.Host } {
+        let done = capture("seq 1 30000")?
+        assert done.is_truncated && done.output.ends_with("29999\n30000") && std.text.count(done.output, "\n") == 1_999
+        assert done.full_output_error.is_empty()
+        let saved = std.sys.Fs.read_text(done.full_output_path)?
+        let mode = std.sys.Fs.stat(done.full_output_path)?.mode
+        std.sys.Fs.remove(done.full_output_path)?
+        let private_bits: u16 = 0o777
+        assert saved.len() == 168_894 && saved.starts_with("1\n2\n") && saved.ends_with("30000\n")
+        assert mode & private_bits == 0o600
+    }
+}
+
+test "cancelling keeps the output and ends child processes" {
+    provide { std.sys.Host } {
+        let running = CapturedCommand.start(CommandRequest { command: "(sleep 30 & echo $$!; wait) & wait", cwd: "/" })?
+        for _ in 0..TEST_POLLS_MAX {
+            if running.poll(TEST_WAIT_MS) { break }
+        }
+        let pid = std.num.parse_u64(running.end_of_output().text.trim()) ?? 0
+        let was_alive = process_alive(pid)
+        running.cancel()
+        let ended = !running.is_running()
+        let done = CapturedCommand.finish(move running)
+        assert was_alive && ended
+        assert done.state is .Cancelled
+        assert done.output == "$pid\n"
+        assert process_gone_within(pid, 1_000)
+    }
+}
+
+test "a chosen shell is used and a missing one is reported" {
+    provide { std.sys.Host } {
+        let running = CapturedCommand.start(CommandRequest { command: "echo $$0", cwd: "/", shell_path: "/bin/sh" })?
+        for _ in 0..TEST_POLLS_MAX {
+            let _ = running.poll(TEST_WAIT_MS)
+            if !running.is_running() { break }
+        }
+        assert CapturedCommand.finish(move running).output == "/bin/sh\n"
+        let missing = try RunningCommand.start(CommandRequest { command: "true", cwd: "/", shell_path: "/pi-missing-shell" })
+        match move missing {
+            .Ok(started) => {
+                let _ = RunningCommand.finish(move started)
+                assert false
+            },
+            .Err(error) => assert error.message() == "Custom shell path not found: /pi-missing-shell",
+        }
+    }
+}

@@ -1,0 +1,194 @@
+namespace pi_coding_agent
+
+priv const SHELL_LOST: str = "the command is no longer tracked"
+
+pub struct ShellFeature {
+    priv running: Option<RunningShell> = Option.None
+    priv waiting: Vec<WaitingShell> = Vec.new<WaitingShell>()
+    priv last_id: u64 = 0
+}
+
+priv struct RunningShell {
+    handle: u64
+    id: u64
+    command: str
+    is_excluded: bool
+}
+
+priv struct WaitingShell {
+    id: u64
+    message: pi_coding_core.ConversationMessage
+}
+
+pub fn CodingApp.is_shell_running(app: view CodingApp) -> bool {
+    app.shell_feature.running.is_some()
+}
+
+pub fn CodingApp.submit_shell(mut app: CodingApp, text: str, now_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let .Some(typed) = pi_coding_ui.parse_shell_input(text) else {
+        return false
+    }
+    if app.is_shell_running() {
+        let key = std.text.join(app.ui.keybindings.get_keys("app.interrupt"), "/")
+        app.ui.add_warning_message("A bash command is already running. Press $key to cancel it first.")
+        app.ui.set_editor_text(text)
+        return true
+    }
+    app.start_shell(typed.command, typed.is_excluded, now_ms)
+    true
+}
+
+priv fn CodingApp.start_shell(mut app: CodingApp, command: str, is_excluded: bool, now_ms: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    app.shell_feature.last_id += 1
+    let shown = pi_coding_ui.UiShellRun { id: app.shell_feature.last_id, command: command.clone(), is_excluded, is_running: true }
+    let prefix = app.setting_text("shellCommandPrefix") ?? ""
+    let started: Result<u64, str> = try {
+        Result.Ok(keep_shell(pi_agent_command.CapturedCommand.start(pi_agent_command.CommandRequest {
+            command: if prefix.is_empty() { command.clone() } else { "$prefix\n$command" },
+            cwd: resolved_path(app.config.workspace_root),
+            shell_path: app.shell_path(),
+        })?)?)
+    } catch {
+        error => Result.Err(error.message()),
+    }
+    match started {
+        Result.Ok(handle) => {
+            app.shell_feature.running = Option.Some(RunningShell { handle, id: shown.id, command: command.clone(), is_excluded })
+            app.ui.set_shell_running(true, now_ms)
+            app.ui.add_shell_run(shown, app.busy)
+        },
+        Result.Err(reason) => {
+            shown.is_running = false
+            app.ui.add_shell_run(shown, app.busy)
+            app.ui.add_error_message("Bash command failed: $reason")
+        },
+    }
+}
+
+priv fn CodingApp.shell_path(app: view CodingApp) -> str needs { std.sys.Env } {
+    let path = app.setting_text("shellPath") ?? ""
+    if path.starts_with("~/") && std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, path[2..].clone())
+    }
+    path
+}
+
+priv fn keep_shell(move command: pi_agent_command.CapturedCommand) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { pi_agent_command.CommandStartError } {
+    match move std.hot.try_box_new<pi_agent_command.CapturedCommand>(move command) {
+        Result.Ok(handle) => handle,
+        Result.Err(back) => {
+            pi_agent_command.CapturedCommand.discard(move back)
+            fail pi_agent_command.CommandStartError.SpawnFailed { kind: std.sys.IoKind.Invalid }
+        },
+    }
+}
+
+pub fn CodingApp.poll_shell(mut app: CodingApp) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    if app.shell_feature.running is .Some(run) {
+        let step = std.hot.try_with_box_mut<pi_agent_command.CapturedCommand, (bool, Option<str>)>(run.handle) { mut command =>
+            let has_output = command.poll(0)
+            (command.is_running(), if has_output { Option.Some(command.end_of_output().text) } else { Option.None })
+        }
+        match step {
+            Option.Some((true, output)) => if output is .Some(text) {
+                app.show_shell(pi_coding_ui.UiShellRun {
+                    id: run.id,
+                    command: run.command.clone(),
+                    is_excluded: run.is_excluded,
+                    is_running: true,
+                    output: pi_coding_ui.text_range(0, text.len()),
+                    text: tui_utils.HeldText.Owned(text.clone()),
+                })
+            },
+            _ => app.finish_shell(),
+        }
+    }
+    app.settle_shells()
+}
+
+pub fn CodingApp.cancel_shell(mut app: CodingApp) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    if app.shell_feature.running is .Some(run) {
+        let _ = std.hot.try_with_box_mut<pi_agent_command.CapturedCommand, ()>(run.handle) { mut command => command.cancel() }
+        app.finish_shell()
+    }
+}
+
+pub fn CodingApp.stop_shell(mut app: CodingApp) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    app.cancel_shell()
+    app.settle_shells()
+}
+
+pub fn CodingApp.settle_shells(mut app: CodingApp) needs { std.sys.Clock, std.sys.Fs } {
+    if app.busy {
+        return
+    }
+    app.ui.flush_pending_shells()
+    if app.shell_feature.waiting.is_empty() {
+        return
+    }
+    let waiting = std.mem.replace(mut app.shell_feature.waiting, Vec.new<WaitingShell>())
+    for shell in move waiting {
+        let id = shell.id
+        app.session.record_shell_message(shell.message, pi_tui.runtime_now_ms())
+        let message = app.session.messages[app.session.messages.len() - 1].clone()
+        app.show_shell(shell_view(id, message))
+    }
+    app.persist_session()
+    app.refresh_chrome()
+}
+
+priv fn CodingApp.show_shell(mut app: CodingApp, run: pi_coding_ui.UiShellRun) {
+    if !app.ui.show_shell_run(run) {
+        app.ui.add_shell_run(run, false)
+    }
+}
+
+priv fn shell_view(id: u64, message: view pi_coding_core.ConversationMessage) -> pi_coding_ui.UiShellRun {
+    let .Some(holder) = message.shell else {
+        return pi_coding_ui.UiShellRun { id }
+    }
+    let run = holder.view()
+    pi_coding_ui.UiShellRun {
+        id,
+        command: run.command.clone(),
+        is_excluded: run.is_excluded,
+        is_cancelled: run.is_cancelled,
+        exit_code: run.exit_code ?? 0,
+        warning: run.truncation_note(),
+        text: message.content.clone(),
+        output: pi_coding_ui.text_range(run.output_start, run.output_end),
+    }
+}
+
+priv fn CodingApp.finish_shell(mut app: CodingApp) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let .Some(run) = std.mem.replace(mut app.shell_feature.running, Option<RunningShell>.None) else {
+        return
+    }
+    app.ui.set_shell_running(false, 0)
+    let result = pi_coding_core.ShellRun { command: run.command.clone(), is_excluded: run.is_excluded, at_ms: unix_ms() }
+    let output = ""
+    let problem = SHELL_LOST.clone()
+    match move std.hot.try_box_into_inner<pi_agent_command.CapturedCommand>(run.handle) {
+        Option.Some(command) => {
+            let outcome = pi_agent_command.CapturedCommand.finish(move command)
+            output = outcome.output.clone()
+            problem = ""
+            result.is_truncated = outcome.is_truncated
+            result.full_output_path = outcome.full_output_path.clone()
+            result.full_output_error = outcome.full_output_error.clone()
+            match outcome.state {
+                pi_agent_command.CapturedState.Exited { exit_code } => result.exit_code = Option.Some(exit_code),
+                pi_agent_command.CapturedState.Cancelled => result.is_cancelled = true,
+                pi_agent_command.CapturedState.Failed { reason } => problem = reason.clone(),
+            }
+        },
+        Option.None => (),
+    }
+    let message = pi_coding_core.shell_message(result, output)
+    app.show_shell(shell_view(run.id, message))
+    if problem.len() > 0 {
+        app.ui.add_error_message("Bash command failed: $problem")
+        return
+    }
+    app.shell_feature.waiting.push(WaitingShell { id: run.id, message })
+}

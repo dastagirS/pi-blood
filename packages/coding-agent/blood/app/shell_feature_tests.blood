@@ -1,0 +1,229 @@
+namespace pi_coding_agent
+
+bundle ShellTestHost = {
+    std.sys.SystemFs,
+    std.sys.Env.Empty,
+    std.sys.Clock.Live,
+    std.sys.Poll.Test,
+    std.sys.Stdio.Null,
+    std.sys.Tty.Live,
+    std.sys.SystemProcess,
+    std.sys.Net.Live,
+    std.sys.Dns.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    http.DnsLookup,
+    http.TlsNone,
+    tui_native.NativePlatform.Unavailable
+}
+
+priv const SHELL_TEST_POLLS_MAX: u64 = 500
+
+priv fn shell_app(folder: str) -> CodingApp needs { std.sys.Fs, std.sys.Env } {
+    let config = pi_coding_core.AppConfig.default(folder)
+    config.session_dir = std.path.join(folder, "sessions")
+    config.session_id = "shell"
+    config.provider.faux_scenario = pi_provider.FauxScenario.Auto
+    config.provider.faux_chunk_delay_ms = 0
+    let app = CodingApp.new(pi_tui.Terminal.memory(100, 60), config, 1)
+    app.ui.screen.start(1)
+    app
+}
+
+priv fn shell_drawn(mut app: CodingApp) -> str {
+    let _ = app.ui.advance(5)
+    let _ = app.ui.screen.render_now(true, 6)
+    tui_utils.strip_terminal_sequences(std.text.join(app.ui.screen.get_screen_lines(), "\n"))
+}
+
+priv fn wait_for_shell(mut app: CodingApp) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    for _ in 0..SHELL_TEST_POLLS_MAX {
+        app.poll_shell()
+        if !app.is_shell_running() {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn run_shell_line(mut app: CodingApp, text: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let _ = app.submit_shell(text, 2)
+    wait_for_shell(mut app)
+}
+
+priv fn request_text(request: view pi_provider.ProviderRequest) -> str {
+    std.text.join([message.content.clone() for message in request.messages], "\n")
+}
+
+priv fn estimated_tokens(app: view CodingApp) -> u64 fails { tui_utils.TextReleased } {
+    let messages = Vec.new<pi_provider.ProviderMessage>()
+    let _ = push_messages_without_image_data(mut messages, app.session, 0)?
+    pi_agent_compaction.estimate_context_tokens(messages, Option.None, 0).tokens
+}
+
+priv fn check_excluded(folder: str) -> str needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { tui_utils.TextReleased } {
+    let app = shell_app(folder)
+    app.session.record_user_message("question", 1)
+    run_shell_line(mut app, "!echo shared-$$((40+2)); exit 3")
+    let tokens = estimated_tokens(app)?
+    let shown = app.context_use()
+    run_shell_line(mut app, "!!echo hidden-$$((40+2)); seq 1 500")
+    if app.session.messages.len() != 3 || !app.session.messages[2].is_excluded() {
+        return "messages"
+    }
+    if !app.session.messages[2].content.text().contains("hidden-42") || !shell_drawn(mut app).contains("$$ echo hidden") {
+        return "the excluded output is not kept or not shown"
+    }
+    if estimated_tokens(app)? != tokens || app.context_use() != shown {
+        return "context estimate"
+    }
+    app.persist_session()
+    let reloaded = shell_app(folder)
+    app.stop_session()
+    reloaded.load_session_by_id("shell", 5)
+    for request in [app.build_turn_request()?, reloaded.build_turn_request()?, app.session.build_request(app.config.provider, [])?] {
+        let text = request_text(request)
+        if !text.contains("Ran `echo shared-$$((40+2)); exit 3`\n```\nshared-42\n\n```\n\nCommand exited with code 3") {
+            return "wording: $text"
+        }
+        if text.contains("hidden") {
+            return "the excluded run is in a request"
+        }
+    }
+    let messages = Vec.new<pi_provider.ProviderMessage>()
+    let _ = push_messages_without_image_data(mut messages, reloaded.session, 0)?
+    let summary = request_text(pi_agent_export.summary_request(reloaded.config.provider, messages, ""))
+    let .Some(plan) = pi_agent_compaction.prepare_compaction(messages, pi_agent_compaction.CompactionSettings { keep_recent_tokens: 1 }) else {
+        return "no compaction plan"
+    }
+    let compaction = request_text(pi_agent_compaction.build_compaction_request(reloaded.config.provider, messages, plan, plan.parts[0], ""))
+    if summary.contains("hidden") || compaction.contains("hidden") || !summary.contains("shared-42") {
+        return "summaries"
+    }
+    reloaded.stop_session()
+    ""
+}
+
+test "output of an excluded command never reaches a model request" {
+    provide { ShellTestHost } {
+        let temp = std.r#test.TempDir.with_prefix("pi-shell-excluded")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let problem = check_excluded(temp.path())?
+        assert problem == ""
+    }
+}
+
+priv fn check_runs(folder: str) -> str needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let app = shell_app(folder)
+    app.submit_prompt("!pwd; sleep 30 & echo $$!; wait", 2)
+    for _ in 0..SHELL_TEST_POLLS_MAX {
+        app.poll_shell()
+        if std.text.count(shell_drawn(mut app), "\n $folder") > 0 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let live = shell_drawn(mut app)
+    if !live.contains(folder) || !live.contains("Running... (escape to cancel)") || app.ui.overlay_kind != pi_coding_ui.UiOverlayKind.None {
+        return "live output: $live"
+    }
+    app.submit_prompt("!echo second", 3)
+    if app.ui.editor_text() != "!echo second" || !shell_drawn(mut app).contains("Warning: A bash command is already running. Press escape to cancel it first.") {
+        return "second command"
+    }
+    let _ = app.ui.handle_input("\u{1b}", 4)
+    app.consume_ui_events(5)
+    app.poll_shell()
+    if app.is_shell_running() || app.session.messages.len() != 1 || !shell_drawn(mut app).contains("(cancelled)") {
+        return "escape"
+    }
+    let lines = std.text.split(app.session.messages[0].content.text(), "\n")
+    let pid = std.num.parse_u64(lines[3]) ?? 0
+    let is_alive = true
+    for _ in 0..100 {
+        is_alive = pid == 0 || (try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { .. } => false })
+        if !is_alive {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if is_alive {
+        return "child process $pid"
+    }
+    app.stop_session()
+    ""
+}
+
+test "a typed command runs without a question and escape ends it with its children" {
+    provide { ShellTestHost } {
+        let temp = std.r#test.TempDir.with_prefix("pi-shell-run")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let problem = check_runs(resolved_path(temp.path()))
+        assert problem == ""
+    }
+}
+
+priv fn check_busy(folder: str) -> str needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let app = shell_app(folder)
+    app.session.record_user_message("question", 1)
+    app.begin_busy("Working", 2)
+    for text in ["!echo while-busy", "a message"] {
+        app.ui.set_editor_text(text)
+        let _ = app.ui.handle_input("\r", 3)
+        app.consume_stream_events(4)
+        wait_for_shell(mut app)
+    }
+    if app.ui.editor_text() != "a message" {
+        return "the typed message was lost: ${app.ui.editor_text()}"
+    }
+    if app.session.messages.len() != 1 || !shell_drawn(mut app).contains(" while-busy") {
+        return "the result was not held back"
+    }
+    let _ = app.session.record_assistant_result(pi_provider.ProviderStreamResult { text: "answer" }, 5)
+    app.end_busy(6)
+    app.settle_shells()
+    let types = [message.custom_type.clone() for message in app.session.messages]
+    if types != ["", "", "bashExecution"] {
+        return "order: ${std.text.join(types, ",")}"
+    }
+    let _ = app.submit_shell("!sleep 30", 7)
+    app.reset_to_new_session(8, true)
+    if app.is_shell_running() || !app.session.messages.is_empty() {
+        return "a new session"
+    }
+    app.stop_session()
+    let saved = app.store.load("shell") ?? pi_coding_core.AgentSession {}
+    if saved.messages.len() != 4 || !saved.messages[3].content.text().ends_with("(command cancelled)") {
+        return "the old session has ${saved.messages.len()} messages"
+    }
+    ""
+}
+
+test "a command typed during a reply is added after it and other text is kept" {
+    provide { ShellTestHost } {
+        let temp = std.r#test.TempDir.with_prefix("pi-shell-busy")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let problem = check_busy(temp.path())
+        assert problem == ""
+    }
+}
+
+test "a tool call of the model cannot start a typed command" {
+    provide { ModelsTestHost } {
+        let app = overlay_app()
+        let called = pi_provider.ProviderStreamResult {
+            text: "!touch /tmp/never",
+            tool_calls: [pi_provider.ProviderToolCall { id: "c", name: "bash", arguments_json: "{\"command\":\"!ls\"}" }],
+        }
+        app.session.record_user_message("question", 1)
+        for call in app.record_reply(called, 2) {
+            let _ = app.execute_tool_call(call, 3)
+        }
+        app.consume_ui_events(4)
+        assert !app.is_shell_running()
+        for message in app.session.messages {
+            assert message.shell.is_none()
+        }
+    }
+}

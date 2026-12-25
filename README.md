@@ -68,7 +68,7 @@ The difference grows with the length of the session:
 
 - **Screen:** it follows Pi's layout, but does not match it everywhere. Code blocks have one colour, and 16 rows of Pi's `/settings` are left out because they would do nothing here.
 - **Extensions:** Pi's TypeScript extensions do not run.
-- **Input:** `!` shell commands, queued follow-up messages and the external editor.
+- **Input:** queued follow-up messages and the external editor.
 - **Model lists** are not downloaded from the providers in the background.
 - **Testing:** everything was developed and measured on macOS. Providers and sign-in were tested against local mock servers, not real accounts. Images were tested only in a simulated terminal. Linux and Windows are untested.
 

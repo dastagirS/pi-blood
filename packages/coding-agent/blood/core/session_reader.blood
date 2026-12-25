@@ -396,6 +396,17 @@ priv fn reader_entry(mut r: SessionReader, frame: FrameRef) -> SessionEntry need
 }
 
 priv fn reader_entry_body(mut r: SessionReader, frame: FrameRef) -> SessionEntryBody needs { std.sys.Fs } fails { SessionError } {
+    if frame.kind == KIND_ENTRY && frame.flags & (FLAG_EDIT | FLAG_NAME) == 0 {
+        reader_body(mut r, frame) catch {
+            SessionError.Damaged { .. } => return SessionEntryBody.Unknown,
+            _ => ?,
+        }
+        if read_excluded_shell(std.json.Cursor.new(r.body.view_of())) is .Some(shell) {
+            let message = shell
+            message.id = frame.id
+            return SessionEntryBody.Message(message)
+        }
+    }
     if frame.kind != KIND_MESSAGE && frame.kind != KIND_COMPACTION {
         return SessionEntryBody.Unknown
     }
@@ -404,6 +415,14 @@ priv fn reader_entry_body(mut r: SessionReader, frame: FrameRef) -> SessionEntry
         if frame.kind == KIND_MESSAGE {
             let message = decode_message(r.format, r.body.view_of())?
             message.id = frame.id
+            if message.custom_type == SHELL_RUN_TYPE {
+                if reader_origin(mut r, frame.id)? is .Some(origin) {
+                    if read_shell_entry(std.json.Cursor.new(origin.view_of())) is .Some(shell) {
+                        message.content = shell.content.clone()
+                        message.shell = shell.shell.clone()
+                    }
+                }
+            }
             SessionEntryBody.Message(message)
         } else {
             let compaction = decode_compaction(r.format, r.body.view_of())?
@@ -550,12 +569,30 @@ priv fn reader_known_ancestor(r: view SessionReader, leaf: u64) -> u64 {
             return id
         }
         let frame = r.frames[index]
-        if frame.kind == KIND_MESSAGE || frame.kind == KIND_COMPACTION {
+        if is_conversation_frame(frame) {
             return id
         }
         id = frame.parent
     }
     id
+}
+
+priv fn is_conversation_frame(frame: FrameRef) -> bool {
+    frame.kind == KIND_MESSAGE || frame.kind == KIND_COMPACTION || frame.flags & FLAG_SHELL != 0
+}
+
+priv fn reader_rests_on(r: view SessionReader, leaf: u64, target: u64) -> bool {
+    let id = leaf
+    for _ in 0..r.frames.len() {
+        let .Some(index) = r.nodes.lookup(id) else {
+            break
+        }
+        if id == target || is_conversation_frame(r.frames[index]) {
+            break
+        }
+        id = r.frames[index].parent
+    }
+    id == target
 }
 
 priv fn reader_node_before(r: view SessionReader, index: u64) -> Option<u64> {
@@ -644,6 +681,9 @@ priv fn reader_apply_edit(mut r: SessionReader, frame: FrameRef, mut message: Co
         message.is_omitted = true
         return
     }
+    if message.shell.is_some() {
+        return
+    }
     message.content = value.content.clone()
     message.images = value.images.clone()
     message.thinking = value.thinking.clone()
@@ -657,11 +697,15 @@ priv fn keep_from_message(mut session: AgentSession, path: [u64], r: view Sessio
         return
     }
     let wanted = session.compactions[count - 1].first_kept_id
+    let held = Set.new<u64>()
+    for message in session.messages {
+        held.insert(message.id)
+    }
     let is_reached = false
     for index in path {
         let frame = r.frames[index]
         is_reached = is_reached || frame.id == wanted
-        if is_reached && frame.kind == KIND_MESSAGE {
+        if is_reached && held.contains(frame.id) {
             session.compactions[count - 1].first_kept_id = frame.id
             return
         }

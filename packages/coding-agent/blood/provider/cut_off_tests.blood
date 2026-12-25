@@ -1,0 +1,77 @@
+namespace pi_provider
+
+priv const CUT_CALL_ADDED: str = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"write","arguments":""}}"#
+priv const CUT_CALL_DELTA: str = r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"path\":\"a"}"#
+priv const CUT_RESPONSE_END: str = r#"{"type":"response.incomplete","response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#
+
+priv fn cut_reply(events: Vec<str>) -> str {
+    let reply = LIVE_TEST_HEAD.clone()
+    for event in events {
+        let kind = std.json.Cursor.new(event).str_or("type", "") ?? ""
+        if kind.len() > 0 {
+            reply.push("event: $kind\n")
+        }
+        reply.push("data: $event\n\n")
+    }
+    reply
+}
+
+test "every driver reports a reply cut off inside a tool call as a length stop" {
+    let cases: Vec<(ProviderApi, str, Vec<str>)> = [
+        (ProviderApi.OpenAiCompletions, "openai", [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"write","arguments":"{\"path\":\"a"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+        ]),
+        (ProviderApi.OpenAiResponses, "openai", [CUT_CALL_ADDED.clone(), CUT_CALL_DELTA.clone(), CUT_RESPONSE_END.clone()]),
+        (ProviderApi.AzureOpenAiResponses, "azure", [CUT_CALL_ADDED.clone(), CUT_CALL_DELTA.clone(), CUT_RESPONSE_END.clone()]),
+        (ProviderApi.AnthropicMessages, "anthropic", [
+            r#"{"type":"message_start","message":{"id":"m","model":"model"}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"write","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]),
+        (ProviderApi.GoogleGenerativeAi, "google", [
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"write","args":{"path":"a"}}}]},"finishReason":"MAX_TOKENS"}]}"#,
+        ]),
+        (ProviderApi.MistralConversations, "mistral", [
+            r#"{"id":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write","arguments":"{\"path\":\"a"}}]},"finish_reason":"length"}]}"#,
+        ]),
+        (ProviderApi.PiMessages, "radius", [
+            r#"{"type":"start"}"#,
+            r#"{"type":"toolcall_start","contentIndex":0,"id":"c1","toolName":"write"}"#,
+            r#"{"type":"toolcall_delta","contentIndex":0,"delta":"{\"path\":\"a"}"#,
+            r#"{"type":"done","reason":"length","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}"#,
+        ]),
+    ]
+    let problems = Vec.new<str>()
+    for case in cases {
+        provide { LoginWireHost } {
+            let result = live_test_run(case.0, case.1, cut_reply(case.2), false)?.result
+            if !(result.status is .Ok) || !(result.stop_reason is .Length) || result.tool_calls.len() != 1 {
+                problems.push("${case.1}: ${result.tool_calls.len()} calls, ${result.error_message}")
+            }
+        }
+    }
+    assert problems == Vec.new<str>()
+}
+
+test "codex, bedrock and google interactions keep a length stop beside a tool call" {
+    let codex = CodexStreamState {}
+    for event in [CUT_CALL_ADDED, CUT_CALL_DELTA, CUT_RESPONSE_END] {
+        assert codex_handle_sse_data_inner(mut codex, event, 0.0, 0.0, { _ => true })? is .Continue
+    }
+    assert codex.stop_reason is .Length && codex.has_terminal && codex.tool_calls.len() == 1
+
+    let bedrock = BedrockStreamState {}
+    for (kind, payload) in [
+        ("contentBlockStart", r#"{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"c1","name":"write"}}}"#),
+        ("contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\"path\":\"a"}}}"#),
+        ("messageStop", r#"{"stopReason":"max_tokens"}"#),
+    ] {
+        assert bedrock_handle_event(mut bedrock, kind, payload, 0.0, 0.0, { _ => true })? is .Continue
+    }
+    assert bedrock.stop_reason is .Length && bedrock.tool_calls.len() == 1
+
+    assert google_map_interaction_status("incomplete") is .Length
+}

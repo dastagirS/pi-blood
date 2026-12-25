@@ -5,6 +5,12 @@ priv const OPENAI_MAX_TIMEOUT_MS: u64 = 3_600_000u64
 priv const OPENAI_RETRY_SLICE_MS: u64 = 25u64
 priv const OPENAI_MAX_JSON_OBJECT_BYTES: u64 = 262_144u64
 
+@derive(Copy)
+priv struct OpenAiEnding {
+    supports_finish_reason: bool = true
+    is_openrouter: bool = false
+}
+
 priv struct OpenAiStreamState {
     text: str = ""
     thinking: str = ""
@@ -13,6 +19,9 @@ priv struct OpenAiStreamState {
     usage: TokenUsage = TokenUsage {}
     stop_reason: StopReason = StopReason.Stop
     has_finish_reason: bool = false
+    stop_problem: str = ""
+    native_reason: str = ""
+    ending: OpenAiEnding = OpenAiEnding {}
     emitted: bool = false
     reply: ReplyDetails = ReplyDetails {}
     text_block: Option<u64> = Option.None
@@ -91,6 +100,10 @@ priv fn openai_stream(
         },
     }
 
+    let ending: OpenAiEnding = OpenAiEnding {
+        supports_finish_reason: plan.traits.supports_finish_reason,
+        is_openrouter: config.model.provider == "openrouter" || config.base_url.contains("openrouter.ai"),
+    }
     let attempt: u64 = 0u64
     loop {
         if openai_cancel_requested(cancel) {
@@ -104,6 +117,7 @@ priv fn openai_stream(
         let outcome: OpenAiAttempt = openai_run_attempt(
             base_request,
             new_reply(config, request, ""),
+            ending,
             config.model.input_cost_per_million,
             config.model.output_cost_per_million,
             cancel,
@@ -610,18 +624,37 @@ priv fn openai_format_sse_error(body: str) -> str {
     }
 }
 
-priv fn openai_map_finish_reason(reason: str) -> StopReason {
-    let normalized: str = std.text.lower(reason.trim())
-    if normalized == "stop" || normalized == "end_turn" {
-        StopReason.Stop
-    } else if normalized == "length" || normalized == "max_tokens" {
-        StopReason.Length
-    } else if normalized == "tool_calls" || normalized == "function_call" {
-        StopReason.ToolCalls
-    } else if normalized == "content_filter" {
-        StopReason.ContentFilter
-    } else {
-        StopReason.Stop
+priv fn openai_apply_finish_reason(mut state: OpenAiStreamState, reason: str) {
+    state.has_finish_reason = true
+    state.stop_reason = match reason {
+        "stop" | "end" => StopReason.Stop,
+        "length" => StopReason.Length,
+        "tool_calls" | "function_call" => StopReason.ToolCalls,
+        _ => {
+            let native: str = if state.native_reason.is_empty() || state.native_reason == reason {
+                ""
+            } else {
+                " (native_finish_reason: ${state.native_reason})"
+            }
+            state.stop_problem = openai_truncate("Provider finish_reason: ${reason}${native}", MAX_ERROR_MESSAGE_BYTES)
+            StopReason.Error
+        },
+    }
+}
+
+priv fn openai_end_reply(mut state: OpenAiStreamState) {
+    if !state.has_finish_reason {
+        if state.ending.supports_finish_reason {
+            state.stop_problem = "Stream ended without finish_reason"
+            state.stop_reason = StopReason.Error
+        } else {
+            state.stop_reason = if state.tool_calls.is_empty() { StopReason.Stop } else { StopReason.ToolCalls }
+        }
+    }
+    let is_malformed: bool = std.text.eq_ignore_ascii_case(state.native_reason, "malformed_response")
+    if is_malformed && state.stop_reason == StopReason.Stop && state.tool_calls.is_empty() && state.text.trim().is_empty() {
+        state.stop_problem = "OpenRouter returned an empty response (native_finish_reason: ${state.native_reason})"
+        state.stop_reason = StopReason.Error
     }
 }
 
@@ -916,11 +949,16 @@ priv fn openai_handle_sse_data_inner(
                         },
                         Option.None => (),
                     }
+                    if state.ending.is_openrouter {
+                        let native: str = choice.str_or("native_finish_reason", "") ?? ""
+                        if !native.is_empty() {
+                            state.native_reason = native
+                        }
+                    }
                     match choice.opt_str("finish_reason")? {
                         Option.Some(reason) => {
                             if !reason.is_empty() {
-                                state.stop_reason = openai_map_finish_reason(reason)
-                                state.has_finish_reason = true
+                                openai_apply_finish_reason(mut state, reason)
                             }
                         },
                         Option.None => (),
@@ -1114,16 +1152,16 @@ priv fn openai_open_stream(
 priv fn openai_read_sse(
     status_code: u16,
     reply: ReplyDetails,
+    ending: OpenAiEnding,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> OpenAiAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let state: OpenAiStreamState = OpenAiStreamState { reply: reply.clone() }
+    let state: OpenAiStreamState = OpenAiStreamState { reply: reply.clone(), ending }
     let parser: http.SseParser = http.SseParser.new()
     let events_seen: u64 = 0u64
-    let saw_done: bool = false
     loop {
         if openai_cancel_requested(cancel) {
             return openai_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
@@ -1147,7 +1185,7 @@ priv fn openai_read_sse(
                     return openai_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
                 }
                 let message: str = openai_client_error_message(error)
-                let retryable: bool = !state.emitted && openai_client_error_retryable(error)
+                let retryable: bool = openai_client_error_retryable(error)
                 let error_status: u16 = openai_client_error_status(error)
                 return openai_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
             },
@@ -1163,7 +1201,6 @@ priv fn openai_read_sse(
         let http.SseEvent { event: event_name, data, .. } = event
         let data_len: u64 = data.len()
         if data_len <= 16u64 && data.trim() == "[DONE]" {
-            saw_done = true
             break
         }
         if std.text.eq_ignore_ascii_case(event_name, "error") {
@@ -1190,15 +1227,14 @@ priv fn openai_read_sse(
             },
         }
     }
-    if events_seen == 0u64 && !saw_done {
-        return openai_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "Provider returned an empty response stream", true, status_code)
+    if openai_cancel_requested(cancel) {
+        return openai_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
     }
-    let stop_reason: StopReason = if state.has_finish_reason {
-        state.stop_reason
-    } else if state.tool_calls.len() > 0u64 {
-        StopReason.ToolCalls
-    } else {
-        StopReason.Stop
+    openai_end_reply(mut state)
+    let stop_reason: StopReason = state.stop_reason
+    if stop_reason == StopReason.Error {
+        let message: str = state.stop_problem.clone()
+        return openai_finish_state_attempt(move state, ProviderStatus.Failed, stop_reason, message, is_passing_failure(message), status_code)
     }
     if !on_event(ProviderEvent.Usage { usage: state.usage }) {
         return openai_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
@@ -1212,6 +1248,7 @@ priv fn openai_read_sse(
 priv fn openai_run_attempt(
     base_request: http.ClientRequest,
     reply: ReplyDetails,
+    ending: OpenAiEnding,
     input_cost_per_million: f64,
     output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
@@ -1262,5 +1299,5 @@ priv fn openai_run_attempt(
             },
         }
     }
-    openai_read_sse(status_code, reply, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+    openai_read_sse(status_code, reply, ending, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
 }

@@ -25,6 +25,7 @@ const compatNames = [
 	"sessionAffinityFormat",
 	"promptCacheKeyMode",
 	"supportsLongCacheRetention",
+	"supportsFinishReason",
 ];
 
 const providerProfiles = [

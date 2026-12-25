@@ -1,0 +1,218 @@
+namespace pi_agent_command
+
+pub const CAPTURED_LINES_MAX: u64 = 2_000
+pub const CAPTURED_BYTES_MAX: u64 = 51_200
+
+const ROLLING_BYTES_MAX: u64 = 102_400
+const OUTPUT_FILE_MODE: u32 = 0o600
+const OUTPUT_FILE_RANDOM_BYTES: u64 = 8
+const SIGNAL_EXIT_BASE: i64 = 128
+
+@derive(Eq)
+pub struct OutputEnd {
+    pub text: str = ""
+    pub is_truncated: bool = false
+}
+
+pub enum CapturedState {
+    Exited { exit_code: i64 }
+    Cancelled
+    Failed { reason: str }
+}
+
+pub struct CapturedOutcome {
+    pub state: CapturedState
+    pub output: str = ""
+    pub is_truncated: bool = false
+    pub full_output_path: str = ""
+    pub full_output_error: str = ""
+}
+
+pub linear struct CapturedCommand {
+    priv running: RunningCommand
+    priv held_back: str
+    priv kept: str
+    priv received_bytes: u64
+    priv is_shortened: bool
+    priv file: Option<std.os.Fd>
+    priv file_path: str
+    priv file_bytes: u64
+    priv file_error: str
+}
+
+pub fn CapturedCommand.start(request: CommandRequest) -> CapturedCommand needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { CommandStartError } {
+    let bounded = request.clone()
+    bounded.output_bytes_max = 1
+    CapturedCommand {
+        running: RunningCommand.start(bounded)?,
+        held_back: "",
+        kept: "",
+        received_bytes: 0,
+        is_shortened: false,
+        file: .None,
+        file_path: "",
+        file_bytes: 0,
+        file_error: "",
+    }
+}
+
+pub fn CapturedCommand.is_running(command: view CapturedCommand) -> bool { command.running.state() is .Running }
+
+pub fn CapturedCommand.end_of_output(command: view CapturedCommand) -> OutputEnd { end_of_text(command.kept) }
+
+pub fn CapturedCommand.poll(mut command: CapturedCommand, wait_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let step = command.running.poll(wait_ms)
+    take_output(mut command, step.text)
+}
+
+pub fn CapturedCommand.cancel(mut command: CapturedCommand) needs { std.sys.Process, std.sys.Clock } {
+    command.running.cancel()
+}
+
+pub fn CapturedCommand.discard(move command: CapturedCommand) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let CapturedCommand { running, file, .. } = move command
+    match move file {
+        .Some(fd) => std.sys.close_quiet(move fd),
+        .None => {},
+    }
+    let _ = RunningCommand.finish(move running)
+}
+
+pub fn CapturedCommand.finish(move command: CapturedCommand) -> CapturedOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let ended = move command
+    ended.running.cancel()
+    let _ = ended.poll(0)
+    let rest = std.mem.replace(mut ended.held_back, "")
+    keep_output(mut ended, clean_output(rest))
+    let end = end_of_text(ended.kept)
+    if end.is_truncated && ended.file_path.is_empty() && ended.file_error.is_empty() {
+        open_output_file(mut ended)
+    }
+    let CapturedCommand { running, file, file_path, file_error, is_shortened, .. } = move ended
+    match move file {
+        .Some(fd) => std.sys.close_quiet(move fd),
+        .None => {},
+    }
+    let is_truncated = is_shortened || end.is_truncated
+    CapturedOutcome {
+        state: match RunningCommand.finish(move running).state {
+            .Exited { code } => CapturedState.Exited { exit_code: code.to_i64() },
+            .Signaled { number } => CapturedState.Exited { exit_code: SIGNAL_EXIT_BASE + number.to_i64() },
+            .EndedWithoutStatus => CapturedState.Exited { exit_code: 1 },
+            .Running | .Cancelled => CapturedState.Cancelled,
+            .TimedOut => CapturedState.Failed { reason: "timed out" },
+            .Failed { kind } => CapturedState.Failed { reason: kind.message() },
+        },
+        output: end.text,
+        is_truncated,
+        full_output_path: file_path,
+        full_output_error: if is_truncated { file_error } else { "" },
+    }
+}
+
+priv fn take_output(mut command: CapturedCommand, text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    if text.is_empty() { return false }
+    command.received_bytes += text.len()
+    let joined = std.mem.replace(mut command.held_back, "")
+    joined.push(text)
+    let complete = unfinished_escape_start(joined)
+    command.held_back = joined[complete..].clone()
+    let ready = joined[0..complete].clone()
+    let clean = clean_output(ready)
+    if clean.is_empty() { return false }
+    keep_output(mut command, clean)
+    true
+}
+
+priv fn keep_output(mut command: CapturedCommand, clean: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    if clean.is_empty() { return }
+    if command.received_bytes > CAPTURED_BYTES_MAX && command.file_path.is_empty() && command.file_error.is_empty() {
+        open_output_file(mut command)
+    }
+    write_output_file(mut command, clean)
+    command.kept.push(clean)
+    if command.kept.len() > ROLLING_BYTES_MAX {
+        let start = std.text.floor_char_boundary(command.kept, command.kept.len() - ROLLING_BYTES_MAX)
+        command.kept = command.kept[start..].clone()
+        command.is_shortened = true
+    }
+}
+
+priv fn open_output_file(mut command: CapturedCommand) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    try {
+        let name = std.enc.hex_str(std.sys.Random.bytes(OUTPUT_FILE_RANDOM_BYTES)?)
+        let path = std.path.join(std.sys.temp_dir(), "pi-bash-$name.log")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, OUTPUT_FILE_MODE)?
+        let previous = std.mem.replace(mut command.file, .Some(move fd))
+        match move previous {
+            .Some(stale) => std.sys.close_quiet(move stale),
+            .None => {},
+        }
+        command.file_path = path
+    } catch {
+        std.sys.IoError { kind, .. } => command.file_error = kind.message(),
+        std.os.Errno { .. } => command.file_error = "no random file name could be made",
+    }
+    let earlier = command.kept.clone()
+    write_output_file(mut command, earlier)
+}
+
+priv fn write_output_file(mut command: CapturedCommand, text: str) needs { std.sys.Fs } {
+    let opened = command.file.take()
+    match move opened {
+        .Some(fd) => {
+            let failure: Option<str> = try {
+                let _ = std.sys.Fs.write_at(fd, command.file_bytes, text)?
+                Option.None
+            } catch {
+                std.sys.IoError { kind, .. } => Option.Some(kind.message()),
+            }
+            if failure is .Some(reason) {
+                std.sys.close_quiet(move fd)
+                std.sys.Fs.remove(command.file_path) catch { std.sys.IoError { .. } => () }
+                command.file_error = reason.clone()
+                command.file_path = ""
+                return
+            }
+            command.file_bytes += text.len()
+            let vacated = std.mem.replace(mut command.file, .Some(move fd))
+            match move vacated {
+                .Some(stale) => std.sys.close_quiet(move stale),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn end_of_text(text: str) -> OutputEnd {
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    if text.len() <= CAPTURED_BYTES_MAX && std.text.count(text[0..end], "\n") < CAPTURED_LINES_MAX {
+        return OutputEnd { text: text.clone() }
+    }
+    let start = end
+    let is_blank = true
+    let line_end = end
+    for count in 0..CAPTURED_LINES_MAX {
+        let line_start = line_end
+        while line_start > 0 && text.byte(line_start - 1) != '\n' {
+            line_start -= 1
+        }
+        let line: view str = text[line_start..line_end]
+        if end - line_start > CAPTURED_BYTES_MAX {
+            let is_line_blank = line.trim().is_empty()
+            if count == 0 || (!is_line_blank && is_blank && end - line_end < CAPTURED_BYTES_MAX) {
+                start = end - CAPTURED_BYTES_MAX
+                while start < line_end && !text.is_char_boundary(start) {
+                    start += 1
+                }
+            }
+            break
+        }
+        is_blank = is_blank && line.trim().is_empty()
+        start = line_start
+        if line_start == 0 { break }
+        line_end = line_start - 1
+    }
+    OutputEnd { text: text[start..end].clone(), is_truncated: true }
+}

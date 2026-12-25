@@ -1,0 +1,357 @@
+namespace pi_provider
+
+priv const END_MESSAGE_START: str = r#"{"type":"message_start","message":{"id":"m","model":"model"}}"#
+priv const END_CHAT_CALL: str = r#"{"id":"r","choices":[{"index":0,"delta":{"content":"partial","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"write","arguments":"{\"path\":\"a\"}"}}]}}]}"#
+priv const END_ITEM_DONE: str = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"write","arguments":"{\"path\":\"a\"}"}}"#
+priv const END_GOOGLE_CALL: str = r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"write","args":{"path":"a"}}}]}}]}"#
+
+priv struct EndApi {
+    api: ProviderApi
+    provider: str
+    call: Vec<(str, str)>
+}
+
+priv fn end_apis() -> Vec<EndApi> {
+    let responses: Vec<(str, str)> = [("", CUT_CALL_ADDED.clone()), ("", END_ITEM_DONE.clone())]
+    [
+        EndApi { api: ProviderApi.OpenAiCompletions, provider: "openai", call: [("", END_CHAT_CALL.clone())] },
+        EndApi { api: ProviderApi.OpenAiResponses, provider: "openai", call: responses.clone() },
+        EndApi { api: ProviderApi.AzureOpenAiResponses, provider: "azure", call: responses.clone() },
+        EndApi { api: ProviderApi.OpenAiCodexResponses, provider: "openai-codex", call: responses.clone() },
+        EndApi { api: ProviderApi.AnthropicMessages, provider: "anthropic", call: [
+            ("", END_MESSAGE_START.clone()),
+            ("", r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"write","input":{}}}"#),
+            ("", r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}"#),
+            ("", r#"{"type":"content_block_stop","index":0}"#),
+        ] },
+        EndApi { api: ProviderApi.GoogleGenerativeAi, provider: "google", call: [("", END_GOOGLE_CALL.clone())] },
+        EndApi { api: ProviderApi.GoogleVertex, provider: "google-vertex", call: [("", END_GOOGLE_CALL.clone())] },
+        EndApi { api: ProviderApi.GoogleInteractions, provider: "google-ai-ultra", call: [
+            ("", r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"c1","name":"write","arguments":{"path":"a"}}}"#),
+            ("", r#"{"event_type":"step.stop","index":0}"#),
+        ] },
+        EndApi { api: ProviderApi.BedrockConverseStream, provider: "amazon-bedrock", call: [
+            ("messageStart", r#"{"role":"assistant"}"#),
+            ("contentBlockStart", r#"{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"c1","name":"write"}}}"#),
+            ("contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\"path\":\"a\"}"}}}"#),
+            ("contentBlockStop", r#"{"contentBlockIndex":0}"#),
+        ] },
+        EndApi { api: ProviderApi.MistralConversations, provider: "mistral", call: [
+            ("", r#"{"id":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write","arguments":"{\"path\":\"a\"}"}}]}}]}"#),
+        ] },
+        EndApi { api: ProviderApi.PiMessages, provider: "radius", call: [
+            ("", r#"{"type":"start"}"#),
+            ("", r#"{"type":"toolcall_start","contentIndex":0,"id":"c1","toolName":"write"}"#),
+            ("", r#"{"type":"toolcall_delta","contentIndex":0,"delta":"{\"path\":\"a\"}"}"#),
+            ("", r#"{"type":"toolcall_end","contentIndex":0,"toolCall":{"type":"toolCall","id":"c1","name":"write","arguments":{"path":"a"}}}"#),
+        ] },
+    ]
+}
+
+priv fn end_frame(kind: str, payload: str) -> std.bytes.Bytes {
+    let headers = std.bytes.Bytes.new()
+    for (name, value) in [(":message-type", "event"), (":event-type", kind.clone())] {
+        headers.push_byte(name.len().to_u8())
+        headers.push_str(name)
+        headers.push_byte(7)
+        headers.push_u16_be(value.len().to_u16())
+        headers.push_str(value)
+    }
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be((headers.len() + payload.len() + 16).to_u32())
+    frame.push_u32_be(headers.len().to_u32())
+    frame.push_u32_be(bedrock_crc32(frame.view_of()))
+    frame.push_bytes(headers.view_of())
+    frame.push_str(payload)
+    frame.push_u32_be(bedrock_crc32(frame.view_of()))
+    frame
+}
+
+priv fn end_body(api: ProviderApi, events: Vec<(str, str)>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for (kind, payload) in events {
+        if api == ProviderApi.BedrockConverseStream {
+            body.push_bytes(end_frame(kind, payload).view_of())
+        } else {
+            let event = std.json.Cursor.new(payload).str_or("type", "") ?? ""
+            if event.len() > 0 {
+                body.push_str("event: $event\n")
+            }
+            body.push_str("data: $payload\n\n")
+        }
+    }
+    body
+}
+
+priv fn end_serve(listener: std.os.Fd, reply: [u8], rounds: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let served: u64 = 0
+    for _ in 0..rounds {
+        if !image_test_wait(listener) {
+            return served
+        }
+        try {
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let received = std.bytes.Bytes.new()
+            for _ in 0..IMAGE_TEST_READS_MAX {
+                if image_test_request_complete(received.view_of()) || !image_test_wait(peer) || std.sys.Net.recv_upto(peer, mut received, IMAGE_TEST_READ_BYTES)? == 0 {
+                    break
+                }
+            }
+            std.sys.Net.send(peer, reply)?
+            served += 1
+        } catch {
+            std.sys.IoError { .. } => return served,
+        }
+    }
+    served
+}
+
+priv fn end_run(target: view EndApi, tail: Vec<(str, str)>, is_cut: bool) -> ProviderStreamResult
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    for (name, value) in [("AWS_ACCESS_KEY_ID", "AKIATEST"), ("AWS_SECRET_ACCESS_KEY", "test-key"), (CODEX_ACCOUNT_ID_ENV, "account")] {
+        std.sys.Env.Test.set(name, value)
+    }
+    let events = target.call.clone()
+    for event in tail {
+        events.push(event.clone())
+    }
+    let body = end_body(target.api, events)
+    let reply = std.bytes.Bytes.new()
+    let missing: u64 = if is_cut { 64 } else { 0 }
+    let content_type = if target.api == ProviderApi.BedrockConverseStream { "application/vnd.amazon.eventstream" } else { "text/event-stream" }
+    reply.push_str("HTTP/1.1 200 OK\r\nContent-Type: $content_type\r\nContent-Length: ${body.len() + missing}\r\nConnection: close\r\n\r\n")
+    reply.push_bytes(body.view_of())
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let config = ProviderConfig {
+        kind: ProviderKind.OpenAiCompatible,
+        provider_id: target.provider.clone(),
+        api: target.api,
+        model: login_wire_model(target.provider, "model", target.api),
+        base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}",
+        api_key: "test",
+    }
+    let result = ProviderStreamResult {}
+    scope {
+        let server = fork { end_serve(listener, reply.view_of(), 1) }
+        result = stream_provider(config, login_wire_request(), Option.None, { _ => true })
+        let _ = std.tasks.Task.join_ok(move server)
+    }
+    result
+}
+
+priv fn end_reason(api: ProviderApi, reason: str) -> Vec<(str, str)> {
+    match api {
+        ProviderApi.OpenAiCompletions | ProviderApi.MistralConversations => [("", "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$reason\"}]}")],
+        ProviderApi.OpenAiResponses | ProviderApi.AzureOpenAiResponses | ProviderApi.OpenAiCodexResponses => [
+            ("", "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"$reason\"}}}"),
+        ],
+        ProviderApi.AnthropicMessages => [
+            ("", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"}}"),
+            ("", "{\"type\":\"message_stop\"}"),
+        ],
+        ProviderApi.GoogleGenerativeAi | ProviderApi.GoogleVertex => [("", "{\"candidates\":[{\"finishReason\":\"$reason\"}]}")],
+        ProviderApi.GoogleInteractions => [("", "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i\",\"status\":\"$reason\"}}")],
+        ProviderApi.BedrockConverseStream => [("messageStop", "{\"stopReason\":\"$reason\"}")],
+        ProviderApi.PiMessages => [("", "{\"type\":\"done\",\"reason\":\"$reason\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}")],
+        ProviderApi.Faux | ProviderApi.Unsupported => [],
+    }
+}
+
+priv fn end_problem(result: view ProviderStreamResult, message: str, retryable: bool) -> str {
+    let is_right = result.status is .Failed && result.stop_reason is .Error && result.error_message.contains(message) && result.retryable == retryable
+    if is_right { "" } else { "${provider_status_name(result.status)}, retry ${result.retryable}, `${result.error_message}` instead of `$message`" }
+}
+
+priv fn provider_status_name(status: ProviderStatus) -> str {
+    match status {
+        ProviderStatus.Ok => "ok",
+        ProviderStatus.Aborted => "aborted",
+        ProviderStatus.Failed => "failed",
+    }
+}
+
+test "a chat reply that did not end properly fails with the text of the typescript pi" {
+    let chat = EndApi { api: ProviderApi.OpenAiCompletions, provider: "openai", call: [("", END_CHAT_CALL.clone())] }
+    let cases: Vec<(str, Vec<(str, str)>, bool, str, bool)> = [
+        ("cut body", [], true, "response body truncated", true),
+        ("closed", [], false, "Stream ended without finish_reason", true),
+        ("done marker only", [("", "[DONE]")], false, "Stream ended without finish_reason", true),
+        ("filter", end_reason(chat.api, "content_filter"), false, "Provider finish_reason: content_filter", false),
+        ("network", end_reason(chat.api, "network_error"), false, "Provider finish_reason: network_error", true),
+        ("error", end_reason(chat.api, "error"), false, "Provider finish_reason: error", true),
+        ("unknown", end_reason(chat.api, "weird"), false, "Provider finish_reason: weird", false),
+        ("foreign name", end_reason(chat.api, "end_turn"), false, "Provider finish_reason: end_turn", false),
+    ]
+    let problems = Vec.new<str>()
+    for (label, tail, is_cut, message, retryable) in cases {
+        provide { LoginWireHost } {
+            let result = end_run(chat, tail, is_cut)?
+            let problem = end_problem(result, message, retryable)
+            if problem.len() > 0 || result.text != "partial" {
+                problems.push("$label: $problem, text `${result.text}`")
+            }
+        }
+    }
+    assert problems == Vec.new<str>()
+}
+
+test "openrouter's own finish reason is named and an empty malformed reply fails" {
+    let filtered = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error","native_finish_reason":"OTHER"}]}"#
+    let malformed = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop","native_finish_reason":"MALFORMED_RESPONSE"}]}"#
+    let router = EndApi { api: ProviderApi.OpenAiCompletions, provider: "openrouter", call: [] }
+    let other = EndApi { api: ProviderApi.OpenAiCompletions, provider: "openai", call: [] }
+    provide { LoginWireHost } {
+        assert end_run(router, [("", filtered.clone())], false)?.error_message == "Provider finish_reason: error (native_finish_reason: OTHER)"
+        assert end_run(other, [("", filtered.clone())], false)?.error_message == "Provider finish_reason: error"
+        let empty = end_run(router, [("", malformed.clone())], false)?
+        assert empty.error_message == "OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)" && empty.retryable
+        assert end_run(other, [("", malformed.clone())], false)?.status is .Ok
+        assert end_run(router, [("", END_CHAT_CALL.clone()), ("", malformed.clone())], false)?.status is .Ok
+    }
+}
+
+test "every other driver fails a reply that did not end properly" {
+    let problems = Vec.new<str>()
+    for target in end_apis() {
+        if target.api == ProviderApi.OpenAiCompletions {
+            continue
+        }
+        let (ended, filter, filtered, unknown): (str, str, str, str) = match target.api {
+            ProviderApi.OpenAiResponses | ProviderApi.AzureOpenAiResponses | ProviderApi.OpenAiCodexResponses => ("OpenAI Responses stream ended before a terminal response event", "content_filter", "Response incomplete: content_filter", "Response incomplete: weird"),
+            ProviderApi.AnthropicMessages => ("Anthropic stream ended before message_stop", "content_filter", "Unhandled stop reason: content_filter", "Unhandled stop reason: weird"),
+            ProviderApi.GoogleGenerativeAi => ("Google stream ended without a finish reason after receiving 1 chunk", "SAFETY", "Provider stopped with: SAFETY", "Unhandled stop reason: weird"),
+            ProviderApi.GoogleVertex => ("Google Vertex stream ended without a finish reason after receiving 1 chunk", "SAFETY", "Provider stopped with: SAFETY", "Unhandled stop reason: weird"),
+            ProviderApi.GoogleInteractions => ("Google stream ended before interaction.completed", "failed", "Interaction ended with status failed", "Interaction ended with status weird"),
+            ProviderApi.BedrockConverseStream => ("Bedrock stream ended without a stop reason", "guardrail_intervened", "Provider stopped with: guardrail_intervened", "Provider stopped with: weird"),
+            ProviderApi.MistralConversations => ("Mistral stream ended without a finish reason", "content_filter", "Provider stopped with: content_filter", "Provider stopped with: weird"),
+            _ => ("radius stream ended without a terminal event", "content_filter", "Invalid pi-messages done reason `content_filter`", "Invalid pi-messages done reason `weird`"),
+        }
+        let cases: Vec<(Vec<(str, str)>, bool, str, bool)> = [
+            ([], true, "response body truncated", true), ([], false, ended, true),
+            (end_reason(target.api, filter), false, filtered, false), (end_reason(target.api, "weird"), false, unknown, false),
+        ]
+        for (tail, is_cut, message, retryable) in cases {
+            provide { LoginWireHost } {
+                std.sys.Env.Test.set("GOOGLE_CLOUD_PROJECT", "project")
+                std.sys.Env.Test.set("GOOGLE_CLOUD_LOCATION", "location")
+                let problem = end_problem(end_run(target, tail, is_cut)?, message, retryable)
+                if problem.len() > 0 {
+                    problems.push("${provider_api_name(target.api)}: $problem")
+                }
+            }
+        }
+    }
+    assert problems == Vec.new<str>()
+}
+
+test "an anthropic reply without a stop reason and an unfinished responses call fail" {
+    let targets = end_apis()
+    let anthropic: view EndApi = targets[4]
+    let completed = r#"{"type":"response.completed","response":{"id":"r","status":"completed"}}"#
+    provide { LoginWireHost } {
+        assert end_run(anthropic, [("", r#"{"type":"message_stop"}"#)], false)?.error_message == "Anthropic stream ended without a stop reason"
+        for index in 1..4 {
+            let target: view EndApi = targets[index]
+            assert end_run(target, [("", completed.clone())], false)?.stop_reason is .ToolCalls
+            let unfinished = EndApi { api: target.api, provider: target.provider.clone(), call: [("", CUT_CALL_ADDED.clone()), ("", CUT_CALL_DELTA.clone())] }
+            let result = end_run(unfinished, [("", completed.clone())], false)?
+            assert result.status is .Failed && result.error_message.starts_with("OpenAI Responses stream completed with an unfinished tool call: write (c1")
+        }
+    }
+}
+
+test "a model marked in models.json as not sending a finish reason still works" {
+    provide { LoginWireHost } {
+        write_models_file("{\"providers\":{\"own\":{\"baseUrl\":\"http://127.0.0.1:1\",\"api\":\"openai-completions\",\"apiKey\":\"k\",\"compat\":{\"supportsFinishReason\":false},\"models\":[{\"id\":\"silent\"},{\"id\":\"strict\",\"compat\":{\"supportsFinishReason\":true}}]}}}")?
+        let text = r#"{"choices":[{"index":0,"delta":{"content":"partial"}}]}"#
+        let cases: Vec<(str, Vec<(str, str)>, StopReason)> = [
+            ("silent", [("", END_CHAT_CALL.clone())], StopReason.ToolCalls),
+            ("silent", [("", text.clone())], StopReason.Stop),
+            ("silent", [("", text.clone()), end_reason(ProviderApi.OpenAiCompletions, "content_filter")[0].clone()], StopReason.Error),
+            ("strict", [("", END_CHAT_CALL.clone())], StopReason.Error),
+        ]
+        for (id, events, stop) in cases {
+            let body = end_body(ProviderApi.OpenAiCompletions, events)
+            let reply = "${LIVE_TEST_HEAD}${std.text.from_utf8_lossy(body.view_of())}"
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let config = ProviderConfig {}
+            config.apply_model(resolve_configured_model("own/$id", "") ?? ModelSpec {})
+            config.base_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            scope {
+                let server = fork { end_serve(listener, reply, 1) }
+                let result = stream_provider(config, login_wire_request(), Option.None, { _ => true })
+                assert std.tasks.Task.join_ok(move server) == 1
+                assert result.stop_reason == stop && result.text == "partial"
+            }
+        }
+    }
+}
+
+test "a reply that broke off is asked for again only when none of it was shown" {
+    let nothing = "data: [DONE]\n\n"
+    for (body, attempts) in [(nothing.clone(), 3u64), ("data: $END_CHAT_CALL\n\n$nothing", 1u64)] {
+        provide { LoginWireHost } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let config = ProviderConfig {
+                kind: ProviderKind.OpenAiCompatible,
+                provider_id: "openai",
+                api: ProviderApi.OpenAiCompletions,
+                model: login_wire_model("openai", "model", ProviderApi.OpenAiCompletions),
+                base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}",
+                api_key: "test",
+            }
+            let request = login_wire_request()
+            request.max_retries = 2
+            let shown = ""
+            scope {
+                let server = fork { end_serve(listener, "$LIVE_TEST_HEAD$body", attempts) }
+                let result = stream_provider(config, request, Option.None, { event =>
+                    if event is ProviderEvent.TextDelta { text } { shown.push(text) }
+                    true
+                })
+                assert std.tasks.Task.join_ok(move server) == attempts
+                assert result.attempts == attempts && result.retryable && result.error_message == "Stream ended without finish_reason"
+                assert shown == result.text
+            }
+        }
+    }
+}
+
+test "a chat connection closed inside a chunk an event or a tool call fails" {
+    let half_call = r#"data: {"choices":[{"index":0,"delta":{"content":"partial","tool_calls":[{"index":0,"id":"c1","function":{"name":"write","arguments":"{\"path\":\"a"}}]}}]}"#
+    let half_event = "$half_call\n\ndata: {\"choices\":[{\"index\":0,\"del"
+    let chunked = std.text.replace(LIVE_TEST_HEAD, "Connection: close", "Transfer-Encoding: chunked\r\nConnection: close")
+    let size = std.bytes.Bytes.new()
+    size.push_hex(half_call.len() + 2, 4, .Lower)
+    let chunk = "${std.text.from_utf8_lossy(size.view_of())}\r\n$half_call\n\n\r\n"
+    let cases: Vec<(str, str)> = [
+        ("$LIVE_TEST_HEAD$half_call\n\n", "Stream ended without finish_reason"),
+        ("$LIVE_TEST_HEAD$half_event", "Stream ended without finish_reason"),
+        ("$chunked$chunk", "Request failed: "),
+        ("$chunked${chunk}40\r\ndata: {", "Request failed: "),
+    ]
+    let problems = Vec.new<str>()
+    for (reply, message) in cases {
+        provide { LoginWireHost } {
+            let result = live_test_run(ProviderApi.OpenAiCompletions, "openai", reply, false)?.result
+            let problem = end_problem(result, message, true)
+            if problem.len() > 0 || result.text != "partial" {
+                problems.push("$problem, text `${result.text}`")
+            }
+        }
+    }
+    assert problems == Vec.new<str>()
+}
+
+test "a reply stopped after a whole tool call is aborted and not failed" {
+    provide { LoginWireHost } {
+        let run = live_test_run(ProviderApi.OpenAiCompletions, "openai", "${LIVE_TEST_HEAD}data: $END_CHAT_CALL\n\n", true)?
+        assert run.result.status is .Aborted && run.result.stop_reason is .Aborted
+        assert run.result.text == "partial" && run.result.error_message == "" && run.peer_closed
+    }
+}
