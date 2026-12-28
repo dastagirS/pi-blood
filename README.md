@@ -39,7 +39,7 @@ The difference grows with the length of the session:
 | **10 MB** | Memory | 365 MB | **16 MB** | 23x less |
 | | Open with `/resume` | 1.5 s | **0.03 s** | 43x faster |
 
-These are Pi's own session files. Pi Blood opens the same file and adds new messages to its end. The memory is measured after opening. Sending a message in a very long session needs more, because the whole conversation goes to the model: with 270 MB of text, the app was at 660 to 910 MB after several messages.
+These are Pi's own session files. Pi Blood opens the same file and adds new messages to its end. The memory is measured after opening. Sending a message in a very long session needs more, because the whole conversation goes to the model: with 270 MB of text, the app was at 660 to 1,120 MB after several messages.
 
 Two things are not better. A key press reaches the screen in 1 to 2 ms in both, and Pi Blood uses up to 1% of a CPU core while idle, where Pi uses none.
 
