@@ -1,0 +1,185 @@
+namespace pi_coding_core
+
+/// Which part of a session file belongs to the open session, and its current entry.
+pub struct LogPlace {
+    priv path: str = ""
+    priv end: u64 = 0
+    priv leaf: u64 = 0
+}
+
+priv struct LogEntry {
+    id: str = ""
+    parent: str = ""
+    has_id: bool = false
+    has_parent: bool = false
+}
+
+/// Reads the entries of a session file one by one, up to `end`.
+priv struct LogScan {
+    window: PiLineWindow = PiLineWindow {}
+    ids: PiImport = PiImport {}
+    end: u64 = 0
+    position: u64 = 0
+    skipped: u64 = 0
+}
+
+priv fn log_place(path: str, end: u64, leaf: u64, saved: u64, session: view AgentSession) -> LogPlace {
+    let current = session.leaf()
+    LogPlace { path: path.clone(), end, leaf: if current == saved { leaf } else { current } }
+}
+
+/// The place of a session that was read from its file and has nothing new.
+pub fn FileLog.place(log: view FileLog, session: view AgentSession) -> LogPlace {
+    log_place(log.path, log.end, log.leaf, log.saved, session)
+}
+
+/// The place of a session whose file is held for writing. Save it first.
+pub fn SessionLog.place(log: view SessionLog, session: view AgentSession) -> LogPlace {
+    log_place(log.path, log.end, log.leaf, log.saved, session)
+}
+
+priv fn log_is_whole(line: [u8]) -> bool {
+    pi_is_kind(std.json.Cursor.new(line), .Object) && log_is_json(line)
+}
+
+/// Whether `line` is one JSON value and nothing else.
+priv fn log_is_json(line: [u8]) -> bool {
+    let c = std.json.Cursor.new(line)
+    try {
+        c.skip_value()?
+        pi_is_blank(line[c.offset()..line.len])
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn log_scan(fd: view std.os.Fd, place: view LogPlace) -> LogScan needs { std.sys.Fs } fails { SessionError } {
+    let scan = LogScan { end: place.end }
+    let header = pi_find_header(fd, place.path, place.end, mut scan.window)?
+    if header.version != PI_VERSION { fail SessionError.UnsupportedVersion { version: header.version } }
+    scan.ids.session_id = header.id.clone()
+    scan
+}
+
+priv fn LogScan.line(scan: view LogScan) -> [u8] {
+    scan.window.buffer.view_range(scan.window.start, scan.window.line_end)
+}
+
+/// Moves to the next readable entry. An entry without an id gets the one it has in the open session.
+priv fn LogScan.next(mut scan: LogScan, fd: view std.os.Fd, path: str) -> Option<LogEntry> needs { std.sys.Fs } fails { SessionError } {
+    while pi_window_next(fd, path, scan.end, mut scan.window)? {
+        if pi_is_blank(scan.line()) { continue }
+        if !log_is_whole(scan.line()) {
+            scan.skipped += 1
+            continue
+        }
+        scan.position += 1
+        let c = std.json.Cursor.new(scan.line())
+        if pi_text(c, "type") == "session" { continue }
+        let entry = LogEntry { id: pi_text(c, "id"), parent: pi_text(c, "parentId"), has_parent: pi_part(c, "parentId").is_some() }
+        entry.has_id = entry.id.len() > 0
+        if !entry.has_id { entry.id = PiImport.new_id(mut scan.ids, scan.position) }
+        return Option.Some(entry)
+    }
+    Option.None
+}
+
+/// The positions of the entries from the start of the session to its current one, in the order of the file.
+priv fn log_branch(fd: view std.os.Fd, place: view LogPlace) -> Vec<u64> needs { std.sys.Fs } fails { SessionError } {
+    let scan = log_scan(fd, place)?
+    let parents: Vec<Option<u64>> = []
+    let positions = Map.new<u64, u64>()
+    while scan.next(fd, place.path)? is .Some(entry) {
+        parents.push(if entry.parent.len() == 0 { Option<u64>.None } else { positions.lookup(pi_node_id(entry.parent)) })
+        positions.insert(pi_node_id(entry.id), parents.len() - 1)
+    }
+    let branch: Vec<u64> = []
+    let next = positions.lookup(place.leaf)
+    for _ in 0..parents.len() {
+        let .Some(position) = next else { break }
+        branch.push(position)
+        next = parents[position]
+    }
+    branch.reverse()
+    branch
+}
+
+priv fn log_push_linked(mut out: std.bytes.Bytes, line: [u8], id: str, parent: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    out.push_str("{\"type\":")
+    std.json.push_str(mut out, pi_text(c, "type"))
+    pi_push_str(mut out, "id", id)
+    if parent.len() == 0 { out.push_str(",\"parentId\":null") } else { pi_push_str(mut out, "parentId", parent) }
+    pi_push_fields(mut out, c, ["type", "id", "parentId"])?
+    out.push_byte('}')
+}
+
+priv fn log_write_all(
+    fd: view std.os.Fd,
+    file: view std.sys.AtomicFile,
+    target: str,
+    place: view LogPlace,
+    session: view AgentSession,
+    scope: PiJsonlScope,
+    now_ms: u64,
+) -> PiJsonlReport needs { std.sys.Fs } fails { SessionError } {
+    let keeps_all = scope is .AllEntries
+    let branch: Vec<u64> = if keeps_all { [] } else { log_branch(fd, place)? }
+    let scan = log_scan(fd, place)?
+    let x = PiExport {}
+    if keeps_all {
+        x.out.push_bytes(scan.line())
+        x.out.push_byte('\n')
+    } else {
+        x.out = log_header(session.id, session.workspace_root, "", now_ms)
+    }
+    let position: u64 = 0
+    let previous = ""
+    while scan.next(fd, place.path)? is .Some(entry) {
+        let is_wanted = keeps_all || (x.report.entries < branch.len() && branch[x.report.entries] == position)
+        position += 1
+        if !is_wanted { continue }
+        let parent = if keeps_all { entry.parent.clone() } else { previous }
+        if entry.has_id && (keeps_all || (entry.has_parent && entry.parent == parent)) {
+            x.out.push_bytes(scan.line())
+        } else {
+            log_push_linked(mut x.out, scan.line(), entry.id, parent) catch { std.json.Bad { .. } => fail SessionError.InvalidEntry }
+        }
+        x.out.push_byte('\n')
+        x.report.entries += 1
+        if pi_node_id(entry.id) == place.leaf { x.report.leaf_id = entry.id.clone() }
+        previous = entry.id.clone()
+        if x.out.len() >= PI_FLUSH_BYTES { pi_flush(mut x, file, target)? }
+    }
+    if place.leaf != 0 && x.report.leaf_id.len() == 0 { fail SessionError.NotInSession { id: place.leaf } }
+    x.report.skipped = scan.skipped
+    pi_flush(mut x, file, target)?
+    x.report
+}
+
+/// Writes the session at `place` to another file, a part at a time. `CurrentBranch` writes what pi's `/export` does. Saved sessions are never replaced.
+pub fn SessionStore.write_log_jsonl(
+    store: view SessionStore,
+    place: view LogPlace,
+    session: view AgentSession,
+    path: str,
+    scope: PiJsonlScope,
+    now_ms: u64,
+) -> PiJsonlReport needs { std.sys.Fs } fails { SessionError } {
+    let fd = pi_open(place.path)?
+    defer std.sys.close_quiet(move fd)
+    let size = pi_stat(fd, place.path)?.len
+    if size < place.end { fail SessionError.Damaged { at: size } }
+    let target = store.export_target_beside(place.path, path)?
+    make_parent(target)?
+    let file = std.sys.AtomicFile.create(target, PI_FILE_MODE) catch { std.sys.IoError { kind, .. } => fail SessionError.Io { kind, path: target } }
+    let written: Result<PiJsonlReport, SessionError> = try log_write_all(fd, file, target, place, session, scope, now_ms)
+    match move written {
+        Result.Ok(report) => {
+            std.sys.AtomicFile.commit(move file) catch { std.sys.IoError { kind, .. } => fail SessionError.Io { kind, path: target } }
+            report
+        },
+        Result.Err(error) => {
+            std.sys.AtomicFile.abort(move file)
+            fail error
+        },
+    }
+}

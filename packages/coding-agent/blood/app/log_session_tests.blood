@@ -1,0 +1,219 @@
+namespace pi_coding_agent
+
+priv const RESUMED_FILE: str = "/agent/sessions/--ws--/one.jsonl"
+priv const OTHER_FILE: str = "/agent/sessions/--ws--/three.jsonl"
+
+/// Stands in for the `trash` program. Nothing here ever starts a real one.
+priv layer FakeTrash(works: bool): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if works && cmd.program == "trash" && cmd.args.len() == 1 { std.sys.Fs.rename(cmd.args[0], "/trash/file")? }
+        std.sys.Output { status: std.sys.Exit.Code { code: if works { 0 } else { 1 } }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+priv fn open_resume(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let _ = app.run_session_command("resume", "", 30)
+    settle_resume(mut app)
+}
+
+priv fn delete_listed(mut app: CodingApp, path: str) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    resume_action(mut app, DELETE_ACTION, path, "")
+    app.answer_session_request(DELETE_REQUEST, Option.Some(YES_CHOICE), 43)
+}
+
+test "a listed jsonl session is renamed, and moved to the trash or deleted" {
+    provide { SessionTestHost } {
+        let app = resume_app()?
+        std.sys.Fs.make_dir_all("/trash")?
+        pi_test_file(OTHER_FILE, "third", "/ws", "third question")?
+        open_resume(mut app)
+        let before = std.sys.Fs.read_text(OTHER_FILE)?
+        resume_action(mut app, RENAME_ACTION, OTHER_FILE, "")
+        assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Input
+        app.answer_session_request(RENAME_REQUEST, Option.Some("  A better\nname "), 42)
+        settle_resume(mut app)
+        let after = std.sys.Fs.read_text(OTHER_FILE)?
+        assert after.starts_with(before) && after.contains("\"type\":\"session_info\"")
+        assert [option.label.clone() for option in resume_picker(app).options].contains("A better name")
+        provide { FakeTrash(true) } { delete_listed(mut app, OTHER_FILE) }
+        assert app.session_feature.resume.note == "Session moved to trash"
+        assert !std.sys.Fs.exists(OTHER_FILE)? && std.sys.Fs.read_text("/trash/file")? == after
+        provide { FakeTrash(false) } { delete_listed(mut app, RESUMED_FILE) }
+        assert app.session_feature.resume.note == "Session deleted" && !std.sys.Fs.exists(RESUMED_FILE)?
+        assert resume_values(app).is_empty()
+        app.stop_session()
+    }
+}
+
+test "the open jsonl session is renamed in place and is not deleted, and a held one is left alone" {
+    provide { SessionTestHost } {
+        let app = resume_app()?
+        std.sys.Fs.make_dir_all("/trash")?
+        pi_test_file(OTHER_FILE, "third", "/ws", "third question")?
+        let held = std.sys.Fs.read(OTHER_FILE)?
+        open_resume(mut app)
+        app.answer_session_request(RESUME_REQUEST, Option.Some(RESUMED_FILE.clone()), 32)
+        assert app.session.id == "pi-here" && app.session.text_path == RESUMED_FILE
+        let other = session_app("/unused", "other", 1)
+        assert other.open_session_log(OTHER_FILE, 2).is_ok() && other.hold_session_log().is_none()
+        open_resume(mut app)
+        resume_action(mut app, DELETE_ACTION, RESUMED_FILE, "")
+        assert app.session_feature.resume.note == "Cannot delete the currently active session" && !app.session_feature.resume.is_confirming
+        resume_action(mut app, RENAME_ACTION, RESUMED_FILE, "")
+        app.answer_session_request(RENAME_REQUEST, Option.Some("Open one"), 42)
+        settle_resume(mut app)
+        assert app.session.name == "Open one" && !app.session_save_failed
+        provide { FakeTrash(true) } { delete_listed(mut app, OTHER_FILE) }
+        assert app.session_feature.resume.note == "Failed to delete: The session is open in another app"
+        settle_resume(mut app)
+        resume_action(mut app, RENAME_ACTION, OTHER_FILE, "")
+        app.answer_session_request(RENAME_REQUEST, Option.Some("Refused"), 44)
+        assert app.session_feature.resume.note == "Failed to rename: The session is open in another app"
+        assert std.sys.Fs.read(OTHER_FILE)? == held && std.sys.Fs.list("/trash")?.is_empty()
+        app.answer_session_request(RESUME_REQUEST, Option.Some(RESUMED_FILE.clone()), 45)
+        assert app.session.id == "pi-here"
+        record_session_turn(mut app, "still saved", "yes")
+        assert !app.session_save_failed
+        other.stop_session()
+        app.stop_session()
+    }
+}
+
+test "a session whose folder is gone continues in its file, and asks again, or is forked with all branches" {
+    provide { SessionTestHost } {
+        let text = clone_source_text()
+        for choice in [CONTINUE_CHOICE, FORK_CHOICE, NO_CHOICE] {
+            let app = resume_app()?
+            std.sys.write_text(RESUMED_FILE, text)?
+            for _ in 0..2 {
+                open_resume(mut app)
+                app.answer_session_request(RESUME_REQUEST, Option.Some(RESUMED_FILE.clone()), 32)
+                assert app.session.id != "far" && app.session_feature.pending.path == RESUMED_FILE
+                assert plain_session(mut app).contains("Session cwd does not exist: /gone")
+                app.answer_session_request(CWD_REQUEST, Option.Some(choice.clone()), 33)
+                if choice != CONTINUE_CHOICE { break }
+                assert app.session.id == "far" && app.session.text_path == RESUMED_FILE && app.config.workspace_root == "/ws"
+                assert app.ui.last_status() == Option.Some("Resumed session in /ws")
+                record_session_turn(mut app, "asked later", "answered")
+                assert std.sys.Fs.read_text(RESUMED_FILE)?.starts_with(text)
+                app.reset_to_new_session(50, true)
+            }
+            let files = std.sys.Fs.list("/agent/sessions/--ws--")?.len()
+            if choice == FORK_CHOICE {
+                let copy = std.sys.Fs.read_text(app.session.text_path)?
+                assert files == 2 && app.session.text_path != RESUMED_FILE && copy.contains("a branch that was left behind")
+                assert app.ui.last_status() == Option.Some("Forked into new session ${app.session.id} in /ws")
+                let header = pi_coding_core.read_pi_header(app.session.text_path)?
+                assert header.cwd == "/ws" && header.parent_path == RESUMED_FILE && header.id == app.session.id
+                assert std.sys.Fs.read_text(RESUMED_FILE)? == text
+            }
+            if choice == NO_CHOICE { assert files == 1 && app.ui.last_status() == Option.Some("Resume cancelled") }
+            app.stop_session()
+            std.sys.Fs.remove_tree("/agent")?
+        }
+    }
+}
+
+test "import opens a stored file in its place and leaves nothing behind when it fails" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all("/ws")?
+        std.sys.Fs.make_dir_all("/s")?
+        pi_test_file("/s/stored.jsonl", "stored", "/ws", "kept here")?
+        let app = session_app("/s", "start", 1)
+        assert app.run_session_command("import", "/ws/../s/stored.jsonl", 20)
+        app.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 21)
+        assert app.session.id == "stored" && app.session.text_path == "/s/stored.jsonl" && std.sys.Fs.list("/s")?.len() == 1
+        assert app.ui.last_status() == Option.Some("Session imported from: /ws/../s/stored.jsonl")
+        for (name, text) in [("version.jsonl", "{\"type\":\"session\",\"version\":9,\"id\":\"x\",\"cwd\":\"/ws\"}\n"), ("other.jsonl", "{\"a\":1}\n")] {
+            std.sys.write_text("/ws/$name", text)?
+            assert app.run_session_command("import", name, 22)
+            app.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 23)
+            assert app.session.id == "stored" && plain_session(mut app).contains("Failed to import session: ")
+            assert std.sys.Fs.list("/s")?.len() == 1
+        }
+        std.sys.write_text("/ws/gone.jsonl", clone_source_text())?
+        assert app.run_session_command("import", "gone.jsonl", 24)
+        app.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 25)
+        app.answer_session_request(CWD_REQUEST, Option.Some(NO_CHOICE), 26)
+        assert app.ui.last_status() == Option.Some("Import cancelled") && std.sys.Fs.list("/s")?.len() == 1
+        app.stop_session()
+    }
+}
+
+test "an old session is migrated when it is opened and an imported one only in its copy" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all("/ws")?
+        std.sys.Fs.make_dir_all("/s")?
+        let old = "{\"type\":\"session\",\"id\":\"old\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/ws\"}\n{\"type\":\"message\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"from long ago\",\"timestamp\":1}}\n"
+        std.sys.write_text("/ws/old.jsonl", old)?
+        let app = session_app("/s", "start", 1)
+        assert app.run_session_command("import", "old.jsonl", 20)
+        app.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 21)
+        assert app.session.id == "old" && app.session.messages.len() == 1
+        assert std.sys.Fs.read_text("/ws/old.jsonl")? == old
+        assert pi_coding_core.read_pi_header("/s/old.jsonl")?.version == 3 && std.sys.Fs.list("/s")?.len() == 1
+        record_session_turn(mut app, "and now", "it goes on")
+        assert !app.session_save_failed && pi_coding_core.read_session_file("/s/old.jsonl", app.session.model)?.session.messages.len() == 3
+        app.stop_session()
+    }
+}
+
+test "session shows the file, the counts of all branches and the usage of a jsonl session" {
+    provide { SessionTestHost } {
+        let app = session_app("/s", "start", 1)
+        assert app.start_session_log("", 2).is_ok()
+        assert app.run_session_command("session", "", 3)
+        assert plain_session(mut app).contains("File: In-memory")
+        app.stop_session()
+        let reply = r#"{"type":"message","id":"aaaaaaa5","parentId":"aaaaaaa4","timestamp":"2024-01-01T00:00:00.000Z","message":{"role":"assistant","provider":"p9","model":"other","content":[],"usage":{"input":1200,"output":30,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.5}},"timestamp":4}}"#
+        let second = reply.replace("aaaaaaa5", "aaaaaaa6").replace("\"other\"", "\"more\"").replace("0.5}", "0.25}")
+        for (lines, has_models) in [("$reply\n", false), ("$reply\n$second\n", true)] {
+            let shown = log_app("${clone_source_text()}$lines")?
+            assert shown.run_session_command("session", "", 20)
+            let screen = plain_session(mut shown)
+            for text in ["File: $CLONE_SOURCE", "ID: far", "User: 3"] { assert screen.contains(text) }
+            assert screen.contains(if has_models { "Total: 5" } else { "Total: 4" })
+            assert screen.contains(if has_models { "Input: 2,400" } else { "Input: 1,200" })
+            assert screen.contains("p9/other: $$0.500 (1.2k tokens)") == has_models
+            assert screen.contains("p9/more: $$0.250 (1.2k tokens)") == has_models
+            shown.stop_session()
+        }
+    }
+}
+
+test "a name in the middle of a large file appears in the list after the first draw" {
+    provide { SessionTestHost } {
+        let app = resume_app()?
+        let filler = std.text.repeat("{\"type\":\"custom\",\"id\":\"c\",\"parentId\":null,\"data\":\"${std.text.repeat("x", 900)}\"}\n", 100)
+        let first = std.sys.Fs.read_text(RESUMED_FILE)?
+        std.sys.write_text(RESUMED_FILE, "$first$filler{\"type\":\"session_info\",\"id\":\"n1\",\"parentId\":\"a1\",\"name\":\"Hidden name\"}\n$filler")?
+        assert app.run_session_command("resume", "", 30)
+        assert [option.label.clone() for option in resume_picker(app).options] == ["from the typescript app"]
+        settle_resume(mut app)
+        assert [option.label.clone() for option in resume_picker(app).options] == ["Hidden name"]
+        app.stop_session()
+    }
+}
+
+/// Makes every file unreadable once `path` exists.
+priv layer UnreadableCopyFs(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.exists(path)? { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "an imported copy that cannot be opened is removed and the open session stays" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all("/ws")?
+        pi_test_file("/ws/one.jsonl", "far", "/ws", "hello")?
+        let app = session_app("/s", "start", 1)
+        assert app.run_session_command("import", "one.jsonl", 20)
+        provide { UnreadableCopyFs("/s/one.jsonl") } { app.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 21) }
+        assert app.session.id == "start" && std.sys.Fs.list("/s")?.is_empty()
+        assert plain_session(mut app).contains("Failed to import session: ")
+        app.stop_session()
+    }
+}

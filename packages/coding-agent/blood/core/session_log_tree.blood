@@ -1,0 +1,247 @@
+namespace pi_coding_core
+
+priv const JSON_ESCAPE_BYTES_MAX: u64 = 6
+priv const ARGUMENT_FIELDS_MAX: u64 = 4
+
+priv fn clipped_json_text(quoted: [u8], bytes_max: u64) -> str fails { std.json.Bad } {
+    let scratch = std.bytes.Bytes.new()
+    let limit = std.num.min(quoted.len - 1, bytes_max.saturating_mul(JSON_ESCAPE_BYTES_MAX))
+    if limit == quoted.len - 1 { return clipped_text(decoded(quoted, mut scratch)?, bytes_max) }
+    let end: u64 = 1
+    while end < limit {
+        end = std.bytes.find_byte(quoted, end, limit, '\\')
+        if end < limit { end += if quoted[end + 1] == 'u' { JSON_ESCAPE_BYTES_MAX } else { 2 } }
+    }
+    end = std.num.min(end, quoted.len - 1)
+    let start = std.bytes.Bytes.with_capacity(end + 1)
+    start.push_bytes(quoted[0..end])
+    start.push_byte('"')
+    let text = decoded(start.view_of(), mut scratch) catch { std.json.Bad { .. } => decoded(quoted, mut scratch)? }
+    clipped_text(text, bytes_max)
+}
+
+priv fn log_block_text(line: [u8], places: view Vec<ContentPlace>, block: u64, own: std.json.Cursor, bytes_max: u64) -> str fails { std.json.Bad } {
+    for index in 0..places.len() {
+        let place = places[index]
+        if place.block == block && place.key == ContentKey.Text {
+            return clipped_json_text(line[place.piece.offset..place.piece.offset + place.piece.length], bytes_max)?
+        }
+    }
+    clipped_text(own.as_str()?, bytes_max)
+}
+
+priv fn log_content_text(line: [u8], places: view Vec<ContentPlace>, source: std.json.Cursor, bytes_max: u64) -> str fails { std.json.Bad } {
+    let .Some(content) = source.opt_field("content")? else { return "" }
+    if pi_is_kind(content, .Str) { return log_block_text(line, places, 0, content, bytes_max)? }
+    if !pi_is_kind(content, .Array) { return "" }
+    let text = ""
+    let position: u64 = 0
+    let blocks = content
+    while blocks.next_elem()? is .Some(block) {
+        if text.len() >= bytes_max { break }
+        if pi_text(block, "type") == "text" {
+            text.push(log_block_text(line, places, position, block.field("text")?, bytes_max - text.len())?)
+        }
+        position += 1
+    }
+    text
+}
+
+priv fn clipped_arguments(arguments: std.json.Cursor, bytes_max: u64) -> str fails { std.json.Bad } {
+    let raw = arguments.raw()?
+    if raw.len <= bytes_max { return std.text.from_utf8_lossy(raw) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let fields = arguments
+    while fields.next_field()? is .Some(field) {
+        if out.len() > bytes_max * ARGUMENT_FIELDS_MAX { break }
+        let value = field.value.raw()?
+        let is_text = pi_is_kind(field.value, .Str)
+        if !is_text && value.len > bytes_max { continue }
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_bytes(field.key_raw)
+        out.push_str("\":")
+        if is_text { std.json.push_str(mut out, clipped_json_text(value, bytes_max)?) } else { out.push_bytes(value) }
+    }
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn log_tool_calls(source: std.json.Cursor, bytes_max: u64) -> Vec<pi_provider.ProviderToolCall> fails { std.json.Bad } {
+    let calls: Vec<pi_provider.ProviderToolCall> = []
+    let .Some(content) = source.opt_field("content")? else { return calls }
+    if !pi_is_kind(content, .Array) { return calls }
+    let blocks = content
+    while blocks.next_elem()? is .Some(block) {
+        if pi_text(block, "type") == "toolCall" && block.opt_field("arguments")? is .Some(arguments) && pi_is_kind(arguments, .Object) {
+            calls.push(pi_provider.ProviderToolCall { id: pi_text(block, "id"), name: pi_text(block, "name"), arguments_json: clipped_arguments(arguments, bytes_max)? })
+        }
+    }
+    calls
+}
+
+priv fn log_tree_message(line: [u8], places: view Vec<ContentPlace>, source: std.json.Cursor, bytes_max: u64) -> SessionTreeEntry fails { std.json.Bad } {
+    let role = source.field("role")?.as_str()?
+    if role == SHELL_RUN_TYPE { return SessionTreeEntry { kind: .Shell, text: clipped_text(pi_text(source, "command"), bytes_max) } }
+    let entry = SessionTreeEntry { text: log_content_text(line, places, source, bytes_max)? }
+    match role {
+        "user" => entry.kind = .User,
+        "assistant" => {
+            entry.kind = .Assistant
+            entry.tool_calls = log_tool_calls(source, bytes_max)?
+            entry.stop_reason = stop_reason_from_name(pi_text(source, "stopReason"))
+            entry.error = clipped_text(pi_text(source, "errorMessage"), bytes_max)
+        },
+        "toolResult" => {
+            entry.kind = .Tool
+            entry.name = pi_text(source, "toolName")
+            entry.tool_call_id = pi_text(source, "toolCallId")
+        },
+        "custom" => {
+            entry.kind = .Custom
+            entry.name = pi_text(source, "customType")
+        },
+        "system" => entry.kind = .System,
+        _ => {
+            entry.kind = .Kept
+            entry.name = role
+        },
+    }
+    entry
+}
+
+/// Makes the entry of a line that `scan_part` found whole.
+priv fn log_tree_entry(line: [u8], part: view ScannedPart, bytes_max: u64) -> SessionTreeEntry {
+    let c = std.json.Cursor.new(part.outlines.view_of())
+    let kind = pi_text(c, "type")
+    try {
+        match kind {
+            "message" => log_tree_message(line, part.places, c.field("message")?, bytes_max)?,
+            "custom_message" => SessionTreeEntry { kind: .Custom, name: pi_text(c, "customType"), text: log_content_text(line, part.places, c, bytes_max)? },
+            "compaction" => SessionTreeEntry { kind: .Compaction, text: clipped_text(pi_text(c, "summary"), bytes_max), tokens: pi_number(c, "tokensBefore").to_u64() },
+            "branch_summary" => SessionTreeEntry { kind: .BranchSummary, text: clipped_text(pi_text(c, "summary"), bytes_max) },
+            _ => SessionTreeEntry { kind: .Kept, name: kind.clone(), text: clipped_text(kept_text(kind, c), bytes_max) },
+        }
+    } catch { std.json.Bad { .. } => SessionTreeEntry { kind: .Damaged } }
+}
+
+priv fn scan_line(line: [u8]) -> Option<ScannedPart> {
+    let part = scan_part(line, LineRange { start: 0, end: line.len }, 0)
+    if part.lines.len() == 1 && part.lines[0].is_whole { Option.Some(part) } else { Option.None }
+}
+
+priv fn log_tree_header(fd: view std.os.Fd, path: str, size: u64, mut window: PiLineWindow) -> PiHeader needs { std.sys.Fs } fails { SessionError } {
+    let header = pi_find_header(fd, path, size, mut window)?
+    if header.version != PI_VERSION { fail SessionError.UnsupportedVersion { version: header.version } }
+    header
+}
+
+/// An entry with the ids and the label as they are written.
+priv struct TreeLine {
+    entry: SessionTreeEntry
+    written_id: str
+    written_parent: str
+    is_session: bool
+    label: Option<(str, str, str)>
+}
+
+priv fn tree_line(line: [u8], part: view ScannedPart, bytes_max: u64) -> TreeLine {
+    let c = std.json.Cursor.new(part.outlines.view_of())
+    let kind = pi_text(c, "type")
+    let is_session = kind == "session"
+    TreeLine {
+        entry: if is_session { SessionTreeEntry {} } else { log_tree_entry(line, part, bytes_max) },
+        written_id: pi_text(c, "id"),
+        written_parent: pi_text(c, "parentId"),
+        is_session,
+        label: if kind == "label" { Option.Some((pi_text(c, "targetId"), pi_text(c, "label"), pi_text(c, "timestamp"))) } else { Option.None },
+    }
+}
+
+/// Lists every entry of a session file in pi's format, with texts of at most `text_bytes_max` bytes. Without a `leaf` the last entry is the current one.
+pub fn read_log_tree(path: str, leaf: Option<u64>, text_bytes_max: u64) -> SessionTree needs { std.sys.Fs, std.tasks.Tasks } fails { SessionError } {
+    let fd = pi_open(path)?
+    defer std.sys.close_quiet(move fd)
+    let size = pi_stat(fd, path)?.len
+    let window = PiLineWindow {}
+    let header = log_tree_header(fd, path, size, mut window)?
+    let ids = PiImport { version: header.version, session_id: header.id.clone() }
+    let tree = SessionTree {}
+    let positions = Map.new<u64, u64>()
+    let labels = Map.new<u64, (str, u64)>()
+    let line_count: u64 = 1
+    let batches = batches_after_header(mut window, size)
+    while load_lines(mut batches, fd, path)? {
+        let bytes = loaded_lines(batches)
+        let offset = batches.offset
+        let ranges = line_ranges(bytes)
+        let parts = std.tasks.par_map_dynamic(ranges, 1) { range => read_range<TreeLine>(bytes, range, offset, { line, _, part => Option.Some(tree_line(line, part, text_bytes_max)) }) }
+        for lines in move parts {
+            for found in move lines {
+                let TreeLine { entry, written_id, written_parent, is_session, label } = found
+                let position = line_count
+                line_count += 1
+                if is_session { continue }
+                if label is .Some((written_target, name, timestamp)) {
+                    let target = pi_node_id(written_target)
+                    if name.is_empty() { let _ = labels.remove(target) } else { labels.insert(target, (name.clone(), pi_parse_time(timestamp))) }
+                }
+                entry.id = pi_node_id(if written_id.is_empty() { PiImport.new_id(mut ids, position) } else { written_id })
+                entry.parent = if written_parent.is_empty() { 0 } else { pi_node_id(written_parent) }
+                tree.leaf = entry.id
+                if positions.lookup(entry.id) is .Some(known) {
+                    tree.entries[known] = entry
+                } else {
+                    positions.insert(entry.id, tree.entries.len())
+                    tree.entries.push(entry)
+                }
+            }
+        }
+    }
+    for index in 0..tree.entries.len() {
+        let id = tree.entries[index].id
+        if tree.entries[index].parent == id || !positions.contains(tree.entries[index].parent) { tree.entries[index].parent = 0 }
+        if labels.lookup(id) is .Some(label) {
+            tree.entries[index].label = label.0.clone()
+            tree.entries[index].label_at_ms = label.1
+        }
+    }
+    tree.leaf = leaf ?? tree.leaf
+    tree
+}
+
+/// Reads the whole text of one entry: what was said, the command of a shell run or a summary.
+pub fn read_log_entry_text(path: str, id: u64) -> str needs { std.sys.Fs } fails { SessionError } {
+    let fd = pi_open(path)?
+    defer std.sys.close_quiet(move fd)
+    let size = pi_stat(fd, path)?.len
+    let window = PiLineWindow {}
+    let _ = log_tree_header(fd, path, size, mut window)?
+    let found: Option<str> = Option.None
+    while pi_window_next(fd, path, size, mut window)? {
+        let line = window.buffer.view_range(window.start, window.line_end)
+        let written = pi_text(std.json.Cursor.new(line), "id")
+        if written.is_empty() || pi_node_id(written) != id { continue }
+        let .Some(part) = scan_line(line) else { continue }
+        let entry = log_tree_entry(line, part, std.u64.MAX)
+        found = Option.Some(if entry.kind == .Kept {
+            ""
+        } else if entry.kind == .Assistant && entry.text.trim_view().is_empty() {
+            entry.error.clone()
+        } else {
+            entry.text.clone()
+        })
+    }
+    let .Some(text) = found else { fail SessionError.NotInSession { id } }
+    text
+}
+
+/// Names an entry. An empty `label` takes the name away.
+pub fn SessionLog.set_label(mut log: SessionLog, target: u64, label: str, at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    if !log.known.contains(target) { fail SessionError.NotInSession { id: target } }
+    let fields = std.bytes.Bytes.new()
+    pi_push_str(mut fields, "targetId", log.written_id(target))
+    if !label.is_empty() { pi_push_str(mut fields, "label", label) }
+    let _ = log.append_entry("label", fields.into_str_lossy(), at_ms)?
+}

@@ -1,0 +1,273 @@
+namespace pi_coding_agent
+
+priv const NEW_LOG_FOLDER: str = "/agent/sessions/--ws--"
+
+priv fn new_log_app() -> CodingApp needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    std.sys.Env.Test.set("HOME", "/home/me")
+    std.sys.Env.Test.set(pi_provider.BLOOD_AGENT_DIR_ENV, "/agent")
+    let app = CodingApp.new(pi_tui.Terminal.memory(160, 60), pi_coding_core.AppConfig.default("/ws"), pi_tui.runtime_now_ms())
+    app.start_session(pi_tui.runtime_now_ms())
+    app
+}
+
+priv fn new_log_files() -> Vec<str> needs { std.sys.Fs } {
+    [file.path.clone() for file in pi_coding_core.list_session_files(NEW_LOG_FOLDER)]
+}
+
+priv fn log_kinds(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let kinds = Vec.new<str>()
+    for line in std.sys.Fs.read_text(path)?.lines() { kinds.push(log_field(line, "type")?) }
+    kinds
+}
+
+priv fn log_is_free(path: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { pi_coding_core.SessionError } {
+    let found = pi_coding_core.read_session_file(path, pi_provider.faux_model())?
+    let log = pi_coding_core.SessionLog.open(found.log) catch {
+        pi_coding_core.SessionError.Busy => return false,
+        error => fail error,
+    }
+    pi_coding_core.SessionLog.close(move log)
+    true
+}
+
+test "start, new and clear make no file or folder until the first message" {
+    provide { SessionTestHost } {
+        let app = new_log_app()
+        for command in ["", "new", "clear"] {
+            if command.len() > 0 {
+                app.abort_requested = true
+                app.stream_error_message = "old"
+                assert app.handle_command(command, "", 5)
+                assert !app.abort_requested && app.stream_error_message == ""
+                assert plain_session(mut app).contains("New session started")
+            }
+            assert app.is_new_log() && app.session.id.len() == 36 && app.session.id.byte(14) == '7'
+            app.mark_dirty_and_save()
+            assert !std.sys.Fs.exists("/agent/sessions")?
+        }
+        app.record_user_prompt("the first message", pi_tui.runtime_now_ms())
+        let files = new_log_files()
+        assert files.len() == 1 && files[0].ends_with("Z_${app.session.id}.jsonl") && app.session.text_path == files[0]
+        let header = pi_coding_core.read_pi_header(files[0])?
+        assert header.id == app.session.id && header.version == 3 && header.cwd == "/ws" && header.parent_path == ""
+        assert files[0] == pi_coding_core.session_log_path(NEW_LOG_FOLDER, header.id, header.created_at_ms)
+        assert log_kinds(files[0])? == ["session", "model_change", "thinking_level_change", "message"]
+        app.stop_session()
+    }
+}
+
+test "a new session reads back as the app showed it" {
+    provide { SessionTestHost } {
+        let app = new_log_app()
+        let shell = pi_coding_core.shell_message(pi_coding_core.ShellRun { command: "ls", exit_code: Option.Some(0), at_ms: unix_ms() }, "listed")
+        app.session.record_shell_message(shell, pi_tui.runtime_now_ms())
+        app.persist_session()
+        assert new_log_files().is_empty() && app.session.messages.len() == 1
+        assert app.run_session_command("name", "early name", 4)
+        app.apply_model_selection("anthropic/claude-sonnet-4-5", 5)
+        app.apply_model_selection("openai/gpt-4o-mini", 6)
+        app.session.thinking_level = "low"
+        app.persist_session()
+        app.session.thinking_level = "high"
+        app.persist_session()
+        assert new_log_files().is_empty()
+        app.record_user_prompt("a question\nin two lines", pi_tui.runtime_now_ms())
+        let _ = app.session.record_assistant_result(pi_provider.ProviderStreamResult { text: "an answer" }, pi_tui.runtime_now_ms())
+        app.persist_session()
+        let path = app.session.text_path.clone()
+        assert !app.session_save_failed
+        assert log_kinds(path)? == ["session", "model_change", "thinking_level_change", "session_info", "message", "message", "message"]
+        let texts = shown_texts(mut app)
+        let (id, title, prompt, changed) = (app.session.id.clone(), app.session.title.clone(), app.effective_system_prompt(), app.session.updated_at_ms + app.session_feature.wall_offset_ms)
+        app.stop_session()
+        let again = new_log_app()
+        again.load_session_by_id(id, 9)
+        assert again.session.text_path == path && shown_texts(mut again) == texts && texts.len() == 3
+        assert again.session.messages[0].shell.is_some()
+        assert again.session.model.id == "gpt-4o-mini" && again.session.model.provider == "openai" && again.session.thinking_level == "high"
+        assert again.session.name == "early name" && again.session.title == title && title == "early name"
+        assert again.effective_system_prompt() == prompt
+        assert again.session.updated_at_ms <= changed + 1_000 && changed <= again.session.updated_at_ms + 1_000
+        again.stop_session()
+    }
+}
+
+test "the title of a new session stays the same when it is opened again" {
+    provide { SessionTestHost } {
+        let app = new_log_app()
+        app.session.title = "/template typed"
+        app.record_user_prompt("  the   expanded text  ", pi_tui.runtime_now_ms())
+        let title = app.session.title.clone()
+        let path = app.session.text_path.clone()
+        app.stop_session()
+        assert title == "the expanded text"
+        assert pi_coding_core.read_session_file(path, pi_provider.faux_model())?.session.title == title
+    }
+}
+
+test "leaving a new session saves it and releases its file" {
+    provide { SessionTestHost } {
+        for way in ["new", "clear", "old", "log", "quit"] {
+            std.sys.Fs.make_dir_all(NEW_LOG_FOLDER)?
+            pi_test_file("$NEW_LOG_FOLDER/2024_pi-here.jsonl", "pi-here", "/ws", "from pi")?
+            let old = session_app(NEW_LOG_FOLDER, "old-one", 1)
+            record_session_turn(mut old, "old question", "old answer")
+            old.stop_session()
+            let app = new_log_app()
+            app.record_user_prompt("saved on the way out", pi_tui.runtime_now_ms())
+            let path = app.session.text_path.clone()
+            assert !log_is_free(path)?
+            let _ = app.session.record_assistant_result(pi_provider.ProviderStreamResult { text: "the last answer" }, pi_tui.runtime_now_ms())
+            match way {
+                "old" => app.load_session_by_id("old-one", 20),
+                "log" => app.load_session_by_id("pi-here", 20),
+                "quit" => {
+                    assert app.handle_command("quit", "", 20)
+                    app.stop_features()
+                },
+                _ => { assert app.handle_command(way, "", 20) },
+            }
+            assert log_is_free(path)?
+            assert pi_coding_core.read_session_file(path, pi_provider.faux_model())?.session.messages.len() == 2
+            if way == "old" { assert app.session.id == "old-one" && app.session.messages.len() == 2 }
+            if way == "log" { assert app.session.id == "pi-here" && app.uses_session_log() }
+            app.stop_session()
+            std.sys.Fs.remove_tree(NEW_LOG_FOLDER)?
+        }
+    }
+}
+
+test "a first write that fails keeps the session and its name for the next try" {
+    provide { SessionTestHost } {
+        let app = new_log_app()
+        assert app.run_session_command("name", "kept name", 2)
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.write_text("/agent/sessions", "a file where the folder should be")?
+        app.record_user_prompt("kept", pi_tui.runtime_now_ms())
+        assert app.session_save_failed && app.is_new_log() && app.session.messages.len() == 1 && app.session.name == "kept name"
+        std.sys.Fs.remove("/agent/sessions")?
+        app.persist_session()
+        assert !app.session_save_failed && new_log_files().len() == 1
+        let back = pi_coding_core.read_session_file(app.session.text_path, pi_provider.faux_model())?
+        assert back.session.name == "kept name" && back.session.messages.len() == 1
+        app.stop_session()
+    }
+}
+
+test "the sessions list shows both formats newest first and opens them" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all(NEW_LOG_FOLDER)?
+        let old = session_app(NEW_LOG_FOLDER, "old-one", 1)
+        old.session.record_user_message("old question", unix_ms() - 60_000)
+        old.persist_session()
+        old.stop_session()
+        let torn = "$NEW_LOG_FOLDER/2024_torn.jsonl"
+        pi_test_file(torn, "torn", "/ws", "whole line")?
+        std.sys.write_text(torn, "${std.sys.Fs.read_text(torn)?}{\"type\":\"message\",\"id\":\"zz\",\"mess")?
+        std.sys.write_text("$NEW_LOG_FOLDER/tree.jsonl", log_tree_text())?
+        let app = new_log_app()
+        app.record_user_prompt("newest of all", pi_tui.runtime_now_ms())
+        let own = app.session.text_path.clone()
+        let options = app.saved_sessions()
+        assert options.len() == 4 && options[0].id == own && options[0].label == "newest of all"
+        assert options[1].id == "old-one" && options[2].id == torn && options[2].label == "whole line"
+        app.session.record_user_message("not saved yet", pi_tui.runtime_now_ms())
+        app.load_session_by_id(own, 20)
+        assert app.session.messages.len() == 2 && app.session.text_path == own
+        app.load_session_by_id(torn, 21)
+        assert app.session.id == "torn" && app.session.messages.len() == 1
+        app.load_session_by_id("$NEW_LOG_FOLDER/tree.jsonl", 22)
+        assert app.session.id == "pi-one" && app.last_assistant_text == "other answer"
+        app.load_session_by_id("old-one", 23)
+        assert app.session.id == "old-one" && !app.uses_session_log()
+        app.load_session_by_id("absent", 24)
+        assert app.session.id == "old-one"
+        assert pi_coding_core.read_session_file(own, pi_provider.faux_model())?.session.messages.len() == 2
+        app.stop_session()
+    }
+}
+
+priv layer ReadBudgetFs(bytes_max: u64): std.sys.Fs needs { std.sys.Fs } {
+    let total: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got = std.sys.Fs.read_at(fd, at, len, mut into)?
+        let used = total.with { mut sum =>
+            sum += got
+            sum
+        }
+        if used > bytes_max { fail std.sys.IoError { path: "read budget", kind: std.sys.IoKind.TimedOut } }
+        got
+    }
+    ..
+}
+
+test "the sessions list reads only the ends of a large file" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all(NEW_LOG_FOLDER)?
+        let path = "$NEW_LOG_FOLDER/2024_large.jsonl"
+        pi_test_file(path, "large", "/ws", "first words")?
+        let line = log_tree_line("000000a9", "", "assistant", std.text.repeat("x", 9_000))
+        std.sys.write_text(path, "${std.sys.Fs.read_text(path)?}${std.text.repeat(line, 100)}")?
+        let app = new_log_app()
+        let size = std.sys.Fs.stat(path)?.len
+        provide { ReadBudgetFs(size / 2) } {
+            let options = app.saved_sessions()
+            assert options.len() == 1 && options[0].label == "first words"
+        }
+        provide { ReadBudgetFs(1_000) } { assert app.saved_sessions().is_empty() }
+        app.stop_session()
+    }
+}
+
+test "a listed session that another app holds or changed is read and left alone" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all(NEW_LOG_FOLDER)?
+        let path = "$NEW_LOG_FOLDER/2024_pi-here.jsonl"
+        pi_test_file(path, "pi-here", "/ws", "from pi")?
+        let holder = new_log_app()
+        holder.load_session_by_id(path, 2)
+        assert holder.hold_session_log().is_none()
+        let app = new_log_app()
+        app.load_session_by_id(path, 3)
+        let before = std.sys.Fs.read(path)?
+        record_session_turn(mut app, "refused", "refused too")
+        assert app.session_save_failed && app.session.messages.len() == 3 && std.sys.Fs.read(path)? == before
+        app.reset_to_new_session(4, true)
+        assert plain_session(mut app).contains("previous session were not saved") && app.is_new_log()
+        holder.stop_session()
+        app.stop_session()
+    }
+}
+
+priv layer FailingWriteFs(fail_at: u64): std.sys.Fs needs { std.sys.Fs } {
+    let writes: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let write = writes.with { mut count =>
+            count += 1
+            count
+        }
+        if write == fail_at { fail std.sys.IoError { path: "full disk", kind: std.sys.IoKind.TimedOut } }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "a first save that fails at any write leaves no file and is repeated whole" {
+    provide { SessionTestHost } {
+        for fail_at in 1..5u64 {
+            let app = new_log_app()
+            assert app.run_session_command("name", "kept name", 2)
+            app.session.record_user_message("kept", pi_tui.runtime_now_ms())
+            provide { FailingWriteFs(fail_at) } { app.persist_session() }
+            assert app.session_save_failed && app.is_new_log() && app.session.messages.len() == 1
+            assert std.sys.Fs.list(NEW_LOG_FOLDER)?.is_empty()
+            app.persist_session()
+            assert !app.session_save_failed
+            assert log_kinds(app.session.text_path)? == ["session", "model_change", "thinking_level_change", "session_info", "message"]
+            app.stop_session()
+            std.sys.Fs.remove(app.session.text_path)?
+        }
+    }
+}

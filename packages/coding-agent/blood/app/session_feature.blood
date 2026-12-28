@@ -3,9 +3,7 @@ namespace pi_coding_agent
 priv const TREE_REQUEST: str = "session:tree"
 priv const FORK_REQUEST: str = "session:fork"
 priv const IMPORT_REQUEST: str = "session:import"
-priv const COPY_REQUEST: str = "session:copy"
 priv const CWD_REQUEST: str = "session:cwd"
-priv const PROGRESS_REQUEST: str = "session:progress"
 priv const YES_CHOICE: str = "yes"
 priv const NO_CHOICE: str = "no"
 priv const CONTINUE_CHOICE: str = "continue"
@@ -21,36 +19,54 @@ priv const PATH_ACTION: str = "app.session.togglePath"
 priv const RENAME_ACTION: str = "app.session.rename"
 priv const DELETE_ACTION: str = "app.session.delete"
 priv const DELETE_EMPTY_ACTION: str = "app.session.deleteNoninvasive"
-priv const PI_FILE_NOTE: str = "This is a session file of the TypeScript pi, which this app never changes. Open it to work in a copy."
 priv const RESUME_ROWS_MAX: u64 = 2_000
 priv const RESUME_NOTE_MS: u64 = 2_000
 priv const RESUME_FAILURE_MS: u64 = 3_000
 priv const RESUME_STEP_NS: u64 = 25_000_000
 priv const RESUME_READ_BYTES: u64 = 1_048_576
-priv const IMPORT_STEP_NS: u64 = 50_000_000
-priv const IMPORT_READ_BYTES: u64 = 1_048_576
 priv const TRASH_TIMEOUT_NS: u64 = 10_000_000_000
 priv const LARGE_FILE_BYTES: u64 = 16_777_216
 priv const MINUTE_MS: u64 = 60_000
 priv const HOUR_MS: u64 = 3_600_000
 priv const DAY_MS: u64 = 86_400_000
 priv const SESSION_DIR_ENV: str = "PI_CODING_AGENT_SESSION_DIR"
-priv const IMPORT_LOST: str = "The import was interrupted"
 priv const WRITER_LOST: str = "The session file is no longer held open"
 priv const LABEL_BYTES_MAX: u64 = 120
+priv const NEW_ENTRIES_BYTES_MAX: u64 = 16_777_216
 
 pub struct SessionFeature {
     pub save_error: str = ""
     priv writer: u64 = 0
     priv writer_session_id: str = ""
+    priv log: u64 = 0
+    priv source: Option<pi_coding_core.FileLog> = Option.None
+    priv source_leaf: u64 = 0
+    priv new_log: Option<NewSessionLog> = Option.None
+    priv new_images: pi_coding_core.LogImages = pi_coding_core.LogImages.new()
+    priv new_entries: Vec<NewCustomEntry> = Vec.new<NewCustomEntry>()
+    priv wall_offset_ms: u64 = 0
     priv read_only_id: str = ""
     priv read_only_leaf: u64 = 0
     priv pending: PendingImport = PendingImport {}
-    priv import_run: ImportRun = ImportRun {}
     priv resume: ResumeState = ResumeState {}
 }
 
+/// A `.jsonl` session that has no file yet.
+priv struct NewSessionLog {
+    path: str
+    parent_path: str
+    created_ms: u64
+}
+
+/// Data of an extension that waits for the file of a new session.
+priv struct NewCustomEntry {
+    custom_type: str
+    data_json: str
+    at_ms: u64
+}
+
 priv struct PendingImport {
+    given: str = ""
     path: str = ""
     cwd: str = ""
     id: str = ""
@@ -59,19 +75,12 @@ priv struct PendingImport {
     is_own: bool = false
 }
 
-priv struct ImportRun {
-    job: u64 = 0
-    pending: PendingImport = PendingImport {}
-    directory: str = ""
-    workspace: str = ""
-    is_fork: bool = false
-}
-
 priv struct ResumeState {
     is_open: bool = false
     files: Vec<pi_coding_core.SessionFileRef> = Vec.new<pi_coding_core.SessionFileRef>()
     listed: u64 = 0
     scans: Vec<pi_coding_core.SessionScan> = Vec.new<pi_coding_core.SessionScan>()
+    known: Map<str, pi_coding_core.SessionListing> = Map.new<str, pi_coding_core.SessionListing>()
     shows_all: bool = false
     shows_path: bool = false
     named_only: bool = false
@@ -104,16 +113,15 @@ pub fn session_commands() -> Vec<pi_coding_ui.UiCommand> {
 }
 
 pub fn CodingApp.start_session(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    let _ = now_ms
     if app.config.session_dir == pi_coding_core.AppConfig.default(app.config.workspace_root).session_dir {
         app.use_session_folder()
+    }
+    if !app.config.uses_old_sessions {
+        app.start_first_log(now_ms)
     }
 }
 
 pub fn CodingApp.poll_session(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    if app.session_feature.import_run.job != 0 {
-        app.step_import(now_ms)
-    }
     if app.session_feature.resume.is_open {
         app.continue_resume(now_ms)
     }
@@ -143,13 +151,6 @@ pub fn CodingApp.answer_session_request(mut app: CodingApp, request_id: str, ans
         app.finish_resume_change(request_id, answer, now_ms)
         return
     }
-    if request_id == PROGRESS_REQUEST {
-        app.ui.focus_editor()
-        app.session_feature.pending.is_resume = app.session_feature.import_run.pending.is_resume
-        app.drop_import()
-        app.cancel_import()
-        return
-    }
     if request_id == RESUME_REQUEST {
         app.choose_resume(answer ?? "", now_ms)
         return
@@ -165,15 +166,10 @@ pub fn CodingApp.answer_session_request(mut app: CodingApp, request_id: str, ans
         app.move_in_tree(value, now_ms)
     } else if request_id == FORK_REQUEST {
         app.fork_from(value, now_ms)
-    } else if value == NO_CHOICE && request_id != COPY_REQUEST {
+    } else if value == NO_CHOICE {
         app.cancel_import()
     } else if request_id == IMPORT_REQUEST {
         app.check_import(now_ms)
-    } else if request_id == COPY_REQUEST {
-        if value == NO_CHOICE {
-            app.session_feature.pending.id = ""
-        }
-        app.check_import_folder(now_ms)
     } else if request_id == CWD_REQUEST {
         if value == FORK_CHOICE {
             app.fork_import(now_ms)
@@ -186,6 +182,7 @@ pub fn CodingApp.answer_session_request(mut app: CodingApp, request_id: str, ans
 }
 
 pub fn CodingApp.add_session_image(mut app: CodingApp, mime_type: str, bytes: [u8], now_ms: u64) -> Result<pi_coding_core.ImageRef, str> needs { std.sys.Fs } {
+    if app.uses_session_log() { return app.add_log_image(mime_type, bytes) }
     if app.hold_session() is .Some(reason) {
         return Result.Err(reason.clone())
     }
@@ -204,8 +201,52 @@ pub fn CodingApp.add_session_image(mut app: CodingApp, mime_type: str, bytes: [u
     }
 }
 
+/// Keeps an image until its message is saved, also while the session has no file.
+priv fn CodingApp.add_log_image(mut app: CodingApp, mime_type: str, bytes: [u8]) -> Result<pi_coding_core.ImageRef, str> needs { std.sys.Fs } {
+    if app.is_new_log() {
+        return try { Result.Ok(app.session_feature.new_images.add(mime_type, bytes)?) } catch { error => Result.Err(error.message()) }
+    }
+    if app.hold_session_log() is .Some(reason) { return Result.Err(reason.clone()) }
+    std.hot.try_with_box_mut<pi_coding_core.SessionLog, Result<pi_coding_core.ImageRef, str>>(app.session_feature.log) { mut log =>
+        try { Result.Ok(log.add_image(mime_type, bytes)?) } catch { error => Result.Err(error.message()) }
+    } ?? Result.Err(WRITER_LOST.clone())
+}
+
+/// Frees an image that was added but is not shown by any message.
+pub fn CodingApp.forget_session_image(mut app: CodingApp, blob_id: u64) {
+    if app.is_new_log() {
+        app.session_feature.new_images.forget_unused(blob_id, app.session)
+        return
+    }
+    let _ = std.hot.try_with_box_mut<pi_coding_core.SessionLog, ()>(app.session_feature.log) { mut log => log.forget_image(blob_id, app.session) }
+}
+
+/// Keeps an entry until the first message gives the session a file, as pi does.
+priv fn CodingApp.keep_custom_entry(mut app: CodingApp, custom_type: str, data_json: str, at_ms: u64) -> Result<(), str> {
+    let data = try { std.json.Value.parse(data_json)?.encode() } catch {
+        std.json.Bad { .. } => return Result.Err(pi_coding_core.SessionError.message(pi_coding_core.SessionError.InvalidEntry)),
+    }
+    let size = custom_type.len() + data.len()
+    for entry in app.session_feature.new_entries { size += entry.custom_type.len() + entry.data_json.len() }
+    if size > NEW_ENTRIES_BYTES_MAX {
+        return Result.Err(pi_coding_core.SessionError.message(pi_coding_core.SessionError.TooLarge { size, limit: NEW_ENTRIES_BYTES_MAX }))
+    }
+    app.session_feature.new_entries.push(NewCustomEntry { custom_type: custom_type.clone(), data_json: data, at_ms })
+    Result.Ok(())
+}
+
 pub fn CodingApp.add_session_custom_entry(mut app: CodingApp, custom_type: str, data_json: str, now_ms: u64) -> Result<(), str> needs { std.sys.Fs } {
     app.write_open_session()?
+    if app.is_new_log() { return app.keep_custom_entry(custom_type, data_json, now_ms) }
+    if app.uses_session_log() {
+        if app.hold_session_log() is .Some(reason) { return Result.Err(reason.clone()) }
+        return std.hot.try_with_box_mut<pi_coding_core.SessionLog, Result<(), str>>(app.session_feature.log) { mut log =>
+            try {
+                log.add_custom_entry(custom_type, data_json, now_ms)?
+                Result.Ok(())
+            } catch { error => Result.Err(error.message()) }
+        } ?? Result.Err(WRITER_LOST.clone())
+    }
     if app.hold_session() is .Some(reason) {
         return Result.Err(reason.clone())
     }
@@ -228,6 +269,10 @@ pub fn CodingApp.omit_last_message(mut app: CodingApp) needs { std.sys.Fs, std.s
     app.persist_session()
     let index = app.session.messages.len() - 1
     app.session.messages[index].is_omitted = true
+    if app.uses_session_log() {
+        app.persist_session()
+        return
+    }
     if app.session_save_failed || !app.holds_session(app.session.id) {
         return
     }
@@ -246,6 +291,7 @@ pub fn CodingApp.omit_last_message(mut app: CodingApp) needs { std.sys.Fs, std.s
 }
 
 pub fn CodingApp.read_session_image(mut app: CodingApp, blob_id: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if app.uses_session_log() { return app.read_log_image(blob_id) }
     if !app.holds_session(app.session.id) {
         return try { Result.Ok(app.store.read_image(app.session.id, blob_id)?) } catch { error => Result.Err(error.message()) }
     }
@@ -258,12 +304,32 @@ pub fn CodingApp.read_session_image(mut app: CodingApp, blob_id: u64) -> Result<
     }
 }
 
+priv fn CodingApp.read_log_image(app: view CodingApp, blob_id: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let held = std.hot.try_with_box<pi_coding_core.SessionLog, Result<Vec<u8>, str>>(app.session_feature.log) { log =>
+        try { Result.Ok(log.read_image(blob_id)?) } catch { error => Result.Err(error.message()) }
+    }
+    if move held is .Some(read) { return read }
+    try {
+        if app.session_feature.source is .Some(source) { return Result.Ok(source.read_image(blob_id)?) }
+        Result.Ok(app.session_feature.new_images.read("", blob_id)?)
+    } catch { error => Result.Err(error.message()) }
+}
+
 pub fn CodingApp.holds_session(app: view CodingApp, id: str) -> bool {
     app.session_feature.writer != 0 && app.session_feature.writer_session_id == id
 }
 
 pub fn CodingApp.release_session(mut app: CodingApp) needs { std.sys.Fs } {
     close_writer(app.session_feature.writer)
+    if app.session_feature.log != 0 {
+        match move std.hot.try_box_into_inner<pi_coding_core.SessionLog>(app.session_feature.log) {
+            Option.Some(log) => pi_coding_core.SessionLog.close(move log),
+            Option.None => (),
+        }
+        app.session_feature.log = 0
+    }
+    app.session_feature.source = Option.None
+    app.session_feature.new_log = Option.None
     app.session_feature.writer = 0
     app.session_feature.writer_session_id = ""
 }
@@ -289,6 +355,7 @@ priv fn keep_writer(move writer: pi_coding_core.SessionWriter) -> u64 needs { st
 }
 
 pub fn CodingApp.hold_session(mut app: CodingApp) -> Option<str> needs { std.sys.Fs } {
+    if app.uses_session_log() { return Option.Some(WRITER_LOST.clone()) }
     if app.holds_session(app.session.id) {
         return Option.None
     }
@@ -319,7 +386,156 @@ pub fn CodingApp.save_open_session(mut app: CodingApp) -> Result<(), str> needs 
     app.write_open_session()
 }
 
+/// The time of the last change since 1970. Changes made while the app runs are counted from another start.
+priv fn CodingApp.saved_at_ms(app: view CodingApp) -> u64 {
+    let changed = app.session.updated_at_ms
+    if changed >= app.session_feature.wall_offset_ms { changed } else { changed + app.session_feature.wall_offset_ms }
+}
+
+/// Whether the open session lives in a `.jsonl` file of pi, or will with its first message.
+pub fn CodingApp.uses_session_log(app: view CodingApp) -> bool {
+    app.session_feature.log != 0 || app.session_feature.source.is_some() || app.session_feature.new_log.is_some()
+}
+
+/// Whether the open session has no file yet.
+pub fn CodingApp.is_new_log(app: view CodingApp) -> bool {
+    app.session_feature.new_log.is_some()
+}
+
+priv fn keep_log(move log: pi_coding_core.SessionLog) -> u64 needs { std.sys.Fs } {
+    match move std.hot.try_box_new<pi_coding_core.SessionLog>(move log) {
+        Result.Ok(handle) => handle,
+        Result.Err(back) => {
+            pi_coding_core.SessionLog.close(move back)
+            0
+        },
+    }
+}
+
+/// Holds the `.jsonl` file of the open session for writing. Returns why that is not possible.
+pub fn CodingApp.hold_session_log(mut app: CodingApp) -> Option<str> needs { std.sys.Fs } {
+    if app.session_feature.log != 0 { return Option.None }
+    if app.session_feature.new_log.is_some() { return Option.Some(NOT_SAVED_YET.clone()) }
+    let .Some(source) = app.session_feature.source.clone() else { return Option.Some(WRITER_LOST.clone()) }
+    let opened: Result<u64, str> = try {
+        let handle = keep_log(pi_coding_core.SessionLog.open(source)?)
+        if handle == 0 { Result.Err(WRITER_LOST.clone()) } else { Result.Ok(handle) }
+    } catch { error => Result.Err(error.message()) }
+    match opened {
+        Result.Ok(handle) => {
+            app.session_feature.log = handle
+            Option.None
+        },
+        Result.Err(reason) => Option.Some(reason.clone()),
+    }
+}
+
+/// Adds what is new to the session's file.
+priv fn CodingApp.write_session_log(mut app: CodingApp) -> Result<(), str> needs { std.sys.Fs } {
+    if app.session_feature.new_log.clone() is .Some(start) { return app.create_session_log(start) }
+    if app.session_feature.log == 0 && app.session.leaf() == app.session_feature.source_leaf { return Result.Ok(()) }
+    if app.hold_session_log() is .Some(reason) { return Result.Err(reason.clone()) }
+    let at_ms = app.saved_at_ms()
+    std.hot.try_with_box_mut<pi_coding_core.SessionLog, Result<(), str>>(app.session_feature.log) { mut log =>
+        try {
+            let _ = log.save(app.session, at_ms)?
+            Result.Ok(())
+        } catch { error => Result.Err(error.message()) }
+    } ?? Result.Err(WRITER_LOST.clone())
+}
+
+/// Writes the file of a new session once it has a message of the user or the model, as pi does.
+priv fn CodingApp.create_session_log(mut app: CodingApp, start: view NewSessionLog) -> Result<(), str> needs { std.sys.Fs } {
+    let has_conversation = false
+    for message in app.session.messages {
+        if message.is_prompt() || message.role is .Assistant {
+            has_conversation = true
+            break
+        }
+    }
+    if !has_conversation { return Result.Ok(()) }
+    app.keep_thinking_level()
+    let created: Result<u64, str> = try { Result.Ok(write_first_log(start, app.session, app.session_feature.new_images, app.session_feature.new_entries, app.saved_at_ms())?) } catch { error => Result.Err(error.message()) }
+    let handle = created?
+    if handle == 0 {
+        std.sys.Fs.remove(start.path) catch { std.sys.IoError { .. } => () }
+        return Result.Err(WRITER_LOST.clone())
+    }
+    app.session_feature.log = handle
+    app.session_feature.new_log = Option.None
+    app.session_feature.new_images = pi_coding_core.LogImages.new()
+    app.session_feature.new_entries.clear()
+    app.session.text_path = start.path.clone()
+    app.session.title = title_from_prompts(app.session)
+    Result.Ok(())
+}
+
+/// Leaves no file behind when the first entries cannot be written.
+priv fn write_first_log(start: view NewSessionLog, session: view pi_coding_core.AgentSession, images: view pi_coding_core.LogImages, entries: view Vec<NewCustomEntry>, at_ms: u64) -> u64 needs { std.sys.Fs } fails { pi_coding_core.SessionError } {
+    let folder = std.path.parent(start.path) ?? "."
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail pi_coding_core.SessionError.Io { kind, path: folder } }
+    let log = pi_coding_core.SessionLog.start(start.path, session, start.created_ms, start.parent_path, at_ms)?
+    errdefer {
+        pi_coding_core.SessionLog.close(move log)
+        std.sys.Fs.remove(start.path) catch { std.sys.IoError { .. } => () }
+    }
+    log.take_images(images.to_owned())
+    for index in 0..entries.len() { log.add_custom_entry(entries[index].custom_type, entries[index].data_json, entries[index].at_ms)? }
+    let _ = log.save(session, at_ms)?
+    keep_log(move log)
+}
+
+priv fn new_log_id(created_ms: u64) -> Result<str, str> needs { std.sys.Random } {
+    Result.Ok(pi_agent_export.uuid_v7(created_ms, random_bytes(UUID_RANDOM_BYTES)?))
+}
+
+/// Starts an empty `.jsonl` session. Its file is written with the first message and names `parent_path`, if any. The open session is saved and released first.
+pub fn CodingApp.start_session_log(mut app: CodingApp, parent_path: str, now_ms: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let created_ms = unix_ms()
+    let id = new_log_id(created_ms)?
+    app.stop_shell()
+    app.persist_session()
+    let lost = app.unsaved_reason()
+    app.drop_import()
+    app.release_session()
+    app.show_session(app.new_log_session(id, parent_path, created_ms, now_ms), now_ms)
+    app.warn_unsaved(lost)
+    Result.Ok(())
+}
+
+/// Opens a `.jsonl` session and continues in that file. One of an older version is brought to the current one first. The open session is saved and released first.
+pub fn CodingApp.open_session_log(mut app: CodingApp, path: str, now_ms: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let opened: Result<pi_coding_core.FileSession, str> = try {
+        let _ = pi_coding_core.migrate_session_file(path)?
+        Result.Ok(pi_coding_core.read_session_file(path, app.config.provider.model)?)
+    } catch { error => Result.Err(error.message()) }
+    match move opened {
+        Result.Ok(found) => {
+            app.stop_shell()
+            app.persist_session()
+            let lost = app.unsaved_reason()
+            app.continue_in_log(move found, now_ms)
+            app.warn_unsaved(lost)
+            Result.Ok(())
+        },
+        Result.Err(reason) => Result.Err(reason),
+    }
+}
+
+/// Makes a session that was read from a `.jsonl` file the open one. The previous one is released without saving it.
+priv fn CodingApp.continue_in_log(mut app: CodingApp, move found: pi_coding_core.FileSession, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    app.drop_import()
+    app.release_session()
+    app.session_feature = SessionFeature { wall_offset_ms: unix_ms() - pi_tui.runtime_now_ms() }
+    app.session_save_failed = false
+    let pi_coding_core.FileSession { session, log, .. } = found
+    app.show_session(session, now_ms)
+    app.session_feature.source = Option.Some(log)
+    app.session_feature.source_leaf = app.session.leaf()
+}
+
 priv fn CodingApp.write_open_session(mut app: CodingApp) -> Result<(), str> needs { std.sys.Fs } {
+    if app.uses_session_log() { return app.write_session_log() }
     if app.session_feature.read_only_id == app.session.id && app.session_feature.read_only_leaf == app.session.leaf() {
         return Result.Ok(())
     }
@@ -424,6 +640,7 @@ pub fn CodingApp.show_session(mut app: CodingApp, move session: pi_coding_core.A
     app.config.provider.apply_model(app.session.model.clone())
     app.session.model = app.config.provider.model.clone()
     app.stream_error_message = ""
+    app.session.load_for_transcript()
     app.rebuild_transcript()
     app.refresh_chrome()
     app.ui.close_overlay()
@@ -446,17 +663,77 @@ priv fn option_label(text: str) -> str {
     if label.len() == 0 { "(no text)" } else { label }
 }
 
-pub fn CodingApp.can_move_in_tree(mut app: CodingApp) -> bool needs { std.sys.Fs } {
+priv fn CodingApp.has_saved_log(app: view CodingApp) -> bool {
+    std.hot.try_with_box<pi_coding_core.SessionLog, bool>(app.session_feature.log) { log => log.has_saved(app.session) } ?? false
+}
+
+/// Saves unsaved messages and holds the file, but leaves a file that has them all as it is.
+priv fn CodingApp.settle_session_log(mut app: CodingApp) -> Option<str> needs { std.sys.Fs } {
+    if app.hold_session_log() is .Some(reason) { return Option.Some(reason.clone()) }
+    if app.has_saved_log() { return Option.None }
     app.persist_session()
-    let .Some(reason) = app.hold_session() else {
+    if app.has_saved_log() { Option.None } else { Option.Some(app.session_feature.save_error.clone()) }
+}
+
+pub fn CodingApp.can_move_in_tree(mut app: CodingApp) -> bool needs { std.sys.Fs } {
+    let refused = if app.uses_session_log() {
+        app.settle_session_log()
+    } else {
+        app.persist_session()
+        app.hold_session()
+    }
+    let .Some(reason) = refused else {
         return true
     }
     app.ui.add_error_message("Cannot change the branch of this session: ${reason}. Use /clone to continue in a copy.")
     false
 }
 
-priv fn CodingApp.clone_open_session(mut app: CodingApp, now_ms: u64) needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+/// Writes the path of `session` to a new file, with what is not in its own file yet, and reads that file. A failure leaves no file.
+priv fn copy_session_log(source: view pi_coding_core.FileLog, session: view pi_coding_core.AgentSession, path: str, id: str, workspace_root: str, created_ms: u64, saved_at_ms: u64) -> pi_coding_core.FileSession needs { std.sys.Fs, std.tasks.Tasks } fails { pi_coding_core.SessionError } {
+    pi_coding_core.write_session_branch(session.text_path, source.leaf_of(session), path, id, workspace_root, created_ms)?
+    errdefer { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () } }
+    if source.is_behind(session) { source.save_rest(path, session, saved_at_ms)? }
+    pi_coding_core.read_session_file(path, session.model)?
+}
+
+priv fn CodingApp.clone_session_log(mut app: CodingApp, now_ms: u64) needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    app.persist_session()
+    let held = std.hot.try_with_box<pi_coding_core.SessionLog, pi_coding_core.FileLog>(app.session_feature.log) { log => log.file_log() }
+    let .Some(source) = (if held.is_some() { held } else { app.session_feature.source.clone() }) else {
+        if app.session.messages.is_empty() { app.ui.show_status("Nothing to clone yet") } else { app.ui.add_error_message(NOT_SAVED_YET) }
+        return
+    }
+    if app.session.messages.is_empty() && source.leaf_of(app.session) == 0 {
+        app.ui.show_status("Nothing to clone yet")
+        return
+    }
+    let copied: Result<pi_coding_core.FileSession, str> = match random_bytes(UUID_RANDOM_BYTES) {
+        Result.Ok(random) => {
+            let created_ms = unix_ms()
+            let id = pi_agent_export.uuid_v7(created_ms, random)
+            let path = pi_coding_core.session_log_path(app.store.directory, id, created_ms)
+            try {
+                Result.Ok(copy_session_log(source, app.session, path, id, resolved_path(app.config.workspace_root), created_ms, app.saved_at_ms())?)
+            } catch { error => Result.Err(error.message()) }
+        },
+        Result.Err(reason) => Result.Err(reason.clone()),
+    }
+    match move copied {
+        Result.Ok(found) => {
+            app.continue_in_log(move found, now_ms)
+            app.ui.show_status("Cloned to new session")
+        },
+        Result.Err(reason) => app.ui.add_error_message("Could not clone the session: ${reason}"),
+    }
+}
+
+priv fn CodingApp.clone_open_session(mut app: CodingApp, now_ms: u64) needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     app.stop_shell()
+    if app.uses_session_log() {
+        app.clone_session_log(now_ms)
+        return
+    }
     if app.session.messages.len() == 0 {
         app.ui.show_status("Nothing to clone yet")
         return
@@ -500,10 +777,10 @@ priv fn CodingApp.clone_open_session(mut app: CodingApp, now_ms: u64) needs { st
 priv fn CodingApp.resolve_path(app: view CodingApp, path: str) -> str needs { std.sys.Env } {
     if path.starts_with("~/") {
         if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-            return std.path.join(home, path[2..].clone())
+            return std.path.normalize(std.path.join(home, path[2..].clone()))
         }
     }
-    std.path.join(app.config.workspace_root, path)
+    std.path.normalize(std.path.join(app.config.workspace_root, path))
 }
 
 priv fn first_path(argument: str) -> str {
@@ -522,20 +799,6 @@ priv fn first_path(argument: str) -> str {
         }
     }
     text
-}
-
-priv fn import_note(report: view pi_coding_core.PiImportReport) -> str {
-    let note = ""
-    if report.skipped > 0 {
-        note.push(" ${report.skipped} entries could not be read and were left out.")
-    }
-    if report.unknown > 0 {
-        note.push(" ${report.unknown} entries or parts are kept but not used by this app.")
-    }
-    if report.relinked > 0 {
-        note.push(" ${report.relinked} entries had no parent and start a new branch.")
-    }
-    note
 }
 
 pub fn CodingApp.use_session_folder(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env } {
@@ -585,7 +848,7 @@ priv fn CodingApp.ask_import(mut app: CodingApp, argument: str) {
         app.ui.add_error_message("Usage: /import <path.jsonl>")
         return
     }
-    app.session_feature.pending = PendingImport { path: path.clone(), directory: app.store.directory.clone() }
+    app.session_feature.pending = PendingImport { given: path.clone(), path: path.clone() }
     app.ui.show_picker(pi_coding_ui.UiPicker {
         id: IMPORT_REQUEST.clone(),
         title: "Import session\nReplace current session with ${path}?",
@@ -621,28 +884,13 @@ priv fn CodingApp.check_import(mut app: CodingApp, now_ms: u64) needs { std.sys.
             return
         },
     }
-    let copy = app.store_at(app.session_feature.pending.directory).find_pi_copy(path) catch { _ => Option<pi_coding_core.PiCopy>.None }
-    let .Some(existing) = copy else {
-        app.check_import_folder(now_ms)
-        return
-    }
-    app.session_feature.pending.id = existing.id.clone()
-    app.ui.show_picker(pi_coding_ui.UiPicker {
-        id: COPY_REQUEST.clone(),
-        title: if app.session_feature.pending.is_resume { "This session already has a copy in this app" } else { "This file was already imported" },
-        details: if existing.is_current { "" } else { "The file has changed since then." },
-        options: [
-            pi_coding_ui.UiPickerOption { value: YES_CHOICE, label: "Open the existing copy", description: existing.id.clone() },
-            pi_coding_ui.UiPickerOption { value: NO_CHOICE, label: "Copy it again", description: "Makes another copy" },
-        ],
-        rows: .Columns { widest: pi_coding_ui.COMMAND_COLUMN_WIDTH },
-    })
+    app.check_import_folder(now_ms)
 }
 
 priv fn CodingApp.check_import_folder(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let cwd = app.session_feature.pending.cwd.clone()
     if !folder_is_missing(cwd) {
-        app.finish_import(cwd, now_ms)
+        app.finish_import(if cwd.is_empty() { resolved_path(app.config.workspace_root) } else { cwd }, now_ms)
         return
     }
     let current = resolved_path(app.config.workspace_root)
@@ -681,158 +929,57 @@ priv fn CodingApp.open_in_folder(mut app: CodingApp, directory: str, id: str, no
 
 priv fn CodingApp.fork_import(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let current = resolved_path(app.config.workspace_root)
-    let id = unique_session_id(app.store, now_ms + 1)
     let pending = std.mem.replace(mut app.session_feature.pending, PendingImport {})
-    let directory = app.store.directory.clone()
-    if !pending.is_own {
-        let options = pi_coding_core.PiImportOptions {
-            id,
-            workspace_root: current.clone(),
-            parent_path: pending.path.clone(),
-            model: app.config.provider.model.clone(),
-        }
-        app.begin_import(ImportRun { pending, directory, workspace: current, is_fork: true }, options, now_ms)
-        return
-    }
     app.show_copying(pending.path, now_ms)
-    let failure: Option<str> = try {
+    let forked = if pending.is_own { app.fork_own_session(pending, current, now_ms) } else { app.fork_session_file(pending.path, current, now_ms) }
+    match forked {
+        Result.Ok(_) => app.ui.show_status("Forked into new session ${app.session.id} in ${current}"),
+        Result.Err(reason) => app.ui.add_error_message("Failed to fork session: ${reason}"),
+    }
+}
+
+priv fn CodingApp.fork_own_session(mut app: CodingApp, pending: view PendingImport, workspace: str, now_ms: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let id = unique_session_id(app.store, now_ms + 1)
+    let directory = app.store.directory.clone()
+    let copied: Result<(), str> = try {
         let _ = app.store_at(pending.directory).copy_to(app.store, pending.id, id)?
-        Option.None
-    } catch {
-        error => Option.Some(error.message()),
-    }
-    if failure is .Some(reason) {
-        app.ui.add_error_message("Failed to fork session: ${reason}")
-        return
-    }
-    app.open_fork(directory, id, current, "", now_ms)
-}
-
-priv fn CodingApp.open_fork(mut app: CodingApp, directory: str, id: str, workspace: str, note: str, now_ms: u64) needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if app.open_in_folder(directory, id, now_ms) {
-        app.session.workspace_root = workspace.clone()
-        app.persist_session()
-        app.ui.show_status("Forked into new session ${id} in ${workspace}.${note}")
-    }
-}
-
-priv fn keep_import(move job: pi_coding_core.PiImportJob) -> u64 needs { std.sys.Fs } {
-    match move std.hot.try_box_new<pi_coding_core.PiImportJob>(move job) {
-        Result.Ok(handle) => handle,
-        Result.Err(back) => {
-            pi_coding_core.PiImportJob.close(move back)
-            0
-        },
-    }
-}
-
-pub fn CodingApp.drop_import(mut app: CodingApp) needs { std.sys.Fs } {
-    let run = std.mem.replace(mut app.session_feature.import_run, ImportRun {})
-    if run.job == 0 {
-        return
-    }
-    match move std.hot.try_box_into_inner<pi_coding_core.PiImportJob>(run.job) {
-        Option.Some(job) => pi_coding_core.PiImportJob.close(move job),
-        Option.None => (),
-    }
-}
-
-priv fn CodingApp.begin_import(mut app: CodingApp, move run: ImportRun, options: view pi_coding_core.PiImportOptions, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    app.drop_import()
-    let started: Result<u64, str> = try {
-        Result.Ok(keep_import(app.store_at(run.directory).start_pi_import(run.pending.path, options)?))
+        Result.Ok(())
     } catch {
         error => Result.Err(error.message()),
     }
-    match started {
-        Result.Ok(job) => {
-            run.job = job
-            app.session_feature.import_run = run
-            app.step_import(now_ms)
-        },
-        Result.Err(reason) => app.report_import_failure(run, reason),
+    copied?
+    if !app.open_in_folder(directory, id, now_ms) {
+        return Result.Err("the copy could not be opened")
     }
+    app.session.workspace_root = workspace.clone()
+    app.persist_session()
+    Result.Ok(())
 }
 
-priv fn CodingApp.report_import_failure(mut app: CodingApp, run: view ImportRun, reason: str) {
-    if run.is_fork {
-        app.ui.add_error_message("Failed to fork session: ${reason}")
-    } else {
-        app.session_feature.pending.is_resume = run.pending.is_resume
-        app.fail_import(reason)
+/// Continues in a new file with the full history of `source_path`. A failure leaves no file.
+priv fn CodingApp.fork_session_file(mut app: CodingApp, source_path: str, workspace: str, now_ms: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    app.persist_session()
+    let created_ms = unix_ms()
+    let id = new_log_id(created_ms)?
+    let path = pi_coding_core.session_log_path(app.store.directory, id, created_ms)
+    let copied: Result<(), str> = try {
+        pi_coding_core.fork_session_file(source_path, path, id, workspace, created_ms)?
+        Result.Ok(())
+    } catch {
+        error => Result.Err(error.message()),
     }
+    copied?
+    app.open_copied_log(path, now_ms)
 }
 
-priv fn read_import(handle: u64) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock } {
-    let started = std.sys.Clock.now()
-    while std.sys.Clock.now() - started < IMPORT_STEP_NS {
-        let stepped = std.hot.try_with_box_mut<pi_coding_core.PiImportJob, Result<bool, str>>(handle) { mut job =>
-            try { Result.Ok(job.step(IMPORT_READ_BYTES)?) } catch { error => Result.Err(error.message()) }
-        }
-        match stepped {
-            Option.Some(Result.Ok(is_done)) => {
-                if is_done {
-                    return Result.Ok(true)
-                }
-            },
-            Option.Some(Result.Err(reason)) => return Result.Err(reason.clone()),
-            Option.None => return Result.Err(IMPORT_LOST.clone()),
-        }
-    }
-    Result.Ok(false)
+priv fn CodingApp.open_copied_log(mut app: CodingApp, path: str, now_ms: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let opened = app.open_session_log(path, now_ms)
+    if opened.is_err() { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () } }
+    opened
 }
 
-priv fn CodingApp.step_import(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    let handle = app.session_feature.import_run.job
-    match read_import(handle) {
-        Result.Ok(is_done) => {
-            if is_done {
-                app.complete_import(now_ms)
-            } else {
-                app.show_import_progress(handle)
-            }
-        },
-        Result.Err(reason) => {
-            let run = app.session_feature.import_run.clone()
-            app.drop_import()
-            app.close_import_progress()
-            app.report_import_failure(run, reason)
-        },
-    }
-}
-
-priv fn CodingApp.show_import_progress(mut app: CodingApp, handle: u64) {
-    let percent = std.hot.try_with_box<pi_coding_core.PiImportJob, u64>(handle) { job => job.percent() } ?? 0
-    let picker = pi_coding_ui.UiPicker {
-        id: PROGRESS_REQUEST.clone(),
-        parts: app.ui.loader_parts("Copying the session: ${percent}% of ${app.session_feature.import_run.pending.path}"),
-    }
-    if !app.ui.update_picker(picker) && app.ui.overlay_kind != pi_coding_ui.UiOverlayKind.Approval {
-        app.ui.show_picker(picker)
-    }
-}
-
-priv fn CodingApp.close_import_progress(mut app: CodingApp) {
-    if app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Picker {
-        app.ui.close_overlay()
-        app.ui.focus_editor()
-    }
-}
-
-priv fn CodingApp.complete_import(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    let run = app.session_feature.import_run.clone()
-    let finished = std.hot.try_with_box<pi_coding_core.PiImportJob, pi_coding_core.PiImportReport>(run.job) { job => job.report() }
-    app.drop_import()
-    app.close_import_progress()
-    let .Some(report) = finished else {
-        app.report_import_failure(run, IMPORT_LOST)
-        return
-    }
-    if run.is_fork {
-        app.open_fork(run.directory, report.id, run.workspace, import_note(report), now_ms)
-    } else {
-        app.open_import(run.pending, report.id, run.workspace, import_note(report), now_ms)
-    }
+pub fn CodingApp.drop_import(mut app: CodingApp) {
+    app.session_feature.pending = PendingImport {}
 }
 
 priv fn CodingApp.show_copying(mut app: CodingApp, path: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Fs } {
@@ -846,31 +993,45 @@ priv fn CodingApp.show_copying(mut app: CodingApp, path: str, now_ms: u64) needs
 }
 
 priv fn CodingApp.finish_import(mut app: CodingApp, workspace: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    let pending = std.mem.replace(mut app.session_feature.pending, PendingImport {})
-    if pending.id.len() > 0 {
-        app.show_copying(pending.path, now_ms)
-        app.open_import(pending, pending.id, workspace, "", now_ms)
-        return
-    }
-    let options = pi_coding_core.PiImportOptions { model: app.config.provider.model.clone() }
-    let directory = pending.directory.clone()
-    app.begin_import(ImportRun { pending, directory, workspace: workspace.clone() }, options, now_ms)
-}
-
-priv fn CodingApp.open_import(mut app: CodingApp, pending: view PendingImport, id: str, workspace: str, note: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    if !app.open_in_folder(pending.directory, id, now_ms) {
-        return
+    let pending = app.session_feature.pending.clone()
+    app.show_copying(pending.path, now_ms)
+    if pending.is_own {
+        app.drop_import()
+        if !app.open_in_folder(pending.directory, pending.id, now_ms) {
+            return
+        }
+    } else {
+        if app.open_import(pending, now_ms) is .Err(reason) {
+            app.fail_import(reason)
+            return
+        }
+        app.session.workspace_root = workspace.clone()
     }
     app.move_workspace(workspace, now_ms)
-    if !pending.is_resume {
-        app.ui.show_status("Session imported from: ${pending.path}${note}")
-    } else if folder_is_missing(pending.cwd) {
-        app.ui.show_status("Resumed session in ${workspace}${note}")
-    } else if pending.is_own {
-        app.ui.show_status("Resumed session")
-    } else {
-        app.ui.show_status("Resumed session in a copy. The original file is not changed.${note}")
+    if !pending.is_own && app.session_folder.directory.len() > 0 {
+        app.use_session_folder()
     }
+    if !pending.is_resume {
+        app.ui.show_status("Session imported from: ${pending.given}")
+    } else if folder_is_missing(pending.cwd) {
+        app.ui.show_status("Resumed session in ${workspace}")
+    } else {
+        app.ui.show_status("Resumed session")
+    }
+}
+
+/// Opens a `.jsonl` file in its place, or a copy in the session folder when it is imported from elsewhere.
+priv fn CodingApp.open_import(mut app: CodingApp, pending: view PendingImport, now_ms: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    app.persist_session()
+    if pending.is_resume || resolved_path(std.path.parent(pending.path) ?? ".") == resolved_path(app.store.directory) {
+        return app.open_session_log(pending.path, now_ms)
+    }
+    let copied: Result<str, str> = try {
+        Result.Ok(pi_coding_core.import_session_file(pending.path, app.store.directory)?)
+    } catch {
+        error => Result.Err(error.message()),
+    }
+    app.open_copied_log(copied?, now_ms)
 }
 
 priv fn one_line(text: str) -> str {
@@ -915,6 +1076,7 @@ priv fn CodingApp.name_session(mut app: CodingApp, argument: str, now_ms: u64) n
 
 priv fn CodingApp.save_session_name(mut app: CodingApp, name: str, now_ms: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
     app.write_open_session()?
+    if app.uses_session_log() { return app.save_log_name(name) }
     if app.hold_session() is .Some(reason) {
         return Result.Err(reason.clone())
     }
@@ -935,6 +1097,23 @@ priv fn CodingApp.save_session_name(mut app: CodingApp, name: str, now_ms: u64) 
         Option.Some(Result.Err(reason)) => Result.Err(reason.clone()),
         Option.None => Result.Err(WRITER_LOST.clone()),
     }
+}
+
+priv fn CodingApp.save_log_name(mut app: CodingApp, name: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    if app.is_new_log() {
+        app.session.name = name.clone()
+        app.session.title = name.clone()
+        return Result.Ok(())
+    }
+    if app.hold_session_log() is .Some(reason) { return Result.Err(reason.clone()) }
+    let at_ms = unix_ms()
+    let named = std.hot.try_with_box_mut<pi_coding_core.SessionLog, Result<str, str>>(app.session_feature.log) { mut log =>
+        try { Result.Ok(log.add_name(name, at_ms)?) } catch { error => Result.Err(error.message()) }
+    } ?? Result.Err(WRITER_LOST.clone())
+    let written = named?
+    app.session.name = written.clone()
+    app.session.title = written
+    Result.Ok(())
 }
 
 priv fn grouped(value: u64) -> str {
@@ -977,7 +1156,14 @@ priv fn CodingApp.session_info(app: view CodingApp, stats: view pi_coding_core.S
     if session.name.len() > 0 {
         rows.push(info_row("Name:", session.name))
     }
-    rows.push(info_row("File:", app.store.file_path(session.id) ?? "In-memory"))
+    let path = if !app.uses_session_log() {
+        app.store.file_path(session.id) ?? ""
+    } else if session.text_path.is_empty() || std.path.is_abs(session.text_path) {
+        session.text_path.clone()
+    } else {
+        resolved_path(session.text_path)
+    }
+    rows.push(info_row("File:", if path.is_empty() { "In-memory" } else { path }))
     rows.push(info_row("ID:", session.id))
     rows.push(blank.clone())
     rows.push(info_heading("Messages"))
@@ -987,25 +1173,25 @@ priv fn CodingApp.session_info(app: view CodingApp, stats: view pi_coding_core.S
     rows.push(info_row("Tools:", "${stats.tool_calls} calls, ${stats.tool_results} results"))
     rows.push(blank.clone())
     rows.push(info_heading("Tokens"))
-    let cached = session.total_cache_read_tokens
-    let uncached = session.total_input_tokens + session.total_cache_write_tokens
+    let cached = stats.totals.cache_read_tokens
+    let uncached = stats.totals.input_tokens + stats.totals.cache_write_tokens
     let prompt = cached + uncached
     rows.push(info_row("Input:", grouped(prompt)))
-    if cached > 0 || session.total_cache_write_tokens > 0 {
+    if cached > 0 || stats.totals.cache_write_tokens > 0 {
         rows.push(info_row("  Cached:", grouped(cached), "(${fixed(cached.to_f64() * 100.0 / prompt.to_f64(), 1)}%)"))
-        let written = if session.total_cache_write_tokens > 0 { "(${grouped(session.total_cache_write_tokens)} written to cache)" } else { "" }
+        let written = if stats.totals.cache_write_tokens > 0 { "(${grouped(stats.totals.cache_write_tokens)} written to cache)" } else { "" }
         rows.push(info_row("  Uncached:", grouped(uncached), written))
     }
-    rows.push(info_row("Output:", grouped(session.total_output_tokens)))
-    rows.push(info_row("Total:", grouped(prompt + session.total_output_tokens)))
+    rows.push(info_row("Output:", grouped(stats.totals.output_tokens)))
+    rows.push(info_row("Total:", grouped(prompt + stats.totals.output_tokens)))
     rows.push(blank.clone())
     rows.push(info_heading("Cache Warming"))
     rows.push(info_row("Mode:", app.setting_text("cacheWarming") ?? "off"))
     rows.push(info_row("Status:", "Inactive (cache warming unavailable)"))
-    if session.total_cost_usd > 0.0 {
+    if stats.totals.cost_usd > 0.0 {
         rows.push(blank)
         rows.push(info_heading("Cost"))
-        rows.push(info_row("Total:", "$$${fixed(session.total_cost_usd, 3)}"))
+        rows.push(info_row("Total:", "$$${fixed(stats.totals.cost_usd, 3)}"))
         let selected = "${session.model.provider}/${session.model.id}"
         if stats.models.len() > 1 || (stats.models.len() == 1 && stats.models[0].model != selected) {
             for used in stats.models {
@@ -1019,7 +1205,15 @@ priv fn CodingApp.session_info(app: view CodingApp, stats: view pi_coding_core.S
 priv fn CodingApp.show_session_info(mut app: CodingApp) needs { std.sys.Fs } {
     app.persist_session()
     let stats: Result<pi_coding_core.SessionStats, str> = try {
-        Result.Ok(app.store.stats(app.session.id)?)
+        if app.is_new_log() {
+            Result.Ok(app.session.stats())
+        } else if app.uses_session_log() {
+            Result.Ok(pi_coding_core.read_log_stats(app.session.text_path)?)
+        } else {
+            let own = app.store.stats(app.session.id)?
+            own.totals = app.session.totals()
+            Result.Ok(own)
+        }
     } catch {
         error => Result.Err(error.message()),
     }
@@ -1074,6 +1268,7 @@ priv fn CodingApp.show_resume(mut app: CodingApp, shows_all: bool) needs { std.s
         note: previous.note.clone(),
         is_failure: previous.is_failure,
         note_until_ms: previous.note_until_ms,
+        known: previous.known.clone(),
         search: pi_coding_core.parse_session_query(previous.query),
         files: if shows_all && app.store.root.len() > 0 {
             pi_coding_core.list_all_session_files(app.store.root)
@@ -1091,7 +1286,11 @@ priv fn CodingApp.step_resume_listing(mut app: CodingApp) needs { std.sys.Fs, st
     let own_folder = resolved_path(app.config.workspace_root)
     let checks_folder = !resume.shows_all && app.session_folder.is_custom
     while resume.listed < resume.files.len() && std.sys.Clock.now() - started < RESUME_STEP_NS {
-        if pi_coding_core.read_session_listing(resume.files[resume.listed]) is .Some(listing) {
+        if pi_coding_core.read_session_listing(resume.files[resume.listed]) is .Some(found) {
+            let listing = found.clone()
+            if listing.needs_name && resume.known.lookup(listing.path) is .Some(known) && known.size == listing.size && known.modified_ms == listing.modified_ms {
+                listing = known.clone()
+            }
             let is_empty = !listing.is_pi && listing.message_count == 0 && listing.name.len() == 0
             if !is_empty && (!checks_folder || resolved_path(listing.cwd) == own_folder) {
                 resume.scans.push(pi_coding_core.SessionScan.new(listing))
@@ -1112,6 +1311,23 @@ priv fn CodingApp.step_resume_search(mut app: CodingApp) needs { std.sys.Fs, std
     }
     app.session_feature.resume.search.step(scans, RESUME_STEP_NS)
     app.session_feature.resume.scans = scans
+}
+
+/// Fills in names that the ends of large files do not show. Returns whether a row changed.
+priv fn CodingApp.step_resume_names(mut app: CodingApp) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let resume = std.mem.replace(mut app.session_feature.resume, ResumeState {})
+    let started = std.sys.Clock.now()
+    let has_changed = false
+    for index in 0..resume.scans.len() {
+        while resume.scans[index].listing.needs_name && std.sys.Clock.now() - started < RESUME_STEP_NS {
+            if resume.scans[index].step_name(RESUME_READ_BYTES) {
+                has_changed = true
+                resume.known.insert(resume.scans[index].listing.path.clone(), resume.scans[index].listing.clone())
+            }
+        }
+    }
+    app.session_feature.resume = resume
+    has_changed
 }
 
 priv fn unread_count(scans: [pi_coding_core.SessionScan]) -> u64 {
@@ -1137,7 +1353,7 @@ priv fn CodingApp.continue_resume(mut app: CodingApp, now_ms: u64) needs { std.s
         app.step_resume_listing()
     } else if app.is_searching() {
         app.step_resume_search()
-    } else {
+    } else if !app.step_resume_names() {
         return
     }
     let _ = app.ui.update_picker(resume_picker(app))
@@ -1311,8 +1527,11 @@ priv fn resume_picker(app: view CodingApp) -> pi_coding_ui.UiPicker needs { std.
     }
 }
 
-priv fn CodingApp.is_open_file(app: view CodingApp, listing: view pi_coding_core.SessionListing) -> bool {
-    !listing.is_pi && listing.id == app.session.id && (std.path.parent(listing.path) ?? "") == app.store.directory
+priv fn CodingApp.is_open_file(app: view CodingApp, listing: view pi_coding_core.SessionListing) -> bool needs { std.sys.Fs } {
+    if listing.is_pi {
+        return app.uses_session_log() && (std.path.file_name(app.session.text_path) ?? "") == (std.path.file_name(listing.path) ?? "") && resolved_path(app.session.text_path) == resolved_path(listing.path)
+    }
+    !app.uses_session_log() && listing.id == app.session.id && (std.path.parent(listing.path) ?? "") == app.store.directory
 }
 
 priv fn CodingApp.resume_listing(app: view CodingApp, path: str) -> Option<pi_coding_core.SessionListing> {
@@ -1361,8 +1580,8 @@ priv fn CodingApp.note_resume(mut app: CodingApp, text: str, is_failure: bool, n
 }
 
 priv fn CodingApp.ask_delete(mut app: CodingApp, listing: view pi_coding_core.SessionListing, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if listing.is_pi || app.is_open_file(listing) {
-        app.note_resume(if listing.is_pi { PI_FILE_NOTE } else { "Cannot delete the currently active session" }, true, now_ms)
+    if app.is_open_file(listing) {
+        app.note_resume("Cannot delete the currently active session", true, now_ms)
         let _ = app.ui.update_picker(resume_picker(app))
         return
     }
@@ -1372,11 +1591,6 @@ priv fn CodingApp.ask_delete(mut app: CodingApp, listing: view pi_coding_core.Se
 }
 
 priv fn CodingApp.ask_rename(mut app: CodingApp, listing: view pi_coding_core.SessionListing, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if listing.is_pi {
-        app.note_resume(PI_FILE_NOTE, true, now_ms)
-        let _ = app.ui.update_picker(resume_picker(app))
-        return
-    }
     app.session_feature.resume.target = listing.path.clone()
     app.ui.show_input(pi_coding_ui.UiInputRequest {
         id: RENAME_REQUEST.clone(),
@@ -1398,6 +1612,7 @@ priv fn CodingApp.ask_rename(mut app: CodingApp, listing: view pi_coding_core.Se
 
 priv fn moved_to_trash(path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     let command = std.sys.command("trash")
+    if path.starts_with("-") { std.sys.arg(mut command, "--") }
     std.sys.arg(mut command, path)
     std.sys.timeout(mut command, TRASH_TIMEOUT_NS)
     let _ = try {
@@ -1410,6 +1625,20 @@ priv fn moved_to_trash(path: str) -> bool needs { std.sys.Process, std.sys.Fs } 
 }
 
 priv fn CodingApp.delete_session(mut app: CodingApp, listing: view pi_coding_core.SessionListing) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    if app.is_open_file(listing) { return Result.Err("Cannot delete the currently active session") }
+    if listing.is_pi {
+        return try {
+            pi_coding_core.check_session_file_unused(listing.path)?
+            if moved_to_trash(listing.path) {
+                Result.Ok("Session moved to trash")
+            } else {
+                pi_coding_core.delete_session_file(listing.path)?
+                Result.Ok("Session deleted")
+            }
+        } catch {
+            error => Result.Err(error.message()),
+        }
+    }
     let store = app.store_at(std.path.parent(listing.path) ?? ".")
     try {
         store.check_unused(listing.id)?
@@ -1423,11 +1652,16 @@ priv fn CodingApp.delete_session(mut app: CodingApp, listing: view pi_coding_cor
     }
 }
 
-priv fn CodingApp.rename_listed(mut app: CodingApp, listing: view pi_coding_core.SessionListing, name: str, now_ms: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn CodingApp.rename_listed(mut app: CodingApp, listing: view pi_coding_core.SessionListing, name: str, now_ms: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if app.is_open_file(listing) {
         return app.save_session_name(name, now_ms)
     }
     try {
+        if listing.is_pi {
+            let _ = pi_coding_core.migrate_session_file(listing.path)?
+            let _ = pi_coding_core.name_session_file(listing.path, name, unix_ms())?
+            return Result.Ok(())
+        }
         app.store_at(std.path.parent(listing.path) ?? ".").rename_session(listing.id, name, now_ms)?
         Result.Ok(())
     } catch {
@@ -1435,7 +1669,7 @@ priv fn CodingApp.rename_listed(mut app: CodingApp, listing: view pi_coding_core
     }
 }
 
-priv fn CodingApp.finish_resume_change(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn CodingApp.finish_resume_change(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let found = app.resume_listing(app.session_feature.resume.target)
     let target = app.session_feature.resume.target.clone()
     app.session_feature.resume.is_confirming = false

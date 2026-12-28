@@ -46,12 +46,15 @@ priv fn read_range(arguments: std.json.Value) -> str {
 
 priv fn tool_call_text(name: str, arguments_json: str, home: str) -> str {
     let arguments = std.json.Value.parse(arguments_json) ?? std.json.Value.Null
-    let path = short_home(json_text(arguments, "path"), home)
+    let written_path = json_text(arguments, "path")
+    let path = short_home(if written_path.is_empty() { json_text(arguments, "file_path") } else { written_path }, home)
     let text = match name {
         "read" => "[read: $path${read_range(arguments)}]",
         "write" | "edit" => "[$name: $path]",
-        "list" => "[ls: ${if path.is_empty() { "." } else { path }}]",
-        "run_command" => {
+        "list" | "ls" => "[ls: ${if path.is_empty() { "." } else { path }}]",
+        "grep" => "[grep: /${json_text(arguments, "pattern")}/ in ${if path.is_empty() { "." } else { path }}]",
+        "find" => "[find: ${json_text(arguments, "pattern")} in ${if path.is_empty() { "." } else { path }}]",
+        "run_command" | "bash" => {
             let command = json_text(arguments, "command")
             let shown = first_chars(entry_line(command), COMMAND_CHARS)
             "[bash: $shown${if first_chars(command, COMMAND_CHARS).len() < command.len() { "..." } else { "" }}]"
@@ -162,9 +165,14 @@ priv fn label_time(at_ms: u64) -> str needs { std.sys.Clock } {
     if shown.date.year == now.date.year { day } else { "${std.time.format_civil(shown, "%y")}/$day" }
 }
 
-priv fn CodingApp.read_tree(mut app: CodingApp) -> Option<pi_coding_core.SessionTree> needs { std.sys.Fs } {
+priv fn CodingApp.read_tree(mut app: CodingApp) -> Option<pi_coding_core.SessionTree> needs { std.sys.Fs, std.tasks.Tasks } {
     let read: Result<pi_coding_core.SessionTree, str> = try {
-        Result.Ok(app.store.tree(app.session.id, ENTRY_TEXT_BYTES)?)
+        if app.uses_session_log() {
+            let leaf = std.hot.try_with_box<pi_coding_core.SessionLog, u64>(app.session_feature.log) { log => log.current_leaf() }
+            Result.Ok(pi_coding_core.read_log_tree(app.session.text_path, leaf, ENTRY_TEXT_BYTES)?)
+        } else {
+            Result.Ok(app.store.tree(app.session.id, ENTRY_TEXT_BYTES)?)
+        }
     } catch {
         error => Result.Err(error.message()),
     }
@@ -177,8 +185,8 @@ priv fn CodingApp.read_tree(mut app: CodingApp) -> Option<pi_coding_core.Session
     }
 }
 
-pub fn CodingApp.show_tree(mut app: CodingApp, selected: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if app.session.messages.is_empty() && !app.holds_session(app.session.id) {
+pub fn CodingApp.show_tree(mut app: CodingApp, selected: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if app.session.messages.is_empty() && !app.holds_session(app.session.id) && (!app.uses_session_log() || app.is_new_log()) {
         app.ui.show_status("No entries in session")
         return
     }
@@ -227,7 +235,7 @@ priv fn entry_of(tree: view pi_coding_core.SessionTree, id: u64) -> Option<pi_co
     Option.None
 }
 
-priv fn CodingApp.chosen_entry(mut app: CodingApp, choice: str) -> Option<(pi_coding_core.SessionTreeEntry, u64)> needs { std.sys.Fs } {
+priv fn CodingApp.chosen_entry(mut app: CodingApp, choice: str) -> Option<(pi_coding_core.SessionTreeEntry, u64)> needs { std.sys.Fs, std.tasks.Tasks } {
     let id = std.num.parse_u64(choice) ?? 0
     let tree = app.read_tree()?
     let found = entry_of(tree, id)
@@ -239,7 +247,9 @@ priv fn CodingApp.chosen_entry(mut app: CodingApp, choice: str) -> Option<(pi_co
 }
 
 priv fn CodingApp.full_entry_text(mut app: CodingApp, id: u64) -> str needs { std.sys.Fs } {
-    try { app.store.entry_text(app.session.id, id)? } catch {
+    try {
+        if app.uses_session_log() { pi_coding_core.read_log_entry_text(app.session.text_path, id)? } else { app.store.entry_text(app.session.id, id)? }
+    } catch {
         error => {
             app.ui.add_error_message("Could not read the entry: ${error.message()}")
             ""
@@ -247,7 +257,29 @@ priv fn CodingApp.full_entry_text(mut app: CodingApp, id: u64) -> str needs { st
     }
 }
 
-pub fn CodingApp.move_in_tree(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn CodingApp.move_in_log(mut app: CodingApp, target: u64) -> Result<pi_coding_core.AgentSession, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let found = pi_coding_core.read_session_file_at(app.session.text_path, app.session.model, Option.Some(target))?
+        let moved = std.hot.try_with_box_mut<pi_coding_core.SessionLog, Result<(), str>>(app.session_feature.log) { mut log =>
+            try {
+                log.move_to(found.log)?
+                Result.Ok(())
+            } catch { error => Result.Err(error.message()) }
+        } ?? Result.Err(WRITER_LOST.clone())
+        if moved is .Err(reason) { return Result.Err(reason.clone()) }
+        let pi_coding_core.FileSession { session, .. } = found
+        session.model = app.session.model.clone()
+        session.thinking_level = app.session.thinking_level.clone()
+        session.total_input_tokens = app.session.total_input_tokens
+        session.total_output_tokens = app.session.total_output_tokens
+        session.total_cost_usd = app.session.total_cost_usd
+        session.total_cache_read_tokens = app.session.total_cache_read_tokens
+        session.total_cache_write_tokens = app.session.total_cache_write_tokens
+        Result.Ok(session)
+    } catch { error => Result.Err(error.message()) }
+}
+
+pub fn CodingApp.move_in_tree(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let .Some((entry, leaf)) = app.chosen_entry(choice) else { return }
     let goes_back = entry.kind is .User | .Custom
     if entry.id == leaf && !goes_back {
@@ -259,12 +291,16 @@ pub fn CodingApp.move_in_tree(mut app: CodingApp, choice: str, now_ms: u64) need
     }
     let prompt = if goes_back { app.full_entry_text(entry.id) } else { "" }
     let target = if goes_back { entry.parent } else { entry.id }
-    let moved = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<pi_coding_core.AgentSession, str>>(app.session_feature.writer) { mut writer =>
-        try {
-            writer.move_leaf(target, now_ms)?
-            Result.Ok(writer.session()?)
-        } catch {
-            error => Result.Err(error.message()),
+    let moved: Option<Result<pi_coding_core.AgentSession, str>> = if app.uses_session_log() {
+        Option.Some(app.move_in_log(target))
+    } else {
+        std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<pi_coding_core.AgentSession, str>>(app.session_feature.writer) { mut writer =>
+            try {
+                writer.move_leaf(target, now_ms)?
+                Result.Ok(writer.session()?)
+            } catch {
+                error => Result.Err(error.message()),
+            }
         }
     }
     match move moved {
@@ -294,12 +330,21 @@ pub fn CodingApp.run_tree_action(mut app: CodingApp, request: pi_coding_ui.UiPic
         return
     }
     let label = one_line(request.query)
-    let saved = std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<(), str>>(app.session_feature.writer) { mut writer =>
-        try {
-            writer.set_label(id, label, unix_ms())?
-            Result.Ok(())
-        } catch {
-            error => Result.Err(error.message()),
+    let saved = if app.uses_session_log() {
+        std.hot.try_with_box_mut<pi_coding_core.SessionLog, Result<(), str>>(app.session_feature.log) { mut log =>
+            try {
+                log.set_label(id, label, unix_ms())?
+                Result.Ok(())
+            } catch { error => Result.Err(error.message()) }
+        }
+    } else {
+        std.hot.try_with_box_mut<pi_coding_core.SessionWriter, Result<(), str>>(app.session_feature.writer) { mut writer =>
+            try {
+                writer.set_label(id, label, unix_ms())?
+                Result.Ok(())
+            } catch {
+                error => Result.Err(error.message()),
+            }
         }
     }
     match saved {
@@ -309,10 +354,13 @@ pub fn CodingApp.run_tree_action(mut app: CodingApp, request: pi_coding_ui.UiPic
     }
 }
 
-pub fn CodingApp.show_fork(mut app: CodingApp) needs { std.sys.Fs } {
+pub fn CodingApp.show_fork(mut app: CodingApp) needs { std.sys.Fs, std.tasks.Tasks } {
     app.persist_session()
     let options = Vec.new<pi_coding_ui.UiPickerOption>()
-    if !app.session.messages.is_empty() {
+    if app.uses_session_log() {
+        let .Some(found) = app.log_prompt_options(ENTRY_TEXT_BYTES) else { return }
+        options = found
+    } else if !app.session.messages.is_empty() {
         let .Some(tree) = app.read_tree() else { return }
         for entry in tree.entries {
             if entry.kind == .User && !entry.text.is_empty() {
@@ -343,7 +391,11 @@ pub fn CodingApp.show_fork(mut app: CodingApp) needs { std.sys.Fs } {
     })
 }
 
-pub fn CodingApp.fork_from(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn CodingApp.fork_from(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if app.uses_session_log() {
+        app.fork_session_log(std.num.parse_u64(choice) ?? 0, now_ms)
+        return
+    }
     let .Some((entry, _)) = app.chosen_entry(choice) else { return }
     let prompt = app.full_entry_text(entry.id)
     app.persist_session()

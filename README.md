@@ -32,14 +32,14 @@ The difference grows with the length of the session:
 
 | Session with messages of mixed sizes | | Pi 1.11.0 | Pi Blood | |
 |---|---|---:|---:|---:|
-| **200 MB** | Memory | 3,655 MB | **74 MB** | 49x less |
-| | Open with `/resume` | 24.3 s | **3.8 s** | 6x faster |
-| **100 MB** | Memory | 2,022 MB | **44 MB** | 46x less |
-| | Open with `/resume` | 13.7 s | **1.9 s** | 7x faster |
-| **10 MB** | Memory | 374 MB | **16 MB** | 23x less |
-| | Open with `/resume` | 1.5 s | **0.2 s** | 10x faster |
+| **200 MB** | Memory | 3,629 MB | **35 MB** | 104x less |
+| | Open with `/resume` | 26.8 s | **0.12 s** | 216x faster |
+| **100 MB** | Memory | 2,005 MB | **26 MB** | 77x less |
+| | Open with `/resume` | 13.5 s | **0.08 s** | 168x faster |
+| **10 MB** | Memory | 365 MB | **16 MB** | 23x less |
+| | Open with `/resume` | 1.5 s | **0.03 s** | 43x faster |
 
-These are Pi's own session files, which Pi Blood converts to its format when it first opens them. Its own sessions open faster: 0.5 s for 100 MB of the same kind of text.
+These are Pi's own session files. Pi Blood opens the same file and adds new messages to its end. The memory is measured after opening. Sending a message in a very long session needs more, because the whole conversation goes to the model: with 270 MB of text, the app was at 660 to 910 MB after several messages.
 
 Two things are not better. A key press reaches the screen in 1 to 2 ms in both, and Pi Blood uses up to 1% of a CPU core while idle, where Pi uses none.
 
@@ -51,7 +51,7 @@ Two things are not better. A key press reaches the screen in 1 to 2 ms in both, 
 - Both ran in fullscreen mode in a 120x40 terminal, offline, against the same mock model on the same machine. The runs alternated between the two apps.
 - Figures are medians: 9 starts without extensions, 5 with them, and 3 runs of everything else.
 - The 13 extensions are one user's own. Pi Blood runs them in separate Node.js processes, which are included in its memory. Some of what they do is not supported yet, so Pi does a little more work here.
-- The sessions are generated from real source code and documentation. They are far longer than most real sessions. The 0.5 s figure is from one run.
+- The sessions are generated from real source code and documentation. They are far longer than most real sessions. The session table was measured again on 28 December 2026, with 3 runs of each size.
 - Memory is the footprint macOS reports for the app and all its processes, a few seconds after the work is done.
 - Claude Code, which the `pi-claude-cli` provider starts, is not included. It adds about 40 MB.
 
@@ -59,10 +59,10 @@ Two things are not better. A key press reaches the screen in 1 to 2 ms in both, 
 
 ## What makes it lighter
 
-- **Text is held once.** The session and the screen share one copy of each message, and older text is compressed in memory. Every compressed piece is checked before the original is dropped.
+- **Text is held once.** The session and the screen share one copy of each message. When you open a saved session, long texts stay in its file and are read when they are needed. Each one is checked, so a file that changed is reported.
 - **Only what you see is drawn.** The screen is redrawn at most every 16 ms, however fast a reply arrives. Messages far from the visible part cost almost nothing until you scroll to them.
-- **Search works in steps.** Matches appear while it is still searching, and you can keep typing. On the 200 MB session it uses about 125 MB. A full search there takes about 13 seconds.
-- **Saving only appends.** Sessions are stored in a compact binary log, so a save writes only what is new.
+- **Search works in steps.** Matches appear while it is still searching, and you can keep typing.
+- **Saving only appends.** Sessions use Pi's own JSONL files, and a save writes only what is new.
 - **Quitting is instant.** The chat is not printed to the terminal when you leave. `/resume` brings it back.
 
 ## What works
@@ -105,7 +105,7 @@ PI_CODING_AGENT_DIR=/tmp/pi-blood-trial ./coding-agent/blood/bin/pi-coding-agent
 
 With an empty folder it starts with a built-in test model that needs no account. Use `/login` to connect a provider and `/model` to choose a model.
 
-Without `PI_CODING_AGENT_DIR`, it uses `~/.pi/agent`, the same folder as Pi, and shares its logins and settings. Pi's own sessions open as copies, and the originals are never changed. Pi does not list sessions made by Pi Blood, but you can move one over with `/export session.jsonl`.
+Without `PI_CODING_AGENT_DIR`, it uses `~/.pi/agent`, the same folder as Pi, and shares its logins and settings. It also uses the same session files: it continues Pi's sessions in place, and Pi can open sessions made by Pi Blood. Do not keep one session open in both at once. If Pi adds to it, Pi Blood stops saving there and tells you.
 
 ## In this repository
 

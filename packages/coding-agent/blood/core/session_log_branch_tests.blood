@@ -1,0 +1,203 @@
+namespace pi_coding_core
+
+priv const BRANCH_HEAD: str = r#"{"type":"session","version":3,"id":"s1","timestamp":"2024-01-02T03:04:05.678Z","cwd":"/old"}"#
+priv const BRANCH_NEW_HEAD: str = r#"{"type":"session","version":3,"id":"new","timestamp":"2024-01-02T03:04:05.678Z","cwd":"/w","parentSession":"/s/a.jsonl"}"#
+
+priv fn branch_test_text(lines: [str]) -> str {
+    let text = "$BRANCH_HEAD\n"
+    for line in lines { text.push("$line\n") }
+    text
+}
+
+priv fn branch_lines(source: str, leaf: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { SessionError, std.sys.IoError } {
+    let made = "/new/$leaf.jsonl"
+    std.sys.write_text("/s/a.jsonl", source)?
+    write_session_branch("/s/a.jsonl", if leaf.len() == 0 { 0 } else { pi_node_id(leaf) }, made, "new", "/w", LOG_TEST_MS)?
+    assert log_test_text("/s/a.jsonl")? == source && std.sys.Fs.list("/s")?.len() == 1
+    let text = log_test_text(made)?
+    assert text.ends_with("\n")
+    let lines = text.trim().split("\n")
+    assert lines[0] == BRANCH_NEW_HEAD
+    lines.slice(1, lines.len())
+}
+
+priv fn branch_failure(source_path: str, leaf: u64, target_path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        write_session_branch(source_path, leaf, target_path, "new", "/w", LOG_TEST_MS)?
+        "written"
+    } catch {
+        SessionError.AlreadyExists => "exists",
+        SessionError.NotInSession { .. } => "no entry",
+        SessionError.NotFound => "missing",
+        SessionError.Busy => "busy",
+        error => error.message(),
+    }
+}
+
+test "a branch has only its path, with the labels taken out and written again" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let source = branch_test_text([
+            r#"{"type":"message","id":"aaaaaaa1","parentId":null,"timestamp":"t1","message":{"role":"user","content":"one \u00e9 \/ {\"parentId\":1}","parentId":"inner"},"later":{"x":[1.50,null]}}"#,
+            r#"{"type":"label","id":"bbbbbbb1","parentId":"aaaaaaa1","timestamp":"t2","targetId":"aaaaaaa1","label":"old"}"#,
+            r#"{ "type" : "message", "id" : "aaaaaaa2", "parentId" : "bbbbbbb1" , "message" : {"role":"user","content":"two"} }"#,
+            r#"{"type":"message","id":"side","parentId":"aaaaaaa1","timestamp":"t3","message":{"role":"user","content":"other way"}}"#,
+            r#"{"type":"label","id":"bbbbbbb2","parentId":"side","timestamp":"t4","targetId":"side","label":"not on the path"}"#,
+            r#"{"type":"label","id":"bbbbbbb3","parentId":"aaaaaaa2","timestamp":"t5","targetId":"aaaaaaa2","label":"gone soon"}"#,
+            r#"{"type":"label","id":"bbbbbbb4","parentId":"bbbbbbb3","timestamp":"t6","targetId":"aaaaaaa2"}"#,
+            r#"{"type":"unknown kind","id":"an \"odd\" id","parentId":"bbbbbbb4","data":[{"deep":true}]}"#,
+            r#"{"type":"compaction","id":"aaaaaaa3","parentId":"an \"odd\" id","timestamp":"t7","summary":"s","firstKeptEntryId":"bbbbbbb3","tokensBefore":5,"details":{"a":1}}"#,
+            r#"{"type":"label","id":"bbbbbbb5","parentId":"aaaaaaa3","timestamp":"t8","targetId":"aaaaaaa1","label":"new \"name\""}"#,
+            r#"{"type":"compaction","id":"aaaaaaa4","parentId":"bbbbbbb5","firstKeptEntryId":"aaaaaaa4","summary":"t"}"#,
+            r#"{"type":"label","id":"bbbbbbb6","parentId":"aaaaaaa4","timestamp":"t9","targetId":"aaaaaaa3","label":"last"}"#,
+            r#"{"type":"message","id":"aaaaaaa5","parentId":"bbbbbbb6","message":{"role":"user","content":"after the leaf"}}"#,
+        ])
+        let lines = branch_lines(source, "bbbbbbb6")?
+        assert lines.len() == 7
+        assert lines[0] == r#"{"type":"message","id":"aaaaaaa1","parentId":null,"timestamp":"t1","message":{"role":"user","content":"one \u00e9 \/ {\"parentId\":1}","parentId":"inner"},"later":{"x":[1.50,null]}}"#
+        assert lines[1] == r#"{ "type" : "message", "id" : "aaaaaaa2", "parentId" : "aaaaaaa1" , "message" : {"role":"user","content":"two"} }"#
+        assert lines[2] == r#"{"type":"unknown kind","id":"an \"odd\" id","parentId":"aaaaaaa2","data":[{"deep":true}]}"#
+        assert lines[3] == r#"{"type":"compaction","id":"aaaaaaa3","parentId":"an \"odd\" id","timestamp":"t7","summary":"s","firstKeptEntryId":"an \"odd\" id","tokensBefore":5,"details":{"a":1}}"#
+        assert lines[4] == r#"{"type":"compaction","id":"aaaaaaa4","parentId":"aaaaaaa3","firstKeptEntryId":"aaaaaaa4","summary":"t"}"#
+        let marks = [(lines[5].clone(), "aaaaaaa1", "new \"name\"", "t8", "aaaaaaa4"), (lines[6].clone(), "aaaaaaa3", "last", "t9", pi_text(std.json.Cursor.new(std.bytes.of_str(lines[5])), "id"))]
+        for (line, target, label, time, parent) in marks {
+            let bytes = std.bytes.of_str(line)
+            let c = std.json.Cursor.new(bytes)
+            assert pi_text(c, "type") == "label" && pi_text(c, "targetId") == target && pi_text(c, "label") == label
+            assert pi_text(c, "timestamp") == time && pi_text(c, "parentId") == parent && pi_text(c, "id").len() == 16
+        }
+        assert std.sys.Fs.list("/new")?.len() == 1
+    }
+}
+
+test "a branch of a full session reads back with the same messages" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        for ending in ["", "{\"type\":\"message\",\"id\":\"zz\",\"parentId\":\"e17\",\"mess"] {
+            std.sys.write_text("/s/a.jsonl", "${pi_test_text(3)}$ending")?
+            let known = read_log("/s/a.jsonl")?
+            let target = "/s/b${ending.len()}.jsonl"
+            write_session_branch("/s/a.jsonl", known.log.leaf_of(known.session), target, "new", "/proj", known.session.created_at_ms)?
+            let back = read_log(target)?
+            for index in 0..known.session.messages.len() { known.session.load_message(index) }
+            assert known.session.total_output_tokens - back.session.total_output_tokens == 20
+            known.session.total_input_tokens = back.session.total_input_tokens
+            known.session.total_output_tokens = back.session.total_output_tokens
+            known.session.total_cost_usd = back.session.total_cost_usd
+            assert first_difference(target, mut back.session, known.session) == ""
+            assert back.skipped == 0 && back.session.id == "new" && read_pi_header(target)?.parent_path == "/s/a.jsonl"
+            let text = log_test_text(target)?
+            assert !text.contains("side answer") && text.contains("\"label\":\"mark\"") && !text.contains("\"e15\"")
+        }
+    }
+}
+
+test "a branch starts at any entry, also one without a parent or an id" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let source = branch_test_text([
+            r#"{"type":"message","message":{"role":"user","content":"no id"}}"#,
+            r#"{"type":"message","id":"aaaaaaa2","parentId":"unknown1","message":{"role":"user","content":"two"}}"#,
+        ])
+        assert branch_lines(source, "")?.is_empty()
+        assert branch_lines(source, "aaaaaaa2")? == [r#"{"type":"message","id":"aaaaaaa2","parentId":null,"message":{"role":"user","content":"two"}}"#]
+        std.sys.write_text("/s/a.jsonl", "$BRANCH_HEAD\n${r#"{"type":"message","message":{"role":"user","content":"no id"}}"#}\n")?
+        let found = read_log("/s/a.jsonl")?
+        write_session_branch("/s/a.jsonl", found.session.leaf(), "/new/b.jsonl", "new", "/w", LOG_TEST_MS)?
+        assert read_log("/new/b.jsonl")?.session.leaf() == found.session.leaf()
+    }
+}
+
+test "a branch that cannot be written leaves nothing behind" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/a.jsonl", pi_test_text(3))?
+        std.sys.write_text("/s/b.jsonl", "taken")?
+        let leaf = pi_node_id("e17")
+        assert branch_failure("/s/a.jsonl", leaf, "/s/b.jsonl") == "exists" && log_test_text("/s/b.jsonl")? == "taken"
+        assert branch_failure("/s/a.jsonl", pi_node_id("nowhere"), "/s/c.jsonl") == "no entry"
+        assert branch_failure("/s/gone.jsonl", leaf, "/s/c.jsonl") == "missing"
+        assert log_test_text("/s/a.jsonl")? == pi_test_text(3) && std.sys.Fs.list("/s")?.len() == 2
+    }
+}
+
+priv layer ShortReadFs(bytes_max: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.read_at(fd, at, std.num.min(len, bytes_max), mut into)?
+    }
+    ..
+}
+
+test "short reads give the same branch and an empty entry stays valid" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/a.jsonl", "${pi_test_text(3)}{}\n{\"id\":\"end\",\"parentId\":\"e17\"}")?
+        write_session_branch("/s/a.jsonl", pi_node_id("end"), "/new/whole.jsonl", "new", "/w", LOG_TEST_MS)?
+        for bytes_max in [1u64, 7, 300] {
+            provide { ShortReadFs(bytes_max) } {
+                write_session_branch("/s/a.jsonl", pi_node_id("end"), "/new/$bytes_max.jsonl", "new", "/w", LOG_TEST_MS)?
+            }
+            assert log_test_text("/new/$bytes_max.jsonl")? == log_test_text("/new/whole.jsonl")?
+        }
+        let out = std.bytes.Bytes.new()
+        let fields: Vec<BranchField> = [BranchField { name: "parentId", json: "null" }, BranchField { name: "id", json: "\"x\"" }]
+        push_branch_line(mut out, b"{}", mut fields)
+        assert out.to_str()? == "{\"parentId\":null,\"id\":\"x\"}\n"
+    }
+}
+
+priv layer ChangingFs(change_at: u64, path: str, text: str): std.sys.Fs needs { std.sys.Fs } {
+    let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let read = reads.with { mut count =>
+            count += 1
+            count
+        }
+        if read == change_at {
+            let changed = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+            defer std.sys.close_quiet(move changed)
+            std.sys.Fs.truncate(changed, 0)?
+            let _ = std.sys.Fs.write_at(changed, 0, std.bytes.of_str(text))?
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "a file that is rewritten while it is copied gives no branch" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let source = pi_test_text(3)
+        for changed in [source.replace("tip", "top"), "short"] {
+            std.sys.write_text("/s/a.jsonl", source)?
+            provide { ChangingFs(2, "/s/a.jsonl", changed.clone()) } {
+                assert branch_failure("/s/a.jsonl", pi_node_id("e17"), "/s/b.jsonl") == "busy"
+            }
+            assert std.sys.Fs.list("/s")?.len() == 1
+        }
+    }
+}
+
+test "a file that another app holds can be branched and unsaved messages follow" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/a.jsonl", pi_test_text(3))?
+        let found = read_log("/s/a.jsonl")?
+        let other = SessionLog.open(found.log)?
+        defer SessionLog.close(move other)
+        let count = found.session.messages.len()
+        found.session.messages.truncate(count - 1)
+        found.session.record_user_message("not saved yet", LOG_TEST_MS)
+        found.session.total_input_tokens += 100
+        found.session.record_compaction("the summary", 0, 9, LOG_TEST_MS)
+        assert found.log.leaf_of(found.session) == found.session.messages[count - 2].id
+        write_session_branch("/s/a.jsonl", found.log.leaf_of(found.session), "/s/b.jsonl", "new", "/w", LOG_TEST_MS)?
+        let path_tokens = read_log("/s/b.jsonl")?.session.total_input_tokens
+        found.log.save_rest("/s/b.jsonl", found.session, LOG_TEST_MS)?
+        let back = read_log("/s/b.jsonl")?
+        assert back.session.messages.len() == count && back.session.leaf() == found.session.leaf()
+        assert back.session.messages[count - 1].content.text() == "not saved yet" && back.session.total_input_tokens == path_tokens + 100
+        assert log_test_text("/s/a.jsonl")? == pi_test_text(3) && other.file_log().leaf_of(found.session) == found.session.messages[count - 2].id
+    }
+}

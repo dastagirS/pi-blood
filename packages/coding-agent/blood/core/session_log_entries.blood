@@ -1,0 +1,141 @@
+namespace pi_coding_core
+
+priv struct EntryLine {
+    id: str
+    piece: tui_utils.TextPiece
+    sum: u64
+}
+
+/// The entries of a `.jsonl` session as extensions see them. It remembers how far the file was read, so that later calls read only what was added.
+pub struct LogEntries {
+    priv path: str = ""
+    priv next: u64 = 0
+    priv readings: u64 = 0
+    priv line_count: u64 = 0
+    priv ids: PiImport = PiImport {}
+    priv lines: Vec<EntryLine> = Vec.new<EntryLine>()
+    priv positions: Map<str, u64> = Map.new<str, u64>()
+}
+
+pub fn LogEntries.new() -> LogEntries {
+    LogEntries {}
+}
+
+/// What the file holds now, whether or not the open session has more.
+pub fn SessionLog.file_place(log: view SessionLog) -> LogPlace {
+    LogPlace { path: log.path.clone(), end: log.end, leaf: log.leaf }
+}
+
+/// What the file held when it was read.
+pub fn FileLog.file_place(log: view FileLog) -> LogPlace {
+    LogPlace { path: log.path.clone(), end: log.end, leaf: log.leaf }
+}
+
+pub fn FileLog.written_id(log: view FileLog, id: u64) -> str {
+    log.names.lookup(id) ?? pi_entry_id(id)
+}
+
+/// The number of the current entry, or 0 at the very start.
+pub fn LogPlace.current_leaf(place: view LogPlace) -> u64 {
+    place.leaf
+}
+
+/// The field of an entry that is read only when it is asked for.
+priv fn lazy_field(kind: str) -> str {
+    match kind {
+        "message" => "message",
+        "custom_message" => "content",
+        _ => "",
+    }
+}
+
+priv fn entry_json(line: [u8], outline: [u8], id: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(outline)
+    let kind = pi_text(c, "type")
+    let parent = pi_text(c, "parentId")
+    let lazy = lazy_field(kind)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":")
+    std.json.push_str(mut out, kind)
+    pi_push_str(mut out, "id", id)
+    if parent.is_empty() { out.push_str(",\"parentId\":null") } else { pi_push_str(mut out, "parentId", parent) }
+    pi_push_fields(mut out, if lazy.is_empty() { std.json.Cursor.new(line) } else { c }, ["type", "id", "parentId", "lazy", "place", lazy.clone()])?
+    if !lazy.is_empty() {
+        out.push_str(",\"lazy\":[\"$lazy\"]")
+        pi_push_str(mut out, "place", id)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Turns to the file at `place`. Returns a name that stays the same as long as entries that were given out are still counted.
+pub fn LogEntries.follow(mut entries: LogEntries, place: view LogPlace) -> str {
+    if entries.path != place.path || place.end < entries.next {
+        entries = LogEntries { path: place.path.clone(), readings: entries.readings + 1 }
+    }
+    "${entries.readings}:${entries.path}"
+}
+
+/// Notes a new line of the file. Returns its entry, or nothing when it holds none.
+priv fn LogEntries.note(mut entries: LogEntries, line: [u8], offset: u64) -> Option<str> {
+    let part = scan_line(line)?
+    entries.line_count += 1
+    let c = std.json.Cursor.new(part.outlines.view_of())
+    if pi_text(c, "type") == "session" { return Option.None }
+    let id = pi_text(c, "id")
+    if id.is_empty() { id = PiImport.new_id(mut entries.ids, entries.line_count) }
+    let json = entry_json(line, part.outlines.view_of(), id) catch { std.json.Bad { .. } => return Option.None }
+    entries.positions.insert(id.clone(), entries.lines.len())
+    entries.lines.push(EntryLine { id, piece: tui_utils.TextPiece { offset, length: line.len }, sum: std.hash.xxh64(line, 0) })
+    Option.Some(json)
+}
+
+/// The entries after the first `known` ones as JSON, each with the id it has in the file. A message comes without its content: `lazy` names the field and `place` is what `messages` takes.
+pub fn LogEntries.after(mut entries: LogEntries, place: view LogPlace, known: u64) -> Vec<str> needs { std.sys.Fs } fails { SessionError } {
+    let _ = entries.follow(place)
+    let found: Vec<str> = []
+    if known >= entries.lines.len() && entries.next == place.end { return found }
+    let fd = pi_open(place.path)?
+    defer std.sys.close_quiet(move fd)
+    let size = pi_stat(fd, place.path)?.len
+    if size < place.end { fail SessionError.Damaged { at: size } }
+    for index in std.num.min<u64>(known, entries.lines.len())..entries.lines.len() {
+        let line = read_file_piece(fd, place.path, entries.lines[index].piece, entries.lines[index].sum)?
+        let .Some(part) = scan_line(line.view_of()) else { fail SessionError.InvalidEntry }
+        found.push(entry_json(line.view_of(), part.outlines.view_of(), entries.lines[index].id) catch { std.json.Bad { .. } => fail SessionError.InvalidEntry })
+    }
+    let window = PiLineWindow { offset: entries.next }
+    if entries.next == 0 { entries.ids.session_id = log_tree_header(fd, place.path, place.end, mut window)?.id.clone() }
+    while pi_window_next(fd, place.path, place.end, mut window)? {
+        let offset = window.offset - window.buffer.len() + window.start
+        let json = entries.note(window.buffer.view_range(window.start, window.line_end), offset)
+        entries.next = offset + window.next
+        if json is .Some(entry) && entries.lines.len() > known { found.push(entry.clone()) }
+    }
+    entries.next = place.end
+    found
+}
+
+/// The content of the entries `ids` as JSON, in order. The first one always comes; the others stop at `bytes_max`.
+pub fn LogEntries.messages(mut entries: LogEntries, place: view LogPlace, ids: [str], bytes_max: u64) -> Vec<str> needs { std.sys.Fs } fails { SessionError } {
+    let _ = entries.after(place, std.u64.MAX)?
+    let fd = pi_open(place.path)?
+    defer std.sys.close_quiet(move fd)
+    let found: Vec<str> = []
+    let size: u64 = 0
+    for id in ids {
+        if size >= bytes_max { break }
+        let .Some(position) = entries.positions.lookup(id) else { fail SessionError.NotInSession { id: pi_node_id(id) } }
+        let line = read_file_piece(fd, place.path, entries.lines[position].piece, entries.lines[position].sum)?
+        let c = std.json.Cursor.new(line.view_of())
+        let out = std.bytes.Bytes.new()
+        if pi_part(c, lazy_field(pi_text(c, "type"))) is .Some(field) {
+            pi_push_raw(mut out, field.raw() catch { std.json.Bad { .. } => fail SessionError.InvalidEntry })
+        } else {
+            out.push_str("null")
+        }
+        size += out.len()
+        found.push(out.into_str_lossy())
+    }
+    found
+}

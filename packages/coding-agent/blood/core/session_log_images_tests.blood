@@ -1,0 +1,145 @@
+namespace pi_coding_core
+
+priv const LOG_IMAGE_TEXT: str = "\u{89}PNG a picture that is only text"
+
+priv fn write_beside(path: str, offset: u64, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, offset, std.bytes.of_str(text))?
+}
+
+priv fn cut_file(path: str, length: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, length)?
+}
+
+priv fn image_problem(log: view FileLog, blob_id: u64) -> str needs { std.sys.Fs } {
+    try {
+        let _ = log.read_image(blob_id)?
+        "read"
+    } catch {
+        SessionError.Damaged { .. } => "damaged",
+        SessionError.NotFound => "missing",
+        error => error.message(),
+    }
+}
+
+test "an image of a session file is read from its place and a changed file is an error" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let path = "/s/a.jsonl"
+        for ending in ["", "{\"type\":\"message\",\"id\":\"zz\",\"mess"] {
+            let original = "${pi_test_text(3)}$ending"
+            std.sys.write_text(path, original)?
+            let found = read_log(path)?
+            let blob_id = found.session.messages[2].images[0].blob_id
+            assert found.log.read_image(blob_id)? == std.enc.base64_decode_vec(std.bytes.of_str(PI_TEST_PNG), std.enc.Base64.Standard)?
+            let offset = found.images[0].place.offset
+            write_beside(path, offset + 40, "AAAA")?
+            assert image_problem(found.log, blob_id) == "damaged"
+            cut_file(path, offset + 50)?
+            assert image_problem(found.log, blob_id) == "damaged"
+            std.sys.Fs.remove(path)?
+            assert image_problem(found.log, blob_id) == "missing"
+        }
+    }
+}
+
+test "the images of an edited message are the ones of the edit" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let edit = "{\"type\":\"context_edit\",\"id\":\"e18\",\"parentId\":\"e17\",\"timestamp\":\"$PI_TEST_TIME\",\"targetId\":\"e4\",\"replacement\":{\"content\":[{\"type\":\"text\",\"text\":\"a new text\"},{\"type\":\"image\",\"data\":\"AAECAw==\",\"mimeType\":\"image/png\"}]}}\n"
+        std.sys.write_text("/s/a.jsonl", "${pi_test_text(3)}$edit")?
+        let found = read_log("/s/a.jsonl")?
+        assert found.session.messages[2].content.text() == "a new text"
+        assert found.log.read_image(found.session.messages[2].images[0].blob_id)? == [0u8, 1, 2, 3]
+    }
+}
+
+test "an image survives a failed save, is freed after a good one and stays readable" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let path = "/s/a.jsonl"
+        let bytes = std.bytes.of_str(LOG_IMAGE_TEXT)
+        let session = log_test_session()
+        let log = SessionLog.create(path, session, LOG_TEST_MS)?
+        defer SessionLog.close(move log)
+        let image = log.add_image("image/png", bytes)?
+        session.record_user_message_with_images("look", [image.clone(), image.clone()], LOG_TEST_MS)
+        let size = std.sys.Fs.stat(path)?.len
+        write_beside(path, size, "x")?
+        assert log_save_result(mut log, session) == "busy"
+        assert log.images.waiting.len() == 1 && log.read_image(image.blob_id)? == bytes
+        cut_file(path, size)?
+        assert log_save_result(mut log, session) == "saved"
+        assert log.images.waiting.is_empty() && log.images.waiting_bytes == 0
+        assert log.read_image(image.blob_id)? == bytes
+        let again = log.add_image("image/png", bytes)?
+        assert again == image
+        session.record_user_message_with_images("again", [again], LOG_TEST_MS)
+        assert log_save_result(mut log, session) == "saved"
+        assert log.images.waiting.is_empty() && log.read_image(image.blob_id)? == bytes
+        let back = read_log(path)?
+        assert [message.images.len() for message in back.session.messages] == [2u64, 1]
+        for message in back.session.messages {
+            for stored in message.images { assert back.log.read_image(stored.blob_id)? == bytes }
+        }
+    }
+}
+
+test "waiting images are bounded and one that no message shows can be dropped" {
+    let images = LogImages.new()
+    let session = log_test_session()
+    let bytes = std.bytes.of_str(LOG_IMAGE_TEXT)
+    let kept = images.add("image/png", bytes)?
+    let unused = images.add("image/png", b"another one")?
+    session.record_user_message_with_images("look", [kept.clone()], LOG_TEST_MS)
+    images.forget_unused(kept.blob_id, session)
+    images.forget_unused(unused.blob_id, session)
+    assert images.has(kept.blob_id) && !images.has(unused.blob_id)
+    images.waiting_bytes = WAITING_IMAGES_BYTES_MAX
+    let refused = try {
+        let _ = images.add("image/png", b"one too many")?
+        false
+    } catch {
+        SessionError.TooLarge { .. } => true,
+        _ => false,
+    }
+    assert refused && images.waiting.len() == 1
+}
+
+test "a reply that was left out stays left out and the next message follows the edit" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let path = "/s/a.jsonl"
+        let session = log_test_session()
+        let log = SessionLog.create(path, session, LOG_TEST_MS)?
+        defer SessionLog.close(move log)
+        session.record_user_message("go", LOG_TEST_MS)
+        let _ = session.record_assistant_result(log_test_reply("half"), LOG_TEST_MS)
+        let _ = log.save(session, LOG_TEST_MS)?
+        session.messages[1].is_omitted = true
+        assert !log.has_saved(session)
+        let size = std.sys.Fs.stat(path)?.len
+        write_beside(path, size, "x")?
+        assert log_save_result(mut log, session) == "busy" && !log.has_saved(session)
+        cut_file(path, size)?
+        assert log.save(session, LOG_TEST_MS)? > 0 && log.has_saved(session)
+        assert log.save(session, LOG_TEST_MS)? == 0
+        let edit_id = log.written_id(log.current_leaf())
+        let _ = session.record_assistant_result(log_test_reply("whole"), LOG_TEST_MS)
+        let _ = log.save(session, LOG_TEST_MS)?
+        let lines = log_test_text(path)?.lines()
+        let edit = lines[lines.len() - 2].clone()
+        assert edit.starts_with("{\"type\":\"context_edit\",\"id\":\"$edit_id\",\"parentId\":\"${log.written_id(session.messages[1].id)}\"")
+        assert edit.ends_with(",\"targetId\":\"${log.written_id(session.messages[1].id)}\",\"replacement\":null}")
+        assert lines[lines.len() - 1].contains("\"parentId\":\"$edit_id\"")
+        let back = read_log(path)?
+        assert [message.is_omitted for message in back.session.messages] == [false, true, false]
+        let other = SessionLog.create("/s/b.jsonl", session, LOG_TEST_MS)?
+        defer SessionLog.close(move other)
+        let _ = other.save(session, LOG_TEST_MS)?
+        assert [message.is_omitted for message in read_log("/s/b.jsonl")?.session.messages] == [false, true, false]
+    }
+}

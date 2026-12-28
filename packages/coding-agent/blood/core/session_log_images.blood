@@ -1,0 +1,142 @@
+namespace pi_coding_core
+
+priv const WAITING_IMAGES_BYTES_MAX: u64 = 134_217_728
+
+/// The images of a `.jsonl` session. Those in its file are known by their place, new ones wait here as base64 until a message with them is saved.
+pub struct LogImages {
+    priv places: Map<u64, FileImage> = Map.new<u64, FileImage>()
+    priv waiting: Map<u64, std.bytes.Bytes> = Map.new<u64, std.bytes.Bytes>()
+    priv waiting_bytes: u64 = 0
+}
+
+pub fn LogImages.new() -> LogImages {
+    LogImages {}
+}
+
+pub fn LogImages.of_file(found: view Vec<FileImage>) -> LogImages {
+    let images = LogImages {}
+    for index in 0..found.len() { images.places.insert(found[index].blob_id, found[index]) }
+    images
+}
+
+pub fn LogImages.add_places(mut images: LogImages, found: view LogImages) {
+    for image in found.places.values_view() { images.places.insert(image.blob_id, image) }
+}
+
+pub fn LogImages.has(images: view LogImages, blob_id: u64) -> bool {
+    images.waiting.contains(blob_id) || images.places.contains(blob_id)
+}
+
+pub fn LogImages.keep(mut images: LogImages, blob_id: u64, move data: std.bytes.Bytes) fails { SessionError } {
+    if images.waiting.get_view(blob_id) is .Some(known) {
+        if !std.bytes.eq(known.view_of(), data.view_of()) { fail SessionError.ImageConflict { blob_id } }
+        return
+    }
+    let size = images.waiting_bytes + data.len()
+    if size > WAITING_IMAGES_BYTES_MAX { fail SessionError.TooLarge { size, limit: WAITING_IMAGES_BYTES_MAX } }
+    images.waiting_bytes = size
+    images.waiting.insert(blob_id, data)
+}
+
+priv fn LogImages.drop_waiting(mut images: LogImages, blob_id: u64) {
+    if images.waiting.remove(blob_id) is .Some(data) { images.waiting_bytes -= data.len() }
+}
+
+/// Keeps an image until a message with it is saved.
+pub fn LogImages.add(mut images: LogImages, mime_type: str, bytes: [u8]) -> ImageRef fails { SessionError } {
+    if !is_mime_type(mime_type) { fail SessionError.InvalidMimeType }
+    if bytes.len > MAX_IMAGE_BYTES { fail SessionError.TooLarge { size: bytes.len, limit: MAX_IMAGE_BYTES } }
+    let blob_id = nonzero_id(std.hash.blake3(bytes))
+    let length = std.enc.base64_encoded_len(bytes.len, std.enc.Base64.Standard)
+    let data = std.bytes.Bytes.zeroed(length)
+    let _ = std.enc.base64_encode_into(bytes, std.enc.Base64.Standard, mut data.slice_mut(0, length))
+    images.keep(blob_id, move data)?
+    let size = image_size(bytes)
+    ImageRef { blob_id, mime_type: mime_type.clone(), width: size.width, height: size.height, byte_length: bytes.len }
+}
+
+/// Frees an image that no message of `session` outside `saved` shows.
+priv fn LogImages.forget(mut images: LogImages, blob_id: u64, session: view AgentSession, saved: view Set<u64>) {
+    for message in session.messages {
+        if saved.contains(message.id) { continue }
+        for image in message.images {
+            if image.blob_id == blob_id { return }
+        }
+    }
+    images.drop_waiting(blob_id)
+}
+
+/// Frees an image of a session without a file that no message shows.
+pub fn LogImages.forget_unused(mut images: LogImages, blob_id: u64, session: view AgentSession) {
+    images.forget(blob_id, session, Set.new<u64>())
+}
+
+/// Notes where images were saved and frees their waiting copies.
+pub fn LogImages.settle(mut images: LogImages, saved: view Vec<FileImage>) {
+    for index in 0..saved.len() {
+        images.places.insert(saved[index].blob_id, saved[index])
+        images.drop_waiting(saved[index].blob_id)
+    }
+}
+
+/// The base64 text of an image, read from the file at `path` when it is not waiting. Fails when the file no longer has what was read or written there.
+pub fn LogImages.data(images: view LogImages, path: str, blob_id: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { SessionError } {
+    if images.waiting.get_view(blob_id) is .Some(data) { return data.to_owned() }
+    let .Some(image) = images.places.lookup(blob_id) else { fail SessionError.NotInSession { id: blob_id } }
+    let limit = std.enc.base64_encoded_len(MAX_IMAGE_BYTES, std.enc.Base64.Standard)
+    if image.place.length > limit { fail SessionError.TooLarge { size: image.place.length, limit } }
+    let fd = pi_open(path)?
+    defer std.sys.close_quiet(move fd)
+    read_file_piece(fd, path, image.place, image.sum)?
+}
+
+/// Reads a piece of a file and compares it with the checksum it had before.
+priv fn read_file_piece(fd: view std.os.Fd, path: str, piece: tui_utils.TextPiece, sum: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { SessionError } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < piece.length {
+        let got = std.sys.Fs.read_at(fd, piece.offset + data.len(), piece.length - data.len(), mut data) catch {
+            std.sys.IoError { kind, .. } => fail io_failure(path, kind),
+        }
+        if got == 0 { fail SessionError.Damaged { at: piece.offset } }
+    }
+    if std.hash.xxh64(data.view_of(), 0) != sum { fail SessionError.Damaged { at: piece.offset } }
+    data
+}
+
+/// The bytes of one image.
+pub fn LogImages.read(images: view LogImages, path: str, blob_id: u64) -> Vec<u8> needs { std.sys.Fs } fails { SessionError } {
+    let data = images.data(path, blob_id)?
+    std.enc.base64_decode_vec(data.view_of(), std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => fail SessionError.Damaged { at: if images.places.lookup(blob_id) is .Some(image) { image.place.offset } else { 0 } },
+    }
+}
+
+pub fn FileLog.read_image(log: view FileLog, blob_id: u64) -> Vec<u8> needs { std.sys.Fs } fails { SessionError } {
+    log.images.read(log.path, blob_id)?
+}
+
+pub fn SessionLog.read_image(log: view SessionLog, blob_id: u64) -> Vec<u8> needs { std.sys.Fs } fails { SessionError } {
+    log.images.read(log.path, blob_id)?
+}
+
+/// Keeps an image until the message that shows it is saved.
+pub fn SessionLog.add_image(mut log: SessionLog, mime_type: str, bytes: [u8]) -> ImageRef fails { SessionError } {
+    log.images.add(mime_type, bytes)?
+}
+
+/// Takes over images that were added before the session had a file.
+pub fn SessionLog.take_images(mut log: SessionLog, move images: LogImages) {
+    log.images = images
+}
+
+/// Frees an image that no unsaved message of `session` shows.
+pub fn SessionLog.forget_image(mut log: SessionLog, blob_id: u64, session: view AgentSession) {
+    log.images.forget(blob_id, session, log.known)
+}
+
+/// Writes the base64 text of an image to `out` and notes where it will lie in the file.
+pub fn SessionLog.push_image_data(mut log: SessionLog, blob_id: u64) needs { std.sys.Fs } fails { SessionError } {
+    let data = log.images.data(log.path, blob_id)?
+    log.added_images.push(FileImage { blob_id, place: tui_utils.TextPiece { offset: log.end + log.out.len(), length: data.len() }, sum: std.hash.xxh64(data.view_of(), 0) })
+    log.out.push_bytes(data.view_of())
+}

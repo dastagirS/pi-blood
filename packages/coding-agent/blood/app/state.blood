@@ -6,6 +6,7 @@ pub const MAX_FILE_ENTRIES: u64 = 512
 pub const MAX_FILE_SCAN_DEPTH: u64 = 5
 pub const MAX_UI_EVENTS_PER_PASS: u64 = 128
 pub const MAX_INPUT_EVENTS_PER_PASS: u64 = 1024
+pub const TEXT_LOAD_ROUNDS_MAX: u64 = 4
 pub const EVENT_POLL_INTERVAL_MS: u64 = 50
 pub const EVENT_DRAIN_MAX_MS: u64 = 1000
 pub const EVENT_DRAIN_IDLE_MS: u64 = 50
@@ -214,23 +215,6 @@ pub fn option_u64_setting(value: Option<u64>) -> str {
     }
 }
 
-pub fn ui_sessions(store: view pi_coding_core.SessionStore) -> Vec<pi_coding_ui.UiSessionOption> needs { std.sys.Fs } {
-    let summaries = store.list()
-    let out = Vec.new<pi_coding_ui.UiSessionOption>()
-    let index: u64 = 0
-    while index < summaries.len() {
-        let item = summaries[index].clone()
-        let label = if item.title.len() > 0 { item.title.clone() } else { item.id.clone() }
-        out.push(pi_coding_ui.UiSessionOption {
-            id: item.id.clone(),
-            label,
-            description: "${item.id} · ${item.message_count} messages · ${item.model_id}",
-        })
-        index += 1
-    }
-    out
-}
-
 pub fn CodingApp.set_activity(mut app: CodingApp, label: str, now_ms: u64) {
     app.activity = if label.len() > 0 { label.clone() } else { WORKING_ACTIVITY.clone() }
     app.ui.set_busy(app.busy, app.activity.clone(), now_ms)
@@ -320,6 +304,17 @@ pub fn unique_session_id(store: view pi_coding_core.SessionStore, seed: u64) -> 
 }
 
 pub fn CodingApp.reset_to_new_session(mut app: CodingApp, now_ms: u64, save_previous: bool) needs { std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let created_ms = unix_ms()
+    let log_id = ""
+    if !app.config.uses_old_sessions {
+        match new_log_id(created_ms) {
+            Result.Ok(id) => { log_id = id.clone() },
+            Result.Err(reason) => {
+                app.ui.add_error_message("Could not start a new session: ${reason}")
+                return
+            },
+        }
+    }
     app.stop_shell()
     if save_previous {
         app.persist_session()
@@ -332,14 +327,17 @@ pub fn CodingApp.reset_to_new_session(mut app: CodingApp, now_ms: u64, save_prev
     if app.session_folder.directory.len() > 0 {
         app.use_session_folder()
     }
-    let session_id = unique_session_id(app.store, now_ms + 1)
-    let session = pi_coding_core.AgentSession.new(
-        session_id,
-        app.config.workspace_root,
-        app.config.provider.model,
-        app.config.system_prompt,
-        now_ms,
-    )
+    let session = if log_id.is_empty() {
+        pi_coding_core.AgentSession.new(
+            unique_session_id(app.store, now_ms + 1),
+            app.config.workspace_root,
+            app.config.provider.model,
+            app.config.system_prompt,
+            now_ms,
+        )
+    } else {
+        app.new_log_session(log_id, "", created_ms, now_ms)
+    }
     app.ui.clear_transcript()
     app.session.release_text()
     app.session = session
@@ -363,6 +361,7 @@ pub fn CodingApp.rebuild_transcript(mut app: CodingApp, shows_live_compaction: b
     let last_assistant: Option<u64> = Option.None
     let last_user: Option<u64> = Option.None
     let compaction_count = app.session.compactions.len()
+    app.ui.begin_transcript_batch()
     let first_shown = pi_coding_core.first_kept_index(messages, app.session.compactions)
     if first_shown.is_some() {
         app.show_compaction(shows_live_compaction)
@@ -431,16 +430,16 @@ pub fn CodingApp.rebuild_transcript(mut app: CodingApp, shows_live_compaction: b
     if compaction_count > 0 && !shows_live_compaction {
         app.ui.show_status("Session compacted ${if compaction_count == 1 { "1 time" } else { "$compaction_count times" }}")
     }
+    app.ui.end_transcript_batch()
 }
 
-pub fn CodingApp.load_session_by_id(mut app: CodingApp, id: str, now_ms: u64) needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn CodingApp.load_session_by_id(mut app: CodingApp, id: str, now_ms: u64) needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if app.holds_session(id) {
-        app.ui.close_overlay()
-        app.ui.focus_editor()
-        app.ui.flash("This session is already open", now_ms)
+        app.show_already_open(now_ms)
         return
     }
-    if app.switch_session(id, now_ms) {
+    let is_loaded = if app.find_session_log(id) is .Some(path) { app.switch_to_log(path, now_ms) } else { app.switch_session(id, now_ms) }
+    if is_loaded {
         app.ui.flash("Loaded ${app.session.title}", now_ms)
     }
 }
@@ -520,8 +519,8 @@ pub fn CodingApp.show_help_overlay(mut app: CodingApp) {
     app.ui.show_help(ui_commands())
 }
 
-pub fn CodingApp.show_sessions_overlay(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs } {
-    let sessions = ui_sessions(app.store)
+pub fn CodingApp.show_sessions_overlay(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let sessions = app.saved_sessions()
     if sessions.len() == 0u64 {
         app.ui.flash("No saved sessions yet", now_ms)
     } else {

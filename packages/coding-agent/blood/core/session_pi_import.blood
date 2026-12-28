@@ -7,6 +7,7 @@ priv const PI_HEADER_BYTES_MAX: u64 = 1_048_576
 priv const PI_COPY_NAMES_MAX: u64 = 100
 priv const PI_ID_ATTEMPTS_MAX: u64 = 100
 priv const PI_SHORT_ID_DIGITS: u64 = 8
+priv const PI_SHORT_ID_MARK: u64 = 0x1_0000_0000
 priv const BRANCH_SUMMARY_PREFIX: str = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n"
 priv const BRANCH_SUMMARY_SUFFIX: str = "</summary>"
 priv const ENTRY_FIELDS: [str; 4] = ["type", "id", "parentId", "timestamp"]
@@ -43,6 +44,7 @@ pub struct PiCopy {
 priv struct PiLineWindow {
     offset: u64 = 0
     buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64 = 0
     line_end: u64 = 0
     next: u64 = 0
 }
@@ -104,8 +106,27 @@ priv struct PiFrame {
     choice: PiChoice = PiChoice {}
 }
 
+/// The number of an entry id. Ids of 8 and 16 hex digits can be turned back with `pi_entry_id`.
 priv fn pi_node_id(id: str) -> u64 {
+    if (id.len() == PI_SHORT_ID_DIGITS || id.len() == ID_HEX_DIGITS) && is_lower_hex(id) && session_id_from_hex(id) is .Some(number) {
+        if id.len() == PI_SHORT_ID_DIGITS { return PI_SHORT_ID_MARK | number }
+        if number >> 32 > 1 { return number }
+    }
     nonzero_id(std.hash.blake3(std.bytes.of_str("pi:${id}")))
+}
+
+priv fn is_lower_hex(text: str) -> bool {
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')) { return false }
+    }
+    true
+}
+
+/// The written id behind a number of `pi_node_id`, for ids of 8 and 16 hex digits.
+priv fn pi_entry_id(id: u64) -> str {
+    let digits = session_id_hex(id)
+    if id >> 32 == 1 { digits[PI_SHORT_ID_DIGITS..].clone() } else { digits }
 }
 
 priv fn pi_parse_time(text: str) -> u64 {
@@ -143,23 +164,26 @@ priv fn pi_object(mut out: std.bytes.Bytes, object: std.json.Cursor, left_out: [
 }
 
 priv fn pi_window_next(fd: view std.os.Fd, path: str, size: u64, mut w: PiLineWindow) -> bool needs { std.sys.Fs } fails { SessionError } {
-    if w.next > 0 {
-        w.buffer.consume(w.next)
-        w.next = 0
-    }
-    let searched: u64 = 0
+    w.start += w.next
+    w.next = 0
+    let searched = w.start
     while true {
         let found = std.bytes.find_byte(w.buffer.view_of(), searched, w.buffer.len(), '\n')
         if found < w.buffer.len() {
             w.line_end = found
-            w.next = found + 1
+            w.next = found + 1 - w.start
             return true
         }
         searched = w.buffer.len()
         if w.offset >= size {
             w.line_end = searched
-            w.next = searched
-            return searched > 0
+            w.next = searched - w.start
+            return searched > w.start
+        }
+        if w.start > 0 {
+            w.buffer.consume(w.start)
+            searched -= w.start
+            w.start = 0
         }
         if searched > PI_LINE_BYTES_MAX {
             fail SessionError.TooLarge { size: searched, limit: PI_LINE_BYTES_MAX }
@@ -204,7 +228,7 @@ priv fn pi_find_header(fd: view std.os.Fd, path: str, size: u64, mut w: PiLineWi
     let seen: u64 = 0
     while seen < PI_HEADER_BYTES_MAX && pi_window_next(fd, path, size, mut w)? {
         seen += w.next
-        let line = w.buffer.view_range(0, w.line_end)
+        let line = w.buffer.view_range(w.start, w.line_end)
         if pi_header_from_line(line) is .Some(header) {
             if header.version > PI_VERSION {
                 fail SessionError.UnsupportedVersion { version: header.version }
@@ -242,11 +266,12 @@ pub fn read_pi_header(path: str) -> PiHeader needs { std.sys.Fs } fails { Sessio
     let fd = pi_open(path)?
     defer std.sys.close_quiet(move fd)
     let stat = pi_stat(fd, path)?
-    let w = PiLineWindow {}
+    let head = read_pi_edge(fd, path, 0, std.num.min<u64>(stat.len, LIST_EDGE_BYTES))?
+    let w = PiLineWindow { offset: head.len(), buffer: head }
     pi_find_header(fd, path, stat.len, mut w)?
 }
 
-priv fn PiImport.new_id(mut x: PiImport, position: u64) -> str {
+pub fn PiImport.new_id(mut x: PiImport, position: u64) -> str {
     for attempt in 0..PI_ID_ATTEMPTS_MAX {
         let hash = std.hash.blake3(std.bytes.of_str("${x.session_id}:${position}:${attempt}"))
         let id = session_id_hex(nonzero_id(hash))[0..PI_SHORT_ID_DIGITS].clone()
@@ -257,7 +282,7 @@ priv fn PiImport.new_id(mut x: PiImport, position: u64) -> str {
     "${x.session_id}-${position}"
 }
 
-priv fn PiImport.add_usage(mut x: PiImport, usage: std.json.Cursor) -> pi_provider.TokenUsage {
+pub fn PiImport.add_usage(mut x: PiImport, usage: std.json.Cursor) -> pi_provider.TokenUsage {
     let cost = if pi_part(usage, "cost") is .Some(parts) { pi_number(parts, "total") } else { 0.0 }
     let own = pi_provider.TokenUsage {
         input_tokens: pi_number(usage, "input").to_u64(),
@@ -708,7 +733,7 @@ priv fn pi_convert(mut x: PiImport, mut w: SessionWriter, entry: view PiEntry, c
     }
 }
 
-priv fn PiImport.choice_after(mut x: PiImport, before: u64, choice: view PiChoice) -> u64 {
+pub fn PiImport.choice_after(mut x: PiImport, before: u64, choice: view PiChoice) -> u64 {
     if choice.model.len() == 0 && choice.level.len() == 0 {
         return before
     }
@@ -725,7 +750,7 @@ priv fn PiImport.choice_after(mut x: PiImport, before: u64, choice: view PiChoic
     x.choices.len() - 1
 }
 
-priv fn PiImport.parent_of(mut x: PiImport, parent: str) -> u64 {
+pub fn PiImport.parent_of(mut x: PiImport, parent: str) -> u64 {
     if parent.len() == 0 {
         return 0
     }
@@ -882,7 +907,7 @@ pub fn PiImportJob.step(mut job: PiImportJob, bytes_max: u64) -> bool needs { st
         }
         used += job.window.next
         job.bytes_read += job.window.next
-        let line = job.window.buffer.view_range(0, job.window.line_end)
+        let line = job.window.buffer.view_range(job.window.start, job.window.line_end)
         if pi_is_blank(line) {
             continue
         }

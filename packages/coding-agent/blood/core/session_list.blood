@@ -23,6 +23,14 @@ pub struct SessionListing {
     pub message_count: u64 = 0
     pub size: u64 = 0
     pub is_complete: bool = false
+    pub needs_name: bool = false
+}
+
+/// What a file is read for in the background when its ends do not show its latest name. No text is kept.
+priv struct NameScan {
+    window: PiLineWindow = PiLineWindow {}
+    name: str = ""
+    message_count: u64 = 0
 }
 
 pub struct SessionScan {
@@ -34,6 +42,7 @@ pub struct SessionScan {
     priv active_at_ms: u64 = 0
     priv own_at: u64 = 0
     priv found: SessionListing = SessionListing {}
+    priv names: NameScan = NameScan {}
 }
 
 pub fn list_session_files(directory: str) -> Vec<SessionFileRef> needs { std.sys.Fs } {
@@ -99,7 +108,10 @@ priv fn SessionScan.take_line(mut scan: SessionScan, line: [u8], keeps_text: boo
     let c = std.json.Cursor.new(line)
     let kind = pi_text(c, "type")
     if kind == "session_info" {
-        scan.found.name = pi_text(c, "name").trim()
+        if log_is_json(line) {
+            scan.found.name = pi_text(c, "name").trim()
+            scan.found.needs_name = false
+        }
         return
     }
     if kind != "message" {
@@ -152,7 +164,9 @@ priv fn read_pi_listing(path: str) -> SessionListing needs { std.sys.Fs } fails 
     let fd = pi_open(path)?
     defer std.sys.close_quiet(move fd)
     let stat = pi_stat(fd, path)?
-    let window = PiLineWindow {}
+    let is_small = stat.len <= 2 * LIST_EDGE_BYTES
+    let head = read_pi_edge(fd, path, 0, if is_small { stat.len } else { LIST_EDGE_BYTES })?
+    let window = PiLineWindow { buffer: head.clone(), offset: head.len() }
     let header = pi_find_header(fd, path, stat.len, mut window)?
     let scan = SessionScan {}
     scan.found = SessionListing {
@@ -163,13 +177,12 @@ priv fn read_pi_listing(path: str) -> SessionListing needs { std.sys.Fs } fails 
         parent_path: header.parent_path.clone(),
         size: stat.len,
     }
-    let is_small = stat.len <= 2 * LIST_EDGE_BYTES
-    let head = read_pi_edge(fd, path, 0, if is_small { stat.len } else { LIST_EDGE_BYTES })?
     scan.take_edge(head, 0)
     if is_small {
         scan.found.is_complete = true
     } else {
         scan.active_at_ms = 0
+        scan.found.needs_name = true
         let tail = read_pi_edge(fd, path, stat.len - LIST_EDGE_BYTES, LIST_EDGE_BYTES)?
         scan.take_edge(tail, std.bytes.find_byte(tail.view_of(), 0, tail.len(), '\n'))
         scan.found.message_count = 0
@@ -230,6 +243,7 @@ priv fn SessionScan.step_pi(mut scan: SessionScan, bytes_max: u64) needs { std.s
         if !pi_window_next(fd, path, size, mut window)? {
             scan.is_done = true
             scan.listing.is_complete = true
+            scan.listing.needs_name = false
             scan.listing.name = scan.found.name.clone()
             scan.listing.first_message = scan.found.first_message.clone()
             scan.listing.message_count = scan.found.message_count
@@ -238,8 +252,8 @@ priv fn SessionScan.step_pi(mut scan: SessionScan, bytes_max: u64) needs { std.s
             }
             return
         }
-        used += window.line_end + 1
-        scan.take_line(window.buffer.view_range(0, window.line_end), true)
+        used += window.next
+        scan.take_line(window.buffer.view_range(window.start, window.line_end), true)
         scan.window = window
     }
 }
@@ -284,4 +298,42 @@ pub fn SessionScan.step(mut scan: SessionScan, bytes_max: u64) needs { std.sys.F
     } catch {
         _ => { scan.is_done = true },
     }
+}
+
+/// Reads on in a file whose ends do not show its latest name. Returns whether the listing is complete now.
+pub fn SessionScan.step_name(mut scan: SessionScan, bytes_max: u64) -> bool needs { std.sys.Fs } {
+    let is_read: bool = try { scan.read_names(bytes_max)? } catch {
+        _ => {
+            scan.listing.needs_name = false
+            scan.names = NameScan {}
+            return false
+        },
+    }
+    if is_read {
+        let names = std.mem.replace(mut scan.names, NameScan {})
+        scan.listing.name = names.name
+        scan.listing.message_count = names.message_count
+        scan.listing.needs_name = false
+        scan.listing.is_complete = true
+    }
+    is_read
+}
+
+priv fn SessionScan.read_names(mut scan: SessionScan, bytes_max: u64) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let fd = pi_open(scan.listing.path)?
+    defer std.sys.close_quiet(move fd)
+    let used: u64 = 0
+    while used < bytes_max {
+        if !pi_window_next(fd, scan.listing.path, scan.listing.size, mut scan.names.window)? { return true }
+        let window: view PiLineWindow = scan.names.window
+        used += window.next
+        let line = window.buffer.view_range(window.start, window.line_end)
+        let kind = line_kind(line)
+        if kind == "message" {
+            scan.names.message_count += 1
+        } else if kind == "session_info" && log_is_json(line) {
+            scan.names.name = pi_text(std.json.Cursor.new(line), "name").trim()
+        }
+    }
+    false
 }

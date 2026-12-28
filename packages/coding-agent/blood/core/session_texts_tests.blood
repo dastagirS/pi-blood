@@ -1,0 +1,93 @@
+namespace pi_coding_core
+
+priv const TEXTS_TEST_COUNT: u64 = 200
+
+priv fn texts_test_file(marker: str) -> str {
+    let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"$PI_TEST_TIME\",\"cwd\":\"/w\"}\n"
+    for index in 0..TEXTS_TEST_COUNT {
+        let body = std.text.repeat("$marker $index \\n \\\"q\\\" \\u00e9 ✓ \\ud83d\\ude42 ", index % 9 + 2)
+        let gap = std.text.repeat("x", if index % 50 == 0 { TEXT_GAP_BYTES + 1 } else { 10 })
+        let content = if index % 2 == 0 { "\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"$body\"},{\"type\":\"text\",\"text\":\"second $body\"}]" } else { "\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"thought $body\"},{\"type\":\"text\",\"text\":\"plain $marker words $index, long enough\"}],\"stopReason\":\"stop\"" }
+        text.push("{\"type\":\"message\",\"id\":\"e$index\",\"parentId\":${if index == 0 { "null" } else { "\"e${index - 1}\"" }},\"gap\":\"$gap\",\"message\":{$content}}\n")
+    }
+    text
+}
+
+priv fn texts_or_failure(mut session: AgentSession) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try { "${session.read_texts([index for index in 0..session.messages.len()])?.len()}" } catch { tui_utils.TextReleased { .. } => "failed" }
+}
+
+priv layer LimitedReadsFs(reads_max: u64): std.sys.Fs needs { std.sys.Fs } {
+    let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let read = reads.with { mut count =>
+            count += 1
+            count
+        }
+        if read > reads_max { return 0 }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "all texts of a request are the ones that are read one by one, in few reads and without keeping them" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/a.jsonl", "${texts_test_file("word")}{\"type\":\"message\",\"id\":\"zz\",\"mess")?
+        let own = read_log("/s/a.jsonl")?
+        let chosen = [index for index in 0..own.session.messages.len()].filter { index => index % 7 != 3 }
+        let found: Vec<MessageText> = []
+        provide { LimitedReadsFs(8) } { found = own.session.read_texts(chosen)? }
+        let short: Vec<MessageText> = []
+        provide { ShortReadFs(700) } { short = own.session.read_texts(chosen)? }
+        assert found.len() == chosen.len() && short.len() == chosen.len()
+        for index in chosen { assert own.session.messages[index].content.file_request().is_some() }
+        for place in 0..chosen.len() {
+            own.session.load_message(chosen[place])
+            let message: view ConversationMessage = own.session.messages[chosen[place]]
+            assert found[place].content == message.content.required_text()? && found[place].thinking == message.thinking.required_text()?
+            assert short[place].content == found[place].content && short[place].thinking == found[place].thinking
+        }
+        assert found[0].content.contains("é ✓ 🙂") && found[0].content.contains("\nsecond word 0")
+        own.session.record_user_message("said now and long enough to be stored", LOG_TEST_MS)
+        assert texts_or_failure(mut own.session) == "${TEXTS_TEST_COUNT + 1}"
+    }
+}
+
+test "one changed text, a shorter file or a removed file fails every request" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let whole = texts_test_file("word")
+        for changed in ["", whole.replace("plain word words 151,", "plain word sword 151,"), whole[0..whole.len() / 2].clone()] {
+            std.sys.write_text("/s/a.jsonl", whole)?
+            let own = read_log("/s/a.jsonl")?
+            if changed.is_empty() { std.sys.Fs.remove("/s/a.jsonl")? } else { std.sys.write_text("/s/a.jsonl", changed)? }
+            assert texts_or_failure(mut own.session) == "failed" && texts_or_failure(mut own.session) == "failed"
+        }
+    }
+}
+
+test "a fork writes the same file as a branch and none when its source changed" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let source = "${pi_test_text(3)}{\"type\":\"message\",\"id\":\"zz\",\"mess"
+        std.sys.write_text("/s/a.jsonl", source)?
+        for prompt in list_session_prompts("/s/a.jsonl", 800)? {
+            let fork = read_session_fork("/s/a.jsonl", prompt.id)?
+            assert fork.prompt.parent == prompt.parent && fork.prompt.has_history == prompt.has_history
+            fork.write("/s/a.jsonl", "/new/fork.jsonl", "new", "/w", LOG_TEST_MS)?
+            write_session_branch("/s/a.jsonl", prompt.parent, "/new/branch.jsonl", "new", "/w", LOG_TEST_MS)?
+            assert log_test_text("/new/fork.jsonl")? == log_test_text("/new/branch.jsonl")?
+            for name in ["fork", "branch"] { std.sys.Fs.remove("/new/$name.jsonl")? }
+        }
+        let prompts = list_session_prompts("/s/a.jsonl", 800)?
+        let late = read_session_fork("/s/a.jsonl", prompts[prompts.len() - 1].id)?
+        std.sys.write_text("/s/a.jsonl", source.replace("first question", "other question"))?
+        let refused: bool = try {
+            late.write("/s/a.jsonl", "/new/late.jsonl", "new", "/w", LOG_TEST_MS)?
+            false
+        } catch { SessionError.Busy => true, _ => false }
+        assert refused && std.sys.Fs.list("/new")?.is_empty()
+    }
+}

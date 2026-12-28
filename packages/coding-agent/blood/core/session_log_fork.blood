@@ -1,0 +1,86 @@
+namespace pi_coding_core
+
+priv const COPY_NAMES_MAX: u64 = 10_000
+
+/// Refuses what was copied when the file was cut or rewritten meanwhile. Entries added at its end do no harm.
+priv fn check_copied(source: view std.os.Fd, path: str, before: std.sys.Stat) needs { std.sys.Fs } fails { SessionError } {
+    let now = pi_stat(source, path)?
+    if now.len < before.len || (now.len == before.len && now.modified.ns != before.modified.ns) { fail SessionError.Busy }
+}
+
+/// Copies the full history of a session, with every branch, into the new file `target_path`. The source is only read.
+pub fn fork_session_file(source_path: str, target_path: str, id: str, workspace_root: str, created_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    let source = pi_open(source_path)?
+    defer std.sys.close_quiet(move source)
+    let before = pi_stat(source, source_path)?
+    let window = PiLineWindow {}
+    let header = pi_find_header(source, source_path, before.len, mut window)?
+    store_prepare(SessionStore.with_format(std.path.parent(target_path) ?? "", SessionFormat.Jsonl))?
+    let target = staged_log(target_path, SESSION_FILE_MODE)?
+    errdefer StagedLog.discard(move target)
+    target.out = log_header(id, workspace_root, source_path, created_ms)
+    copy_entries(source, source_path, before.len, header, mut window, mut target, false)?
+    check_copied(source, source_path, before)?
+    log_publish(target.path, target_path)?
+    StagedLog.close(move target)
+}
+
+priv fn numbered_name(name: str, number: u64) -> str {
+    if number == 0 { return name.clone() }
+    let dot = std.text.rfind(name, ".") catch { std.NotFound => 0 }
+    if dot == 0 { "$name-$number" } else { "${name[..dot]}-$number${name[dot..]}" }
+}
+
+/// Gives a staged file the first free name in `directory`: `name`, then the ones with -1, -2 and so on.
+priv fn publish_numbered(staged: str, directory: str, name: str) -> str needs { std.sys.Fs } fails { SessionError } {
+    for number in 0..COPY_NAMES_MAX {
+        let path = std.path.join(directory, numbered_name(name, number))
+        log_publish(staged, path) catch {
+            SessionError.AlreadyExists => continue,
+            error => fail error,
+        }
+        return path
+    }
+    fail SessionError.AlreadyExists
+}
+
+/// Copies a session file byte for byte into `directory` and returns the path of the copy.
+pub fn import_session_file(source_path: str, directory: str) -> str needs { std.sys.Fs } fails { SessionError } {
+    let source = pi_open(source_path)?
+    defer std.sys.close_quiet(move source)
+    let before = pi_stat(source, source_path)?
+    let name = std.path.file_name(source_path) catch { std.NotFound => fail SessionError.NotFound }
+    store_prepare(SessionStore.with_format(directory, SessionFormat.Jsonl))?
+    let target = staged_log(std.path.join(directory, name), SESSION_FILE_MODE)?
+    errdefer StagedLog.discard(move target)
+    while target.end < before.len {
+        let got = std.sys.Fs.read_at(source, target.end, std.num.min(BATCH_BYTES, before.len - target.end), mut target.out) catch {
+            std.sys.IoError { kind, .. } => fail io_failure(source_path, kind),
+        }
+        if got == 0 { fail SessionError.Busy }
+        flush_staged(mut target)?
+    }
+    check_copied(source, source_path, before)?
+    let path = publish_numbered(target.path, directory, name)?
+    StagedLog.close(move target)
+    path
+}
+
+priv fn hold_unused(path: str) -> std.os.Fd needs { std.sys.Fs } fails { SessionError } {
+    let fd = pi_open(path)?
+    errdefer std.sys.close_quiet(move fd)
+    log_lock(fd, path)?
+    fd
+}
+
+/// Fails with `Busy` while another app holds the session file.
+pub fn check_session_file_unused(path: str) needs { std.sys.Fs } fails { SessionError } {
+    std.sys.close_quiet(move hold_unused(path)?)
+}
+
+/// Removes a session file that no other app holds.
+pub fn delete_session_file(path: str) needs { std.sys.Fs } fails { SessionError } {
+    let fd = hold_unused(path)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+}

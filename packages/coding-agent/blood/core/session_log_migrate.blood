@@ -1,0 +1,148 @@
+namespace pi_coding_core
+
+priv const FILE_MODE_BITS: u32 = 0o777
+priv const OLD_KEPT_FIELD: str = "firstKeptEntryIndex"
+
+/// A session file that is written next to its place and gets its name only when it is whole.
+priv linear struct StagedLog {
+    fd: std.os.Fd
+    path: str
+    end: u64
+    out: std.bytes.Bytes
+}
+
+priv fn staged_log(target_path: str, mode: u32) -> StagedLog needs { std.sys.Fs } fails { SessionError } {
+    let (process, seed) = std.sys.Fs.temp_seed(target_path)
+    let staged = "$target_path.$process-$seed$STAGED_SUFFIX"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), std.sys.OpenHow.ReadWriteCreateNew, mode) catch { std.sys.IoError { kind, .. } => fail io_failure(staged, kind) }
+    StagedLog { fd: move fd, path: staged, end: 0, out: std.bytes.Bytes.new() }
+}
+
+priv fn flush_staged(mut log: StagedLog) needs { std.sys.Fs } fails { SessionError } {
+    flush_branch(log.fd, log.path, mut log.out, mut log.end)?
+}
+
+pub fn StagedLog.close(move log: StagedLog) needs { std.sys.Fs } {
+    let StagedLog { fd, .. } = move log
+    std.sys.close_quiet(move fd)
+}
+
+pub fn StagedLog.discard(move log: StagedLog) needs { std.sys.Fs } {
+    std.sys.Fs.remove(log.path) catch { std.sys.IoError { .. } => () }
+    StagedLog.close(move log)
+}
+
+/// The line without the field `name`.
+priv fn without_field(line: [u8], name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(line.len)
+    out.push_byte('{')
+    let at = blank_end(line, 0) + 1
+    while at < line.len {
+        at = blank_end(line, at)
+        if at >= line.len || line[at] == '}' { break }
+        if line[at] == ',' {
+            at += 1
+            continue
+        }
+        let key_end = string_end(line, at)
+        let end = value_end(line, blank_end(line, blank_end(line, key_end) + 1))
+        if !std.json.key_eq(line[at + 1..key_end - 1], name) {
+            if out.len() > 1 { out.push_byte(',') }
+            out.push_bytes(line[at..end])
+        }
+        at = end
+    }
+    out.push_byte('}')
+    out
+}
+
+/// The id of the entry that `index` counts to, where the header is 0.
+priv fn id_at(x: view PiImport, index: std.json.Cursor) -> Option<str> {
+    let number = index.as_f64() catch { std.json.Bad { .. } => return Option.None }
+    if number < 0.0 || number >= x.line_ids.len().to_f64() { return Option.None }
+    let position = number.to_u64()
+    if position.to_f64() != number || x.line_ids[position].is_empty() { return Option.None }
+    Option.Some(x.line_ids[position].clone())
+}
+
+/// Adds a checked entry of an older version as pi migrates it. Everything it does not know stays as it is.
+priv fn push_migrated(mut x: PiImport, line: [u8], mut parent: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = pi_text(c, "type")
+    if kind == "session" {
+        x.line_ids.push("")
+        let fields: Vec<BranchField> = [BranchField { name: "version", json: "$PI_VERSION" }]
+        push_branch_line(mut out, line, mut fields)
+        return
+    }
+    let fields: Vec<BranchField> = []
+    let has_old_index = false
+    if x.version < 2 {
+        let position = x.line_ids.len()
+        let id = PiImport.new_id(mut x, position)
+        x.line_ids.push(id.clone())
+        fields.push(BranchField { name: "id", json: std.json.encode(id) })
+        fields.push(BranchField { name: "parentId", json: if parent.is_empty() { "null" } else { std.json.encode(parent) } })
+        parent = id
+        if kind == "compaction" && pi_part(c, OLD_KEPT_FIELD) is .Some(index) && pi_is_kind(index, .Number) {
+            has_old_index = true
+            if id_at(x, index) is .Some(kept) { fields.push(BranchField { name: "firstKeptEntryId", json: std.json.encode(kept) }) }
+        }
+    }
+    if kind == "message" && pi_part(c, "message") is .Some(message) && pi_is_kind(message, .Object) && pi_text(message, "role") == "hookMessage" {
+        let role: Vec<BranchField> = [BranchField { name: "role", json: "\"custom\"" }]
+        let renamed = std.bytes.Bytes.new()
+        push_branch_line(mut renamed, message.raw()?, mut role)
+        renamed.truncate(renamed.len() - 1)
+        fields.push(BranchField { name: "message", json: renamed.into_str_lossy() })
+    }
+    if has_old_index {
+        push_branch_line(mut out, without_field(line, OLD_KEPT_FIELD).view_of(), mut fields)
+    } else {
+        push_branch_line(mut out, line, mut fields)
+    }
+}
+
+/// Copies the entries after the header, one line at a time. Lines that are not whole are left out, as pi does.
+priv fn copy_entries(source: view std.os.Fd, path: str, size: u64, header: view PiHeader, mut window: PiLineWindow, mut target: StagedLog, keeps_headers: bool) needs { std.sys.Fs } fails { SessionError } {
+    let x = PiImport { version: header.version, session_id: header.id.clone(), line_ids: [""] }
+    let parent = ""
+    while pi_window_next(source, path, size, mut window)? {
+        let line = window.buffer.view_range(window.start, window.line_end)
+        if !log_is_whole(line) { continue }
+        if !keeps_headers && line_kind(line) == "session" {
+            x.line_ids.push("")
+        } else if header.version < PI_VERSION {
+            push_migrated(mut x, line, mut parent, mut target.out) catch { std.json.Bad { .. } => fail SessionError.InvalidEntry }
+        } else {
+            target.out.push_bytes(line)
+            target.out.push_byte('\n')
+        }
+        if target.out.len() >= BATCH_BYTES { flush_staged(mut target)? }
+    }
+    flush_staged(mut target)?
+}
+
+/// Turns a file of an older version into the current one, in its place, and returns whether that was needed.
+/// The old file stays until the new one is complete. Fails with `Busy` while another program holds or changes it.
+pub fn migrate_session_file(path: str) -> bool needs { std.sys.Fs } fails { SessionError } {
+    if read_pi_header(path)?.version == PI_VERSION { return false }
+    let source = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    defer std.sys.close_quiet(move source)
+    log_lock(source, path)?
+    let before = pi_stat(source, path)?
+    let window = PiLineWindow {}
+    let header = pi_find_header(source, path, before.len, mut window)?
+    let mode = before.mode.to_u32() & FILE_MODE_BITS
+    let target = staged_log(path, if mode == 0 { SESSION_FILE_MODE } else { mode })?
+    errdefer StagedLog.discard(move target)
+    let fields: Vec<BranchField> = [BranchField { name: "version", json: "$PI_VERSION" }]
+    push_branch_line(mut target.out, window.buffer.view_range(window.start, window.line_end), mut fields)
+    copy_entries(source, path, before.len, header, mut window, mut target, true)?
+    std.sys.Fs.sync(target.fd, std.os.SyncMode.Stable) catch { std.sys.IoError { kind, .. } => fail io_failure(target.path, kind) }
+    log_check(source, path, before.len)?
+    if pi_stat(source, path)?.modified.ns != before.modified.ns { fail SessionError.Busy }
+    std.sys.Fs.rename(target.path, path) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    StagedLog.close(move target)
+    true
+}

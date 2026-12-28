@@ -37,6 +37,11 @@ priv struct TextBlocks {
     unpacker: Option<std.Box<std.compress.zstd.DecompressScratch>> = .None
     cache: Vec<CachedUnit> = []
     reads: u64 = 0
+    pieces: Vec<TextPiece> = []
+    loaded: Vec<LoadedText> = []
+    loaded_slots: Map<u32, u64> = Map.new()
+    loaded_bytes: u64 = 0
+    missing: Vec<u32> = []
 }
 
 @derive(Copy)
@@ -44,6 +49,34 @@ priv struct TextEntry {
     rows: TextRows = TextRows {}
     is_blank: bool = true
     first_byte: u8 = 0
+    first_piece: u32 = 0
+    piece_count: u32 = 0
+    sum: u64 = 0
+    joins_lines: bool = false
+    is_lost: bool = false
+}
+
+/// A JSON string in a file, with its quotes. A text can have several.
+@derive(Copy, Eq)
+pub struct TextPiece {
+    pub offset: u64 = 0
+    pub length: u64 = 0
+}
+
+/// A text to read from its file. `joins_lines` puts a line end between its pieces.
+pub struct TextRequest {
+    pub entry: u32
+    pub pieces: Vec<TextPiece>
+    pub joins_lines: bool
+    pub sum: u64
+    /// The bytes of the decoded text, or 0 when they are not known.
+    pub length: u64 = 0
+}
+
+priv struct LoadedText {
+    entry: u32
+    text: str
+    last_read: u64
 }
 
 priv struct TextUnit {
@@ -80,6 +113,8 @@ priv const TEXT_CACHED_UNITS_MAX: u64 = 8
 priv const TEXT_PACKED_UNIT_BYTES_MAX: u64 = TEXT_UNIT_BYTES / 8 * 7
 priv const TEXT_PACKED_BLOCK_BYTES: u64 = 1_048_576
 priv const TEXT_DAMAGED_NOTE: str = "[This text cannot be shown: its data in memory is damaged]"
+priv const TEXT_LOST_NOTE: str = "[This text cannot be shown: the session file was changed or removed]"
+priv const TEXT_LOADED_BYTES_MAX: u64 = 8_388_608
 priv const TEXT_INLINE_BYTES_MAX: u64 = 23
 
 /// An empty store. It takes no memory until text is added.
@@ -261,6 +296,7 @@ priv fn text_blocks_visit(mut held: TextBlocks, place: TextRef, visit: |[u8]| ->
 /// Copies the text, or fails when the store was released or its data is damaged.
 priv fn TextRef.required_text(place: TextRef) -> str fails { TextReleased } {
     let read = std.hot.try_with_box_mut<TextBlocks, Option<str>>(place.store) { mut held =>
+        if held.entries[place.entry.to_u64()].piece_count > 0 { return text_loaded(mut held, place.entry) }
         let bytes = std.bytes.Bytes.with_capacity(place.length.to_u64())
         try {
             text_blocks_visit(mut held, place) { part => bytes.push_bytes(part) }?
@@ -284,7 +320,125 @@ pub fn TextRef.text(place: TextRef) -> Option<str> {
     try {
         Option.Some(place.required_text()?)
     } catch {
-        TextReleased { .. } => if place.is_live() { Option.Some(TEXT_DAMAGED_NOTE.clone()) } else { Option.None },
+        TextReleased { .. } => if place.entry().is_lost { Option.Some(TEXT_LOST_NOTE.clone()) } else if place.entry().piece_count > 0 { Option.Some("") } else if place.is_live() { Option.Some(TEXT_DAMAGED_NOTE.clone()) } else { Option.None },
+    }
+}
+
+priv fn text_loaded(mut held: TextBlocks, entry: u32) -> Option<str> {
+    held.reads += 1
+    if held.loaded_slots.lookup(entry) is .Some(slot) {
+        held.loaded[slot].last_read = held.reads
+        return Option.Some(held.loaded[slot].text.clone())
+    }
+    if !held.entries[entry.to_u64()].is_lost && !held.missing.contains(entry) { held.missing.push(entry) }
+    Option.None
+}
+
+/// Notes a text that stays in its file. `text` is its decoded form, used for its length and rows but not kept. `sum` is the checksum of its pieces.
+pub fn TextStore.add_pieces(mut store: TextStore, text: str, pieces: Vec<TextPiece>, joins_lines: bool, sum: u64) -> HeldText {
+    if text.len() <= TEXT_INLINE_BYTES_MAX || pieces.is_empty() { return HeldText.Owned(text.clone()) }
+    let known = JsonText { length: text.len(), rows: TextRows.of(text), first_byte: text.byte(0) }
+    store.add_noted(known, text.trim_view().len() == 0, pieces, joins_lines, sum) ?? HeldText.Owned(text.clone())
+}
+
+/// Notes a text that stays in its file and was only scanned. Returns none when the store cannot take it.
+pub fn TextStore.add_noted(mut store: TextStore, known: JsonText, is_blank: bool, pieces: Vec<TextPiece>, joins_lines: bool, sum: u64) -> Option<HeldText> {
+    if known.length > std.u32.MAX_U64 { return Option.None }
+    if store.handle == 0 {
+        store.handle = match move std.hot.try_box_new<TextBlocks>(TextBlocks {}) {
+            Result.Ok(handle) => handle,
+            Result.Err(_) => return Option.None,
+        }
+    }
+    let handle = store.handle
+    let added = std.hot.try_with_box_mut<TextBlocks, TextRef>(handle) { mut held =>
+        let entry = held.entries.len().to_u32()
+        held.entries.push(TextEntry {
+            rows: known.rows,
+            is_blank,
+            first_byte: known.first_byte,
+            first_piece: held.pieces.len().to_u32(),
+            piece_count: pieces.len().to_u32(),
+            sum,
+            joins_lines,
+        })
+        for piece in pieces { held.pieces.push(piece) }
+        TextRef { store: handle, start: 0, length: known.length.to_u32(), entry }
+    }
+    let .Some(place) = added else { return Option.None }
+    Option.Some(HeldText.Stored(place))
+}
+
+/// Whether the text can be read now. Text that is still in its file is asked for.
+pub fn HeldText.is_ready(held: view HeldText) -> bool {
+    let .Stored(place) = held else { return true }
+    std.hot.try_with_box_mut<TextBlocks, bool>(place.store) { mut blocks =>
+        let entry = place.entry
+        let known = blocks.entries[entry.to_u64()]
+        if known.piece_count == 0 || known.is_lost || blocks.loaded_slots.contains(entry) { return true }
+        if !blocks.missing.contains(entry) { blocks.missing.push(entry) }
+        false
+    } ?? true
+}
+
+/// How to read the text when it is still in its file. None when it is in memory or lost.
+pub fn HeldText.file_request(held: view HeldText) -> Option<TextRequest> {
+    let .Stored(place) = held else { return Option.None }
+    std.hot.try_with_box<TextBlocks, Option<TextRequest>>(place.store) { blocks =>
+        let known = blocks.entries[place.entry.to_u64()]
+        if known.piece_count == 0 || known.is_lost || blocks.loaded_slots.contains(place.entry) { return Option.None }
+        let request = text_request(blocks, place.entry)
+        request.length = place.length.to_u64()
+        Option.Some(request)
+    } ?? Option.None
+}
+
+/// Takes the texts that were asked for since the last call but are not in memory.
+pub fn TextStore.take_missing(mut store: TextStore) -> Vec<TextRequest> {
+    std.hot.try_with_box_mut<TextBlocks, Vec<TextRequest>>(store.handle) { mut held =>
+        let entries = std.mem.replace(mut held.missing, [])
+        [text_request(held, entry) for entry in entries]
+    } ?? []
+}
+
+priv fn text_request(held: view TextBlocks, entry: u32) -> TextRequest {
+    let known = held.entries[entry.to_u64()]
+    let first = known.first_piece.to_u64()
+    TextRequest { entry, pieces: held.pieces[first..first + known.piece_count.to_u64()].to_vec(), joins_lines: known.joins_lines, sum: known.sum }
+}
+
+/// Keeps a text read from its file, dropping those read longest ago over the limit. Returns false and marks it lost when there is none. The reader compares its checksum with `sum`.
+pub fn TextStore.supply(mut store: TextStore, entry: u32, text: Option<str>) -> bool {
+    std.hot.try_with_box_mut<TextBlocks, bool>(store.handle) { mut held => text_supply(mut held, entry, text) } ?? false
+}
+
+priv fn text_supply(mut held: TextBlocks, entry: u32, text: Option<str>) -> bool {
+    if entry.to_u64() >= held.entries.len() { return false }
+    if held.loaded_slots.contains(entry) { return true }
+    let .Some(found) = text else {
+        held.entries[entry.to_u64()].is_lost = true
+        return false
+    }
+    held.reads += 1
+    held.loaded_bytes += found.len()
+    held.loaded_slots.insert(entry, held.loaded.len())
+    held.loaded.push(LoadedText { entry, text: found.clone(), last_read: held.reads })
+    if held.loaded_bytes > TEXT_LOADED_BYTES_MAX { text_drop_oldest(mut held) }
+    true
+}
+
+/// Drops texts down to half the limit, so that this runs rarely. The newest one always stays.
+priv fn text_drop_oldest(mut held: TextBlocks) {
+    let loaded = std.mem.replace(mut held.loaded, [])
+    loaded.sort_by { a, b => b.last_read.cmp(a.last_read) }
+    held.loaded_slots.clear()
+    held.loaded_bytes = 0
+    for one in move loaded {
+        if held.loaded.is_empty() || held.loaded_bytes + one.text.len() <= TEXT_LOADED_BYTES_MAX / 2 {
+            held.loaded_bytes += one.text.len()
+            held.loaded_slots.insert(one.entry, held.loaded.len())
+            held.loaded.push(one)
+        }
     }
 }
 

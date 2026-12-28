@@ -861,3 +861,134 @@ test "exports and bug report summaries stop when unsaved text is gone" {
         app.release_session()
     }
 }
+
+priv const LOG_EXPORT_ID: str = "0197a3c2-1111-7000-8000-00000000abcd"
+priv const LOG_EXPORT_NAME: str = "2026-01-01T00-00-00-000Z_0197a3c2-1111-7000-8000-00000000abcd"
+priv const LOG_EXPORT_REPLY: str = r#""content":[{"type":"text","text":"kept reply","textSignature":"sig-text"},{"type":"thinking","thinking":"why","thinkingSignature":"sig-think"}],"api":"anthropic-messages","provider":"anthropic","model":"claude-x","responseId":"msg_1","newField":{"n":1}"#
+
+priv fn log_export_text() -> str {
+    let at = "\"timestamp\":\"2026-01-01T00:00:01.000Z\""
+    let image = "{\"type\":\"image\",\"data\":\"${EXPORT_PNG}\",\"mimeType\":\"image/png\"}"
+    std.text.join([
+        "{\"type\":\"session\",\"version\":3,\"id\":\"${LOG_EXPORT_ID}\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/ws\"}",
+        "{\"type\":\"message\",\"id\":\"aaaaaaa1\",\"parentId\":null,${at},\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"look at this\"},${image}],\"timestamp\":1}}",
+        "{\"type\":\"message\",\"id\":\"aaaaaaa2\",\"parentId\":\"aaaaaaa1\",${at},\"message\":{\"role\":\"user\",\"content\":\"abandoned question\",\"timestamp\":2}}",
+        "{\"type\":\"message\",\"id\":\"aaaaaaa3\",\"parentId\":\"aaaaaaa1\",${at},\"message\":{\"role\":\"assistant\",${LOG_EXPORT_REPLY},\"stopReason\":\"stop\",\"timestamp\":3}}",
+        "{\"type\":\"compaction\",\"id\":\"aaaaaaa4\",\"parentId\":\"aaaaaaa3\",${at},\"summary\":\"what came before\",\"firstKeptEntryId\":\"aaaaaaa3\",\"tokensBefore\":12}",
+        "{\"type\":\"message\",\"id\":\"torn",
+    ], "\n")
+}
+
+priv fn open_log_app(root: str) -> CodingApp needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, RichSessionFailed } {
+    let app = export_app(root, false)?
+    let path = "${root}/${LOG_EXPORT_NAME}.jsonl"
+    std.sys.write_text(path, log_export_text())?
+    match app.open_session_log(path, 4) {
+        Result.Ok(_) => (),
+        Result.Err(reason) => fail RichSessionFailed { reason },
+    }
+    app.session.record_user_message("unsaved question", 5)
+    app
+}
+
+test "a jsonl session is exported as a page and as jsonl" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-log")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = open_log_app(root)?
+        assert app.run_export_command("export", "", 20)
+        assert app.run_export_command("export", "branch.jsonl", 21)
+        let page = page_session("${root}/ws/pi-session-${LOG_EXPORT_NAME}.html")?
+        let branch = std.sys.Fs.read_text("${root}/ws/branch.jsonl")?
+        for text in [page.clone(), branch.clone()] {
+            for part in [LOG_EXPORT_REPLY, EXPORT_PNG, "what came before", "unsaved question", LOG_EXPORT_ID] { assert text.contains(part) }
+            assert !text.contains("torn")
+        }
+        assert page.contains("abandoned question") && !branch.contains("abandoned question")
+        assert page.contains("\"leafId\":\"${pi_coding_core.session_id_hex(app.session.leaf())}\"")
+        app.session.messages.truncate(1)
+        app.session.compactions.clear()
+        assert app.run_export_command("export", "earlier.jsonl", 22)
+        let earlier = std.sys.Fs.read_text("${root}/ws/earlier.jsonl")?
+        assert earlier.contains("look at this") && !earlier.contains("kept reply") && !earlier.contains("unsaved question")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "a jsonl session that cannot be saved is not exported" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-log")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = open_log_app(root)?
+        std.sys.write_text("${root}/${LOG_EXPORT_NAME}.jsonl", "${log_export_text()}\n{\"type\":\"custom\"}\n")?
+        for target in ["out.html", "out.jsonl"] {
+            assert app.run_export_command("export", target, 20)
+            assert !std.sys.Fs.exists("${root}/ws/${target}")?
+        }
+        assert export_said(mut app, "Failed to export session: the newest messages could not be saved: The session is open in another app")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "a page never replaces the open jsonl session, also not through links" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-log")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = open_log_app(root)?
+        app.persist_session()
+        let own = "${root}/${LOG_EXPORT_NAME}.jsonl"
+        std.sys.Fs.symlink(own, "${root}/ws/link.html")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(own), std.path.OsPath.from_str("${root}/ws/hard.html"))?
+        for target in [own.clone(), "${root}/ws/link.html", "${root}/ws/hard.html"] { assert refuses_export(mut app, target, own)? }
+        app.release_session()
+    }
+}
+
+test "share sends the current branch of a jsonl session" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-log")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = open_log_app(root)?
+        let gateway = export_gateway("201 Created", "{\"artifact\":{\"canonical_url\":\"https://radius.example/a/3\"}}")?
+        defer close_export_gateway(move gateway)
+        app.export_feature.share_gateway = export_origin(gateway)
+        store_radius_key()
+        assert app.run_export_command("share", "", 22)
+        drive_export(mut app, mut gateway)
+        assert export_said(mut app, "Share URL: https://radius.example/a/3")
+        let request = std.text.from_utf8_lossy(gateway.received.view_of())
+        for part in [LOG_EXPORT_REPLY, EXPORT_PNG, "unsaved question", "\"customType\":\"pi.share\""] { assert request.contains(part) }
+        assert request.contains("\"parentId\":\"${pi_coding_core.session_id_hex(app.session.leaf())}\"")
+        assert !request.contains("abandoned question")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}
+
+test "a bug report takes the current branch of a jsonl session" {
+    provide { ExportTestHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-app-log")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let app = open_log_app(root)?
+        let gateway = export_gateway("200 OK", "{\"ok\":true,\"bug_report\":{\"id\":\"R-78\"}}")?
+        defer close_export_gateway(move gateway)
+        std.sys.Env.Test.set("PI_RADIUS_GATEWAY", export_origin(gateway))
+        assert app.run_export_command("bug", "", 22)
+        answer_bug(mut app, [("export:bug-hint", ""), ("export:bug-transcript", "yes"), ("export:bug-delivery", "upload")])
+        drive_export(mut app, mut gateway)
+        assert export_said(mut app, "Bug report uploaded. Report ID: R-78")
+        let request = std.text.from_utf8_lossy(gateway.received.view_of())
+        assert request.contains("filename=\"session.jsonl\"")
+        for part in [LOG_EXPORT_REPLY, EXPORT_PNG, "unsaved question"] { assert request.contains(part) }
+        assert !request.contains("abandoned question")
+        assert temp_is_empty(root)?
+        app.release_session()
+    }
+}

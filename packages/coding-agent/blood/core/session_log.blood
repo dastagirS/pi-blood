@@ -1,0 +1,456 @@
+namespace pi_coding_core
+
+priv const LOG_SUFFIX: str = ".jsonl"
+priv const LOG_BYTES_KEPT: u64 = 1_048_576
+
+/// Adds entries to a session file in pi's format. Nothing already in the file is rewritten.
+pub linear struct SessionLog {
+    priv fd: std.os.Fd
+    priv path: str
+    priv end: u64
+    priv leaf: u64
+    priv saved: u64
+    priv known: Set<u64>
+    priv names: Map<u64, str>
+    priv choice: PiChoice
+    priv name: str
+    priv usage: SessionUsage
+    priv images: LogImages
+    priv added_images: Vec<FileImage>
+    priv omitted: Set<u64>
+    priv needs_line_end: bool
+    priv is_broken: bool
+    priv out: std.bytes.Bytes
+}
+
+/// The name pi gives a session file.
+pub fn session_log_path(directory: str, id: str, created_ms: u64) -> str {
+    std.path.join(directory, "${pi_time(created_ms).replace(":", "-").replace(".", "-")}_$id$LOG_SUFFIX")
+}
+
+priv fn log_header(id: str, workspace_root: str, parent_path: str, created_ms: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"session\",\"version\":3")
+    pi_push_str(mut out, "id", id)
+    pi_push_str(mut out, "timestamp", pi_time(created_ms))
+    pi_push_str(mut out, "cwd", workspace_root)
+    if parent_path.len() > 0 { pi_push_str(mut out, "parentSession", parent_path) }
+    out.push_str("}\n")
+    out
+}
+
+priv fn log_lock(fd: view std.os.Fd, path: str) needs { std.sys.Fs } fails { SessionError } {
+    std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind, .. } => fail if kind is std.sys.IoKind.WouldBlock { SessionError.Busy } else { io_failure(path, kind) },
+    }
+}
+
+priv fn log_of(move fd: std.os.Fd, path: str, log: view FileLog, end: u64, needs_line_end: bool) -> SessionLog {
+    SessionLog {
+        fd: move fd,
+        path: path.clone(),
+        end,
+        leaf: log.leaf,
+        saved: log.saved,
+        known: log.known.clone(),
+        names: log.names.clone(),
+        choice: log.choice.clone(),
+        name: log.name.clone(),
+        usage: log.usage,
+        images: log.images.clone(),
+        added_images: [],
+        omitted: log.omitted.clone(),
+        needs_line_end,
+        is_broken: false,
+        out: std.bytes.Bytes.new(),
+    }
+}
+
+/// Refuses a file that another program replaced or added to, as writing there would lose entries.
+priv fn log_check(fd: view std.os.Fd, path: str, end: u64) needs { std.sys.Fs } fails { SessionError } {
+    let own = pi_stat(fd, path)?
+    let named = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    if own.len != end || own.file_id() != named.file_id() { fail SessionError.Busy }
+}
+
+priv fn log_needs_line_end(fd: view std.os.Fd, path: str, end: u64) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let last = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, end - 1, 1, mut last) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    last.len() != 1 || last.byte(0) != '\n'
+}
+
+/// Opens the file a session was read from, to add to it. Fails with `Busy` while another app holds it or when it changed since.
+pub fn SessionLog.open(found: view FileLog) -> SessionLog needs { std.sys.Fs } fails { SessionError } {
+    let path = found.path.clone()
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    errdefer std.sys.close_quiet(move fd)
+    log_lock(fd, path)?
+    log_check(fd, path, found.end)?
+    let needs_line_end = log_needs_line_end(fd, path, found.end)?
+    log_of(move fd, path, found, found.end, needs_line_end)
+}
+
+/// Gives a complete staged file its name. A file that already has the name is never replaced.
+priv fn log_publish(staged: str, path: str) needs { std.sys.Fs } fails { SessionError } {
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(staged), std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, .. } if kind is std.sys.IoKind.Exists => fail SessionError.AlreadyExists,
+        std.sys.IoError { .. } => {
+            if path_is_taken(path)? { fail SessionError.AlreadyExists }
+            std.sys.Fs.rename(staged, path) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+            return
+        },
+    }
+    std.sys.Fs.remove(staged) catch { std.sys.IoError { .. } => () }
+}
+
+/// Writes a complete new file next to `path` and gives it its name only when it is whole.
+priv fn log_create(path: str, header: view std.bytes.Bytes) -> std.os.Fd needs { std.sys.Fs } fails { SessionError } {
+    let (process, seed) = std.sys.Fs.temp_seed(path)
+    let staged = "$path.$process-$seed$STAGED_SUFFIX"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), std.sys.OpenHow.ReadWriteCreateNew, SESSION_FILE_MODE) catch { std.sys.IoError { kind, .. } => fail io_failure(staged, kind) }
+    errdefer {
+        std.sys.Fs.remove(staged) catch { std.sys.IoError { .. } => () }
+        std.sys.close_quiet(move fd)
+    }
+    log_lock(fd, staged)?
+    let _ = std.sys.Fs.write_at(fd, 0, header.view_of()) catch { std.sys.IoError { kind, .. } => fail io_failure(staged, kind) }
+    log_publish(staged, path)?
+    fd
+}
+
+/// Starts the file of a new session. `parent_path` is the file it was forked from, if any.
+pub fn SessionLog.create(path: str, session: view AgentSession, created_ms: u64, parent_path: str = "") -> SessionLog needs { std.sys.Fs } fails { SessionError } {
+    let header = log_header(session.id, session.workspace_root, parent_path, created_ms)
+    let fd = log_create(path, header)?
+    log_of(move fd, path, FileLog {}, header.len(), false)
+}
+
+pub fn SessionLog.close(move log: SessionLog) needs { std.sys.Fs } {
+    let SessionLog { fd, .. } = move log
+    std.sys.close_quiet(move fd)
+}
+
+pub fn SessionLog.written_id(log: view SessionLog, id: u64) -> str {
+    log.names.lookup(id) ?? pi_entry_id(id)
+}
+
+priv fn SessionLog.head(log: view SessionLog, kind: str, id: u64, at_ms: u64) -> PiHead {
+    PiHead { kind: kind.clone(), id: pi_entry_id(id), parent: if log.leaf == 0 { "" } else { log.written_id(log.leaf) }, timestamp: pi_time(at_ms) }
+}
+
+/// Finishes the line of an entry that was written to `out`.
+priv fn SessionLog.finish(mut log: SessionLog, id: u64) {
+    log.out.push_str("}\n")
+    log.leaf = id
+    let _ = log.known.insert(id)
+}
+
+priv fn model_differs(choice: view PiChoice, session: view AgentSession) -> bool {
+    session.model.id.len() > 0 && (session.model.id != choice.model || session.model.provider != choice.provider)
+}
+
+priv fn level_differs(choice: view PiChoice, session: view AgentSession) -> bool {
+    session.thinking_level.len() > 0 && session.thinking_level != choice.level
+}
+
+priv fn SessionLog.push_choices(mut log: SessionLog, session: view AgentSession, at_ms: u64) {
+    if model_differs(log.choice, session) {
+        let id = log_state_id(log.leaf, "model:${session.model.provider}/${session.model.id}:$at_ms")
+        pi_push_head(mut log.out, log.head("model_change", id, at_ms))
+        pi_push_str(mut log.out, "provider", session.model.provider)
+        pi_push_str(mut log.out, "modelId", session.model.id)
+        log.finish(id)
+        log.choice.provider = session.model.provider.clone()
+        log.choice.model = session.model.id.clone()
+    }
+    if level_differs(log.choice, session) {
+        let id = log_state_id(log.leaf, "level:${session.thinking_level}:$at_ms")
+        pi_push_head(mut log.out, log.head("thinking_level_change", id, at_ms))
+        pi_push_str(mut log.out, "thinkingLevel", session.thinking_level)
+        log.finish(id)
+        log.choice.level = session.thinking_level.clone()
+    }
+}
+
+priv fn log_state_id(leaf: u64, text: str) -> u64 {
+    let id = std.hash.blake3(std.bytes.of_str("$leaf:$text"))
+    log_id(nonzero_id(id))
+}
+
+/// Keeps new ids apart from the numbers of pi's short ids.
+priv fn log_id(id: u64) -> u64 {
+    if id >> 32 > 1 { id } else { id | 0x8000_0000_0000_0000 }
+}
+
+priv fn SessionLog.push_content(mut log: SessionLog, message: view ConversationMessage) needs { std.sys.Fs } fails { SessionError } {
+    let content = message.content.text()
+    log.out.push_str(",\"content\":[")
+    if content.len() > 0 || message.images.is_empty() {
+        pi_push_text_block(mut log.out, content)
+        log.out.push_byte('}')
+    }
+    for index in 0..message.images.len() {
+        let image: view ImageRef = message.images[index]
+        if index > 0 || content.len() > 0 { log.out.push_byte(',') }
+        log.out.push_str("{\"type\":\"image\",\"data\":\"")
+        log.push_image_data(image.blob_id)?
+        log.out.push_byte('"')
+        pi_push_str(mut log.out, "mimeType", image.mime_type)
+        log.out.push_byte('}')
+    }
+    log.out.push_byte(']')
+}
+
+priv fn SessionLog.push_message(mut log: SessionLog, message: view ConversationMessage, at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    message.check_text() catch { tui_utils.TextReleased { .. } => fail SessionError.TextReleased }
+    let head = log.head("message", message.id, at_ms)
+    if message.shell is .Some(run) {
+        let body = encode_shell(message, run.view(), "")
+        let source = std.json.Cursor.new(body.view_of())
+        head.timestamp = pi_time(run.view().at_ms)
+        pi_push_head(mut log.out, head)
+        pi_push_fields(mut log.out, source, ["type", "timestamp"]) catch { std.json.Bad { .. } => fail SessionError.InvalidEntry }
+        log.finish(message.id)
+        return
+    }
+    if message.role is .Assistant {
+        pi_push_head(mut log.out, head)
+        let x = PiExport { out: std.mem.replace(mut log.out, std.bytes.Bytes.new()) }
+        x.model.provider = log.choice.provider.clone()
+        x.model.id = log.choice.model.clone()
+        pi_push_assistant(mut x, message)
+        log.out = x.out
+    } else if message.role is .System || message.custom_type.len() > 0 {
+        head.kind = "custom_message"
+        pi_push_head(mut log.out, head)
+        pi_push_str(mut log.out, "customType", if message.custom_type.len() > 0 { message.custom_type } else { "pi.note" })
+        log.out.push_str(if message.is_hidden { ",\"display\":false" } else { ",\"display\":true" })
+        log.push_content(message)?
+        log.finish(message.id)
+        return
+    } else if message.role is .Tool {
+        pi_push_head(mut log.out, head)
+        log.out.push_str(",\"message\":{\"role\":\"toolResult\"")
+        pi_push_str(mut log.out, "toolCallId", message.tool_call_id)
+        pi_push_str(mut log.out, "toolName", message.tool_name)
+        log.push_content(message)?
+        if message.tool_result is .Some(holder) && holder.view().diff.len() > 0 {
+            log.out.push_str(",\"details\":{\"diff\":")
+            std.json.push_str(mut log.out, holder.view().diff)
+            log.out.push_byte('}')
+        }
+        log.out.push_str(if message.is_error { ",\"isError\":true" } else { ",\"isError\":false" })
+    } else {
+        pi_push_head(mut log.out, head)
+        log.out.push_str(",\"message\":{\"role\":\"user\"")
+        log.push_content(message)?
+    }
+    pi_push_u64(mut log.out, "timestamp", at_ms)
+    log.out.push_byte('}')
+    log.finish(message.id)
+}
+
+/// Leaves a message out of later requests, as pi does with an attempt it repeats.
+priv fn SessionLog.push_omission(mut log: SessionLog, target: u64, at_ms: u64) -> u64 {
+    let id = log_state_id(log.leaf, "context_edit:$target:$at_ms")
+    pi_push_head(mut log.out, log.head("context_edit", id, at_ms))
+    pi_push_str(mut log.out, "targetId", log.written_id(target))
+    log.out.push_str(",\"replacement\":null")
+    log.finish(id)
+    log.omitted.insert(target)
+    id
+}
+
+priv fn has_unsaved_omission(omitted: view Set<u64>, session: view AgentSession) -> bool {
+    for message in session.messages {
+        if message.is_omitted && !omitted.contains(message.id) { return true }
+    }
+    false
+}
+
+priv fn SessionLog.push_compaction(mut log: SessionLog, compaction: view SessionCompaction, usage: SessionUsage, at_ms: u64) {
+    pi_push_head(mut log.out, log.head("compaction", compaction.id, at_ms))
+    pi_push_str(mut log.out, "summary", compaction.summary)
+    pi_push_str(mut log.out, "firstKeptEntryId", log.written_id(if compaction.first_kept_id == 0 { compaction.id } else { compaction.first_kept_id }))
+    pi_push_u64(mut log.out, "tokensBefore", compaction.tokens_before)
+    if usage != (SessionUsage {}) {
+        pi_push_usage(mut log.out, pi_provider.TokenUsage { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, cache_read_tokens: usage.cache_read_tokens, cache_write_tokens: usage.cache_write_tokens, cost_usd: usage.cost_usd })
+    }
+    log.finish(compaction.id)
+}
+
+/// The part of the usage of `session` that belongs to no message and is not in the file yet.
+priv fn SessionLog.usage_left(log: view SessionLog, session: view AgentSession, first_message: u64) -> SessionUsage {
+    let left = SessionUsage {
+        input_tokens: session.total_input_tokens.saturating_sub(log.usage.input_tokens),
+        output_tokens: session.total_output_tokens.saturating_sub(log.usage.output_tokens),
+        cost_usd: std.num.max(session.total_cost_usd - log.usage.cost_usd, 0.0),
+        cache_read_tokens: session.total_cache_read_tokens.saturating_sub(log.usage.cache_read_tokens),
+        cache_write_tokens: session.total_cache_write_tokens.saturating_sub(log.usage.cache_write_tokens),
+    }
+    for index in first_message..session.messages.len() {
+        let own = session.messages[index].usage
+        left.input_tokens = left.input_tokens.saturating_sub(own.input_tokens)
+        left.output_tokens = left.output_tokens.saturating_sub(own.output_tokens)
+        left.cost_usd = std.num.max(left.cost_usd - own.cost_usd, 0.0)
+        left.cache_read_tokens = left.cache_read_tokens.saturating_sub(own.cache_read_tokens)
+        left.cache_write_tokens = left.cache_write_tokens.saturating_sub(own.cache_write_tokens)
+    }
+    left
+}
+
+/// Adds what is new in `session` in one write. Returns how many bytes that were.
+pub fn SessionLog.save(mut log: SessionLog, session: view AgentSession, at_ms: u64) -> u64 needs { std.sys.Fs } fails { SessionError } {
+    let messages = session.messages.len()
+    let compactions = session.compactions.len()
+    let before: u64 = 0
+    while messages + compactions > 0 {
+        let is_compaction = compactions > 0 && session.compactions[compactions - 1].message_count >= messages
+        let id = if is_compaction { session.compactions[compactions - 1].id } else { session.messages[messages - 1].id }
+        if log.known.contains(id) {
+            before = id
+            break
+        }
+        if is_compaction { compactions -= 1 } else { messages -= 1 }
+    }
+    let kept_leaf = log.leaf
+    let kept_choice = log.choice.clone()
+    if log.needs_line_end { log.out.push_byte('\n') }
+    let nothing = log.out.len()
+    if before != log.saved { log.leaf = before }
+    log.push_choices(session, at_ms)
+    let left = log.usage_left(session, messages)
+    let added: Vec<u64> = []
+    let omitted: Vec<u64> = []
+    let encoded: Result<(), SessionError> = try {
+        for index in 0..messages {
+            if session.messages[index].is_omitted && !log.omitted.contains(session.messages[index].id) {
+                omitted.push(session.messages[index].id)
+                added.push(log.push_omission(session.messages[index].id, at_ms))
+            }
+        }
+        while messages < session.messages.len() || compactions < session.compactions.len() {
+            if compactions < session.compactions.len() && session.compactions[compactions].message_count <= messages {
+                added.push(session.compactions[compactions].id)
+                log.push_compaction(session.compactions[compactions], left, at_ms)
+                left = SessionUsage {}
+                compactions += 1
+            } else {
+                added.push(session.messages[messages].id)
+                log.push_message(session.messages[messages], at_ms)?
+                if session.messages[messages].is_omitted {
+                    omitted.push(session.messages[messages].id)
+                    added.push(log.push_omission(session.messages[messages].id, at_ms))
+                }
+                messages += 1
+            }
+        }
+        Result.Ok(())
+    } catch { error => Result.Err(error) }
+    let written: Result<u64, SessionError> = match move encoded {
+        Result.Ok(_) => try { Result.Ok(if log.out.len() == nothing { 0 } else { log.flush()? }) } catch { error => Result.Err(error) },
+        Result.Err(error) => Result.Err(error),
+    }
+    match move written {
+        Result.Ok(count) => {
+            log.out.clear()
+            let saved_images = std.mem.take(mut log.added_images)
+            log.images.settle(saved_images)
+            log.saved = session.leaf()
+            log.usage = SessionUsage {
+                input_tokens: session.total_input_tokens,
+                output_tokens: session.total_output_tokens,
+                cost_usd: session.total_cost_usd,
+                cache_read_tokens: session.total_cache_read_tokens,
+                cache_write_tokens: session.total_cache_write_tokens,
+            }
+            count
+        },
+        Result.Err(error) => {
+            log.out.clear()
+            log.added_images.clear()
+            for id in added { log.known.remove(id) }
+            for id in omitted { log.omitted.remove(id) }
+            log.leaf = kept_leaf
+            log.choice = kept_choice
+            fail error
+        },
+    }
+}
+
+/// Adds one entry that is no message, such as a name or a label, after the current one. `fields` is its JSON after the common fields, as `,"name":"x"`.
+pub fn SessionLog.append_entry(mut log: SessionLog, kind: str, fields: str, at_ms: u64) -> u64 needs { std.sys.Fs } fails { SessionError } {
+    let before = log.leaf
+    let id = log_state_id(before, "$kind:$fields:$at_ms")
+    if log.needs_line_end { log.out.push_byte('\n') }
+    pi_push_head(mut log.out, log.head(kind, id, at_ms))
+    log.out.push_str(fields)
+    log.finish(id)
+    let _ = log.flush() catch {
+        error => {
+            log.out.clear()
+            log.known.remove(id)
+            log.leaf = before
+            fail error
+        },
+    }
+    id
+}
+
+/// Adds data of an extension. The model never sees it.
+pub fn SessionLog.add_custom_entry(mut log: SessionLog, custom_type: str, data_json: str, at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    if !log_is_json(std.bytes.of_str(data_json)) { fail SessionError.InvalidEntry }
+    let fields = std.bytes.Bytes.new()
+    pi_push_str(mut fields, "customType", custom_type)
+    fields.push_str(",\"data\":")
+    pi_push_raw(mut fields, data_json)
+    let _ = log.append_entry("custom", fields.into_str_lossy(), at_ms)?
+}
+
+/// The entry that the next one gets as its parent, or 0 at the very start.
+pub fn SessionLog.current_leaf(log: view SessionLog) -> u64 {
+    log.leaf
+}
+
+/// Whether the file holds every message of `session`.
+pub fn SessionLog.has_saved(log: view SessionLog, session: view AgentSession) -> bool {
+    log.saved == session.leaf() && !has_unsaved_omission(log.omitted, session)
+}
+
+/// Continues from the entry that `found` was read from. Nothing is written. Fails with `Busy` when the file changed since the last save.
+pub fn SessionLog.move_to(mut log: SessionLog, found: view FileLog) needs { std.sys.Fs } fails { SessionError } {
+    if found.path != log.path || found.end != log.end { fail SessionError.Busy }
+    log_check(log.fd, log.path, log.end)?
+    log.leaf = found.leaf
+    log.saved = found.saved
+    log.omitted = found.omitted.clone()
+    log.images.add_places(found.images)
+}
+
+pub fn SessionLog.file_path(log: view SessionLog) -> str {
+    log.path.clone()
+}
+
+/// Writes the finished lines at the end of the file. A write that fails half way is cut off again.
+priv fn SessionLog.flush(mut log: SessionLog) -> u64 needs { std.sys.Fs } fails { SessionError } {
+    if log.out.is_empty() { return 0 }
+    if log.is_broken { log.cut_back()? }
+    log_check(log.fd, log.path, log.end)?
+    let count = log.out.len()
+    let _ = std.sys.Fs.write_at(log.fd, log.end, log.out.view_of()) catch {
+        std.sys.IoError { kind, .. } => {
+            log.is_broken = true
+            log.cut_back() catch { _ => () }
+            fail io_failure(log.path, kind)
+        },
+    }
+    log.end += count
+    log.needs_line_end = false
+    if log.out.cap() > LOG_BYTES_KEPT { log.out = std.bytes.Bytes.new() } else { log.out.clear() }
+    count
+}
+
+priv fn SessionLog.cut_back(mut log: SessionLog) needs { std.sys.Fs } fails { SessionError } {
+    std.sys.Fs.truncate(log.fd, log.end) catch { std.sys.IoError { kind, .. } => fail io_failure(log.path, kind) }
+    log.is_broken = false
+}

@@ -56,7 +56,7 @@ pub fn CodingApp.answer_compaction_request(mut app: CodingApp, request_id: str, 
 
 pub fn CodingApp.compact_before_request(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let context_window = app.config.provider.model.context_window
-    let context_tokens = app.context_tokens() catch { tui_utils.TextReleased { .. } => return }
+    let context_tokens = app.context_tokens()
     if !pi_agent_compaction.should_compact(context_tokens, context_window, fitted_compaction(app.compaction_options(), context_window)) {
         return
     }
@@ -103,10 +103,15 @@ pub fn CodingApp.build_turn_request(mut app: CodingApp) -> pi_provider.ProviderR
     let messages = Vec.with_capacity<pi_provider.ProviderMessage>(app.session.messages.len() + 1)
     let first_index = push_summary(mut messages, app.session)
     let blocks_images = app.setting_flag("images.blockImages")
+    let indexes: Vec<u64> = []
     for index in first_index..app.session.messages.len() {
-        if !app.session.messages[index].is_sent() {
-            continue
-        }
+        if app.session.messages[index].is_sent() { indexes.push(index) }
+    }
+    let texts = app.session.read_texts(indexes)?
+    let next: u64 = 0
+    for text in move texts {
+        let index = indexes[next]
+        next += 1
         let has_blocked_images = blocks_images && !app.session.messages[index].images.is_empty()
         let images = if has_blocked_images || app.session.messages[index].images.is_empty() {
             Vec.new<pi_provider.ProviderImage>()
@@ -114,7 +119,7 @@ pub fn CodingApp.build_turn_request(mut app: CodingApp) -> pi_provider.ProviderR
             let message = app.session.messages[index].clone()
             app.message_images(message)
         }
-        let message = provider_message(app.session.messages[index], move images)?
+        let message = provider_message(app.session.messages[index], move text, move images)
         if has_blocked_images {
             if message.content.len() > 0 {
                 message.content.push("\n")
@@ -164,12 +169,14 @@ priv fn push_summary(mut messages: Vec<pi_provider.ProviderMessage>, session: vi
 
 priv fn provider_message(
     message: view pi_coding_core.ConversationMessage,
+    move text: pi_coding_core.MessageText,
     move images: Vec<pi_provider.ProviderImage>,
-) -> pi_provider.ProviderMessage fails { tui_utils.TextReleased } {
+) -> pi_provider.ProviderMessage {
+    let pi_coding_core.MessageText { content, thinking } = text
     pi_provider.ProviderMessage {
         role: message.role,
-        content: message.content.required_text()?,
-        thinking: message.thinking.required_text()?,
+        content,
+        thinking,
         tool_call_id: message.tool_call_id.clone(),
         tool_name: message.tool_name.clone(),
         tool_calls: message.tool_calls.clone(),
@@ -181,38 +188,61 @@ priv fn provider_message(
 
 priv fn push_messages_without_image_data(
     mut messages: Vec<pi_provider.ProviderMessage>,
-    session: view pi_coding_core.AgentSession,
+    mut session: pi_coding_core.AgentSession,
     first_index: u64,
-) -> Vec<u64> fails { tui_utils.TextReleased } {
+) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { tui_utils.TextReleased } {
     let indexes = Vec.new<u64>()
     for index in first_index..session.messages.len() {
-        if session.messages[index].is_omitted || session.messages[index].is_excluded() {
-            continue
-        }
+        if !session.messages[index].is_omitted && !session.messages[index].is_excluded() { indexes.push(index) }
+    }
+    let texts = session.read_texts(indexes)?
+    let next: u64 = 0
+    for text in move texts {
+        let index = indexes[next]
+        next += 1
         let images = Vec.new<pi_provider.ProviderImage>()
         for _ in 0..session.messages[index].images.len() {
             images.push(pi_provider.ProviderImage {})
         }
-        messages.push(provider_message(session.messages[index], move images)?)
-        indexes.push(index)
+        messages.push(provider_message(session.messages[index], move text, move images))
     }
     indexes
 }
 
-priv fn CodingApp.context_tokens(app: view CodingApp) -> u64 fails { tui_utils.TextReleased } {
-    let messages = Vec.new<pi_provider.ProviderMessage>()
+priv fn message_tokens(message: view pi_coding_core.ConversationMessage) -> u64 {
+    let bytes = message.content.len() + message.thinking.len() + message.images.len() * pi_agent_compaction.ESTIMATED_IMAGE_BYTES
+    for call in message.tool_calls {
+        bytes += call.name.len() + call.arguments_json.len()
+    }
+    pi_agent_compaction.bytes_to_tokens(bytes)
+}
+
+priv fn counted_tokens(session: view pi_coding_core.AgentSession, first_index: u64) -> Vec<u64> {
+    let counts = Vec.new<u64>()
+    for index in first_index..session.messages.len() {
+        if !session.messages[index].is_omitted && !session.messages[index].is_excluded() {
+            counts.push(message_tokens(session.messages[index]))
+        }
+    }
+    counts
+}
+
+priv fn CodingApp.context_tokens(app: view CodingApp) -> u64 {
+    let total: u64 = 0
     if app.compaction_feature.usage is .Some(report) {
         let index = report.message_index
         if index < app.session.messages.len() && app.session.messages[index - 1].id == app.compaction_feature.usage_parent_id {
-            let _ = push_messages_without_image_data(mut messages, app.session, index)?
-            let shifted = pi_agent_compaction.ReportedUsage { context_tokens: report.context_tokens, message_index: 0 }
-            return pi_agent_compaction.estimate_context_tokens(messages, Option.Some(shifted), 0).tokens
+            let counts = counted_tokens(app.session, index)
+            let first: u64 = if report.context_tokens > 0 && counts.len() > 0 { 1 } else { 0 }
+            for place in first..counts.len() { total += counts[place] }
+            return if first > 0 { report.context_tokens.saturating_add(total) } else { total }
         }
     }
-    let first_index = push_summary(mut messages, app.session)
-    let _ = push_messages_without_image_data(mut messages, app.session, first_index)?
-    let prefix_tokens = pi_agent_compaction.estimate_prefix_tokens(app.effective_system_prompt(), app.turn_tools())
-    pi_agent_compaction.estimate_context_tokens(messages, Option.None, prefix_tokens).tokens
+    let summary = Vec.new<pi_provider.ProviderMessage>()
+    let first_index = push_summary(mut summary, app.session)
+    for message in summary { total += pi_agent_compaction.estimate_message_tokens(message) }
+    for count in counted_tokens(app.session, first_index) { total += count }
+    total.saturating_add(pi_agent_compaction.estimate_prefix_tokens(app.effective_system_prompt(), app.turn_tools()))
 }
 
 priv fn CodingApp.compact_during_turn(mut app: CodingApp, reason: str) -> CompactionOutcome needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
@@ -238,12 +268,12 @@ priv fn CodingApp.summarize_session(mut app: CodingApp, instructions: str) -> Co
     let messages = Vec.with_capacity<pi_provider.ProviderMessage>(app.session.messages.len() + 1)
     let first_index = push_summary(mut messages, app.session)
     let summary_count = messages.len()
-    let indexes = push_messages_without_image_data(mut messages, app.session, first_index)?
+    let indexes = push_messages_without_image_data(mut messages, mut app.session, first_index)?
     let settings = fitted_compaction(app.compaction_options(), app.config.provider.model.context_window)
     let .Some(plan) = pi_agent_compaction.prepare_compaction(messages, settings) else {
         return CompactionOutcome.NothingToCompact
     }
-    let tokens_before = app.context_tokens()?
+    let tokens_before = app.context_tokens()
     let usage = pi_provider.TokenUsage {}
     let summary = app.stream_summary(messages, plan, instructions, mut usage) catch {
         pi_agent_compaction.SummaryError.Aborted => {

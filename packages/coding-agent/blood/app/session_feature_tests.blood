@@ -24,6 +24,7 @@ priv fn session_app(directory: str, id: str, now_ms: u64) -> CodingApp needs { s
     let config = pi_coding_core.AppConfig.default("/ws")
     config.session_dir = directory.clone()
     config.session_id = id.clone()
+    config.uses_old_sessions = true
     CodingApp.new(pi_tui.Terminal.memory(160, 60), config, now_ms)
 }
 
@@ -228,6 +229,140 @@ test "clone continues in a copy and releases the original" {
     }
 }
 
+priv const CLONE_SOURCE: str = "/elsewhere/a.jsonl"
+
+priv fn clone_source_text() -> str {
+    let lines: Vec<str> = [
+        r#"{"type":"session","version":3,"id":"far","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/gone"}"#,
+        r#"{"type":"model_change","id":"aaaaaaa1","parentId":null,"timestamp":"2024-01-01T00:00:00.000Z","provider":"p1","modelId":"m1"}"#,
+        r#"{"type":"message","id":"aaaaaaa2","parentId":"aaaaaaa1","timestamp":"2024-01-01T00:00:00.000Z","message":{"role":"user","content":"the first question of the file","timestamp":1},"extra":[1]}"#,
+        r#"{"type":"message","id":"aaaaaaa3","parentId":"aaaaaaa2","timestamp":"2024-01-01T00:00:00.000Z","message":{"role":"user","content":"a branch that was left behind","timestamp":2}}"#,
+        r#"{"type":"label","id":"bbbbbbb1","parentId":"aaaaaaa2","timestamp":"2024-01-01T00:00:00.000Z","targetId":"aaaaaaa2","label":"mark"}"#,
+        r#"{"type":"message","id":"aaaaaaa4","parentId":"bbbbbbb1","timestamp":"2024-01-01T00:00:00.000Z","message":{"role":"user","content":"the second question of the file","timestamp":3}}"#,
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn log_app(text: str) -> CodingApp needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/elsewhere")?
+    std.sys.write_text(CLONE_SOURCE, text)?
+    let app = session_app("/s", "start", 1)
+    if app.open_session_log(CLONE_SOURCE, 2) is .Err(reason) { app.ui.add_error_message(reason) }
+    app
+}
+
+priv fn shown_texts(mut app: CodingApp) -> Vec<str> needs { std.sys.Fs } {
+    for index in 0..app.session.messages.len() { app.session.load_message(index) }
+    [message.content.text() for message in app.session.messages]
+}
+
+priv fn clone_files() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("/s")? { std.sys.Fs.list("/s")?.len() } else { 0 }
+}
+
+test "clone of a jsonl session continues in a new file and leaves the original alone" {
+    provide { SessionTestHost } {
+        for ending in ["", "{\"type\":\"message\",\"id\":\"zz\",\"mess"] {
+            let app = log_app("${clone_source_text()}$ending")?
+            record_session_turn(mut app, "asked in the app", "answered in the app")
+            assert !app.session_save_failed
+            let original = std.sys.Fs.read_text(CLONE_SOURCE)?
+            let texts = shown_texts(mut app)
+            assert texts.len() == 4
+            assert app.run_session_command("clone", "", 20)
+            let path = app.session.text_path.clone()
+            assert path.starts_with("/s/") && path.ends_with("_${app.session.id}.jsonl") && app.session.id != "far"
+            assert app.uses_session_log() && shown_texts(mut app) == texts
+            assert drawn_session(mut app).contains("Cloned to new session")
+            let header = pi_coding_core.read_pi_header(path)?
+            assert header.parent_path == CLONE_SOURCE && header.cwd == "/ws" && header.id == app.session.id
+            record_session_turn(mut app, "only in the clone", "yes")
+            assert !app.session_save_failed
+            let copy = std.sys.Fs.read_text(path)?
+            assert copy.contains("only in the clone") && copy.contains("\"extra\":[1]") && copy.contains("\"label\":\"mark\"")
+            assert !copy.contains("left behind") && !copy.contains("bbbbbbb1")
+            assert std.sys.Fs.read_text(CLONE_SOURCE)? == original && clone_files()? == 1
+            app.stop_session()
+            std.sys.Fs.remove_tree("/s")?
+        }
+    }
+}
+
+test "clone of a jsonl session keeps a model that was chosen but not saved" {
+    provide { SessionTestHost } {
+        let app = log_app(clone_source_text())?
+        assert app.session.model.id == "m1"
+        app.session.model.id = "m2"
+        app.session.thinking_level = "high"
+        assert app.run_session_command("clone", "", 20)
+        assert app.session.text_path != CLONE_SOURCE && app.session.model.id == "m2" && app.session.thinking_level == "high"
+        assert std.sys.Fs.read_text(CLONE_SOURCE)? == clone_source_text()
+        app.stop_session()
+    }
+}
+
+test "clone of an empty jsonl session makes no file" {
+    provide { SessionTestHost } {
+        let app = log_app(clone_source_text().lines()[0].clone())?
+        assert app.run_session_command("clone", "", 20)
+        assert app.session.text_path == CLONE_SOURCE && clone_files()? == 0
+        assert drawn_session(mut app).contains("Nothing to clone yet")
+        app.stop_session()
+    }
+}
+
+test "clone keeps messages that a held or changed jsonl file did not take" {
+    provide { SessionTestHost } {
+        let added = "{\"type\":\"custom\",\"id\":\"ccccccc1\",\"parentId\":\"aaaaaaa4\",\"customType\":\"x\"}\n"
+        for is_held in [true, false] {
+            let app = log_app(clone_source_text())?
+            let other = session_app("/other", "other", 1)
+            if is_held {
+                assert other.open_session_log(CLONE_SOURCE, 2).is_ok()
+                assert other.hold_session_log().is_none()
+            } else {
+                std.sys.write_text(CLONE_SOURCE, "${clone_source_text()}$added")?
+            }
+            let original = std.sys.Fs.read_text(CLONE_SOURCE)?
+            record_session_turn(mut app, "not saved in the file", "nor this")
+            assert app.session_save_failed
+            let texts = shown_texts(mut app)
+            assert app.run_session_command("clone", "", 20)
+            assert app.session.text_path != CLONE_SOURCE && !app.session_save_failed && shown_texts(mut app) == texts
+            assert std.sys.Fs.read_text(CLONE_SOURCE)? == original
+            assert !drawn_session(mut app).contains("were not saved")
+            let back = pi_coding_core.read_session_file(app.session.text_path, app.session.model)?
+            assert back.session.leaf() == app.session.leaf() && back.session.messages.len() == texts.len()
+            app.stop_session()
+            other.stop_session()
+            std.sys.Fs.remove_tree("/s")?
+        }
+    }
+}
+
+test "a clone of a jsonl session that fails changes nothing" {
+    provide { SessionTestHost } {
+        for kind in ["folder", "gone", "text"] {
+            let app = log_app(clone_source_text())?
+            let texts = shown_texts(mut app)
+            if kind == "gone" { std.sys.Fs.remove(CLONE_SOURCE)? }
+            if kind == "text" {
+                std.sys.write_text(CLONE_SOURCE, "${clone_source_text()}\n")?
+                app.session.messages.push(pi_coding_core.ConversationMessage { id: 0x7777_0000_0000_0001, images: [pi_coding_core.ImageRef { blob_id: 5 }] })
+            }
+            if kind == "folder" { std.sys.write_text("/s", "a file where the folder should be")? }
+            let count = app.session.messages.len()
+            assert app.run_session_command("clone", "", 20)
+            assert app.session.id == "far" && app.session.text_path == CLONE_SOURCE && app.uses_session_log()
+            assert app.session.messages.len() == count && shown_texts(mut app)[0..2] == texts[0..2]
+            assert drawn_session(mut app).contains("Could not clone the session: ")
+            if kind == "folder" { std.sys.Fs.remove("/s")? }
+            assert clone_files()? == 0
+            app.stop_session()
+        }
+    }
+}
+
 test "export and import move a session through a JSONL file" {
     provide { SessionTestHost } {
         std.sys.Fs.make_dir_all("/ws")?
@@ -267,15 +402,12 @@ test "export and import move a session through a JSONL file" {
         assert other.session.id == "travel"
         assert other.session.workspace_root == "/ws"
         assert other.session.messages.len() == 5
-        assert other.read_session_image(image.blob_id).ok() == Option.Some(bytes.clone())
+        assert other.session.text_path == "/other/copy.jsonl" && std.sys.Fs.read("/other/copy.jsonl")? == source
         assert std.sys.Fs.read("/ws/copy.jsonl")? == source
         other.reset_to_new_session(40, true)
         assert other.run_session_command("import", "copy.jsonl", 41)
         other.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 41)
-        assert other.session.id != "travel"
-        other.answer_session_request(COPY_REQUEST, Option.Some(YES_CHOICE), 42)
-        assert other.session.id == "travel"
-        assert other.run_export_command("export", "copy.jsonl", 43)
+        assert other.session.id == "travel" && other.session.text_path == "/other/copy-1.jsonl"
         assert std.sys.Fs.read("/ws/copy.jsonl")? == source
         other.stop_session()
         app.stop_session()
@@ -294,7 +426,7 @@ test "import asks when the working directory is gone" {
             app.answer_session_request(CWD_REQUEST, Option.Some(choice.clone()), 22)
             assert app.session.messages.len() == 1
             assert (app.session.id == "lost") == (choice == CONTINUE_CHOICE)
-            assert app.session.workspace_root == (if choice == CONTINUE_CHOICE { "/gone" } else { "/ws" })
+            assert app.session.workspace_root == "/ws"
             assert app.config.workspace_root == "/ws"
             app.stop_session()
         }
@@ -404,7 +536,7 @@ test "pickers stay bounded and strip control characters" {
     }
 }
 
-priv fn image_session_open_bytes(mut app: CodingApp, id: str, image_bytes: u64) -> u64 needs { std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn image_session_open_bytes(mut app: CodingApp, id: str, image_bytes: u64) -> u64 needs { std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let writer_app = session_app(app.store.directory, id, 1)
     for index in 0..8u8 {
         let bytes = Vec.filled(image_bytes, index)
@@ -421,7 +553,7 @@ priv fn image_session_open_bytes(mut app: CodingApp, id: str, image_bytes: u64) 
     if app.session.messages.len() == 8 && app.holds_session(id) { used } else { std.u64.MAX }
 }
 
-priv fn check_open_skips_images() -> bool needs { std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+priv fn check_open_skips_images() -> bool needs { std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("pi-app-images")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let app = session_app(temp.path(), "start", 1)
@@ -433,7 +565,7 @@ priv fn check_open_skips_images() -> bool needs { std.sys.Process, std.sys.Rando
 }
 
 test "opening a session does not read its image bytes" {
-    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         assert check_open_skips_images()?
     }
 }
@@ -485,6 +617,7 @@ priv fn resume_app() -> CodingApp needs { std.sys.Fs, std.sys.Env, std.sys.Env.T
     pi_test_file("/agent/sessions/--elsewhere--/two.jsonl", "pi-there", "/elsewhere", "another folder needle")?
     let config = pi_coding_core.AppConfig.default("/ws")
     config.session_id = "current"
+    config.uses_old_sessions = true
     let app = CodingApp.new(pi_tui.Terminal.memory(160, 60), config, 1)
     app.start_session(1)
     app
@@ -509,7 +642,7 @@ priv fn resume_values(app: view CodingApp) -> Vec<str> needs { std.sys.Env, std.
     values
 }
 
-test "resume lists both formats filters and opens a pi file as a copy" {
+test "resume lists both formats, filters and opens a pi file in its place" {
     provide { SessionTestHost } {
         let app = resume_app()?
         record_session_turn(mut app, "current question", "current answer")
@@ -539,27 +672,23 @@ test "resume lists both formats filters and opens a pi file as a copy" {
         resume_action(mut app, NAMED_ACTION, "", "")
         assert resume_values(app).len() == 0
         resume_action(mut app, NAMED_ACTION, "", "")
-        for action in [DELETE_ACTION, RENAME_ACTION] {
-            resume_action(mut app, action, other, "")
-            assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Picker
-            assert app.session_feature.resume.note == PI_FILE_NOTE
-        }
         app.answer_session_request(RESUME_REQUEST, Option.Some(other.clone()), 32)
         assert app.session.id == "pi-there"
         assert app.session.messages[0].content.text() == "another folder needle"
         assert app.config.workspace_root == "/elsewhere"
         assert app.store.directory == "/agent/sessions/--elsewhere--"
         assert std.sys.Fs.read(other)? == before
-        assert std.sys.Fs.list("/agent/sessions/--elsewhere--")?.len() == 2
+        assert std.sys.Fs.list("/agent/sessions/--elsewhere--")?.len() == 1 && app.session.text_path == other
         record_session_turn(mut app, "more", "done")
         assert !app.session_save_failed
-        assert std.sys.Fs.read(other)? == before
+        let after = std.sys.Fs.read(other)?
+        assert after.len() > before.len() && after[0..before.len()] == before[0..before.len()]
         app.stop_session()
         assert pi_coding_core.SessionStore.new("/agent/sessions/--ws--").try_load("current")?.messages.len() == 2
     }
 }
 
-test "resume renames and deletes only sessions of this app" {
+test "resume renames and deletes sessions of the old format" {
     provide { SessionTestHost } {
         let app = resume_app()?
         record_session_turn(mut app, "old question", "old answer")
@@ -606,46 +735,6 @@ test "resume text helpers match the TypeScript pi" {
     assert short_home("/home/mean", "/home/me") == "/home/mean"
 }
 
-priv const LONG_IMPORT_LINES: u64 = 60_000
-
-priv fn long_pi_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = std.bytes.of_str("{\"type\":\"session\",\"version\":3,\"id\":\"long\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/ws\"}\n")
-    let parent = "null"
-    for index in 0..LONG_IMPORT_LINES {
-        text.append_copy(std.bytes.of_str("{\"type\":\"message\",\"id\":\"m${index}\",\"parentId\":${parent},\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"line ${index} ${std.text.repeat("x", 500)}\",\"timestamp\":1704067200000}}\n"))
-        parent = "\"m${index}\""
-    }
-    std.sys.Fs.write(path, text)?
-}
-
-test "a long import shows its progress and can be cancelled" {
-    provide { SessionTestHost } {
-        std.sys.Fs.make_dir_all("/ws")?
-        long_pi_file("/ws/long.jsonl")?
-        let app = session_app("/s", "start", 1)
-        for cancels in [true, false] {
-            assert app.run_session_command("import", "long.jsonl", 20)
-            app.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 21)
-            assert app.session.id == "start" && app.session_feature.import_run.job != 0
-            assert drawn_session(mut app).contains("Copying the session")
-            if cancels {
-                app.answer_session_request(PROGRESS_REQUEST, Option.Some(NO_CHOICE), 22)
-                assert app.session_feature.import_run.job == 0
-                assert app.ui.last_status() == Option.Some("Import cancelled")
-                assert std.sys.Fs.list("/s")?.len() == 0
-            } else {
-                for _ in 0..RESUME_TEST_ROUNDS {
-                    app.poll_session(30)
-                }
-                assert app.session.id == "long"
-                assert app.session.messages.len() == LONG_IMPORT_LINES
-                assert app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None
-            }
-        }
-        app.stop_session()
-    }
-}
-
 priv const OLD_SESSION_TEXT: str = "text that only the first session holds"
 
 priv fn left_session_holds(mut app: CodingApp, leave: str) -> str needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
@@ -666,7 +755,6 @@ priv fn left_session_holds(mut app: CodingApp, leave: str) -> str needs { std.sy
         "import" => {
             let _ = app.run_session_command("import", "other.jsonl", 20)
             app.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 21)
-            app.answer_session_request(CWD_REQUEST, Option.Some(CONTINUE_CHOICE), 22)
         },
         _ => return "unknown way to leave",
     }
@@ -925,18 +1013,13 @@ test "a load that fails at any read frees the text it had already taken" {
 test "importing and cancelled imports free their handles" {
     provide { SessionTestHost } {
         std.sys.Fs.make_dir_all("/ws")?
-        long_pi_file("/ws/long.jsonl")?
+        pi_test_file("/ws/one.jsonl", "far", "/ws", "a text that is long enough to be kept apart")?
         let app = session_app("/s", "start", 1)
         let live = live_handle_count()
-        for cancels in [true, false, true] {
-            assert app.run_session_command("import", "long.jsonl", 20)
-            app.answer_session_request(IMPORT_REQUEST, Option.Some(YES_CHOICE), 21)
-            if cancels {
-                app.answer_session_request(PROGRESS_REQUEST, Option.Some(NO_CHOICE), 22)
-            } else {
-                for _ in 0..RESUME_TEST_ROUNDS { app.poll_session(30) }
-                assert app.session.id == "long"
-            }
+        for answer in [NO_CHOICE, YES_CHOICE, NO_CHOICE] {
+            assert app.run_session_command("import", "one.jsonl", 20)
+            app.answer_session_request(IMPORT_REQUEST, Option.Some(answer.clone()), 21)
+            assert (app.session.id == "far") == (answer == YES_CHOICE)
             app.reset_to_new_session(40, true)
             assert live_handle_count() == live
         }
@@ -1000,7 +1083,7 @@ test "opening a large saved session says so before it is read" {
             let id = if size == "small" { "start" } else { "large" }
             std.sys.Fs.make_dir_all("/ws")?
             app.session_feature.pending = PendingImport { path: app.store.file_path(id) ?? "", id: id.clone(), directory: "/s", cwd: "/ws", is_resume: true, is_own: true }
-            app.answer_session_request(COPY_REQUEST, Option.Some(YES_CHOICE), 4)
+            app.answer_session_request(CWD_REQUEST, Option.Some(CONTINUE_CHOICE), 4)
             assert app.session.id == id
             let messages = [entry.message.clone() for entry in app.ui.screen.flashes.entries]
             assert std.text.join(messages, "|").contains("please wait") == (size == "large")
@@ -1058,6 +1141,84 @@ test "the tree filter setting decides what the tree shows first" {
         assert app.run_session_command("tree", "", 20)
         let drawn = plain_session(mut app)
         assert drawn.contains("(1/1) [user]") && !drawn.contains("assistant: an answer")
+        app.stop_session()
+    }
+}
+
+priv const NAMED_LOG_TEXT: str = "{\"type\":\"session\",\"version\":3,\"id\":\"log\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/ws\"}\n{\"type\":\"model_change\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"provider\":\"p1\",\"modelId\":\"one\"}\n{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"m1\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}}\n"
+
+priv fn log_field(line: str, name: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(std.bytes.of_str(line)).field(name)?.as_str()?
+}
+
+test "naming a JSONL session adds one entry to its file and the next message follows it" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all("/ws")?
+        std.sys.write_text("/ws/log.jsonl", NAMED_LOG_TEXT)?
+        let app = session_app("/s", "start", 1)
+        assert app.open_session_log("/ws/log.jsonl", 2).is_ok()
+        app.session.record_user_message("not saved yet", 10)
+        assert app.run_session_command("name", "  My\r\n\nwork ", 21)
+        assert app.session.name == "My work" && app.session.title == "My work"
+        assert app.window_title().contains("My work")
+        app.refresh_chrome()
+        assert plain_session(mut app).contains("• My work")
+        let named = std.sys.Fs.read_text("/ws/log.jsonl")?
+        assert named.starts_with(NAMED_LOG_TEXT)
+        let lines = std.text.split(named.trim(), "\n")
+        assert lines.len() == 5 && lines[3].contains("not saved yet")
+        assert log_field(lines[4], "type")? == "session_info" && log_field(lines[4], "name")? == "My work"
+        assert log_field(lines[4], "parentId")? == log_field(lines[3], "id")?
+        record_session_turn(mut app, "after the name", "an answer")
+        assert !app.session_save_failed
+        let whole = std.sys.Fs.read_text("/ws/log.jsonl")?
+        assert whole.starts_with(named)
+        let next = std.text.split(whole.trim(), "\n")
+        assert next.len() == 7 && log_field(next[5], "parentId")? == log_field(next[4], "id")?
+        app.stop_session()
+        let again = session_app("/s", "start", 3)
+        assert again.open_session_log("/ws/log.jsonl", 4).is_ok()
+        assert again.session.name == "My work" && again.session.messages.len() == 4
+        assert again.run_session_command("name", "", 22)
+        assert plain_session(mut again).contains("Session name: My work")
+        assert std.sys.Fs.read_text("/ws/log.jsonl")? == whole
+        again.stop_session()
+    }
+}
+
+test "a JSONL session without messages can be named and keeps the name when it continues" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all("/ws")?
+        let header = "${std.text.split(NAMED_LOG_TEXT, "\n")[0]}\n"
+        std.sys.write_text("/ws/log.jsonl", header)?
+        let app = session_app("/s", "start", 1)
+        assert app.open_session_log("/ws/log.jsonl", 2).is_ok()
+        assert app.run_session_command("name", "Empty", 21)
+        let named = std.sys.Fs.read_text("/ws/log.jsonl")?
+        assert named.starts_with(header) && std.text.split(named.trim(), "\n").len() == 2
+        record_session_turn(mut app, "first", "answer")
+        assert std.sys.Fs.read_text("/ws/log.jsonl")?.starts_with(named)
+        app.stop_session()
+        let again = session_app("/s", "start", 3)
+        assert again.open_session_log("/ws/log.jsonl", 4).is_ok()
+        assert again.session.name == "Empty" && again.session.messages.len() == 2
+        again.stop_session()
+    }
+}
+
+test "a JSONL session that another program changed is not named" {
+    provide { SessionTestHost } {
+        std.sys.Fs.make_dir_all("/ws")?
+        std.sys.write_text("/ws/log.jsonl", NAMED_LOG_TEXT)?
+        let app = session_app("/s", "start", 1)
+        assert app.open_session_log("/ws/log.jsonl", 2).is_ok()
+        let title = app.session.title.clone()
+        let changed = "$NAMED_LOG_TEXT{\"type\":\"custom\"}\n"
+        std.sys.write_text("/ws/log.jsonl", changed)?
+        assert app.run_session_command("name", "Lost", 21)
+        assert app.session.name == "" && app.session.title == title
+        assert plain_session(mut app).contains("Could not name the session: The session is open in another app")
+        assert std.sys.Fs.read_text("/ws/log.jsonl")? == changed
         app.stop_session()
     }
 }

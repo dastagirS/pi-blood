@@ -1,0 +1,85 @@
+namespace pi_coding_core
+
+/// A message the user wrote in a session file.
+pub struct SessionPrompt {
+    pub id: u64 = 0
+    pub parent: u64 = 0
+    pub text: str = ""
+    /// Whether the path to it holds more than the model, the thinking level, labels and system messages.
+    pub has_history: bool = false
+}
+
+/// What one line tells about the prompts. `text` is only there for a wanted message of the user.
+priv struct PromptLine {
+    id: u64
+    parent: Option<u64>
+    is_history: bool
+    text: Option<str> = Option.None
+}
+
+priv struct PromptScan {
+    histories: Map<u64, bool> = Map.new<u64, bool>()
+}
+
+/// The user messages of all branches in the order of the file. Texts are trimmed and cut to `text_bytes_max`.
+pub fn list_session_prompts(path: str, text_bytes_max: u64) -> Vec<SessionPrompt> needs { std.sys.Fs, std.tasks.Tasks } fails { SessionError } {
+    let fd = pi_open(path)?
+    defer std.sys.close_quiet(move fd)
+    let size = pi_stat(fd, path)?.len
+    let window = PiLineWindow {}
+    let _ = log_tree_header(fd, path, size, mut window)?
+    let batches = batches_after_header(mut window, size)
+    let scan = PromptScan {}
+    let prompts: Vec<SessionPrompt> = []
+    while load_lines(mut batches, fd, path)? {
+        let bytes = loaded_lines(batches)
+        let offset = batches.offset
+        let ranges = line_ranges(bytes)
+        let parts = std.tasks.par_map_dynamic(ranges, 1) { range => read_range<PromptLine>(bytes, range, offset, { line, _, part => prompt_line(line, part, Option.None, text_bytes_max) }) }
+        for lines in move parts {
+            for line in move lines {
+                if take_prompt(mut scan, move line) is .Some(prompt) { prompts.push(prompt) }
+            }
+        }
+    }
+    prompts
+}
+
+/// Reads what a scanned line has to say. With `wanted` only that message gets its text, and gets it whole.
+priv fn prompt_line(line: [u8], part: view ScannedPart, wanted: Option<u64>, text_bytes_max: u64) -> Option<PromptLine> {
+    let c = std.json.Cursor.new(part.outlines.view_of())
+    let kind = pi_text(c, "type")
+    let written_id = pi_text(c, "id")
+    if kind == "session" || written_id.is_empty() { return Option.None }
+    let written_parent = pi_text(c, "parentId")
+    let message = if kind == "message" { pi_part(c, "message") } else { Option<std.json.Cursor>.None }
+    let role = if message is .Some(found) { pi_text(found, "role") } else { "" }
+    let found = PromptLine {
+        id: pi_node_id(written_id),
+        parent: if written_parent.is_empty() { Option.None } else { Option.Some(pi_node_id(written_parent)) },
+        is_history: !(role == "system" || kind == "model_change" || kind == "thinking_level_change" || kind == "label"),
+    }
+    if role != "user" || (wanted ?? found.id) != found.id { return Option.Some(found) }
+    let text = prompt_text(line) catch { std.json.Bad { .. } => "" }
+    if !text.is_empty() { found.text = Option.Some(if wanted.is_some() { text } else { clipped_text(text.trim(), text_bytes_max) }) }
+    Option.Some(found)
+}
+
+/// Adds the next line of the file. Returns the prompt when it has a text.
+priv fn take_prompt(mut scan: PromptScan, move line: PromptLine) -> Option<SessionPrompt> {
+    let before: Option<bool> = if line.parent is .Some(parent) { scan.histories.lookup(parent) } else { Option.None }
+    let has_history = before ?? false
+    scan.histories.insert(line.id, has_history || line.is_history)
+    let .Some(text) = line.text else { return Option.None }
+    Option.Some(SessionPrompt { id: line.id, parent: if before.is_some() { line.parent ?? 0 } else { 0 }, text, has_history })
+}
+
+priv fn prompt_text(line: [u8]) -> str fails { std.json.Bad } {
+    let content = std.json.Cursor.new(line).field("message")?.field("content")?
+    if pi_is_kind(content, .Str) { return content.as_str()? }
+    let text = ""
+    while content.next_elem()? is .Some(block) {
+        if pi_text(block, "type") == "text" { text.push(pi_text(block, "text")) }
+    }
+    text
+}

@@ -1,0 +1,84 @@
+namespace pi_coding_core
+
+priv const PROMPT_TEST_BYTES: u64 = 800
+
+priv fn prompt_test_text(entries: [PiTestEntry]) -> str {
+    let text = "{\"type\":\"session\",\"version\":3,\"id\":\"p1\",\"timestamp\":\"$PI_TEST_TIME\",\"cwd\":\"/proj\"}\n"
+    for index in 0..entries.len {
+        let entry: view PiTestEntry = entries[index]
+        let parent = if entry.parent.is_empty() { "null" } else { "\"${entry.parent}\"" }
+        text.push("{\"type\":\"${entry.kind}\",\"id\":\"${entry.id}\",\"parentId\":$parent,\"timestamp\":\"$PI_TEST_TIME\",${entry.fields}}\n")
+    }
+    text
+}
+
+priv fn prompt_test_error(path: str, id: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = read_session_fork(path, id)?
+        "found"
+    } catch {
+        SessionError.NotInSession { .. } => "not in session",
+        SessionError.NotFound => "missing",
+        error => error.message(),
+    }
+}
+
+test "the user messages of every branch are listed as pi lists them" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/a.jsonl", prompt_test_text([
+            PiTestEntry { id: "00000001", parent: "", kind: "model_change", fields: r#""provider":"p","modelId":"m""# },
+            pi_test_message("00000002", "00000001", r#"{"role":"user","content":"  first\nquestion ","timestamp":1}"#),
+            pi_test_reply("00000003", "00000002", r#"[{"type":"text","text":"an answer"}]"#, r#""stopReason":"stop""#),
+            pi_test_message("00000004", "00000003", "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"one \"},{\"type\":\"image\",\"data\":\"$PI_TEST_PNG\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"two\"}],\"timestamp\":1}"),
+            pi_test_message("00000005", "00000004", "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"data\":\"$PI_TEST_PNG\",\"mimeType\":\"image/png\"}],\"timestamp\":1}"),
+            PiTestEntry { id: "00000006", parent: "00000005", kind: "custom_message", fields: r#""customType":"note","content":"not a prompt","display":true"# },
+            pi_test_message("00000007", "00000001", r#"{"role":"user","content":"other first","timestamp":1}"#),
+            pi_test_message("00000008", "ffffffff", r#"{"role":"user","content":"lost parent","timestamp":1}"#),
+            PiTestEntry { id: "00000009", parent: "00000001", kind: "session_info", fields: r#""name":"named first""# },
+            pi_test_message("0000000a", "00000009", r#"{"role":"user","content":"after the name","timestamp":1}"#),
+        ]))?
+        let found = list_session_prompts("/s/a.jsonl", PROMPT_TEST_BYTES)?
+        assert [prompt.text.clone() for prompt in found] == ["first\nquestion", "one two", "other first", "lost parent", "after the name"]
+        assert [pi_entry_id(prompt.id) for prompt in found] == ["00000002", "00000004", "00000007", "00000008", "0000000a"]
+        assert found[0].parent == pi_node_id("00000001") && found[1].parent == pi_node_id("00000003")
+        assert found[2].parent == pi_node_id("00000001") && found[3].parent == 0
+        assert [prompt.has_history for prompt in found] == [false, true, false, false, true]
+        assert read_session_fork("/s/a.jsonl", found[0].id)?.prompt.text == "  first\nquestion "
+        assert read_session_fork("/s/a.jsonl", found[1].id)?.prompt.text == "one two"
+        assert prompt_test_error("/s/a.jsonl", pi_node_id("00000003")) == "not in session"
+        assert prompt_test_error("/s/gone.jsonl", 1) == "missing"
+    }
+}
+
+test "long prompts are cut in the list and whole when read, also behind torn and broken lines" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let long = std.text.repeat("é", 100_000)
+        let entries: Vec<PiTestEntry> = []
+        for index in 0..12u64 {
+            entries.push(pi_test_message("0000001${"0123456789ab"[index..index + 1]}", if index == 0 { "" } else { "0000001${"0123456789ab"[index - 1..index]}" }, "{\"role\":\"user\",\"content\":\"$index $long\",\"timestamp\":1}"))
+        }
+        let whole = prompt_test_text(entries)
+        for ending in ["", "not json\n\n{\"type\":\"message\",\"id\":\"zz\",\"parentId\":\"0000001b\",\"message\":{\"role\":\"user\",\"content\":\"to"] {
+            std.sys.write_text("/s/a.jsonl", "$whole$ending")?
+            let found = list_session_prompts("/s/a.jsonl", 5)?
+            assert found.len() == 12 && found[0].text == "0 é" && found[11].text == "11 é"
+            assert read_session_fork("/s/a.jsonl", found[11].id)?.prompt.text == "11 $long"
+            assert std.sys.Fs.read_text("/s/a.jsonl")? == "$whole$ending"
+        }
+    }
+}
+
+test "a new file names the session it comes from" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        for parent in ["", "/s/a \"b\".jsonl"] {
+            let path = "/s/new-${parent.len()}.jsonl"
+            let log = SessionLog.create(path, log_test_session(), LOG_TEST_MS, parent)?
+            SessionLog.close(move log)
+            assert read_pi_header(path)?.parent_path == parent
+            assert log_test_text(path)?.contains("parentSession") == !parent.is_empty()
+        }
+    }
+}

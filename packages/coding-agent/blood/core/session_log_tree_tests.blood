@@ -1,0 +1,143 @@
+namespace pi_coding_core
+
+priv const TREE_TEST_FILE: str = "/s/a.jsonl"
+
+priv fn tree_test_entry(tree: view SessionTree, id: str) -> SessionTreeEntry fails { std.NotFound } {
+    for entry in tree.entries {
+        if entry.id == pi_node_id(id) { return entry.clone() }
+    }
+    fail std.NotFound {}
+}
+
+priv fn last_parent(path: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let parent = "not found"
+    for line in log_test_text(path)?.lines() {
+        if line.starts_with("{\"type\":\"message\"") && line.contains(text) {
+            parent = std.json.Cursor.new(std.bytes.of_str(line)).opt_str("parentId")? ?? "none"
+        }
+    }
+    parent
+}
+
+test "the tree of a pi file has every branch, label and orphan, and skips a torn last line" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let long = std.text.repeat("é\\n", 4000)
+        let orphan = "{\"type\":\"message\",\"id\":\"lost\",\"parentId\":\"nowhere\",\"timestamp\":\"$PI_TEST_TIME\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"$long\"},{\"type\":\"text\",\"text\":\"end\"}]}}"
+        let own = "{\"type\":\"custom\",\"id\":\"self\",\"parentId\":\"self\",\"timestamp\":\"$PI_TEST_TIME\",\"customType\":\"x\"}"
+        std.sys.write_text(TREE_TEST_FILE, "${pi_test_text(3)}$orphan\n$own\n{\"type\":\"message\",\"id\":\"zz\",\"mess")?
+        let tree = read_log_tree(TREE_TEST_FILE, Option.None, 100)?
+        assert tree.entries.len() == pi_test_entries(3).len() + 2 && tree.leaf == pi_node_id("self")
+        assert tree_test_entry(tree, "side")?.parent == pi_node_id("e2") && tree_test_entry(tree, "e3")?.parent == pi_node_id("e2")
+        let marked = tree_test_entry(tree, "e2")?
+        assert marked.label == "mark" && marked.label_at_ms == pi_parse_time(PI_TEST_TIME) && marked.kind == .User && marked.text == "first question"
+        let call = tree_test_entry(tree, "e3")?
+        assert call.tool_calls.len() == 1 && call.tool_calls[0].arguments_json == "{\"path\":\"x\"}" && call.stop_reason is .ToolCalls
+        assert tree_test_entry(tree, "e4")?.tool_call_id == "c1" && tree_test_entry(tree, "e7")?.tokens == 1234
+        let lost = tree_test_entry(tree, "lost")?
+        assert lost.parent == 0 && lost.text.len() <= 100 && lost.text.starts_with("é\né\n") && tree_test_entry(tree, "self")?.parent == 0
+        assert read_log_entry_text(TREE_TEST_FILE, pi_node_id("lost"))? == "${std.text.repeat("é\n", 4000)}end"
+        assert read_log_entry_text(TREE_TEST_FILE, pi_node_id("e7"))? == "what came before"
+        assert read_log_tree(TREE_TEST_FILE, Option.Some(0), 100)?.leaf == 0
+    }
+}
+
+test "after a move the next message gets the chosen entry as its parent" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        for (chosen, count) in [("", 0u64), ("e1", 0), ("e2", 1), ("side", 2), ("e7", 4), ("e15", 8), ("e17", 9)] {
+            for ending in ["", "{\"type\":\"message\",\"id\":\"zz\",\"mess"] {
+                let original = "${pi_test_text(3)}$ending"
+                std.sys.write_text(TREE_TEST_FILE, original)?
+                let first = read_log(TREE_TEST_FILE)?
+                let log = SessionLog.open(first.log)?
+                defer SessionLog.close(move log)
+                let found = read_session_file_at(TREE_TEST_FILE, first.session.model, Option.Some(if chosen.is_empty() { 0 } else { pi_node_id(chosen) }))?
+                log.move_to(found.log)?
+                assert found.session.messages.len() == count && found.session.total_cost_usd == first.session.total_cost_usd
+                found.session.model = first.session.model.clone()
+                found.session.thinking_level = first.session.thinking_level.clone()
+                assert log.save(found.session, LOG_TEST_MS)? == 0 && log_test_text(TREE_TEST_FILE)? == original
+                found.session.record_user_message("from here", LOG_TEST_MS)
+                let _ = log.save(found.session, LOG_TEST_MS)?
+                assert log_test_text(TREE_TEST_FILE)?.starts_with(original)
+                assert last_parent(TREE_TEST_FILE, "from here")? == (if chosen.is_empty() { "none" } else { chosen })
+                let back = read_log(TREE_TEST_FILE)?
+                assert back.session.messages.len() == count + 1 && back.session.total_output_tokens == first.session.total_output_tokens
+            }
+        }
+    }
+}
+
+test "the same message sent again after a move is a new entry" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let session = log_test_session()
+        let log = SessionLog.create(TREE_TEST_FILE, session, LOG_TEST_MS)?
+        defer SessionLog.close(move log)
+        session.record_user_message("again", LOG_TEST_MS)
+        let _ = log.save(session, LOG_TEST_MS)?
+        let start = read_log_tree(TREE_TEST_FILE, Option.None, 100)?.entries[1].id
+        for round in 0..2u64 {
+            let found = read_session_file_at(TREE_TEST_FILE, session.model, Option.Some(start))?
+            log.move_to(found.log)?
+            found.session.record_user_message("again", LOG_TEST_MS)
+            assert log.save(found.session, LOG_TEST_MS)? > 0
+            assert read_log_tree(TREE_TEST_FILE, Option.None, 100)?.entries.len() == 4 + round
+        }
+    }
+}
+
+test "labels are pi's label entries and an empty one removes the label" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let original = pi_test_text(3)
+        std.sys.write_text(TREE_TEST_FILE, original)?
+        for (label, fields) in [("a \"new\" one", ",\"targetId\":\"e2\",\"label\":\"a \\\"new\\\" one\"}\n"), ("", ",\"targetId\":\"e2\"}\n")] {
+            let found = read_log(TREE_TEST_FILE)?
+            let log = SessionLog.open(found.log)?
+            defer SessionLog.close(move log)
+            log.set_label(pi_node_id("e2"), label, LOG_TEST_MS)?
+            let text = log_test_text(TREE_TEST_FILE)?
+            assert text.starts_with(original) && text.ends_with(fields)
+            let tree = read_log_tree(TREE_TEST_FILE, Option.None, 100)?
+            assert tree_test_entry(tree, "e2")?.label == label && tree.leaf == log.current_leaf()
+            let refused: bool = try {
+                log.set_label(12345, "x", LOG_TEST_MS)?
+                false
+            } catch { SessionError.NotInSession { .. } => true, _ => false }
+            assert refused && log_test_text(TREE_TEST_FILE)? == text
+        }
+    }
+}
+
+test "moving and labelling are refused when another program changed the file" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text(TREE_TEST_FILE, pi_test_text(3))?
+        let found = read_log(TREE_TEST_FILE)?
+        let log = SessionLog.open(found.log)?
+        defer SessionLog.close(move log)
+        let leaf = log.current_leaf()
+        let changed = "${pi_test_text(3)}{\"type\":\"custom\",\"id\":\"new\",\"parentId\":\"e17\",\"customType\":\"x\"}\n"
+        std.sys.write_text(TREE_TEST_FILE, changed)?
+        let other = read_session_file_at(TREE_TEST_FILE, found.session.model, Option.Some(pi_node_id("e2")))?
+        let moved: str = try {
+            log.move_to(other.log)?
+            "moved"
+        } catch { SessionError.Busy => "busy", _ => "other" }
+        let labelled: str = try {
+            log.set_label(pi_node_id("e2"), "x", LOG_TEST_MS)?
+            "labelled"
+        } catch { SessionError.Busy => "busy", _ => "other" }
+        assert moved == "busy" && labelled == "busy" && log.current_leaf() == leaf
+        assert log_test_text(TREE_TEST_FILE)? == changed
+    }
+}
+
+test "a clipped text never ends inside an escaped character" {
+    for bytes_max in 1..=40u64 {
+        let text = clipped_json_text(std.bytes.of_str("\"a${std.text.repeat("\\ud83d\\ude00\\u0041", 60)}\""), bytes_max)?
+        assert text.len() <= bytes_max && text.len() + 4 > bytes_max && "a${std.text.repeat("😀A", 60)}".starts_with(text)
+    }
+}

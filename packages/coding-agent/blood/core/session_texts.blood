@@ -1,0 +1,144 @@
+namespace pi_coding_core
+
+priv const TEXT_GAP_BYTES: u64 = 65_536
+priv const TEXTS_PER_TASK: u64 = 8
+
+/// The texts of one message.
+pub struct MessageText {
+    pub content: str = ""
+    pub thinking: str = ""
+}
+
+/// Texts that lie close together in the file and are read at once.
+@derive(Copy)
+priv struct TextRun {
+    first: u64
+    end: u64
+    from: u64
+    to: u64
+}
+
+@derive(Copy)
+priv struct LostText {
+    entry: u32
+}
+
+/// Copies the texts of the messages at `indexes`. Those still in the session file are read from it and checked, and are not kept in memory by the session.
+/// Fails when one is gone or was changed.
+pub fn AgentSession.read_texts(mut session: AgentSession, indexes: [u64]) -> Vec<MessageText> needs { std.sys.Fs, std.tasks.Tasks } fails { tui_utils.TextReleased } {
+    let texts = Vec.with_capacity<MessageText>(indexes.len)
+    let requests: Vec<tui_utils.TextRequest> = []
+    let places: Vec<(u64, bool)> = []
+    for place in 0..indexes.len {
+        let message: view ConversationMessage = session.messages[indexes[place]]
+        let own = MessageText {}
+        if message.content.file_request() is .Some(request) {
+            requests.push(request)
+            places.push((place, false))
+        } else {
+            own.content = message.content.required_text()?
+        }
+        if message.thinking.file_request() is .Some(request) {
+            requests.push(request)
+            places.push((place, true))
+        } else {
+            own.thinking = message.thinking.required_text()?
+        }
+        texts.push(own)
+    }
+    if requests.is_empty() { return texts }
+    let found = read_requests(session.text_path, requests) catch {
+        LostText { entry } => {
+            let _ = session.texts.supply(entry, Option.None)
+            fail tui_utils.TextReleased {}
+        },
+    }
+    let next: u64 = 0
+    for text in move found {
+        let (place, is_thinking) = places[next]
+        if is_thinking { texts[place].thinking = text } else { texts[place].content = text }
+        next += 1
+    }
+    texts
+}
+
+/// Joins neighbours into runs of at most `BATCH_BYTES`. A larger text is a run of its own.
+priv fn text_runs(requests: view Vec<tui_utils.TextRequest>) -> Vec<TextRun> {
+    let runs: Vec<TextRun> = []
+    for index in 0..requests.len() {
+        let from = requests[index].pieces[0].offset
+        let to = from
+        for piece in requests[index].pieces {
+            from = std.num.min(from, piece.offset)
+            to = std.num.max(to, piece.offset + piece.length)
+        }
+        let last = runs.len()
+        if last > 0 {
+            let run = runs[last - 1]
+            let joined = TextRun { first: run.first, end: index + 1, from: std.num.min(run.from, from), to: std.num.max(run.to, to) }
+            if from <= run.to + TEXT_GAP_BYTES && run.from <= to + TEXT_GAP_BYTES && joined.to - joined.from <= BATCH_BYTES {
+                runs[last - 1] = joined
+                continue
+            }
+        }
+        runs.push(TextRun { first: index, end: index + 1, from, to })
+    }
+    runs
+}
+
+priv fn read_requests(path: str, requests: view Vec<tui_utils.TextRequest>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { LostText } {
+    let fd = pi_open(path) catch { _ => fail LostText { entry: requests[0].entry } }
+    defer std.sys.close_quiet(move fd)
+    let texts = Vec.with_capacity<str>(requests.len())
+    let raw = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    for run in text_runs(requests) {
+        if run.end - run.first == 1 && run.to - run.from > BATCH_BYTES && requests[run.first].pieces.len() > 1 {
+            let .Some(text) = read_pieces(fd, requests[run.first], mut raw, mut scratch) else { fail LostText { entry: requests[run.first].entry } }
+            texts.push(text)
+            continue
+        }
+        raw.clear()
+        while raw.len() < run.to - run.from {
+            let got = std.sys.Fs.read_at(fd, run.from + raw.len(), run.to - run.from - raw.len(), mut raw) catch { std.sys.IoError { .. } => 0 }
+            if got == 0 { break }
+        }
+        let bytes = raw.view_of()
+        let start = run.from
+        let own = requests[run.first..run.end]
+        let decoded_texts = std.tasks.par_map_dynamic(own, TEXTS_PER_TASK) { request => decode_request(bytes, start, request) }
+        let next = run.first
+        for found in move decoded_texts {
+            match move found {
+                Option.Some(text) => texts.push(text),
+                Option.None => fail LostText { entry: requests[next].entry },
+            }
+            next += 1
+        }
+    }
+    texts
+}
+
+/// Takes a text out of `bytes`, which start at `start` in the file. Returns none when it is not the text that was noted.
+priv fn decode_request(bytes: [u8], start: u64, request: view tui_utils.TextRequest) -> Option<str> {
+    let sum: u64 = 0
+    for index in 0..request.pieces.len() {
+        let from = request.pieces[index].offset - start
+        if from + request.pieces[index].length > bytes.len { return Option.None }
+        let own = std.hash.xxh64(bytes[from..from + request.pieces[index].length], 0)
+        sum = if index == 0 { own } else { joined_sum(sum, own) }
+    }
+    if sum != request.sum { return Option.None }
+    let out = std.bytes.Bytes.with_capacity(request.length)
+    if request.pieces.len() == 1 {
+        let from = request.pieces[0].offset - start
+        if decode_string(bytes[from..from + request.pieces[0].length], mut out) { return Option.Some(out.into_str_lossy()) }
+    }
+    let text = std.text.with_capacity(request.length)
+    for index in 0..request.pieces.len() {
+        let from = request.pieces[index].offset - start
+        if index > 0 && request.joins_lines { text.push("\n") }
+        text.push(decoded(bytes[from..from + request.pieces[index].length], mut out) catch { std.json.Bad { .. } => return Option.None })
+    }
+    Option.Some(text)
+}
