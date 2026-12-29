@@ -9,9 +9,16 @@ pub const IMAGES_SUPPLIED_PER_POLL_MAX: u64 = 4
 pub const IMAGE_BYTES_SUPPLIED_PER_POLL_MAX: u64 = 8_388_608
 pub const REQUEST_IMAGE_BYTES_MAX: u64 = 20_971_520
 pub const REQUEST_IMAGES_MAX: u64 = 100
+/// Once a request is over a limit, it falls back to this part of it, so that later messages change nothing before them.
+priv const REQUEST_IMAGES_KEPT_DIVISOR: u64 = 2
+priv const PASTED_IMAGE_BYTES_MAX: u64 = 67_108_864
 pub const ATTACHED_IMAGES_MAX: u64 = 20
 priv const IMAGE_HEADER_CHUNKS_MAX: u64 = 4_096
 priv const IMAGE_COMMAND: str = "image"
+priv const IMAGE_MARKER_START: str = "[Image "
+priv const MARKER_NAME_WIDTH_MAX: u64 = 40
+/// How the app names the files of pictures from the clipboard.
+pub const CLIPBOARD_FILE_START: str = "pi-clipboard-"
 priv const FILE_URL_PREFIX: str = "file://"
 
 pub struct ImagesFeature {
@@ -21,11 +28,14 @@ pub struct ImagesFeature {
     priv preview_bytes: u64 = 0
     priv failed: Set<u64> = Set.new<u64>()
     priv lane: u64 = 0
-    priv converting: Option<u64> = .None
+    priv is_converting: bool = false
+    /// Images that a marker stands for. Only those named in a message are sent with it.
     priv attached: Vec<AttachedImage> = Vec.new<AttachedImage>()
+    priv last_number: u64 = 0
     priv attached_session_id: str = ""
     priv omitted: OmittedImages = OmittedImages {}
-    priv omitted_so_far: OmittedImages = OmittedImages {}
+    /// How many of the first images of a message are not sent, by message.
+    priv left_out: Map<u64, u64> = Map.new<u64, u64>()
     priv omitted_shown: OmittedImages = OmittedImages {}
 }
 
@@ -36,8 +46,17 @@ priv struct KnownImage {
 }
 
 priv struct AttachedImage {
-    name: str
+    marker: str
     image: pi_coding_core.ImageRef
+    /// The content as it was attached, also after it was shrunk.
+    source_id: u64
+    is_large: bool
+    is_sent: bool = false
+}
+
+pub struct PromptPicture {
+    priv mime_type: str
+    priv bytes: Vec<u8>
 }
 
 @derive(Copy, Eq)
@@ -46,14 +65,20 @@ priv struct OmittedImages {
     unreadable: u64 = 0
 }
 
+@derive(Copy)
+priv enum ImageTask {
+    Preview { image_id: u64 },
+    Shrink { blob_id: u64 },
+}
+
 priv struct ImageJob {
-    image_id: u64
+    task: ImageTask
     bytes: Vec<u8>
 }
 
-priv struct ConvertedImage {
-    image_id: u64
-    preview: Option<str>
+priv enum ConvertedImage {
+    Preview { image_id: u64, preview: Option<str> },
+    Shrunk { blob_id: u64, fitted: Option<FittedImage> },
 }
 
 priv linear struct ImageLane {
@@ -64,8 +89,8 @@ priv linear struct ImageLane {
 pub fn images_commands() -> Vec<pi_coding_ui.UiCommand> {
     [pi_coding_ui.UiCommand {
         name: IMAGE_COMMAND.clone(),
-        description: "Attach an image to the next prompt, or remove attached images",
-        argument_hint: "<path>|clear",
+        description: "Attach an image to the next message",
+        argument_hint: "<path>",
     }]
 }
 
@@ -105,7 +130,7 @@ priv fn close_image_lane(mut app: CodingApp, jobs: view std.sync.Channel<ImageJo
         Option.None => (),
     }
     app.images_feature.lane = 0
-    app.images_feature.converting = Option.None
+    app.images_feature.is_converting = false
     std.sync.Channel.close(jobs)
 }
 
@@ -124,8 +149,11 @@ priv fn convert_queued_images(
         let next: Option<ImageJob> = try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None }
         match move next {
             Option.Some(job) => {
-                let preview = image_preview(job.bytes)
-                std.sync.Shared.with_mutex(done) { mut items => items.push(ConvertedImage { image_id: job.image_id, preview }) }
+                let converted = match job.task {
+                    .Preview { image_id } => ConvertedImage.Preview { image_id, preview: image_preview(job.bytes) },
+                    .Shrink { blob_id } => ConvertedImage.Shrunk { blob_id, fitted: fitted_image(job.bytes) },
+                }
+                std.sync.Shared.with_mutex(done) { mut items => items.push(converted) }
             },
             Option.None => {
                 running = false
@@ -179,13 +207,13 @@ pub fn CodingApp.start_images(mut app: CodingApp, now_ms: u64) needs { std.sys.S
 }
 
 pub fn CodingApp.poll_images(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    app.drop_attachments_of_other_session(now_ms)
-    app.attach_pasted_image(now_ms)
+    app.forget_images_of_other_session()
     app.show_omitted_images(now_ms)
-    app.collect_previews()
+    app.collect_converted()
+    app.shrink_next()
     app.supply_visible_images()
     let is_idle = !app.busy && now_ms >= app.ui.last_input_ms + IMAGE_IDLE_MS
-    if is_idle && app.images_feature.converting.is_none() {
+    if is_idle && !app.images_feature.is_converting {
         if app.next_image_to_convert() is .Some(image_id) {
             app.convert_image(image_id)
             app.supply_visible_images()
@@ -198,14 +226,57 @@ pub fn CodingApp.stop_images(mut app: CodingApp) needs { std.sys.Stdio, std.sys.
     app.images_feature.preview_bytes = 0
 }
 
-priv fn CodingApp.collect_previews(mut app: CodingApp) {
+pub fn CodingApp.collect_converted(mut app: CodingApp) needs { std.sys.Fs } {
     let finished = std.hot.try_with_box_mut<ImageLane, Vec<ConvertedImage>>(app.images_feature.lane) { mut lane =>
         std.sync.Shared.try_with_mutex(lane.done) { mut items => std.mem.take(mut items) } ?? []
     } ?? []
     for converted in move finished {
-        app.images_feature.converting = Option.None
-        keep_preview(mut app.images_feature, converted.image_id, converted.preview)
+        app.images_feature.is_converting = false
+        match converted {
+            .Preview { image_id, preview } => keep_preview(mut app.images_feature, image_id, preview),
+            .Shrunk { blob_id, fitted } => app.replace_image(blob_id, fitted),
+        }
     }
+}
+
+/// Has the worker shrink the next large image, so that neither typing nor sending waits for it.
+pub fn CodingApp.shrink_next(mut app: CodingApp) needs { std.sys.Fs } {
+    if app.images_feature.is_converting || app.images_feature.lane == 0 { return }
+    for index in 0..app.images_feature.attached.len() {
+        if !app.images_feature.attached[index].is_large { continue }
+        let blob_id = app.images_feature.attached[index].image.blob_id
+        match app.read_session_image(blob_id) {
+            Result.Ok(bytes) => app.images_feature.is_converting = app.send_image_job(ImageTask.Shrink { blob_id }, bytes),
+            Result.Err(_) => app.images_feature.attached[index].is_large = false,
+        }
+        return
+    }
+}
+
+priv fn CodingApp.send_image_job(mut app: CodingApp, task: ImageTask, move bytes: Vec<u8>) -> bool {
+    let left = bytes
+    std.hot.try_with_box_mut<ImageLane, bool>(app.images_feature.lane) { mut lane =>
+        lane.jobs.try_send(ImageJob { task, bytes: std.mem.take(mut left) }).is_ok()
+    } ?? false
+}
+
+/// Puts the shrunk image in the place of the attached one. Without one the original stays.
+priv fn CodingApp.replace_image(mut app: CodingApp, blob_id: u64, fitted: view Option<FittedImage>) needs { std.sys.Fs } {
+    let place = app.images_feature.attached.find_index({ known => known.is_large && known.image.blob_id == blob_id }) ?? return
+    app.images_feature.attached[place].is_large = false
+    let .Some(picture) = fitted else { return }
+    let .Ok(stored) = app.add_session_image(picture.mime_type, picture.bytes) else { return }
+    app.images_feature.attached[place].image = stored.clone()
+    let _ = app.image_id_for(stored)
+    app.forget_session_image(blob_id)
+}
+
+/// Stores an image that a tool returned, not larger than the model can take.
+pub fn CodingApp.add_tool_image(mut app: CodingApp, mime_type: str, bytes: [u8]) -> Result<pi_coding_core.ImageRef, str> needs { std.sys.Fs } {
+    if app.setting_flag("images.autoResize") && is_large_image(pi_coding_core.image_size(bytes), bytes.len) && fitted_image(bytes) is .Some(fitted) {
+        return app.add_session_image(fitted.mime_type, fitted.bytes)
+    }
+    app.add_session_image(mime_type, bytes)
 }
 
 priv fn keep_preview(mut feature: ImagesFeature, image_id: u64, preview: Option<str>) {
@@ -265,6 +336,7 @@ priv fn CodingApp.next_image_to_convert(app: view CodingApp) -> Option<u64> {
         return Option.None
     }
     for attached in feature.attached {
+        if attached.is_sent || attached.is_large { continue }
         if feature.ids_by_blob.lookup(attached.image.blob_id) is .Some(image_id) {
             if !feature.previews.contains(image_id) && !feature.failed.contains(image_id) && preview_problem(attached.image).is_none() {
                 return Option.Some(image_id)
@@ -286,12 +358,7 @@ priv fn CodingApp.convert_image(mut app: CodingApp, image_id: u64) needs { std.s
         keep_preview(mut app.images_feature, image_id, image_preview(bytes))
         return
     }
-    let queued = std.hot.try_with_box_mut<ImageLane, bool>(app.images_feature.lane) { mut lane =>
-        lane.jobs.try_send(ImageJob { image_id, bytes: std.mem.take(mut bytes) }).is_ok()
-    } ?? false
-    if queued {
-        app.images_feature.converting = Option.Some(image_id)
-    }
+    app.images_feature.is_converting = app.send_image_job(ImageTask.Preview { image_id }, bytes)
 }
 
 pub fn CodingApp.run_images_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
@@ -299,18 +366,10 @@ pub fn CodingApp.run_images_command(mut app: CodingApp, name: str, argument: str
         return false
     }
     let path = argument.trim()
-    if path == "clear" {
-        let dropped = [attached.image.blob_id for attached in app.images_feature.attached]
-        app.clear_attachments()
-        for blob_id in dropped { app.forget_session_image(blob_id) }
-        app.ui.flash("Attached images removed", now_ms)
-    } else if path.len() == 0 {
-        app.ui.flash("Use /image <path> to attach an image, or /image clear", now_ms)
+    if path.is_empty() {
+        app.ui.flash("Use /image <path> to attach an image", now_ms)
     } else {
-        match attach_image(mut app, path, now_ms) {
-            Result.Ok(message) => app.ui.flash(message, now_ms),
-            Result.Err(reason) => app.ui.add_error_message(reason),
-        }
+        app.attach_images([path], false, now_ms)
     }
     true
 }
@@ -320,25 +379,88 @@ pub fn CodingApp.answer_images_request(mut app: CodingApp, request_id: str, answ
     app.ui.flash("Unknown request ${request_id}", now_ms)
 }
 
-priv fn CodingApp.attach_pasted_image(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env } {
+/// Attaches what was just pasted when it is the path of an image, or of several. Anything else stays text.
+pub fn CodingApp.attach_pasted_image(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env } {
     let .Some(pasted) = app.ui.pasted_image_path() else {
         return
     }
-    let exists: bool = try { std.sys.Fs.exists(app.image_file_path(pasted))? } catch { std.sys.IoError { .. } => false }
-    if !exists {
+    let paths = app.existing_image_paths(pasted)
+    if paths.is_empty() {
         app.ui.finish_pasted_image(false)
         return
     }
-    match attach_image(mut app, pasted, now_ms) {
-        Result.Ok(message) => {
-            app.ui.finish_pasted_image(true)
-            app.ui.flash(message, now_ms)
-        },
-        Result.Err(reason) => {
-            app.ui.finish_pasted_image(false)
-            app.ui.flash(reason, now_ms)
-        },
+    app.attach_images(paths, true, now_ms)
+}
+
+/// Loads images and puts a marker for each into the editor. `is_pasted` tells that their paths are in the editor.
+priv fn CodingApp.attach_images(mut app: CodingApp, paths: Vec<str>, is_pasted: bool, now_ms: u64) needs { std.sys.Fs, std.sys.Env } {
+    let markers = Vec.new<str>()
+    let problems = Vec.new<str>()
+    let is_known = false
+    let present = image_markers(app.ui.editor_text()).len()
+    for path in paths {
+        if present + markers.len() >= ATTACHED_IMAGES_MAX {
+            problems.push("At most $ATTACHED_IMAGES_MAX images can be attached to one message")
+            break
+        }
+        match app.load_image(path) {
+            Result.Ok(marker) => if markers.contains(marker) || app.ui.editor_text().contains(marker) {
+                is_known = true
+                problems.push("$marker is in the message already")
+            } else {
+                markers.push(marker.clone())
+            },
+            Result.Err(reason) => problems.push(reason.clone()),
+        }
     }
+    if is_pasted { app.ui.finish_pasted_image(is_known || !markers.is_empty()) }
+    app.mark_images()
+    if !markers.is_empty() { app.ui.insert_editor_words(markers) }
+    if !problems.is_empty() {
+        app.ui.flash(std.text.join(problems, " · "), now_ms)
+    } else if !app.config.provider.model.supports_images {
+        app.ui.flash("${app.config.provider.model.id} cannot see images and gets a note instead", now_ms)
+    }
+}
+
+/// The paths a pasted text consists of: one, one per line, or several as a terminal writes them for dropped files.
+priv fn CodingApp.existing_image_paths(app: view CodingApp, pasted: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let lines = [line.trim().clone() for line in std.text.split(pasted, "\n") if !line.trim().is_empty()]
+    if app.are_images(lines) { return lines }
+    let words = shell_words(pasted)
+    if app.are_images(words) { words } else { [] }
+}
+
+priv fn CodingApp.are_images(app: view CodingApp, paths: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for path in paths {
+        let exists: bool = try { std.sys.Fs.exists(app.image_file_path(path))? } catch { std.sys.IoError { .. } => false }
+        if !exists || !pi_coding_ui.is_image_path(path) { return false }
+    }
+    !paths.is_empty() && paths.len() <= ATTACHED_IMAGES_MAX
+}
+
+/// Splits at spaces that are neither quoted nor escaped. The words keep their quotes and escapes.
+priv fn shell_words(text: str) -> Vec<str> {
+    let words = Vec.new<str>()
+    let from: u64 = 0
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let byte = text.byte(at)
+        if quote != 0 {
+            if byte == quote { quote = 0 }
+        } else if byte == '\\' {
+            at += 1
+        } else if byte == '\'' || byte == '"' {
+            quote = byte
+        } else if byte == ' ' || byte == '\n' {
+            if at > from { words.push(text[from..at].clone()) }
+            from = at + 1
+        }
+        at += 1
+    }
+    if from < text.len() { words.push(text[from..].clone()) }
+    words
 }
 
 priv fn CodingApp.image_file_path(app: view CodingApp, typed: str) -> str needs { std.sys.Env } {
@@ -376,18 +498,15 @@ priv fn unescaped_path(path: str) -> str {
     out
 }
 
-priv fn attach_image(mut app: CodingApp, typed: str, now_ms: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
-    if app.images_feature.attached.len() >= ATTACHED_IMAGES_MAX {
-        return Result.Err("At most ${ATTACHED_IMAGES_MAX} images can be attached to one prompt")
-    }
+/// Stores an image with the session and returns the marker that stands for it in a message.
+pub fn CodingApp.load_image(mut app: CodingApp, typed: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
     let path = app.image_file_path(typed)
-    let name = std.path.file_name(path) ?? path.clone()
+    let name = tui_utils.replace_control_characters(std.path.file_name(path) ?? path.clone())
     let read: Result<std.bytes.Bytes, str> = try {
         let size = std.sys.Fs.stat(path)?.len
-        if size > pi_agent_tools.IMAGE_FILE_BYTES_MAX {
-            return Result.Err("${name} is ${size} bytes; the limit for an image is ${pi_agent_tools.IMAGE_FILE_BYTES_MAX} bytes")
-        }
-        Result.Ok(std.sys.Fs.read_regular_bounded(path, pi_agent_tools.IMAGE_FILE_BYTES_MAX)?)
+        let limit = if app.setting_flag("images.autoResize") { PASTED_IMAGE_BYTES_MAX } else { pi_agent_tools.IMAGE_FILE_BYTES_MAX }
+        if size > limit { return Result.Err("${name} is ${size} bytes; the limit for an image is ${limit} bytes") }
+        Result.Ok(std.sys.Fs.read_regular_bounded(path, limit)?)
     } catch {
         std.sys.IoError { kind, .. } => Result.Err("Could not read ${name}: ${kind.message()}"),
     }
@@ -402,57 +521,184 @@ priv fn attach_image(mut app: CodingApp, typed: str, now_ms: u64) -> Result<str,
     if size.width == 0 || size.height == 0 {
         return Result.Err("${name} is damaged: its size could not be read")
     }
-    match app.add_session_image(mime_type, bytes.view_of()) {
-        Result.Ok(stored) => {
-            let _ = app.image_id_for(stored)
-            app.images_feature.attached.push(AttachedImage { name: tui_utils.replace_control_characters(name), image: stored.clone() })
-            app.images_feature.attached_session_id = app.session.id.clone()
-            app.show_attachments()
-        },
+    if bytes.len() <= pi_agent_tools.IMAGE_FILE_BYTES_MAX { return app.keep_image(name, mime_type, bytes.view_of()) }
+    let .Some(fitted) = fitted_image(bytes.view_of()) else { return Result.Err("${name} is too large and could not be made smaller") }
+    app.keep_image(name, fitted.mime_type, fitted.bytes)
+}
+
+/// Registers an image under a marker. The same content keeps the marker it has.
+priv fn CodingApp.keep_image(mut app: CodingApp, name: str, mime_type: str, bytes: [u8]) -> Result<str, str> needs { std.sys.Fs } {
+    app.forget_images_of_other_session()
+    let stored: pi_coding_core.ImageRef = match app.add_session_image(mime_type, bytes) {
+        Result.Ok(value) => value.clone(),
         Result.Err(reason) => return Result.Err("Could not store ${name}: ${reason}"),
     }
-    if app.config.provider.model.supports_images {
-        Result.Ok("Attached ${name}")
-    } else {
-        Result.Ok("Attached ${name}, but ${app.config.provider.model.id} cannot see images and gets a note instead")
+    for known in app.images_feature.attached {
+        if known.source_id != stored.blob_id && known.image.blob_id != stored.blob_id { continue }
+        let marker = known.marker.clone()
+        if known.image.blob_id != stored.blob_id { app.forget_session_image(stored.blob_id) }
+        return Result.Ok(marker)
     }
+    let _ = app.image_id_for(stored)
+    let sent: u64 = 0
+    for message in app.session.messages {
+        if message.role is .User { sent += message.images.len() }
+    }
+    app.images_feature.last_number = std.num.max<u64>(app.images_feature.last_number, sent) + 1
+    let shown = marker_name(name)
+    let marker = if shown.is_empty() { "$IMAGE_MARKER_START${app.images_feature.last_number}]" } else { "$IMAGE_MARKER_START${app.images_feature.last_number}: $shown]" }
+    app.images_feature.attached.push(AttachedImage {
+        marker: marker.clone(),
+        source_id: stored.blob_id,
+        is_large: app.setting_flag("images.autoResize") && is_large_image(pi_coding_core.image_size(bytes), bytes.len),
+        image: stored,
+    })
+    app.images_feature.attached_session_id = app.session.id.clone()
+    Result.Ok(marker)
 }
 
-pub fn CodingApp.show_attachments(mut app: CodingApp) {
-    let names = Vec.new<str>()
-    for attached in app.images_feature.attached {
-        names.push(attached.name.clone())
-    }
-    app.ui.set_attachments(names)
+priv fn CodingApp.mark_images(mut app: CodingApp) {
+    app.ui.set_image_markers([known.marker.clone() for known in app.images_feature.attached])
 }
 
-pub fn CodingApp.clear_attachments(mut app: CodingApp) {
-    app.images_feature.attached.clear()
-    app.show_attachments()
+/// The part of a file name that goes into a marker. Pictures from the clipboard have none.
+priv fn marker_name(name: str) -> str {
+    if name.starts_with(CLIPBOARD_FILE_START) { return "" }
+    let clean = name.replace("[", "(").replace("]", ")").trim()
+    if tui_utils.visible_width(clean) <= MARKER_NAME_WIDTH_MAX { return clean }
+    let half = MARKER_NAME_WIDTH_MAX / 2
+    let start = tui_utils.slice_with_width(clean, 0, half)
+    let end = tui_utils.slice_with_width(clean, tui_utils.visible_width(clean) - half + 1, half - 1)
+    "$start…$end"
 }
 
-priv fn CodingApp.drop_attachments_of_other_session(mut app: CodingApp, now_ms: u64) {
-    if app.images_feature.attached.len() > 0 && app.images_feature.attached_session_id != app.session.id {
-        app.clear_attachments()
-        app.ui.flash("Attached images were removed because the session changed", now_ms)
+/// The image markers of a message in their order, each once.
+priv fn image_markers(text: str) -> Vec<str> {
+    let markers = Vec.new<str>()
+    let at: u64 = 0
+    while at < text.len() {
+        let start = std.bytes.find_byte(std.bytes.of_str(text), at, text.len(), '[')
+        if start == text.len() { break }
+        at = start + 1
+        if !text[start..].starts_with(IMAGE_MARKER_START) { continue }
+        let digits = start + IMAGE_MARKER_START.len()
+        let after = digits
+        while after < text.len() && text.byte(after) >= '0' && text.byte(after) <= '9' { after += 1 }
+        let end = std.bytes.find_byte(std.bytes.of_str(text), after, text.len(), ']')
+        if after == digits || end == text.len() || end != after && !text[after..end].starts_with(": ") || text[after..end].contains("\n") { continue }
+        let marker = text[start..end + 1].clone()
+        if !markers.contains(marker) { markers.push(marker) }
+        at = end + 1
     }
+    markers
 }
 
-pub fn CodingApp.take_attached_images(mut app: CodingApp) -> Vec<pi_coding_core.ImageRef> {
-    let taken = Vec.new<pi_coding_core.ImageRef>()
-    if app.images_feature.attached.len() == 0 {
-        return taken
+/// The images that a message names, in the order of their markers.
+pub fn CodingApp.images_of(mut app: CodingApp, prompt: str, now_ms: u64) -> Vec<pi_coding_core.ImageRef> needs { std.sys.Fs, std.tasks.Tasks } {
+    let images = Vec.new<pi_coding_core.ImageRef>()
+    let missing = Vec.new<str>()
+    for marker in image_markers(prompt) {
+        if app.find_image(marker) is .Some(image) { images.push(image.clone()) } else { missing.push(marker.clone()) }
     }
+    if !missing.is_empty() { app.ui.flash("${std.text.join(missing, ", ")} is not in this session and was not sent", now_ms) }
+    for image in images { let _ = app.supply_preview(app.image_id_for(image)) }
+    images
+}
+
+priv fn CodingApp.find_image(mut app: CodingApp, marker: str) -> Option<pi_coding_core.ImageRef> needs { std.sys.Fs, std.tasks.Tasks } {
     if app.images_feature.attached_session_id == app.session.id {
-        for attached in app.images_feature.attached {
-            taken.push(attached.image.clone())
+        for index in 0..app.images_feature.attached.len() {
+            if app.images_feature.attached[index].marker != marker { continue }
+            if app.images_feature.attached[index].is_large { app.shrink_now(index) }
+            let image = app.images_feature.attached[index].image.clone()
+            if app.images_feature.attached[index].is_sent && app.read_session_image(image.blob_id).is_err() { break }
+            app.images_feature.attached[index].is_sent = true
+            return Option.Some(image)
         }
     }
-    app.clear_attachments()
-    for stored in taken {
-        let _ = app.supply_preview(app.image_id_for(stored))
+    let indexes: Vec<u64> = [index for index in 0..app.session.messages.len() if app.session.messages[index].role is .User && !app.session.messages[index].images.is_empty()]
+    let texts = app.session.read_texts(indexes) catch { _ => return Option.None }
+    for position in 0..texts.len() {
+        let images: view Vec<pi_coding_core.ImageRef> = app.session.messages[indexes[position]].images
+        let place = image_markers(texts[position].content).find_index({ known => known == marker }) ?? images.len()
+        if place < images.len() { return Option.Some(images[place].clone()) }
     }
-    taken
+    Option.None
+}
+
+/// Shrinks an image that is about to be sent before the worker got to it.
+priv fn CodingApp.shrink_now(mut app: CodingApp, index: u64) needs { std.sys.Fs } {
+    let blob_id = app.images_feature.attached[index].image.blob_id
+    let fitted: Option<FittedImage> = if app.read_session_image(blob_id) is .Ok(bytes) { fitted_image(bytes) } else { Option.None }
+    app.replace_image(blob_id, fitted)
+}
+
+/// Lets go of the images whose markers were deleted. Call it once nothing can bring them back.
+pub fn CodingApp.forget_deleted_images(mut app: CodingApp) {
+    if app.has_queued() { return }
+    let text = app.ui.editor_text()
+    let kept = Vec.new<AttachedImage>()
+    for known in std.mem.replace(mut app.images_feature.attached, Vec.new<AttachedImage>()) {
+        if known.is_sent || text.contains(known.marker) { kept.push(known.clone()) } else { app.forget_session_image(known.image.blob_id) }
+    }
+    app.images_feature.attached = kept
+    app.mark_images()
+}
+
+pub fn CodingApp.forget_images_of_other_session(mut app: CodingApp) {
+    if app.images_feature.attached_session_id == app.session.id { return }
+    app.images_feature.attached_session_id = app.session.id.clone()
+    app.images_feature.last_number = 0
+    let text = app.ui.editor_text()
+    let left = text.clone()
+    for known in std.mem.replace(mut app.images_feature.attached, Vec.new<AttachedImage>()) { left = left.replace(known.marker, "") }
+    app.ui.set_image_markers([])
+    if left != text {
+        app.ui.set_editor_text(left)
+        app.ui.flash("Images were removed from the message because the session changed", app.ui.last_input_ms)
+    }
+}
+
+/// The images of a sent message, read before the app leaves the place where they are.
+pub fn CodingApp.prompt_pictures(mut app: CodingApp, id: u64) -> Vec<PromptPicture> needs { std.sys.Fs } {
+    let pictures = Vec.new<PromptPicture>()
+    let place = app.session.messages.find_index({ message => message.id == id }) ?? app.session.messages.len()
+    if place == app.session.messages.len() { return pictures }
+    for image in app.session.messages[place].images.clone() {
+        if app.read_session_image(image.blob_id) is .Ok(bytes) { pictures.push(PromptPicture { mime_type: image.mime_type.clone(), bytes: bytes.clone() }) }
+    }
+    pictures
+}
+
+/// Puts a sent message back into the editor, with its images.
+pub fn CodingApp.restore_prompt(mut app: CodingApp, prompt: str, pictures: Vec<PromptPicture>, now_ms: u64) needs { std.sys.Fs } {
+    let old = image_markers(prompt)
+    let text = prompt.clone()
+    if old.len() == pictures.len() {
+        let pieces = Vec.new<str>()
+        for index in 0..old.len() {
+            let cut = std.text.find_sub_in(text, 0, text.len(), old[index]) ?? 0
+            let marker = app.keep_picture(old[index], pictures[index]) ?? old[index].clone()
+            pieces.push(text[0..cut].clone())
+            pieces.push(marker)
+            text = text[cut + old[index].len()..].clone()
+        }
+        pieces.push(text)
+        text = std.text.join(pieces, "")
+    } else if old.is_empty() {
+        for picture in pictures {
+            if app.keep_picture("", picture) is .Some(marker) { text = if text.is_empty() { marker.clone() } else { "$text $marker" } }
+        }
+    } else {
+        app.ui.flash("The images of this message are on another branch; attach them again", now_ms)
+    }
+    app.mark_images()
+    app.ui.set_editor_text(text)
+}
+
+priv fn CodingApp.keep_picture(mut app: CodingApp, old_marker: str, picture: view PromptPicture) -> Option<str> needs { std.sys.Fs } {
+    let name = if std.text.find_sub_in(old_marker, 0, old_marker.len(), ": ") is .Some(at) { old_marker[at + 2..old_marker.len() - 1].clone() } else { CLIPBOARD_FILE_START.clone() }
+    if app.keep_image(name, picture.mime_type, picture.bytes.view_of()) is .Ok(marker) { Option.Some(marker.clone()) } else { Option.None }
 }
 
 pub fn CodingApp.store_tool_image(mut app: CodingApp, mut result: pi_agent_tools.ToolResult, now_ms: u64) -> Vec<pi_coding_core.ImageRef> needs { std.sys.Fs } {
@@ -460,7 +706,7 @@ pub fn CodingApp.store_tool_image(mut app: CodingApp, mut result: pi_agent_tools
     let .Some(read) = std.mem.take(mut result.image) else {
         return images
     }
-    match app.add_session_image(read.mime_type, read.bytes.view_of()) {
+    match app.add_tool_image(read.mime_type, read.bytes.view_of()) {
         Result.Ok(stored) => images.push(stored.clone()),
         Result.Err(reason) => {
             result.is_error = true
@@ -478,59 +724,55 @@ pub fn CodingApp.message_images(mut app: CodingApp, message: view pi_coding_core
         }
         return images
     }
-    let later = later_request_images(app.session, message.id)
-    let count = later.count
-    let bytes = later.bytes
-    let omitted = app.images_feature.omitted_so_far
-    for stored in message.images {
-        count += 1
-        bytes += encoded_image_bytes(stored)
-        if count > REQUEST_IMAGES_MAX || bytes > REQUEST_IMAGE_BYTES_MAX {
-            omitted.over_limit += 1
-            continue
-        }
+    let left_out = app.images_feature.left_out.lookup(message.id) ?? 0
+    for index in left_out..message.images.len() {
+        let stored: view pi_coding_core.ImageRef = message.images[index]
         match app.read_session_image(stored.blob_id) {
             Result.Ok(data) => images.push(pi_provider.ProviderImage {
                 mime_type: stored.mime_type.clone(),
                 data: std.enc.base64_str(data, std.enc.Base64.Standard),
             }),
             Result.Err(_) => {
-                omitted.unreadable += 1
+                app.images_feature.omitted.unreadable += 1
             },
         }
     }
-    if later.count == 0 {
-        app.images_feature.omitted = omitted
-        omitted = OmittedImages {}
-    }
-    app.images_feature.omitted_so_far = omitted
     images
 }
 
-@derive(Copy)
-priv struct RequestImages {
-    count: u64 = 0
-    bytes: u64 = 0
+/// Chooses the images for a request from the messages at `indexes`. Over a limit the oldest are left out, down to half of it:
+/// the choice depends only on what came before, so that following requests start with the same text and stay in the cache.
+pub fn CodingApp.plan_images(mut app: CodingApp, indexes: Vec<u64>) {
+    let sizes = Vec.new<(u64, u64)>()
+    for index in indexes {
+        for stored in app.session.messages[index].images { sizes.push((app.session.messages[index].id, encoded_image_bytes(stored))) }
+    }
+    let first: u64 = 0
+    let bytes: u64 = 0
+    for index in 0..sizes.len() {
+        bytes += sizes[index].1
+        if index + 1 - first <= REQUEST_IMAGES_MAX && bytes <= REQUEST_IMAGE_BYTES_MAX { continue }
+        while first < index && (index + 1 - first > REQUEST_IMAGES_MAX / REQUEST_IMAGES_KEPT_DIVISOR || bytes > REQUEST_IMAGE_BYTES_MAX / REQUEST_IMAGES_KEPT_DIVISOR) {
+            bytes -= sizes[first].1
+            first += 1
+        }
+    }
+    app.images_feature.left_out.clear()
+    for index in 0..first { app.images_feature.left_out.insert(sizes[index].0, (app.images_feature.left_out.lookup(sizes[index].0) ?? 0) + 1) }
+    app.images_feature.omitted = OmittedImages { over_limit: first }
+}
+
+/// What a message says about its images that are not sent.
+pub fn CodingApp.left_out_note(app: view CodingApp, message_id: u64) -> str {
+    match app.images_feature.left_out.lookup(message_id) {
+        Option.Some(1) => "(The first image of this message is no longer included.)",
+        Option.Some(count) => "(The first $count images of this message are no longer included.)",
+        Option.None => "",
+    }
 }
 
 priv fn encoded_image_bytes(stored: view pi_coding_core.ImageRef) -> u64 {
     std.enc.base64_encoded_len(std.num.min(stored.byte_length, REQUEST_IMAGE_BYTES_MAX), std.enc.Base64.Standard)
-}
-
-priv fn later_request_images(session: view pi_coding_core.AgentSession, message_id: u64) -> RequestImages {
-    let later = RequestImages {}
-    let index = session.messages.len()
-    while index > 0 {
-        index -= 1
-        if session.messages[index].id == message_id || later.count > REQUEST_IMAGES_MAX || later.bytes > REQUEST_IMAGE_BYTES_MAX {
-            return later
-        }
-        for stored in session.messages[index].images {
-            later.count += 1
-            later.bytes += encoded_image_bytes(stored)
-        }
-    }
-    RequestImages {}
 }
 
 priv fn CodingApp.show_omitted_images(mut app: CodingApp, now_ms: u64) {

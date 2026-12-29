@@ -1,0 +1,117 @@
+namespace pi_coding_agent
+
+/// The longest side of an image that is sent, as in pi. Claude refuses larger ones once a request has more than 20 images.
+pub const SENT_IMAGE_EDGE_MAX: u64 = 2_000
+priv const FIT_PIXELS_MAX: u64 = 64_000_000
+priv const FIT_JPEG_QUALITIES: [u32; 4] = [80, 70, 55, 40]
+priv const EXIF_ORIENTATION_TAG: u64 = 0x0112
+priv const JPEG_SEGMENTS_MAX: u64 = 64
+
+priv struct FittedImage {
+    mime_type: str
+    bytes: Vec<u8>
+}
+
+priv fn is_large_image(size: pi_coding_core.ImageSize, byte_count: u64) -> bool {
+    std.num.max<u64>(size.width.to_u64(), size.height.to_u64()) > SENT_IMAGE_EDGE_MAX || byte_count > pi_agent_tools.IMAGE_FILE_BYTES_MAX
+}
+
+/// Shrinks an image to the size limits and keeps the smaller of PNG and JPEG. None when it cannot be read.
+priv fn fitted_image(bytes: [u8]) -> Option<FittedImage> {
+    let caps = image.Caps { max_pixels: FIT_PIXELS_MAX, max_chunks: IMAGE_HEADER_CHUNKS_MAX }
+    try {
+        let decoded = image.decode(bytes, caps)?
+        let longest = std.num.max<u64>(decoded.w.to_u64(), decoded.h.to_u64())
+        if longest > SENT_IMAGE_EDGE_MAX {
+            decoded = image.resample(decoded, fitted_side(decoded.w, longest), fitted_side(decoded.h, longest), .Lanczos)?
+        }
+        decoded = turned_image(move decoded, exif_orientation(bytes))
+        let best = FittedImage { mime_type: "image/png", bytes: image.png_encode(decoded)? }
+        if is_opaque(decoded) {
+            for quality in FIT_JPEG_QUALITIES {
+                let jpeg = image.jpeg_encode(decoded, quality)?
+                if jpeg.len() < best.bytes.len() { best = FittedImage { mime_type: "image/jpeg", bytes: jpeg } }
+                if best.bytes.len() <= pi_agent_tools.IMAGE_FILE_BYTES_MAX { break }
+            }
+        }
+        if best.bytes.len() <= pi_agent_tools.IMAGE_FILE_BYTES_MAX { Option.Some(best) } else { Option.None }
+    } catch {
+        image.Error.Malformed => Option.None,
+        image.Error.Unsupported => Option.None,
+        image.Error.PixelLimit { .. } => Option.None,
+    }
+}
+
+priv fn fitted_side(side: u32, longest: u64) -> u32 {
+    std.num.max<u64>((side.to_u64() * SENT_IMAGE_EDGE_MAX + longest / 2) / longest, 1).to_u32()
+}
+
+priv fn is_opaque(picture: view image.Image) -> bool {
+    for index in 0..picture.pixels.len() / 4 {
+        if picture.pixels[index * 4 + 3] != 255 { return false }
+    }
+    true
+}
+
+/// How a camera held the picture, from 1 to 8. Encoding it again would lose that note.
+priv fn exif_orientation(bytes: [u8]) -> u64 {
+    if bytes.len < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 { return 1 }
+    let at: u64 = 2
+    for _ in 0..JPEG_SEGMENTS_MAX {
+        if at + 10 > bytes.len || bytes[at] != 0xff || bytes[at + 1] == 0xda { return 1 }
+        let length = exif_number(bytes, at + 2, 2, true)
+        if bytes[at + 1] == 0xe1 && std.bytes.eq(bytes[at + 4..at + 10], std.bytes.of_str("Exif\u{0}\u{0}")) {
+            return tiff_orientation(bytes[at + 10..std.num.min<u64>(at + 2 + length, bytes.len)])
+        }
+        at += 2 + length
+    }
+    1
+}
+
+priv fn tiff_orientation(tiff: [u8]) -> u64 {
+    if tiff.len < 8 { return 1 }
+    let is_big = tiff[0] == 'M'
+    let start = exif_number(tiff, 4, 4, is_big)
+    if start + 2 > tiff.len { return 1 }
+    for index in 0..exif_number(tiff, start, 2, is_big) {
+        let entry = start + 2 + index * 12
+        if entry + 12 > tiff.len { return 1 }
+        if exif_number(tiff, entry, 2, is_big) != EXIF_ORIENTATION_TAG { continue }
+        let orientation = exif_number(tiff, entry + 8, 2, is_big)
+        return if orientation >= 1 && orientation <= 8 { orientation } else { 1 }
+    }
+    1
+}
+
+priv fn exif_number(bytes: [u8], at: u64, count: u64, is_big: bool) -> u64 {
+    let number: u64 = 0
+    for index in 0..count { number = number * 256 + bytes[at + (if is_big { index } else { count - 1 - index })].to_u64() }
+    number
+}
+
+/// Turns and mirrors the pixels, so that the picture is upright without the note.
+priv fn turned_image(move picture: image.Image, orientation: u64) -> image.Image {
+    if orientation == 1 { return picture }
+    let width = picture.w.to_u64()
+    let height = picture.h.to_u64()
+    let is_sideways = orientation >= 5
+    let turned_width = if is_sideways { height } else { width }
+    let turned_height = if is_sideways { width } else { height }
+    let pixels = Vec.with_capacity<u8>(picture.pixels.len())
+    for y in 0..turned_height {
+        for x in 0..turned_width {
+            let (column, row) = match orientation {
+                2 => (width - 1 - x, y),
+                3 => (width - 1 - x, height - 1 - y),
+                4 => (x, height - 1 - y),
+                5 => (y, x),
+                6 => (y, height - 1 - x),
+                7 => (width - 1 - y, height - 1 - x),
+                _ => (width - 1 - y, x),
+            }
+            let from = (row * width + column) * 4
+            for part in 0..4u64 { pixels.push(picture.pixels[from + part]) }
+        }
+    }
+    image.Image { w: turned_width.to_u32(), h: turned_height.to_u32(), pixels }
+}

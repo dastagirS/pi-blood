@@ -79,8 +79,23 @@ priv fn add_picture(mut app: CodingApp, kind: str, width: u64, height: u64, seed
     }
 }
 
-priv fn paste(mut app: CodingApp, text: str) {
-    let _ = app.ui.handle_input(pi_tui.paste_input_sequence(text), 5)
+priv fn paste(mut app: CodingApp, text: str) needs { std.sys.Fs, std.sys.Env } {
+    app.route_input(pi_tui.paste_input_sequence(text), 5)
+}
+
+priv fn send_typed(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    app.route_input("\r", 6)
+    if app.ui.take_event() is .Some(pi_coding_ui.UiEvent.SubmitPrompt { text }) { app.record_user_prompt(text, 7) }
+}
+
+priv fn last_images(app: view CodingApp) -> Vec<u32> {
+    [image.width for image in app.session.messages[app.session.messages.len() - 1].images]
+}
+
+/// Pictures a.png, b.png and c.png, 21, 22 and 23 wide.
+priv fn write_pictures() needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert test_mkdir("/ws")
+    for (name, width) in [("a.png", 21u64), ("b.png", 22), ("c.png", 23)] { std.sys.Fs.write("/ws/$name", picture_file("png", width, 20, width))? }
 }
 
 priv fn screen_text(app: view CodingApp) -> str {
@@ -146,9 +161,10 @@ test "images attach by command and go out with the original bytes after a reload
         }
         let _ = app.ui.screen.start(2)
         let _ = app.ui.advance(2)
-        assert screen_text(app).contains("Attached: a png.png, a jpg.jpg")
-        app.record_user_prompt("look", 3)
-        assert app.images_feature.attached.len() == 0
+        assert screen_text(app).contains("[Image 1: a png.png] [Image 2: a jpg.jpg]") && !screen_text(app).contains("Attached")
+        app.ui.insert_editor_text(" look")
+        send_typed(mut app)
+        assert app.session.messages[0].content.text().ends_with("[Image 4: a webp.webp] look") && app.ui.editor_text() == ""
         app.record_user_prompt("no pictures", 4)
 
         let reloaded = images_app(true)
@@ -169,51 +185,166 @@ test "images attach by command and go out with the original bytes after a reload
     }
 }
 
-test "images clear removes attachments and bad files are refused in plain words" {
+test "bad files are refused in plain words" {
     provide { ImagesTestHost } {
-        assert test_mkdir("/ws")
-        std.sys.Fs.write("/ws/ok.png", picture_file("png", 20, 20, 1))?
+        write_pictures()?
         assert test_write("/ws/fake.png", "text")
         let cut = picture_file("png", 20, 20, 1)
         cut.truncate(12)
         std.sys.Fs.write("/ws/cut.png", cut)?
-        let large = std.bytes.Bytes.zeroed(pi_agent_tools.IMAGE_FILE_BYTES_MAX + 1)
-        std.sys.Fs.write("/ws/large.png", std.bytes.Bytes.into_vec(move large))?
+        let noise = test_picture(1_200, 1_200, 1)
+        let state: u64 = 1
+        for index in 0..noise.pixels.len() {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            if index % 4 != 3 { noise.pixels[index] = (state / 65_536 % 256).to_u8() }
+        }
+        let large = image.png_encode(noise) catch { _ => [] }
+        assert large.len() > pi_agent_tools.IMAGE_FILE_BYTES_MAX
+        std.sys.Fs.write("/ws/large.png", large)?
         let app = images_app(true)
-        assert attach_image(mut app, "ok.png", 2) == Result.Ok("Attached ok.png")
-        assert app.run_images_command("image", "clear", 3)
-        app.record_user_prompt("nothing attached", 4)
-        assert app.session.messages[0].images.len() == 0
-        assert attach_image(mut app, "fake.png", 5) == Result.Err("fake.png is not a PNG, JPEG, GIF or WebP image")
-        assert attach_image(mut app, "cut.png", 5) == Result.Err("cut.png is damaged: its size could not be read")
-        if attach_image(mut app, "large.png", 5) is .Err(reason) { assert reason.contains("the limit for an image") } else { assert false }
-        if attach_image(mut app, "missing.png", 5) is .Err(reason) { assert reason.starts_with("Could not read missing.png") } else { assert false }
-        assert app.images_feature.attached.len() == 0
+        assert app.load_image("fake.png") == Result.Err("fake.png is not a PNG, JPEG, GIF or WebP image")
+        assert app.load_image("cut.png") == Result.Err("cut.png is damaged: its size could not be read")
+        if app.load_image("missing.png") is .Err(reason) { assert reason.starts_with("Could not read missing.png") } else { assert false }
+        assert app.images_feature.attached.is_empty() && app.ui.editor_text() == ""
         assert !app.run_images_command("other", "", 6)
+        assert app.load_image("large.png") == Result.Ok("[Image 1: large.png]")
+        assert app.images_feature.attached[0].image.byte_length <= pi_agent_tools.IMAGE_FILE_BYTES_MAX
+        app.change_setting("auto-resize-images", "false")
+        if app.load_image("large.png") is .Err(reason) { assert reason.contains("the limit for an image") } else { assert false }
     }
 }
 
-test "images attach from a pasted path and other pasted text stays" {
+test "a pasted image path becomes a marker and other pasted text stays" {
     provide { ImagesTestHost } {
-        assert test_mkdir("/ws")
+        write_pictures()?
         std.sys.Fs.write("/ws/my shot.png", picture_file("png", 20, 20, 1))?
-        let app = images_app(true)
-        app.ui.set_editor_text("before ")
-        for pasted in ["/ws/my\\ shot.png", "'/ws/my shot.png'", "file:///ws/my%20shot.png"] {
+        for (pasted, wanted) in [
+            ("/ws/my\\ shot.png", "why [Image 1: my shot.png]"),
+            ("'/ws/my shot.png'", "why [Image 1: my shot.png]"),
+            ("file:///ws/my%20shot.png", "why [Image 1: my shot.png]"),
+            ("/ws/my\\ shot.png '/ws/a.png' b.png", "why [Image 1: my shot.png] [Image 2: a.png] [Image 3: b.png]"),
+            ("/ws/my shot.png\n/ws/a.png", "why [Image 1: my shot.png] [Image 2: a.png]"),
+            ("gone.png", "whygone.png"),
+            ("a.png gone.png", "whya.png gone.png"),
+            ("see a.png", "whysee a.png"),
+        ] {
+            let app = images_app(true)
+            app.ui.set_editor_text("why")
             paste(mut app, pasted)
-            app.poll_images(6)
+            assert app.ui.editor_text() == wanted
         }
-        assert app.images_feature.attached.len() == 3
-        paste(mut app, "gone.png")
-        app.poll_images(7)
-        assert app.images_feature.attached.len() == 3
-        let _ = app.ui.handle_input("\r", 8)
-        if app.ui.take_event() is .Some(pi_coding_ui.UiEvent.SubmitPrompt { text }) {
-            assert text == "before gone.png"
-        } else {
-            assert false
-        }
+        let app = images_app(true)
+        app.ui.set_editor_text("!open")
+        paste(mut app, "/ws/a.png")
+        assert app.ui.editor_text().ends_with("/ws/a.png") && app.images_feature.attached.is_empty()
     }
+}
+
+test "one backspace removes a marker with its image and undo brings both back" {
+    provide { ImagesTestHost } {
+        write_pictures()?
+        let app = images_app(true)
+        for name in ["a.png", "b.png", "c.png"] { paste(mut app, "/ws/$name") }
+        assert app.ui.editor_text() == "[Image 1: a.png] [Image 2: b.png] [Image 3: c.png]"
+        app.route_input("\u{7f}", 5)
+        assert app.ui.editor_text() == "[Image 1: a.png] [Image 2: b.png] "
+        app.route_input("\u{1f}", 5)
+        assert app.ui.editor_text() == "[Image 1: a.png] [Image 2: b.png] [Image 3: c.png]"
+        for _ in 0..2 { app.route_input("\u{1b}[D", 5) }
+        app.route_input("\u{7f}", 5)
+        assert app.ui.editor_text() == "[Image 1: a.png]  [Image 3: c.png]"
+        send_typed(mut app)
+        assert last_images(app) == [21u32, 23]
+        app.forget_deleted_images()
+        assert app.images_feature.attached.len() == 2
+        paste(mut app, "/ws/b.png")
+        assert app.ui.editor_text() == "[Image 4: b.png]"
+        send_typed(mut app)
+        assert last_images(app) == [22u32]
+    }
+}
+
+test "the same image twice in a message is attached once, and images go out in the order of the text" {
+    provide { ImagesTestHost } {
+        write_pictures()?
+        let app = images_app(true)
+        paste(mut app, "/ws/a.png")
+        paste(mut app, "/ws/a.png")
+        assert app.ui.editor_text() == "[Image 1: a.png]"
+        paste(mut app, "/ws/a.png /ws/b.png")
+        assert app.ui.editor_text() == "[Image 1: a.png] [Image 2: b.png]"
+        app.ui.set_editor_text("second [Image 2: b.png], first [Image 1: a.png], again [Image 2: b.png]")
+        send_typed(mut app)
+        assert last_images(app) == [22u32, 21]
+    }
+}
+
+test "images wait with a queued message, come back with it and work while the agent works" {
+    provide { ImagesTestHost } {
+        write_pictures()?
+        let app = images_app(true)
+        app.begin_busy(WORKING_ACTIVITY, 2)
+        paste(mut app, "/ws/a.png")
+        app.queue_typed(app.ui.take_editor_prompt(), false, 3)
+        paste(mut app, "/ws/b.png")
+        app.queue_typed(app.ui.take_editor_prompt(), false, 3)
+        paste(mut app, "/ws/c.png")
+        app.forget_deleted_images()
+        assert app.restore_queued() == 2
+        assert app.ui.editor_text() == "[Image 1: a.png]\n\n[Image 2: b.png]\n\n[Image 3: c.png]"
+        app.queue_typed(app.ui.take_editor_prompt(), false, 3)
+        app.deliver_queued()
+        assert last_images(app) == [21u32, 22, 23]
+    }
+}
+
+test "a sent marker names its image again, also after a reload" {
+    provide { ImagesTestHost } {
+        write_pictures()?
+        let app = images_app(true)
+        paste(mut app, "/ws/a.png")
+        paste(mut app, "/ws/b.png")
+        send_typed(mut app)
+        app.record_user_prompt("compare with [Image 2: b.png]", 8)
+        assert last_images(app) == [22u32]
+        app.stop_session()
+        let reloaded = images_app(true)
+        reloaded.load_session_by_id("pictures", 9)
+        reloaded.record_user_prompt("and [Image 1: a.png], not [Image 9: x.png] or [Image x]", 10)
+        assert last_images(reloaded) == [21u32]
+        paste(mut reloaded, "/ws/c.png")
+        assert reloaded.ui.editor_text() == "[Image 5: c.png]"
+    }
+}
+
+test "images leave the message when the session changes and return with a message that is taken back" {
+    provide { ImagesTestHost } {
+        write_pictures()?
+        let app = images_app(true)
+        paste(mut app, "/ws/a.png")
+        paste(mut app, "/ws/b.png")
+        app.ui.insert_editor_text(" what?")
+        send_typed(mut app)
+        let id = app.session.messages[0].id
+        let pictures = app.prompt_pictures(id)
+        paste(mut app, "/ws/c.png")
+        app.ui.insert_editor_text(" kept")
+        app.session.id = "another"
+        app.forget_images_of_other_session()
+        assert app.ui.editor_text() == " kept" && app.images_feature.attached.is_empty()
+        app.session.messages.clear()
+        app.restore_prompt("[Image 7: a.png] [Image 8: b.png] what?", pictures, 9)
+        assert app.ui.editor_text() == "[Image 1: a.png] [Image 2: b.png] what?"
+        app.restore_prompt("from an older app", pictures, 9)
+        assert app.ui.editor_text() == "from an older app [Image 1: a.png] [Image 2: b.png]"
+    }
+}
+
+test "markers have short names and only whole ones count" {
+    assert marker_name("a[1].png") == "a(1).png" && marker_name("pi-clipboard-1f.png") == ""
+    let long = marker_name("Screenshot of a very long window title 2026-12-29 at 23.46.00.png")
+    assert tui_utils.visible_width(long) == MARKER_NAME_WIDTH_MAX && long.ends_with("23.46.00.png") && long.contains("…")
+    assert image_markers("x [Image 1] [Image 2: a b.png][Image 1] [Image ] [Image 3x] [image 4] [Image 5: cut\n.png] [Image 6") == ["[Image 1]", "[Image 2: a b.png]"]
 }
 
 test "images of a text only model become a note and carry no data" {
@@ -238,6 +369,7 @@ test "images over the request limit leave out the oldest and unreadable ones are
         app.session.record_user_message_with_images("oldest", [half.clone()], 2)
         app.session.record_user_message_with_images("newer", [half], 3)
         app.session.record_user_message_with_images("newest", [small, pi_coding_core.ImageRef { blob_id: 99, mime_type: "image/png" }], 4)
+        app.plan_images([0, 1, 2])
         let counts = Vec.new<u64>()
         for message in app.session.messages.clone() {
             counts.push(app.message_images(message).len())
@@ -358,7 +490,7 @@ test "images convert on the worker while the main loop goes on" {
         assert polls > 1
         assert app.images_feature.previews.len() == 1
         assert app.images_feature.lane == 0
-        assert app.images_feature.converting.is_none()
+        assert !app.images_feature.is_converting
     }
 }
 
@@ -461,5 +593,91 @@ test "images read by the model are saved, reloaded and sent back to it" {
         }
         assert reloaded.images_feature.known.len() == 1
         reloaded.release_session()
+    }
+}
+
+priv fn plan_app(images: Vec<(u64, u64)>) -> CodingApp needs { std.sys.Fs, std.sys.Env } {
+    let app = images_app(true)
+    let stored = add_picture(mut app, "png", 20, 20, 1)
+    for (count, size) in images {
+        let refs = Vec.new<pi_coding_core.ImageRef>()
+        for _ in 0..count {
+            refs.push(stored.clone())
+            refs[refs.len() - 1].byte_length = size
+        }
+        app.session.record_user_message_with_images("x", refs, 2)
+    }
+    app
+}
+
+test "old images leave in batches, so that most requests start like the one before" {
+    provide { ImagesTestHost } {
+        for (size, held) in [(750_000u64, 20u64), (10, 100)] {
+            let app = plan_app([(1, size) for _ in 0..held * 4])
+            let changes: u64 = 0
+            let before: u64 = 0
+            for count in 1..held * 4 + 1 {
+                app.plan_images([index for index in 0..count])
+                let left_out = app.images_feature.omitted.over_limit
+                assert left_out >= before && count - left_out <= held && (left_out == 0 || count - left_out >= held / 2 - 1)
+                if left_out != before { changes += 1 }
+                before = left_out
+            }
+            assert before > held * 2 && changes <= 8
+        }
+        let app = plan_app([(3, 7_000_000), (0, 0), (1, 7_000_000)])
+        app.plan_images([0, 1, 2])
+        assert app.left_out_note(app.session.messages[0].id) == "(The first 2 images of this message are no longer included.)" && app.left_out_note(app.session.messages[2].id) == ""
+        let last = app.session.messages[2].clone()
+        assert app.message_images(last).len() == 1
+        app.plan_images([])
+        assert app.left_out_note(app.session.messages[0].id) == "" && app.images_feature.omitted == OmittedImages {}
+    }
+}
+
+test "large images are shrunk before they are sent, with or without the worker" {
+    provide { ImagesTestHost } {
+        assert test_mkdir("/ws")
+        std.sys.Fs.write("/ws/wide.png", picture_file("png", 2_500, 500, 1))?
+        std.sys.Fs.write("/ws/tall.jpg", picture_file("jpg", 300, 2_400, 2))?
+        std.sys.Fs.write("/ws/fits.png", picture_file("png", 2_000, 100, 3))?
+        std.sys.Fs.write("/ws/other.png", picture_file("png", 2_600, 100, 5))?
+        let app = images_app(true)
+        paste(mut app, "/ws/wide.png /ws/tall.jpg /ws/fits.png")
+        paste(mut app, "/ws/wide.png")
+        assert image_markers(app.ui.editor_text()).len() == 3
+        send_typed(mut app)
+        assert [(image.width, image.height) for image in app.session.messages[0].images] == [(2_000u32, 400u32), (250, 2_000), (2_000, 100)]
+        app.record_user_prompt("again [Image 1: wide.png]", 8)
+        assert last_images(app) == [2_000u32]
+
+        let jobs = std.sync.Channel.new<ImageJob>(1)
+        let done = std.sync.Shared.new_mutex<Vec<ConvertedImage>>([])
+        open_image_lane(mut app, jobs, done)
+        scope {
+            let worker = fork { convert_queued_images(jobs, done.share()) }
+            paste(mut app, "/ws/other.png")
+            let started = std.sys.Clock.now()
+            while app.images_feature.attached[app.images_feature.attached.len() - 1].is_large && std.sys.Clock.now() < started + WORKER_WAIT_NS {
+                app.collect_converted()
+                app.shrink_next()
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            close_image_lane(mut app, jobs)
+            assert std.tasks.Task.join(move worker).is_ok()
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Shared.release_mutex(move done)
+        let last: view AttachedImage = app.images_feature.attached[app.images_feature.attached.len() - 1]
+        assert !last.is_large && last.image.width == 2_000 && last.image.blob_id != last.source_id
+        paste(mut app, "/ws/other.png")
+        assert image_markers(app.ui.editor_text()).len() == 1
+
+        app.change_setting("auto-resize-images", "false")
+        std.sys.Fs.write("/ws/kept.png", picture_file("png", 2_700, 100, 6))?
+        app.ui.set_editor_text("")
+        paste(mut app, "/ws/kept.png")
+        send_typed(mut app)
+        assert last_images(app) == [2_700u32]
     }
 }

@@ -68,11 +68,11 @@ Two things are not better. A key press reaches the screen in 1 to 2 ms in both, 
 ## What works
 
 - Streaming replies, thinking levels and tool calls, with 11 provider APIs, including OpenAI, Anthropic, Google, Amazon Bedrock and Mistral.
-- Tools to list, read, write and edit files and to run commands. Writing, editing and running commands ask for your approval by default.
+- Tools to list, read, write and edit files and to run commands. They run without asking, as in Pi. Turn off auto-approve in `/settings`, or set `PI_CODING_AUTO_APPROVE=0`, to be asked before writing, editing and running commands.
 - Sessions: `/resume`, `/tree`, `/fork`, `/clone`, `/compact`, `/import`, and `/export` to HTML or JSONL.
 - MCP servers, skills, prompt templates, themes, custom key bindings and `models.json`.
 - API keys and sign-in with `/login`.
-- Images in terminals that support them.
+- Images: a pasted or dropped file becomes a marker such as `[Image 1: shot.png]` in the message, and one Backspace removes it. Terminals that support images show them.
 - Pi's TypeScript and JavaScript extensions, in separate Node.js processes that start only when there are extensions. They need Node.js 22.19 or newer and an installed Pi. `-ne` starts without them. See [what works](packages/coding-agent/blood/node_extensions/README.md#extension-api).
 - Claude through an installed and signed-in Claude Code, with the built-in [`pi-claude-cli`](packages/coding-agent/blood/claude_cli/README.md) provider.
 
