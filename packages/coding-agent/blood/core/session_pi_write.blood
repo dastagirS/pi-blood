@@ -1,0 +1,321 @@
+namespace pi_coding_core
+
+priv const PI_FLUSH_BYTES: u64 = 1_048_576
+priv const PI_ANCESTORS_MAX: u64 = 4096
+priv const PI_FILE_MODE: u32 = 0o600
+
+@derive(Copy, Eq)
+pub enum PiJsonlScope { AllEntries, CurrentBranch }
+
+pub struct PiJsonlReport {
+    pub leaf_id: str = ""
+    pub entries: u64 = 0
+    pub skipped: u64 = 0
+}
+
+priv struct PiModel {
+    offset: u64 = 0
+    api: str = ""
+    provider: str = ""
+    id: str = ""
+}
+
+priv struct PiExport {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    report: PiJsonlReport = PiJsonlReport {}
+    model: PiModel = PiModel {}
+}
+
+priv struct PiHead {
+    kind: str
+    id: str
+    parent: str
+    timestamp: str
+}
+
+priv fn pi_time(at_ms: u64) -> str {
+    let seconds = std.time.format_rfc3339(std.time.Timestamp { ns: (at_ms / 1000).to_i64() * 1_000_000_000 })
+    let millis = at_ms % 1000
+    let pad = if millis < 10 { "00" } else if millis < 100 { "0" } else { "" }
+    "${seconds[0..seconds.len() - 1]}.${pad}${millis}Z"
+}
+
+priv fn pi_push_raw(mut out: std.bytes.Bytes, json: [u8]) {
+    let start = out.len()
+    out.push_bytes(json)
+    let at = start
+    while at < out.len() {
+        at = std.bytes.find_byte2(out.view_of(), at, out.len(), '\n', '\r')
+        if at < out.len() {
+            out.set(at, ' ')
+        }
+    }
+}
+
+priv fn pi_push_str(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+    std.json.push_str(mut out, value)
+}
+
+priv fn pi_push_u64(mut out: std.bytes.Bytes, name: str, value: u64) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+    out.push_u64(value)
+}
+
+priv fn pi_push_fields(mut out: std.bytes.Bytes, object: std.json.Cursor, left_out: [str]) fails { std.json.Bad } {
+    let fields = object
+    while fields.next_field()? is .Some(field) {
+        let is_left_out = false
+        for name in left_out {
+            is_left_out = is_left_out || field.key_eq(name)
+        }
+        if is_left_out {
+            continue
+        }
+        out.push_str(",\"")
+        out.push_bytes(field.key_raw)
+        out.push_str("\":")
+        pi_push_raw(mut out, field.value.raw()?)
+    }
+}
+
+priv fn pi_push_head(mut out: std.bytes.Bytes, head: view PiHead) {
+    out.push_str("{\"type\":")
+    std.json.push_str(mut out, head.kind)
+    pi_push_str(mut out, "id", head.id)
+    if head.parent.len() == 0 {
+        out.push_str(",\"parentId\":null")
+    } else {
+        pi_push_str(mut out, "parentId", head.parent)
+    }
+    pi_push_str(mut out, "timestamp", head.timestamp)
+}
+
+priv fn pi_push_text_block(mut out: std.bytes.Bytes, text: str) {
+    out.push_str("{\"type\":\"text\"")
+    pi_push_str(mut out, "text", text)
+}
+
+priv fn pi_push_call(mut out: std.bytes.Bytes, call: view pi_provider.ProviderToolCall) {
+    out.push_str("{\"type\":\"toolCall\"")
+    pi_push_str(mut out, "id", call.id)
+    pi_push_str(mut out, "name", call.name)
+    if log_is_whole(call.arguments_json) {
+        out.push_str(",\"arguments\":")
+        pi_push_raw(mut out, call.arguments_json)
+    } else {
+        out.push_str(",\"arguments\":{}")
+        if call.arguments_json.trim_view().len() > 0 {
+            pi_push_str(mut out, "argumentsError", "Arguments are not a JSON object: ${call.arguments_json}")
+        }
+    }
+}
+
+priv fn reply_blocks(message: view ConversationMessage) -> Vec<pi_provider.ReplyBlock> {
+    let content = message.content.text()
+    let thinking = message.thinking.text()
+    let text_length: u64 = 0
+    let thinking_length: u64 = 0
+    let calls: u64 = 0
+    let is_whole = true
+    for block in message.reply.blocks {
+        match block.kind {
+            pi_provider.ReplyBlockKind.Text => {
+                text_length = text_length.wrapping_add(block.length)
+                is_whole = is_whole && text_length <= content.len() && content.is_char_boundary(text_length)
+            },
+            pi_provider.ReplyBlockKind.Thinking => {
+                thinking_length = thinking_length.wrapping_add(block.length)
+                is_whole = is_whole && thinking_length <= thinking.len() && thinking.is_char_boundary(thinking_length)
+            },
+            pi_provider.ReplyBlockKind.ToolCall => { calls += 1 },
+        }
+    }
+    if is_whole && text_length == content.len() && thinking_length == thinking.len() && calls == message.tool_calls.len() {
+        return message.reply.blocks.clone()
+    }
+    let blocks = Vec.new<pi_provider.ReplyBlock>()
+    if thinking.len() > 0 {
+        blocks.push(pi_provider.ReplyBlock { kind: .Thinking, length: thinking.len() })
+    }
+    if content.len() > 0 {
+        blocks.push(pi_provider.ReplyBlock { kind: .Text, length: content.len() })
+    }
+    for _ in message.tool_calls {
+        blocks.push(pi_provider.ReplyBlock { kind: .ToolCall })
+    }
+    blocks
+}
+
+priv fn pi_push_reply(mut out: std.bytes.Bytes, message: view ConversationMessage, extras: Option<std.json.Cursor>) fails { std.json.Bad } {
+    let content = message.content.text()
+    let thinking = message.thinking.text()
+    out.push_str(",\"content\":[")
+    let text_at: u64 = 0
+    let thinking_at: u64 = 0
+    let call_at: u64 = 0
+    let blocks = reply_blocks(message)
+    for index in 0..blocks.len() {
+        if index > 0 {
+            out.push_byte(',')
+        }
+        let block: view pi_provider.ReplyBlock = blocks[index]
+        let signature_name = match block.kind {
+            pi_provider.ReplyBlockKind.Text => {
+                let end = text_at + block.length
+                pi_push_text_block(mut out, content[text_at..end])
+                text_at = end
+                "textSignature"
+            },
+            pi_provider.ReplyBlockKind.Thinking => {
+                let end = thinking_at + block.length
+                out.push_str("{\"type\":\"thinking\"")
+                pi_push_str(mut out, "thinking", thinking[thinking_at..end])
+                thinking_at = end
+                "thinkingSignature"
+            },
+            pi_provider.ReplyBlockKind.ToolCall => {
+                pi_push_call(mut out, message.tool_calls[call_at])
+                call_at += 1
+                "thoughtSignature"
+            },
+        }
+        if block.signature.len() > 0 {
+            pi_push_str(mut out, signature_name, block.signature)
+        }
+        if block.redacted {
+            out.push_str(",\"redacted\":true")
+        }
+        if extras is .Some(list) {
+            pi_push_fields(mut out, list.index(index)?, [])?
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn pi_stop_reason(message: view ConversationMessage) -> str {
+    if message.is_error {
+        return "error"
+    }
+    match message.stop_reason {
+        pi_provider.StopReason.Stop => if message.tool_calls.is_empty() { "stop" } else { "toolUse" },
+        pi_provider.StopReason.Length => "length",
+        pi_provider.StopReason.ToolCalls => "toolUse",
+        pi_provider.StopReason.ContentFilter => "error",
+        pi_provider.StopReason.Aborted => "aborted",
+        pi_provider.StopReason.Error => "error",
+    }
+}
+
+priv fn pi_push_usage(mut out: std.bytes.Bytes, usage: pi_provider.TokenUsage) {
+    out.push_str(",\"usage\":{\"input\":")
+    out.push_u64(usage.input_tokens)
+    pi_push_u64(mut out, "output", usage.output_tokens)
+    pi_push_u64(mut out, "cacheRead", usage.cache_read_tokens)
+    pi_push_u64(mut out, "cacheWrite", usage.cache_write_tokens)
+    pi_push_u64(mut out, "totalTokens", usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens)
+    out.push_str(",\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":")
+    let cost = std.json.Writer.new()
+    cost.f64(finite_or_zero(usage.cost_usd))
+    out.push_bytes(cost.view_of())
+    out.push_str("}}")
+}
+
+priv fn pi_push_assistant(mut x: PiExport, message: view ConversationMessage) {
+    x.out.push_str(",\"message\":{\"role\":\"assistant\"")
+    pi_push_reply(mut x.out, message, .None) catch { std.json.Bad { .. } => () }
+    let reply: view pi_provider.ReplyDetails = message.reply
+    pi_push_str(mut x.out, "api", if reply.api.len() > 0 { reply.api } else { x.model.api })
+    pi_push_str(mut x.out, "provider", if reply.provider.len() > 0 { reply.provider } else { x.model.provider })
+    pi_push_str(mut x.out, "model", if reply.model.len() > 0 { reply.model } else { x.model.id })
+    if reply.response_model.len() > 0 {
+        pi_push_str(mut x.out, "responseModel", reply.response_model)
+    }
+    if reply.response_id.len() > 0 {
+        pi_push_str(mut x.out, "responseId", reply.response_id)
+    }
+    if reply.thinking_level.len() > 0 {
+        pi_push_str(mut x.out, "thinkingLevel", reply.thinking_level)
+    }
+    if reply.provider_thinking_level.len() > 0 {
+        pi_push_str(mut x.out, "providerThinkingLevel", reply.provider_thinking_level)
+    }
+    pi_push_usage(mut x.out, message.usage)
+    pi_push_str(mut x.out, "stopReason", pi_stop_reason(message))
+    if message.error.len() > 0 {
+        pi_push_str(mut x.out, "errorMessage", message.error.text())
+    }
+}
+
+priv fn pi_flush(mut x: PiExport, file: view std.sys.AtomicFile, target: str) needs { std.sys.Fs } fails { SessionError } {
+    std.sys.AtomicFile.write_all(file, x.out.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(target, kind),
+    }
+    x.out.clear()
+}
+
+priv fn file_id_of(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    stat.file_id()
+}
+
+priv fn is_same_file(path: str, other: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.path.resolve(other) catch { std.sys.IoError { .. } => return false }
+    if resolved == path {
+        return true
+    }
+    let own = file_id_of(path)
+    own.is_some() && own == file_id_of(resolved)
+}
+
+priv fn is_in_folder(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    if folder.len() == 0 {
+        return false
+    }
+    let current = path.clone()
+    for _ in 0..PI_ANCESTORS_MAX {
+        let parent = std.path.parent(current) catch { std.NotFound { .. } => return false }
+        if parent == current || parent.len() == 0 {
+            return false
+        }
+        if is_same_file(parent, folder) {
+            return true
+        }
+        current = parent
+    }
+    false
+}
+
+/// Path an export may write to: `path` itself when it is free, else the file it resolves to. Refuses saved sessions and the open one, which lives in `source_path`.
+pub fn SessionStore.export_target(store: view SessionStore, source_path: str, path: str) -> str needs { std.sys.Fs } fails { SessionError } {
+    if !path_is_taken(path)? {
+        return path.clone()
+    }
+    let resolved = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    let stat = std.sys.Fs.stat(resolved) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    if !(stat.kind is std.sys.FileKind.File) {
+        fail SessionError.Io { kind: if stat.kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }, path: path.clone() }
+    }
+    if is_in_folder(resolved, store.directory) || is_in_folder(resolved, store.root) {
+        fail SessionError.AlreadyExists
+    }
+    if source_path.len() > 0 && is_same_file(resolved, source_path) {
+        fail SessionError.AlreadyExists
+    }
+    resolved
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { SessionError } {
+    let parent = std.path.parent(path) ?? "."
+    let folder = if parent.len() == 0 { "." } else { parent }
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail SessionError.Io { kind, path: folder } }
+}
+
+priv fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
+}

@@ -100,158 +100,30 @@ priv fn check_imported_state(session: view AgentSession, version: u64) -> bool {
         && session.compactions[0].first_kept_id == session.messages[3].id
 }
 
-priv fn check_imported_tree(store: view SessionStore, id: str, session: view AgentSession, version: u64) -> bool needs { std.sys.Fs } fails { SessionError } {
-    let reader = store.open_reader(id)?
-    defer SessionReader.close(move reader)
-    let after_first = reader.children(session.messages[0].id)?.len()
-    let leaves = reader.branches(10)?
-    let image = reader.read_image(session.messages[2].images[0].blob_id)?
-    let path = reader.path(session.leaf())?.len()
-    let expected = pi_test_entries(version).len()
-    reader.damaged_region_count() == 0
-        && after_first == (if version > 1 { 2 } else { 1 })
-        && leaves.len() == (if version > 1 { 2 } else { 1 })
-        && path == (if version > 1 { expected - 1 } else { expected })
-        && std.enc.base64_str(image, std.enc.Base64.Standard) == PI_TEST_PNG
-}
-
-priv struct FileState {
-    hash: [u8; 32]
-    stat: std.sys.Stat
-}
-
-priv fn file_state(path: str) -> FileState needs { std.sys.Fs } fails { std.sys.IoError } {
-    FileState { hash: std.hash.blake3(std.sys.Fs.read(path)?), stat: std.sys.Fs.stat(path)? }
-}
-
-priv fn same_file_state(a: view FileState, b: view FileState) -> bool {
-    std.bytes.eq(a.hash, b.hash)
-        && a.stat.len == b.stat.len
-        && a.stat.modified == b.stat.modified
-        && a.stat.changed == b.stat.changed
-        && a.stat.inode == b.stat.inode
-        && a.stat.mode == b.stat.mode
-}
-
-priv fn check_pi_import(version: u64, format: SessionFormat) -> str needs { std.sys.Env, std.sys.Fs } fails { SessionError, std.sys.IoError } {
-    let temp = std.r#test.TempDir.with_prefix("pi-core-import")?
-    defer std.r#test.TempDir.close_quiet(move temp)
-    let source = temp.join("2024_sample.jsonl")?
-    std.sys.write_text(source, pi_test_text(version))?
-    let before = file_state(source)?
-    let store = SessionStore.with_format(temp.path(), format)
-    if store.find_pi_copy(source)?.is_some() {
-        return "a copy was found before the import"
-    }
-    let report = store.import_pi(source, PiImportOptions {})?
-    let session = store.try_load(report.id)?
-    if report.id != "sample-${version}" || report.skipped != 0 || report.unknown != 0 || report.relinked != 0 || report.images != 1 {
-        return "report: ${report.id} ${report.skipped} ${report.unknown} ${report.relinked} ${report.images}"
-    }
-    if report.entries != pi_test_entries(version).len() {
-        return "entries: ${report.entries}"
-    }
-    if session.messages.len() != 9 || !check_imported_messages(session, version) {
-        return "messages: ${std.text.join([message.content.text() for message in session.messages], "|")}"
-    }
-    if !check_imported_state(session, version) {
-        return "state of the session"
-    }
-    if !check_imported_tree(store, report.id, session, version)? {
-        return "tree"
-    }
-    session.record_user_message("continued here", 1_800_000_000_000)
-    let _ = store.try_save(session)?
-    if store.try_load(report.id)?.messages.len() != 10 {
-        return "the copy cannot be continued"
-    }
-    let .Some(copy) = store.find_pi_copy(source)? else {
-        return "the copy is not found again"
-    }
-    if copy.id != report.id || !copy.is_current {
-        return "the copy is not current"
-    }
-    let names = [entry.name.clone() for entry in std.sys.Fs.list(temp.path())?]
-    names.sort()
-    let own = std.path.file_name(session_path("", report.id, format)) ?? ""
-    if names != ["2024_sample.jsonl", own] {
-        return "files: ${std.text.join(names, " ")}"
-    }
-    if !same_file_state(before, file_state(source)?) {
-        return "the source file changed"
-    }
-    ""
-}
-
-test "pi files of version 1 2 and 3 import whole and stay unchanged" {
-    provide { std.sys.Host } {
+test "files of version 1 2 and 3 are read whole" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
         for version in 1..=3u64 {
-            for format in [SessionFormat.Binary, SessionFormat.Jsonl] {
-                assert check_pi_import(version, format)? == ""
-            }
+            std.sys.write_text("/s/a.jsonl", pi_test_text(version))?
+            assert migrate_session_file("/s/a.jsonl")? == (version < 3)
+            let found = read_log("/s/a.jsonl")?
+            for index in 0..found.session.messages.len() { found.session.load_message(index) }
+            assert found.skipped == 0 && found.images.len() == 1 && found.session.id == "sample-$version"
+            assert found.session.messages.len() == 9 && check_imported_messages(found.session, version)
+            assert check_imported_state(found.session, version)
+            assert std.enc.base64_str(found.log.read_image(found.session.messages[2].images[0].blob_id)?, std.enc.Base64.Standard) == PI_TEST_PNG
         }
     }
 }
 
-test "a pi file of a newer version is refused and nothing is written" {
-    provide { std.sys.MemFs } {
+test "a file of a newer version is refused" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/s")?
         std.sys.write_text("/s/new.jsonl", "{\"type\":\"session\",\"version\":4,\"id\":\"new\",\"timestamp\":\"${PI_TEST_TIME}\",\"cwd\":\"/proj\"}\n")?
-        let refused = try { let _ = SessionStore.new("/s").import_pi("/s/new.jsonl", PiImportOptions {})?
-            0 } catch { SessionError.UnsupportedVersion { version } => version, _ => ? }
+        let refused = try {
+            let _ = read_log("/s/new.jsonl")?
+            0
+        } catch { SessionError.UnsupportedVersion { version } => version, _ => ? }
         assert refused == 4
-        assert std.sys.Fs.list("/s")?.len() == 1
-    }
-}
-
-test "the newest copy of a pi file is found after earlier copies were deleted" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/s")?
-        std.sys.write_text("/s/source.jsonl", pi_test_text(3))?
-        let store = SessionStore.new("/s")
-        for _ in 0..3u64 {
-            let _ = store.import_pi("/s/source.jsonl", PiImportOptions {})?
-        }
-        store.try_delete("sample-3")?
-        assert (store.find_pi_copy("/s/source.jsonl")? ?? PiCopy {}).id == "sample-3-2"
-        store.try_delete("sample-3-2")?
-        assert (store.find_pi_copy("/s/source.jsonl")? ?? PiCopy {}).id == "sample-3-1"
-        store.try_delete("sample-3-1")?
-        assert store.find_pi_copy("/s/source.jsonl")?.is_none()
-    }
-}
-
-test "a copy that matches the pi file is found before copies of older content" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/s")?
-        std.sys.write_text("/s/source.jsonl", pi_test_text(3))?
-        let store = SessionStore.new("/s")
-        for _ in 0..2u64 {
-            let _ = store.import_pi("/s/source.jsonl", PiImportOptions {})?
-        }
-        std.sys.write_text("/s/source.jsonl", "${pi_test_text(3)}\n")?
-        assert !(store.find_pi_copy("/s/source.jsonl")? ?? PiCopy { is_current: true }).is_current
-        store.try_delete("sample-3")?
-        assert store.import_pi("/s/source.jsonl", PiImportOptions {})?.id == "sample-3"
-        assert store.find_pi_copy("/s/source.jsonl")? is .Some(copy) && copy.id == "sample-3" && copy.is_current
-    }
-}
-
-priv fn start_and_drop(store: view SessionStore) -> u64 needs { std.sys.Fs } fails { SessionError } {
-    let job = store.start_pi_import("/s/source.jsonl", PiImportOptions {})?
-    defer PiImportJob.close(move job)
-    let is_done = job.step(1)?
-    if is_done { 100 } else { job.percent() }
-}
-
-test "a pi import runs in steps and leaves nothing behind when it is dropped" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/s")?
-        std.sys.write_text("/s/source.jsonl", pi_test_text(3))?
-        let store = SessionStore.new("/s")
-        let percent = start_and_drop(store)?
-        assert percent > 0 && percent < 20
-        assert std.sys.Fs.list("/s")?.len() == 1
-        assert store.import_pi("/s/source.jsonl", PiImportOptions {})?.id == "sample-3"
     }
 }

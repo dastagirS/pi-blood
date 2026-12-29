@@ -1,0 +1,298 @@
+namespace pi_coding_core
+
+priv const PI_VERSION: u64 = 3
+priv const PI_LINE_BYTES_MAX: u64 = 536_870_912
+priv const PI_READ_BYTES: u64 = 1_048_576
+priv const PI_HEADER_BYTES_MAX: u64 = 1_048_576
+priv const PI_ID_ATTEMPTS_MAX: u64 = 100
+priv const PI_SHORT_ID_DIGITS: u64 = 8
+priv const PI_SHORT_ID_MARK: u64 = 0x1_0000_0000
+priv const BRANCH_SUMMARY_PREFIX: str = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n"
+priv const BRANCH_SUMMARY_SUFFIX: str = "</summary>"
+
+pub struct PiHeader {
+    pub id: str = ""
+    pub cwd: str = ""
+    pub version: u64 = 1
+    pub created_at_ms: u64 = 0
+    pub parent_path: str = ""
+}
+
+pub struct PiImportReport {
+    pub id: str = ""
+    pub entries: u64 = 0
+    pub images: u64 = 0
+    pub skipped: u64 = 0
+    pub unknown: u64 = 0
+    pub relinked: u64 = 0
+}
+
+priv struct PiLineWindow {
+    offset: u64 = 0
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64 = 0
+    line_end: u64 = 0
+    next: u64 = 0
+}
+
+priv struct PiChoice {
+    provider: str = ""
+    model: str = ""
+    api: str = ""
+    level: str = ""
+}
+
+@derive(Copy)
+priv struct PiPlace {
+    messages: u64 = 0
+    choice: u64 = 0
+}
+
+priv struct PiImport {
+    version: u64 = 1
+    session_id: str = ""
+    line_ids: Vec<str> = Vec.new<str>()
+    used_ids: Set<str> = Set.new<str>()
+    places: Map<u64, PiPlace> = Map.new()
+    dropped: Map<u64, u64> = Map.new()
+    choices: Vec<PiChoice> = Vec.new<PiChoice>()
+    usage: SessionUsage = SessionUsage {}
+    title: str = ""
+    name: str = ""
+    active_at_ms: u64 = 0
+    leaf: u64 = 0
+    report: PiImportReport = PiImportReport {}
+}
+
+/// The number of an entry id. Ids of 8 and 16 hex digits can be turned back with `pi_entry_id`.
+priv fn pi_node_id(id: str) -> u64 {
+    if (id.len() == PI_SHORT_ID_DIGITS || id.len() == ID_HEX_DIGITS) && is_lower_hex(id) && session_id_from_hex(id) is .Some(number) {
+        if id.len() == PI_SHORT_ID_DIGITS { return PI_SHORT_ID_MARK | number }
+        if number >> 32 > 1 { return number }
+    }
+    nonzero_id(std.hash.blake3(std.bytes.of_str("pi:${id}")))
+}
+
+priv fn is_lower_hex(text: str) -> bool {
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')) { return false }
+    }
+    true
+}
+
+/// The written id behind a number of `pi_node_id`, for ids of 8 and 16 hex digits.
+priv fn pi_entry_id(id: u64) -> str {
+    let digits = session_id_hex(id)
+    if id >> 32 == 1 { digits[PI_SHORT_ID_DIGITS..].clone() } else { digits }
+}
+
+priv fn pi_parse_time(text: str) -> u64 {
+    let at = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => return 0 }
+    std.num.max(at.ns / 1_000_000, 0).to_u64()
+}
+
+priv fn pi_number(c: std.json.Cursor, name: str) -> f64 {
+    let value = c.opt_f64(name) catch { std.json.Bad { .. } => return 0.0 }
+    let number = value ?? 0.0
+    if number.is_finite() && number > 0.0 { number } else { 0.0 }
+}
+
+priv fn pi_text(c: std.json.Cursor, name: str) -> str {
+    c.str_or(name, "") catch { std.json.Bad { .. } => "" }
+}
+
+priv fn pi_part(c: std.json.Cursor, name: str) -> Option<std.json.Cursor> {
+    c.opt_field(name) catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+}
+
+priv fn pi_is_kind(c: std.json.Cursor, kind: std.json.Kind) -> bool {
+    let own = c.kind() catch { std.json.Bad { .. } => return false }
+    own == kind
+}
+
+priv fn pi_window_next(fd: view std.os.Fd, path: str, size: u64, mut w: PiLineWindow) -> bool needs { std.sys.Fs } fails { SessionError } {
+    w.start += w.next
+    w.next = 0
+    let searched = w.start
+    while true {
+        let found = std.bytes.find_byte(w.buffer.view_of(), searched, w.buffer.len(), '\n')
+        if found < w.buffer.len() {
+            w.line_end = found
+            w.next = found + 1 - w.start
+            return true
+        }
+        searched = w.buffer.len()
+        if w.offset >= size {
+            w.line_end = searched
+            w.next = searched - w.start
+            return searched > w.start
+        }
+        if w.start > 0 {
+            w.buffer.consume(w.start)
+            searched -= w.start
+            w.start = 0
+        }
+        if searched > PI_LINE_BYTES_MAX {
+            fail SessionError.TooLarge { size: searched, limit: PI_LINE_BYTES_MAX }
+        }
+        let want = std.num.min(std.num.max(PI_READ_BYTES, searched / 2), size - w.offset)
+        let got = std.sys.Fs.read_at(fd, w.offset, want, mut w.buffer) catch {
+            std.sys.IoError { kind, .. } => fail io_failure(path, kind),
+        }
+        if got == 0 {
+            w.offset = size
+        }
+        w.offset += got
+    }
+    false
+}
+
+priv fn pi_header_from_line(line: [u8]) -> Option<PiHeader> {
+    let c = std.json.Cursor.new(line)
+    if pi_text(c, "type") != "session" || pi_text(c, "id").len() == 0 {
+        return .None
+    }
+    let version = c.opt_u64("version") catch { std.json.Bad { .. } => return .None }
+    .Some(PiHeader {
+        id: pi_text(c, "id"),
+        cwd: pi_text(c, "cwd"),
+        version: version ?? 1,
+        created_at_ms: pi_parse_time(pi_text(c, "timestamp")),
+        parent_path: pi_text(c, "parentSession"),
+    })
+}
+
+priv fn pi_is_blank(line: [u8]) -> bool {
+    for index in 0..line.len {
+        if !std.text.is_ascii_space(line[index]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pi_find_header(fd: view std.os.Fd, path: str, size: u64, mut w: PiLineWindow) -> PiHeader needs { std.sys.Fs } fails { SessionError } {
+    let seen: u64 = 0
+    while seen < PI_HEADER_BYTES_MAX && pi_window_next(fd, path, size, mut w)? {
+        seen += w.next
+        let line = w.buffer.view_range(w.start, w.line_end)
+        if pi_header_from_line(line) is .Some(header) {
+            if header.version > PI_VERSION {
+                fail SessionError.UnsupportedVersion { version: header.version }
+            }
+            return header.clone()
+        }
+        let is_entry: bool = try {
+            let _ = std.json.Cursor.new(line).raw()?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if is_entry && !pi_is_blank(line) {
+            fail SessionError.UnknownFormat
+        }
+    }
+    fail SessionError.UnknownFormat
+}
+
+priv fn pi_open(path: str) -> std.os.Fd needs { std.sys.Fs } fails { SessionError } {
+    std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(path, kind),
+    }
+}
+
+priv fn pi_stat(fd: view std.os.Fd, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { SessionError } {
+    let stat = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+    if !(stat.kind is std.sys.FileKind.File) {
+        fail SessionError.UnknownFormat
+    }
+    stat
+}
+
+pub fn read_pi_header(path: str) -> PiHeader needs { std.sys.Fs } fails { SessionError } {
+    let fd = pi_open(path)?
+    defer std.sys.close_quiet(move fd)
+    let stat = pi_stat(fd, path)?
+    let head = read_pi_edge(fd, path, 0, std.num.min<u64>(stat.len, LIST_EDGE_BYTES))?
+    let w = PiLineWindow { offset: head.len(), buffer: head }
+    pi_find_header(fd, path, stat.len, mut w)?
+}
+
+pub fn PiImport.new_id(mut x: PiImport, position: u64) -> str {
+    for attempt in 0..PI_ID_ATTEMPTS_MAX {
+        let hash = std.hash.blake3(std.bytes.of_str("${x.session_id}:${position}:${attempt}"))
+        let id = session_id_hex(nonzero_id(hash))[0..PI_SHORT_ID_DIGITS].clone()
+        if x.used_ids.insert(id.clone()) {
+            return id
+        }
+    }
+    "${x.session_id}-${position}"
+}
+
+pub fn PiImport.add_usage(mut x: PiImport, usage: std.json.Cursor) -> pi_provider.TokenUsage {
+    let cost = if pi_part(usage, "cost") is .Some(parts) { pi_number(parts, "total") } else { 0.0 }
+    let own = pi_provider.TokenUsage {
+        input_tokens: pi_number(usage, "input").to_u64(),
+        output_tokens: pi_number(usage, "output").to_u64(),
+        cache_read_tokens: pi_number(usage, "cacheRead").to_u64(),
+        cache_write_tokens: pi_number(usage, "cacheWrite").to_u64(),
+        cost_usd: cost,
+    }
+    x.usage.input_tokens += own.input_tokens
+    x.usage.output_tokens += own.output_tokens
+    x.usage.cache_read_tokens += own.cache_read_tokens
+    x.usage.cache_write_tokens += own.cache_write_tokens
+    x.usage.cost_usd += own.cost_usd
+    own
+}
+
+pub fn branch_summary_range(text: str) -> Option<(u64, u64)> {
+    if text.starts_with(BRANCH_SUMMARY_PREFIX) && text.ends_with(BRANCH_SUMMARY_SUFFIX) && text.len() >= BRANCH_SUMMARY_PREFIX.len() + BRANCH_SUMMARY_SUFFIX.len() {
+        .Some((BRANCH_SUMMARY_PREFIX.len(), text.len() - BRANCH_SUMMARY_SUFFIX.len()))
+    } else {
+        .None
+    }
+}
+
+pub fn PiImport.choice_after(mut x: PiImport, before: u64, choice: view PiChoice) -> u64 {
+    if choice.model.len() == 0 && choice.level.len() == 0 {
+        return before
+    }
+    let next = if before < x.choices.len() { x.choices[before].clone() } else { PiChoice {} }
+    if choice.model.len() > 0 {
+        next.provider = choice.provider.clone()
+        next.model = choice.model.clone()
+        next.api = choice.api.clone()
+    }
+    if choice.level.len() > 0 {
+        next.level = choice.level.clone()
+    }
+    x.choices.push(next)
+    x.choices.len() - 1
+}
+
+pub fn PiImport.parent_of(mut x: PiImport, parent: str) -> u64 {
+    if parent.len() == 0 {
+        return 0
+    }
+    let id = pi_node_id(parent)
+    if x.dropped.lookup(id) is .Some(earlier) {
+        return earlier
+    }
+    if !x.places.contains(id) {
+        x.report.relinked += 1
+        return 0
+    }
+    id
+}
+
+priv fn pi_choice_model(choice: view PiChoice, fallback: view pi_provider.ModelSpec) -> pi_provider.ModelSpec {
+    if choice.model.len() == 0 {
+        return fallback.to_owned()
+    }
+    if pi_provider.model_spec_for_provider(choice.provider, choice.model) is .Some(found) {
+        return found.clone()
+    }
+    pi_provider.neutral_model_spec(choice.provider, choice.model, pi_provider.provider_api_from_name(choice.api), "")
+}

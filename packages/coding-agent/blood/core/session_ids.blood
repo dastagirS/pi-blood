@@ -1,0 +1,115 @@
+namespace pi_coding_core
+
+priv const ID_HEX_DIGITS: u64 = 16
+
+priv fn hash_id(parent: u64, body: view std.bytes.Bytes) -> u64 {
+    let seed = std.bytes.Bytes.with_capacity(body.len() + 8)
+    seed.push_u64_le(parent)
+    seed.push_bytes(body.view_of())
+    nonzero_id(std.hash.blake3(seed.view_of()))
+}
+
+priv fn nonzero_id(hash: [u8; 32]) -> u64 {
+    let id = std.bytes.load_u64_le(hash, 0)
+    if id == 0 { 1 } else { id }
+}
+
+/// The number of a new message, made from its parent, texts, tool calls and images.
+priv fn message_id(parent: u64, message: view ConversationMessage) -> u64 {
+    if message.shell is .Some(run) { return hash_id(parent, encode_shell(message, run.view(), "")) }
+    let w = std.json.Writer.with_capacity(message.content.len() + message.thinking.len() + 256)
+    w.begin_object()
+    w.field_str("role", match message.role {
+        pi_provider.ProviderRole.System => "system",
+        pi_provider.ProviderRole.User => "user",
+        pi_provider.ProviderRole.Assistant => "assistant",
+        pi_provider.ProviderRole.Tool => "tool",
+    })
+    w.field_str("content", message.content.text())
+    w.field_str("thinking", message.thinking.text())
+    w.field_str("error", message.error.text())
+    w.field_str("customType", message.custom_type)
+    w.field_str("toolCallId", message.tool_call_id)
+    w.field_str("toolName", message.tool_name)
+    w.field_str("responseId", message.reply.response_id)
+    for call in message.tool_calls {
+        w.field_str("callId", call.id)
+        w.field_str("callName", call.name)
+        w.field_str("arguments", call.arguments_json)
+    }
+    for image in message.images { w.field_u64("image", image.blob_id) }
+    w.end_object()
+    hash_id(parent, w.finish_bytes())
+}
+
+priv fn compaction_id(parent: u64, compaction: view SessionCompaction) -> u64 {
+    let w = std.json.Writer.with_capacity(compaction.summary.len() + 128)
+    w.begin_object()
+    w.field_str("summary", compaction.summary)
+    w.field_u64("firstKept", compaction.first_kept_id)
+    w.field_u64("tokensBefore", compaction.tokens_before)
+    w.field_u64("messages", compaction.message_count)
+    w.end_object()
+    hash_id(parent, w.finish_bytes())
+}
+
+priv fn hex_to_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.len == 0 || bytes.len > ID_HEX_DIGITS {
+        return .None
+    }
+    let value: u64 = 0
+    for index in 0..bytes.len {
+        let .Some(nibble) = std.enc.hex_nibble(bytes[index]) else {
+            return .None
+        }
+        value = (value << 4) | nibble.to_u64()
+    }
+    .Some(value)
+}
+
+@derive(Copy)
+priv struct SessionNode {
+    id: u64
+    parent: u64
+    index: u64
+    is_compaction: bool
+}
+
+priv fn session_nodes(session: view AgentSession) -> Vec<SessionNode> {
+    let nodes = Vec.with_capacity<SessionNode>(session.messages.len() + session.compactions.len())
+    let parent: u64 = 0
+    let next_compaction: u64 = 0
+    for index in 0..=session.messages.len() {
+        while next_compaction < session.compactions.len() && session.compactions[next_compaction].message_count <= index {
+            let compaction: view SessionCompaction = session.compactions[next_compaction]
+            let id = if compaction.id == 0 { compaction_id(parent, compaction) } else { compaction.id }
+            nodes.push(SessionNode { id, parent, index: next_compaction, is_compaction: true })
+            parent = id
+            next_compaction += 1
+        }
+        if index < session.messages.len() {
+            let message: view ConversationMessage = session.messages[index]
+            let id = if message.id == 0 { message_id(parent, message) } else { message.id }
+            nodes.push(SessionNode { id, parent, index, is_compaction: false })
+            parent = id
+        }
+    }
+    nodes
+}
+
+priv fn session_leaf(session: view AgentSession) -> u64 {
+    let message_count = session.messages.len()
+    let compaction_count = session.compactions.len()
+    let last_id: u64 = if compaction_count > 0 && session.compactions[compaction_count - 1].message_count >= message_count {
+        session.compactions[compaction_count - 1].id
+    } else if message_count > 0 {
+        session.messages[message_count - 1].id
+    } else {
+        return 0
+    }
+    if last_id != 0 {
+        return last_id
+    }
+    let nodes = session_nodes(session)
+    nodes[nodes.len() - 1].id
+}
