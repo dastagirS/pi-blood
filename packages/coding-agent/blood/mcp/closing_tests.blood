@@ -1,0 +1,89 @@
+namespace pi_agent_mcp
+
+priv const TEST_QUICK_NS: u64 = 400_000_000
+
+test "the app leaves at once and the closing process ends every server" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let mock = start_mock_http("plain")?
+        defer stop_mock_http(move mock)
+        let watcher = manager_for(http_config("watch", mock.port, "/mcp", ""))?
+        defer McpManager.shutdown(move watcher)
+        watcher.connect_all()
+        settle(mut watcher)
+        let manager = manager_for("${http_config("one", mock.port, "/mcp", ",\"headers\":{\"Authorization\":\"Bearer t1\"}")},${http_config("two", mock.port, "/sse", "")},${stdio_config("normal", "normal", "")?},${stdio_config("stubborn", "stubborn", "")?}")?
+        manager.connect_all()
+        settle(mut manager)
+        assert run(mut watcher, "mcp__watch__echo", "{\"special\":\"sessions\"}").text == "3"
+        let pids = manager.process_ids()
+        pids.push(std.num.parse_u64(run(mut manager, "mcp__stubborn__pid", "{}").text) ?? 0)
+        let servers = open_servers(mut manager)
+        assert servers.sessions.len() == 2 && servers.processes == manager.process_ids()
+        assert servers.sessions[0].header_lines == "Authorization: Bearer t1\r\n" && servers.sessions[0].addresses == ["127.0.0.1"]
+        let started_ns = std.sys.Clock.now()
+        McpManager.close_in_background(move manager, mock_path("mock-closer.sh")?)
+        assert std.sys.Clock.now() - started_ns < TEST_QUICK_NS
+        assert pids.len() == 3 && is_running(pids[1]) && is_running(pids[2])
+        assert run(mut watcher, "mcp__watch__echo", "{\"special\":\"sessions\"}").text == "3"
+        close_servers(std.json.decode<OpenServers>(std.json.encode(servers))?, CLOSING_LIMIT_NS)
+        assert run(mut watcher, "mcp__watch__echo", "{\"special\":\"sessions\"}").text == "1"
+        assert is_gone(pids[2])
+    }
+}
+
+test "the app closes the servers itself when the closing process does not take over" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        for program in ["", "/nonexistent/closer", "/usr/bin/false", "/usr/bin/yes"] {
+            let manager = manager_for("${stdio_config("normal", "normal", "")?},${stdio_config("orphan", "orphan", "")?}")?
+            manager.connect_all()
+            settle(mut manager)
+            let pids = manager.process_ids()
+            pids.push(std.num.parse_u64(run(mut manager, "mcp__orphan__pid", "{}").text) ?? 0)
+            assert pids.len() == 3
+            for pid in pids { assert pid > 0 && is_running(pid) }
+            McpManager.close_in_background(move manager, program)
+            for pid in pids { assert is_gone(pid) }
+        }
+    }
+}
+
+test "a closing process that never reads its list is given up" {
+    provide { std.sys.Host } {
+        let session = OpenSession { url: "", header_lines: std.text.repeat("x", 1_000_000), bearer: "", session: "", protocol_version: "", addresses: [] }
+        let started_ns = std.sys.Clock.now()
+        assert !start_closer("/usr/bin/yes", OpenServers { sessions: [session], processes: [] })
+        assert std.sys.Clock.now() - started_ns < 3_000_000_000
+    }
+}
+
+test "a server that never answers does not keep others open or the closing process alive" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let mock = start_mock_http("plain")?
+        defer stop_mock_http(move mock)
+        let watcher = manager_for(http_config("watch", mock.port, "/mcp", ""))?
+        defer McpManager.shutdown(move watcher)
+        watcher.connect_all()
+        settle(mut watcher)
+        let manager = manager_for("${http_config("silent", mock.port, "/silent", "")},${http_config("fine", mock.port, "/mcp", "")}")?
+        manager.connect_all()
+        settle(mut manager)
+        let servers = open_servers(mut manager)
+        servers.sessions.push(OpenSession { url: "not a url", ..servers.sessions[0].clone() })
+        for pid in [0u64, 1u64] { servers.processes.push(pid) }
+        McpManager.close_in_background(move manager, mock_path("mock-closer.sh")?)
+        assert run(mut watcher, "mcp__watch__echo", "{\"special\":\"sessions\"}").text == "3"
+        let started_ns = std.sys.Clock.now()
+        close_servers(servers, 1_000_000_000)
+        let took_ns = std.sys.Clock.now() - started_ns
+        assert took_ns >= 1_000_000_000 && took_ns < 3_000_000_000
+        assert run(mut watcher, "mcp__watch__echo", "{\"special\":\"sessions\"}").text == "2"
+    }
+}
+
+test "the closing process answers only to a list it can read" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, http.DnsLookup, http.TlsNone } {
+        std.sys.Stdio.Capture.feed_text("{\"sessions\":[]")
+        assert close_listed_servers() == 1 && std.sys.Stdio.Capture.stdout_text()? == ""
+        std.sys.Stdio.Capture.feed_text("{\"sessions\":[],\"processes\":[]}")
+        assert close_listed_servers() == 0 && std.sys.Stdio.Capture.stdout_text()? == CLOSER_READY
+    }
+}

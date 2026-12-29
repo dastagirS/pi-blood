@@ -100,6 +100,7 @@ async function handle(request, response) {
 	const url = new URL(request.url, "http://localhost");
 	if (request.method === "POST") return post(request, response, url);
 	if (request.method === "DELETE") {
+		if (url.pathname === "/silent") return undefined;
 		sessions.delete(request.headers["mcp-session-id"]);
 		return response.writeHead(200).end();
 	}

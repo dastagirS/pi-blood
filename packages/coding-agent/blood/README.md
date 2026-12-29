@@ -52,6 +52,7 @@ Requests select the transport from the resolved model API: OpenAI-compatible sen
 ## Tools and approval
 
 - `list` and `read` are read-only and run without approval.
+- Quitting does not wait for MCP servers. The app hands them to a second process of itself (`--close-mcp-servers`), which closes all of them at the same time, kills local ones that do not stop after about 2.5 seconds and ends after 10 seconds at most. If that process does not take over, the app closes them itself.
 - Tools run without asking, as in the TypeScript pi. With `PI_CODING_AUTO_APPROVE=0`, or auto-approve turned off in `/settings`, `write`, `edit`, `run_command`, MCP and extension tools ask first.
 - At the question, No or `n` refuses only that tool. Escape and Ctrl+C refuse it and stop the turn; Ctrl+C twice or Ctrl+D quits. MCP tools ask the same question.
 - Tool calls of a reply cut off at the output token limit never run and never ask. Each gets an error result, and the model can send them again.
@@ -103,6 +104,12 @@ The binary links native clipboard/modifier/exit-restore integration through `tui
 
 ```sh
 node packages/coding-agent/blood/typing-bench/run.mjs --pi <path to pi's dist/cli.js>
+```
+
+`mcp/test/quit-run.mjs` quits the app with slow and stubborn MCP servers and with a moving mouse, and checks that it ends at once and leaves no server open.
+
+```sh
+node packages/coding-agent/blood/mcp/test/quit-run.mjs <app>
 ```
 
 `screen-bench` tries to break windows and widgets of extensions. It runs this app and an installed TypeScript pi in a pseudo-terminal with a local mock model and the same fixture extensions. `speed` measures opening, keys, typing, memory and idle CPU, `looks` compares positions, characters and colours, and `break` runs extensions that hang, crash, flood or send control sequences, then checks that the chat works, the terminal is restored and no process is left. Its needs are those of `screen-compare`.

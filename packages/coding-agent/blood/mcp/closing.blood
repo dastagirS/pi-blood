@@ -1,0 +1,193 @@
+namespace pi_agent_mcp
+
+/// Starts the app as the process that only closes MCP servers.
+pub const CLOSE_OPTION: str = "--close-mcp-servers"
+priv const CLOSING_LIMIT_NS: u64 = 10_000_000_000
+priv const CLOSING_LIST_BYTES_MAX: u64 = 4_194_304
+priv const GROUP_KILL_LIMIT_NS: u64 = 2_000_000_000
+priv const INIT_PID: u64 = 1
+priv const CLOSER_READY: str = "ready"
+priv const CLOSER_READY_LIMIT_NS: u64 = 1_000_000_000
+priv const MAX_CLOSING_ROUNDS: u64 = 10_000
+
+@derive(std.Json)
+priv struct OpenSession {
+    url: str
+    header_lines: str
+    bearer: str
+    session: str
+    protocol_version: str
+    addresses: Vec<str>
+}
+
+@derive(std.Json)
+priv struct OpenServers {
+    sessions: Vec<OpenSession>
+    processes: Vec<u64>
+}
+
+priv struct EndingProcess {
+    pid: u64
+    phase: ClosePhase = ClosePhase.StdinClosed
+    deadline_ns: u64
+}
+
+/// Leaves closing the servers to `program`, started with `CLOSE_OPTION`, so that the caller can end at once.
+/// Closes them itself as `shutdown` does when `program` is empty or does not take over.
+pub fn McpManager.close_in_background(move manager: McpManager, program: str) needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let servers = open_servers(mut manager)
+    let has_open = !servers.sessions.is_empty() || !servers.processes.is_empty()
+    if has_open && !start_closer(program, servers) {
+        McpManager.shutdown(move manager)
+        return
+    }
+    let McpManager { connections, .. } = move manager
+    Vec.drain_with(move connections) { move c =>
+        let Connection { stdio, http: links, resolver, closing_stdio, closing_http, .. } = move c
+        Vec.drain_with(move stdio) { move link => stdio_leave(move link) }
+        Vec.drain_with(move closing_stdio) { move link => stdio_leave(move link) }
+        Vec.drain_with(move resolver) { move link => stdio_release(move link) }
+        Vec.drain_with(move links) { move link => http_link_release(move link) }
+        Vec.drain_with(move closing_http) { move link => http_link_release(move link) }
+    }
+}
+
+priv fn open_servers(mut manager: McpManager) -> OpenServers {
+    let servers = OpenServers { sessions: [], processes: [] }
+    for i in 0..manager.connections.len_linear() {
+        for j in 0..manager.connections[i].http.len_linear() { add_session(mut servers, manager.connections[i].http[j]) }
+        for j in 0..manager.connections[i].closing_http.len_linear() { add_session(mut servers, manager.connections[i].closing_http[j]) }
+        for j in 0..manager.connections[i].stdio.len_linear() { add_process(mut servers, mut manager.connections[i].stdio[j]) }
+        for j in 0..manager.connections[i].closing_stdio.len_linear() { add_process(mut servers, mut manager.connections[i].closing_stdio[j]) }
+    }
+    servers
+}
+
+priv fn add_session(mut servers: OpenServers, link: HttpLink) {
+    if link.session.is_empty() { return }
+    servers.sessions.push(OpenSession {
+        url: link.address.clone(),
+        header_lines: link.header_lines.clone(),
+        bearer: link.bearer.clone(),
+        session: link.session.clone(),
+        protocol_version: link.protocol_version.clone(),
+        addresses: link.addresses.clone(),
+    })
+}
+
+priv fn add_process(mut servers: OpenServers, mut link: StdioLink) {
+    let is_running = try { link.children[0].try_wait()? is .None } catch { std.sys.IoError { .. } => false }
+    if is_running { servers.processes.push(link.children[0].pid().to_u64()) }
+}
+
+priv fn start_closer(program: str, servers: OpenServers) -> bool needs { std.sys.Process } {
+    if program.is_empty() { return false }
+    try {
+        let command = std.sys.command(program)
+        std.sys.arg(mut command, CLOSE_OPTION)
+        std.sys.in_dir(mut command, "/")
+        command.timeout_ns = CLOSER_READY_LIMIT_NS
+        let closer = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        let answer = std.bytes.Bytes.new()
+        try {
+            closer.write_all(std.json.encode(servers))?
+            closer.close_stdin()
+            let _ = closer.read_stdout_within(mut answer, CLOSER_READY_LIMIT_NS)?
+        } catch { std.sys.IoError { .. } => () }
+        let is_ready = std.text.from_utf8_lossy(answer.view_of()) == CLOSER_READY
+        if is_ready { child_leave(move closer) } else { std.sys.IoChild.abort(move closer) }
+        is_ready
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn child_leave(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.sys.IoChild.detach(move child) {
+        Result.Ok(_) => (),
+        Result.Err(refused) => {
+            let std.sys.IoDetachError { child: kept, .. } = move refused
+            std.sys.IoChild.abort(move kept)
+        },
+    }
+}
+
+priv fn stdio_leave(move link: StdioLink) needs { std.sys.Process } {
+    let StdioLink { children, .. } = move link
+    Vec.drain_with(move children) { move child => child_leave(move child) }
+}
+
+/// Reads the list written by `close_in_background` from standard input and ends all of it at the same time.
+pub fn close_listed_servers() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let listed: Option<OpenServers> = try {
+        let bytes = std.sys.Stdio.read_all_bytes(CLOSING_LIST_BYTES_MAX)?
+        Option.Some(std.json.decode_bytes<OpenServers>(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.json.Bad { .. } => Option.None,
+    }
+    let .Some(servers) = listed else { return 1 }
+    std.sys.Stdio.write_out(CLOSER_READY) catch { std.sys.IoError { .. } => { return 1 } }
+    close_servers(servers, CLOSING_LIMIT_NS)
+    0
+}
+
+priv fn close_servers(servers: OpenServers, limit_ns: u64) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let deadline_ns = std.sys.Clock.now() + limit_ns
+    let links: Vec<HttpLink> = Vec.new_linear()
+    for session in servers.sessions {
+        let url = http.parse_url(session.url) catch { http.BadUrl { .. } => continue }
+        links.push_linear(HttpLink {
+            address: session.url.clone(),
+            url,
+            header_lines: session.header_lines.clone(),
+            bearer: session.bearer.clone(),
+            session: session.session.clone(),
+            protocol_version: session.protocol_version.clone(),
+            addresses: session.addresses.clone(),
+            exchanges: Vec.new_linear(),
+            close_limit_ns: limit_ns,
+        })
+    }
+    let ending: Vec<EndingProcess> = []
+    for pid in servers.processes {
+        if pid <= INIT_PID { continue }
+        ending.push(EndingProcess { pid, deadline_ns: std.sys.Clock.now() + STDIN_CLOSE_GRACE_NS })
+    }
+    for _round in 0..MAX_CLOSING_ROUNDS {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns { break }
+        let _ = close_http_links(mut links, now_ns)
+        let is_over = links.len_linear() == 0
+        for index in 0..ending.len() {
+            if !process_end_step(mut ending[index], now_ns) { is_over = false }
+        }
+        if is_over { break }
+        std.sys.Clock.sleep(std.time.nanos(IDLE_WAIT_NS))
+    }
+    Vec.drain_with(move links) { move link => http_link_release(move link) }
+}
+
+priv fn process_end_step(mut process: EndingProcess, now_ns: u64) -> bool needs { std.sys.Process } {
+    if process.phase is .Finished { return true }
+    let has_exited = try { std.sys.Process.kill(process.pid, 0)?; false } catch { std.os.Errno { code } => code == std.os.ESRCH }
+    if has_exited || (process.phase is .Terminating && now_ns >= process.deadline_ns) {
+        kill_group(process.pid)
+        process.phase = ClosePhase.Finished
+    } else if now_ns >= process.deadline_ns {
+        std.sys.Process.kill(process.pid, std.os.SIGTERM) ?? ()
+        process.phase = ClosePhase.Terminating
+        process.deadline_ns = now_ns + TERMINATE_GRACE_NS
+    }
+    process.phase is .Finished
+}
+
+priv fn kill_group(leader_pid: u64) needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, "kill -s KILL -- -$leader_pid")
+    command.timeout_ns = GROUP_KILL_LIMIT_NS
+    command.stdout = .Null
+    command.stderr = .Null
+    let _ = try std.sys.Process.run_status(command)
+}
