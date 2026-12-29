@@ -1,0 +1,411 @@
+namespace pi_coding_agent
+
+priv const SCREEN_INPUTS_MAX: u64 = 256
+priv const SCREEN_LINES_MAX: u64 = 1_000
+priv const SCREEN_LINE_BYTES_MAX: u64 = 65_536
+priv const SCREEN_MESSAGE_BYTES_MAX: u64 = 4_194_304
+priv const SCREEN_SILENCE_MAX_MS: u64 = 1_000
+priv const SCREEN_ANSWER_WAIT_MS: u64 = 1
+priv const SCREEN_FRAME_WAIT_MS: u64 = 16
+priv const SCREEN_ACTIVE_MS: u64 = 250
+priv const SCREEN_ASKED_MS: u64 = 2_000
+priv const SCREEN_CELLS_MAX: f64 = 100_000.0
+priv const SCREEN_BASIS_POINTS_MAX: f64 = 1_000_000.0
+priv const SCREEN_CENTER_BASIS_POINTS: u64 = 5_000
+priv const SCREEN_CANCELLED: str = "cancelled"
+priv const SCREEN_REFUSED: str = "refused"
+priv const CANCEL_KEY: str = "ctrl+c"
+
+priv struct NodeScreen {
+    id: u64
+    is_window: bool = false
+    has_drawn: bool = false
+    /// The last input the app had sent to any screen when this one opened.
+    opened_after: u64 = 0
+    heard_ms: u64 = 0
+    waiting: Vec<ScreenInput> = Vec.new<ScreenInput>()
+}
+
+/// An input without an answer. `typed` is its first number, which stays when a closing window leaves the key to another one.
+priv struct ScreenInput {
+    number: u64
+    typed: u64
+    sent_ms: u64
+    key: Option<str>
+}
+
+pub struct NodeScreens {
+    priv open: Vec<NodeScreen> = Vec.new<NodeScreen>()
+    priv last_input: u64 = 0
+    priv active_ms: u64 = 0
+    priv asked_ms: u64 = 0
+    priv answer_until_ms: u64 = 0
+}
+
+/// What `ui` in the state was last built from. A redraw alone does not send a new state.
+@derive(Eq)
+pub struct NodeUiState {
+    priv columns: u64 = 0
+    priv rows: u64 = 0
+    priv has_kitty: bool = false
+    priv has_overlay: bool = false
+    priv theme_revision: u64 = 0
+}
+
+priv fn cells_of(value: view std.json.Value) -> Option<i64> {
+    let .Some(number) = value.as_f64() else { return Option.None }
+    Option.Some(std.f64.floor(std.num.clamp<f64>(number, -SCREEN_CELLS_MAX, SCREEN_CELLS_MAX)).to_i64())
+}
+
+priv fn percent_of(text: str) -> Option<u64> {
+    if !text.ends_with("%") { return Option.None }
+    let digits = text[0..text.len() - 1].clone()
+    let parts = std.text.split(digits, ".")
+    if parts.len() > 2 { return Option.None }
+    for part in parts {
+        if part.is_empty() { return Option.None }
+        for index in 0..part.len() {
+            if part.byte(index) < '0' || part.byte(index) > '9' { return Option.None }
+        }
+    }
+    let number = std.num.parse_f64(digits) catch { std.Malformed { .. } => return Option.None }
+    Option.Some(std.num.min<f64>(number * 100.0, SCREEN_BASIS_POINTS_MAX).to_u64())
+}
+
+priv fn size_option(options: view std.json.Value, name: str) -> Option<pi_tui.SizeValue> {
+    let .Some(value) = options.get_view(name) else { return Option.None }
+    if value.as_str() is .Some(text) {
+        return if percent_of(text) is .Some(points) { Option.Some(pi_tui.SizeValue.PercentBasisPoints(points)) } else { Option.None }
+    }
+    if cells_of(value) is .Some(cells) { Option.Some(pi_tui.SizeValue.Cells(cells)) } else { Option.None }
+}
+
+/// A text that is no percentage means the centre, as in pi.
+priv fn place_option(options: view std.json.Value, name: str) -> Option<pi_tui.SizeValue> {
+    let is_text = if options.get_view(name) is .Some(value) { value.is_str() } else { false }
+    let size = size_option(options, name)
+    if is_text && size.is_none() { Option.Some(pi_tui.SizeValue.PercentBasisPoints(SCREEN_CENTER_BASIS_POINTS)) } else { size }
+}
+
+priv fn cells_option(options: view std.json.Value, name: str) -> i64 {
+    if options.get_view(name) is .Some(value) { cells_of(value) ?? 0 } else { 0 }
+}
+
+priv fn anchor_option(name: str) -> pi_tui.OverlayAnchor {
+    match name {
+        "top-left" => .TopLeft,
+        "top-right" => .TopRight,
+        "bottom-left" => .BottomLeft,
+        "bottom-right" => .BottomRight,
+        "top-center" => .TopCenter,
+        "bottom-center" => .BottomCenter,
+        "left-center" => .LeftCenter,
+        "right-center" => .RightCenter,
+        _ => .Center,
+    }
+}
+
+priv fn margin_option(options: view std.json.Value) -> pi_tui.OverlayMargin {
+    let .Some(margin) = options.get_view("margin") else { return pi_tui.OverlayMargin {} }
+    if cells_of(margin) is .Some(cells) {
+        let side = std.num.max<i64>(cells, 0)
+        return pi_tui.OverlayMargin { top: side, right: side, bottom: side, left: side }
+    }
+    pi_tui.OverlayMargin {
+        top: std.num.max<i64>(cells_option(margin, "top"), 0),
+        right: std.num.max<i64>(cells_option(margin, "right"), 0),
+        bottom: std.num.max<i64>(cells_option(margin, "bottom"), 0),
+        left: std.num.max<i64>(cells_option(margin, "left"), 0),
+    }
+}
+
+/// Reads pi's OverlayOptions. A value of the wrong kind counts as not given.
+priv fn overlay_options(options: view std.json.Value) -> pi_tui.OverlayOptions {
+    pi_tui.OverlayOptions {
+        width: size_option(options, "width"),
+        min_width: std.num.max<i64>(cells_option(options, "minWidth"), 0).to_u64(),
+        max_height: size_option(options, "maxHeight"),
+        anchor: anchor_option(param_text(options, "anchor")),
+        offset_x: cells_option(options, "offsetX"),
+        offset_y: cells_option(options, "offsetY"),
+        row: place_option(options, "row"),
+        col: place_option(options, "col"),
+        margin: margin_option(options),
+        non_capturing: param_flag(options, "nonCapturing"),
+    }
+}
+
+priv fn read_options(source: std.json.Cursor) -> pi_tui.OverlayOptions fails { std.json.Bad } {
+    let .Some(field) = source.opt_field("options")? else { return pi_tui.OverlayOptions {} }
+    overlay_options(std.json.Value.parse_bytes(field.raw()?)?)
+}
+
+priv fn read_place(source: std.json.Cursor) -> Option<pi_coding_ui.UiScreenPlace> fails { std.json.Bad } {
+    match source.str_or("place", "")? {
+        "above" => Option.Some(.Above),
+        "below" => Option.Some(.Below),
+        "editor" => Option.Some(.Editor),
+        "overlay" => Option.Some(.Overlay),
+        _ => Option.None,
+    }
+}
+
+priv fn read_lines(source: std.json.Cursor, count_max: u64) -> Vec<str> fails { std.json.Bad } {
+    let lines = Vec.new<str>()
+    let items = source.field("lines")?
+    while lines.len() < count_max && items.next_elem()? is .Some(item) {
+        let line = item.as_str()?
+        if line.len() > SCREEN_LINE_BYTES_MAX { line = line[0..line.floor_char_boundary(SCREEN_LINE_BYTES_MAX)].clone() }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn mouse_json(event: view pi_tui.MouseEvent) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("type", match event.kind { .Press => "press", .Release => "release", .Move => "move", .Drag => "drag", .Click => "click", .Wheel => "wheel" })
+    out.field_str("button", match event.button { .Left => "left", .Middle => "middle", .Right => "right", .None => "none" })
+    for (name, value) in [("x", event.x), ("y", event.y), ("screenX", event.screen_x), ("screenY", event.screen_y), ("width", event.width), ("height", event.height)] { out.field_u64(name, value) }
+    for (name, value) in [("shift", event.shift), ("alt", event.alt), ("ctrl", event.ctrl)] { out.field_bool(name, value) }
+    if event.kind is .Wheel { out.field_i64("wheelDelta", event.wheel_delta) }
+    if event.kind is .Click { out.field_u64("clickCount", event.click_count) }
+    out.end_object()
+    out.finish()
+}
+
+/// The colours of a theme as extensions get them.
+pub fn node_theme_json(name: str, theme: view pi_agent_resources.Theme, color_mode: tui_colors.ColorMode) -> str {
+    let foreground = Vec.new<str>()
+    let background = Vec.new<str>()
+    for entry in theme.colors {
+        let color = match entry.color {
+            .TerminalDefault => "\"\"",
+            .Fixed { color: fixed } => if fixed is .Indexed(_) { "${tui_colors.color_to_ansi256(fixed)}" } else { "\"${tui_colors.color_to_hex(fixed)}\"" },
+        }
+        let item = "${json_string(entry.token)}:$color"
+        if entry.slot is .Background { background.push(item) } else { foreground.push(item) }
+    }
+    let mode = if color_mode is .TrueColor { "truecolor" } else { "256color" }
+    "{\"name\":${json_string(name)},\"mode\":\"$mode\",\"fg\":{${std.text.join(foreground, ",")}},\"bg\":{${std.text.join(background, ",")}}}"
+}
+
+/// Renews what extensions know about the terminal and the theme once one of them changed.
+pub fn CodingApp.refresh_node_ui(mut app: CodingApp) {
+    let current = NodeUiState {
+        columns: app.ui.screen.terminal.cols,
+        rows: app.ui.screen.terminal.rows,
+        has_kitty: app.ui.screen.terminal.kitty_protocol_active,
+        has_overlay: !(app.ui.overlay_kind is .None) || app.ui.screen.has_overlay(),
+        theme_revision: app.settings_feature.theme_revision,
+    }
+    if current == app.node_extensions_feature.ui_state { return }
+    app.node_extensions_feature.ui_state = current
+    app.write_node_ui()
+}
+
+pub fn CodingApp.write_node_ui(mut app: CodingApp) {
+    let known: view NodeUiState = app.node_extensions_feature.ui_state
+    if known.theme_revision == 0 { return }
+    app.node_extensions_feature.ui_json = "{\"columns\":${known.columns},\"rows\":${known.rows},\"kitty\":${known.has_kitty},\"fullRedraws\":${app.ui.screen.get_full_redraw_count()},\"hasOverlay\":${known.has_overlay},\"theme\":${app.settings_feature.theme_json}}"
+}
+
+pub fn CodingApp.has_node_screens(app: view CodingApp) -> bool { !app.node_extensions_feature.screens.open.is_empty() }
+
+priv fn CodingApp.screen_place(app: view CodingApp, screen: u64) -> Option<u64> {
+    for index in 0..app.node_extensions_feature.screens.open.len() {
+        if app.node_extensions_feature.screens.open[index].id == screen { return Option.Some(index) }
+    }
+    Option.None
+}
+
+priv fn CodingApp.forget_screen(mut app: CodingApp, screen: u64) {
+    let .Some(place) = app.screen_place(screen) else { return }
+    let _ = app.node_extensions_feature.screens.open.try_remove(place)
+    app.ui.close_screen(screen)
+}
+
+/// Closes a screen on the app's side. Its process is told why.
+priv fn CodingApp.cancel_screen(mut app: CodingApp, screen: u64, reason: str, message: str) {
+    app.forget_screen(screen)
+    let _ = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, ()>(app.node_extensions_feature.handle) { mut manager => manager.close_screen(screen, reason, message) }
+}
+
+pub fn CodingApp.close_node_screens(mut app: CodingApp) {
+    for open in std.mem.replace(mut app.node_extensions_feature.screens.open, Vec.new<NodeScreen>()) { app.ui.close_screen(open.id) }
+}
+
+priv fn CodingApp.send_screen(mut app: CodingApp, screen: u64, fields_json: str) -> bool {
+    std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, bool>(app.node_extensions_feature.handle) { mut manager => manager.send_screen(screen, fields_json) } ?? false
+}
+
+pub fn CodingApp.accept_screen_event(mut app: CodingApp, event: view pi_node_extensions.ExtensionEvent) needs { std.sys.Clock } {
+    match event {
+        .Screen { screen, extension, action, params_json } => {
+            if params_json.len() > SCREEN_MESSAGE_BYTES_MAX {
+                app.cancel_screen(screen, SCREEN_REFUSED, "Too much was drawn at once")
+                app.report_node_problem("Extension \"${app.node_source(extension)}\" sent ${params_json.len()} bytes at once to a window or widget, which was closed. The limit is $SCREEN_MESSAGE_BYTES_MAX.")
+                return
+            }
+            app.change_screen(screen, action, std.json.Cursor.new(std.bytes.of_str(params_json))) catch {
+                std.json.Bad { .. } => app.report_node_problem("Extension \"${app.node_source(extension)}\" sent a damaged message about a window or widget. It was ignored."),
+            }
+        },
+        .ScreenGone { screen } => app.forget_screen(screen),
+        _ => (),
+    }
+}
+
+priv fn CodingApp.change_screen(mut app: CodingApp, screen: u64, action: str, source: std.json.Cursor) needs { std.sys.Clock } fails { std.json.Bad } {
+    let now_ms = pi_tui.runtime_now_ms()
+    if action == "open" || action == "close" { app.send_queued_inputs() }
+    if action == "open" {
+        let place = read_place(source) catch { std.json.Bad { .. } => Option.None<pi_coding_ui.UiScreenPlace> }
+        let options = read_options(source) catch { std.json.Bad { .. } => pi_tui.OverlayOptions {} }
+        let .Some(found) = place else {
+            app.cancel_screen(screen, SCREEN_REFUSED, "Unknown place")
+            app.report_node_problem("An extension asked for a window or widget at an unknown place. It was not opened.")
+            return
+        }
+        let opened_after = app.node_extensions_feature.screens.last_input
+        app.node_extensions_feature.screens.open.push(NodeScreen { id: screen, is_window: found == .Editor || found == .Overlay, opened_after, heard_ms: now_ms })
+        app.await_answer(now_ms)
+        app.ui.open_screen(screen, found, options, source.bool_or("releases", false) ?? false)
+        return
+    }
+    let .Some(place) = app.screen_place(screen) else { return }
+    app.node_extensions_feature.screens.open[place].heard_ms = now_ms
+    match action {
+        "lines" => {
+            let at = source.u64_or("at", 0)?
+            if at >= SCREEN_LINES_MAX { return }
+            app.ui.set_screen_lines(screen, at, std.num.min<u64>(source.u64_or("removed", 0)?, SCREEN_LINES_MAX), read_lines(source, SCREEN_LINES_MAX - at)?)
+            app.node_extensions_feature.screens.open[place].has_drawn = true
+            app.node_extensions_feature.screens.active_ms = now_ms
+        },
+        "options" => app.ui.set_screen_options(screen, read_options(source)?),
+        "hidden" => app.ui.set_screen_hidden(screen, source.bool_or("hidden", false)?),
+        "focus" => app.ui.set_screen_focus(screen, source.bool_or("focused", false)?),
+        "seen" => {
+            let seen = source.u64_or("input", 0)?
+            if seen <= app.node_extensions_feature.screens.last_input {
+                app.node_extensions_feature.screens.open[place].waiting = app.node_extensions_feature.screens.open[place].waiting.filter { input => input.number > seen }
+                app.await_answer(now_ms)
+            }
+        },
+        "close" => {
+            let handled = source.opt_u64("input") catch { std.json.Bad { .. } => Option.None<u64> }
+            let left = std.mem.replace(mut app.node_extensions_feature.screens.open[place].waiting, Vec.new<ScreenInput>())
+            app.forget_screen(screen)
+            app.await_answer(now_ms)
+            if handled is .Some(number) {
+                for input in left {
+                    if input.number > number && input.key is .Some(data) { app.give_key(data, input.typed) }
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Gives a key that a closed window did not handle to a window that was open when it was typed. Otherwise only its text
+/// is kept, in the editor of the chat: it was not typed for the chat, so it must not send, stop or answer anything.
+priv fn CodingApp.give_key(mut app: CodingApp, data: str, typed: u64) needs { std.sys.Clock } {
+    match app.ui.key_screen() {
+        .Some(id) if app.was_open(id, typed) => app.send_screen_key(id, data, Option.Some(typed)),
+        _ => app.ui.keep_key_text(data),
+    }
+}
+
+priv fn CodingApp.was_open(app: view CodingApp, screen: u64, typed: u64) -> bool {
+    let .Some(place) = app.screen_place(screen) else { return false }
+    app.node_extensions_feature.screens.open[place].opened_after < typed
+}
+
+/// Numbers the inputs that wait in the UI before a screen opens or closes, so that their order is known.
+priv fn CodingApp.send_queued_inputs(mut app: CodingApp) needs { std.sys.Clock } {
+    for event in app.ui.take_screen_inputs() { let _ = app.answer_screen_event(event) }
+}
+
+/// Looks for messages often for a moment. Only what the user did starts that, so an extension cannot keep the app awake.
+priv fn CodingApp.await_answer(mut app: CodingApp, now_ms: u64) {
+    if now_ms < app.node_extensions_feature.screens.asked_ms + SCREEN_ASKED_MS { app.node_extensions_feature.screens.answer_until_ms = now_ms + SCREEN_ACTIVE_MS }
+}
+
+pub fn CodingApp.note_screen_request(mut app: CodingApp, now_ms: u64) {
+    app.node_extensions_feature.screens.asked_ms = now_ms
+    app.await_answer(now_ms)
+}
+
+/// Passes an input on. Once too many wait for an answer, further ones are dropped.
+priv fn CodingApp.send_screen_input(mut app: CodingApp, screen: u64, fields_json: str, key: Option<str>, typed: Option<u64>) needs { std.sys.Clock } {
+    let .Some(place) = app.screen_place(screen) else { return }
+    if app.node_extensions_feature.screens.open[place].waiting.len() >= SCREEN_INPUTS_MAX { return }
+    app.node_extensions_feature.screens.last_input += 1
+    let number = app.node_extensions_feature.screens.last_input
+    let now_ms = pi_tui.runtime_now_ms()
+    let _ = app.send_screen(screen, "\"input\":$number,$fields_json")
+    app.node_extensions_feature.screens.open[place].waiting.push(ScreenInput { number, typed: typed ?? number, sent_ms: now_ms, key: key.clone() })
+    app.note_screen_request(now_ms)
+}
+
+priv fn CodingApp.send_screen_key(mut app: CodingApp, screen: u64, data: str, typed: Option<u64>) needs { std.sys.Clock } {
+    if tui_keys.matches_key(data, CANCEL_KEY) && !tui_keys.is_key_release(data) && app.screen_hangs(screen, pi_tui.runtime_now_ms()) {
+        app.cancel_hanging_windows(screen)
+    } else {
+        app.send_screen_input(screen, "\"do\":\"key\",\"data\":${json_string(data)}", Option.Some(data.clone()), typed)
+    }
+}
+
+/// Closes a window that hangs, and with it the windows of the same process that it said nothing about since then or never drew.
+priv fn CodingApp.cancel_hanging_windows(mut app: CodingApp, screen: u64) {
+    let .Some(place) = app.screen_place(screen) else { return }
+    let since_ms = app.node_extensions_feature.screens.open[place].waiting[0].sent_ms
+    let beside = std.hot.try_with_box<pi_node_extensions.NodeExtensions, Vec<u64>>(app.node_extensions_feature.handle) { manager => manager.screens_beside(screen) } ?? []
+    let silent = [open.id for open in app.node_extensions_feature.screens.open if open.id == screen || (open.is_window && beside.contains(open.id) && (!open.has_drawn || open.heard_ms <= since_ms))]
+    for id in silent { app.cancel_screen(id, SCREEN_CANCELLED, "") }
+}
+
+priv fn CodingApp.screen_hangs(app: view CodingApp, screen: u64, now_ms: u64) -> bool {
+    let .Some(place) = app.screen_place(screen) else { return false }
+    let waiting: view Vec<ScreenInput> = app.node_extensions_feature.screens.open[place].waiting
+    !waiting.is_empty() && now_ms >= waiting[0].sent_ms + SCREEN_SILENCE_MAX_MS
+}
+
+/// Handles what the user did in a window. Returns whether the event was about one.
+pub fn CodingApp.answer_screen_event(mut app: CodingApp, event: view pi_coding_ui.UiEvent) -> bool needs { std.sys.Clock } {
+    match event {
+        .ScreenKey { id, data } => app.send_screen_key(id, data, Option.None),
+        .ScreenMouse { id, event: mouse } => app.send_screen_input(id, "\"do\":\"mouse\",\"event\":${mouse_json(mouse)}", Option.None, Option.None),
+        .ScreenFocus { id, focused } => { let _ = app.send_screen(id, "\"do\":\"focus\",\"focused\":$focused") },
+        .ScreenSize { id, width, rows_max, bounds } => {
+            let place = if bounds is .Some(area) { ",\"bounds\":{\"row\":${area.row},\"col\":${area.col},\"width\":${area.width},\"height\":${area.height}}" } else { "" }
+            let _ = app.send_screen(id, "\"do\":\"size\",\"width\":$width,\"rowsMax\":$rows_max,\"columns\":${app.ui.screen.terminal.cols},\"rows\":${app.ui.screen.terminal.rows}$place")
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// How long the idle app may sleep, so that the answer to a key and a moving window show without delay.
+pub fn CodingApp.screen_wait_ms(app: view CodingApp, now_ms: u64) -> u64 {
+    let screens: view NodeScreens = app.node_extensions_feature.screens
+    if now_ms < screens.answer_until_ms { return SCREEN_ANSWER_WAIT_MS }
+    if !screens.open.is_empty() && now_ms < screens.active_ms + SCREEN_ACTIVE_MS { SCREEN_FRAME_WAIT_MS } else { EVENT_POLL_INTERVAL_MS }
+}
+
+/// Lets extensions draw, ask and tell while the app is busy. What a waiting call needs is kept for it.
+pub fn CodingApp.tick_node_extensions(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if app.node_extensions_feature.handle == 0 { return }
+    let kept = Vec.new<pi_node_extensions.ExtensionEvent>()
+    for event in app.pump_node_extensions(0) {
+        let call = match event {
+            .Progress { call, .. } => call,
+            .Done { call, .. } => call,
+            _ => 0,
+        }
+        if call > 0 && !app.node_extensions_feature.watched.contains(call) { kept.push(event.clone()) } else { app.accept_node_event(event) }
+    }
+    app.node_extensions_feature.kept_events = kept
+    app.show_node_dialog()
+}

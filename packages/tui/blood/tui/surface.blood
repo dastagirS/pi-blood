@@ -1,0 +1,156 @@
+namespace pi_tui
+
+priv const SURFACE_ESCAPE: u8 = 27
+priv const SURFACE_BELL: u8 = 7
+priv const SURFACE_LINK_START: str = "\u{1b}]8;"
+priv const SURFACE_SGR_BYTES_MAX: u64 = 128
+priv const SURFACE_LINK_BYTES_MAX: u64 = 4_096
+priv const SURFACE_TAB: str = "   "
+
+/// Rows drawn by another process. Every row was cleaned by `clean_surface_line`.
+pub struct SurfaceComp {
+    pub id: u64 = 0,
+    pub lines: Vec<str> = [],
+    pub rows_max: u64 = STACK_MAX_SAFE_SIZE,
+    pub shares_wheel: bool = false,
+    pub focused: bool = false,
+}
+
+/// A mouse event over a surface, in the cells of the surface.
+@derive(Copy)
+pub struct SurfaceHit {
+    pub id: u64 = 0,
+    pub shares_wheel: bool = false,
+    pub event: MouseEvent = MouseEvent {},
+}
+
+/// Hands the event over. What the other process makes of it is not known here.
+pub fn surface_handle_mouse(c: view SurfaceComp, event: MouseEvent) -> MouseResult {
+    MouseResult { handled: true, render: .Some(false), surface: .Some(SurfaceHit { id: c.id, shares_wheel: c.shares_wheel, event }) }
+}
+
+/// Renders the rows cut to `width`. Only a focused surface places the cursor.
+pub fn render_surface(c: view SurfaceComp, width: u64) -> Vec<str> {
+    let count = std.num.min<u64>(c.lines.len(), c.rows_max)
+    let rows = Vec.with_capacity<str>(count)
+    for index in 0..count {
+        let line = c.lines[index].clone()
+        let shown = if c.focused { line } else { strip_cursor_markers(line) }
+        rows.push(cut_surface_line(shown, width))
+    }
+    rows
+}
+
+/// Cuts a cleaned row to `width` columns without splitting a character. A style may stay open up to the edge of the surface, where the renderer ends it.
+pub fn cut_surface_line(line: str, width: u64) -> str {
+    if tui_utils.visible_width(line) <= width { return line.clone() }
+    tui_utils.slice_with_width(line, 0, width)
+}
+
+/// Replaces the rows of a surface in place.
+pub fn component_set_surface(mut c: Component, lines: Vec<str>, rows_max: u64) {
+    if c is Component.Surface(_) {
+        let owned = std.mem.replace(mut c, component_placeholder())
+        if move owned is Component.Surface(surface) {
+            let next = surface
+            next.lines = lines.clone()
+            next.rows_max = rows_max
+            c = Component.Surface(next)
+        }
+    }
+}
+
+/// Keeps text, colour and style sequences, links and the cursor marker of a row from another process. Everything else is removed.
+pub fn clean_surface_line(text: str) -> str {
+    let clean = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == SURFACE_ESCAPE {
+            surface_push_sequence(text, at, mut clean)
+            at = surface_sequence_end(text, at)
+            continue
+        }
+        let decoded = std.text.decode_char(text, at)
+        if decoded.c == '\t' {
+            clean.push(SURFACE_TAB)
+        } else if surface_is_text(decoded.c) {
+            clean.push(text[at..at + decoded.len])
+        }
+        at += decoded.len
+    }
+    clean
+}
+
+/// Control characters and those that reorder the text around them are left out.
+priv fn surface_is_text(c: u32) -> bool {
+    c >= ' ' && (c < 0x7f || c > 0x9f) && (c < 0x202a || c > 0x202e) && (c < 0x2066 || c > 0x2069)
+}
+
+priv fn surface_push_sequence(text: str, at: u64, mut clean: str) {
+    for marker in [CURSOR_MARKER, FAKE_CURSOR_START, FAKE_CURSOR_END] {
+        if text[at..].starts_with(marker) {
+            clean.push(marker)
+            return
+        }
+    }
+    let end = surface_sequence_end(text, at)
+    if surface_is_style(text, at, end) {
+        clean.push(text[at..end])
+    } else if text[at..].starts_with(SURFACE_LINK_START) && surface_link_body_end(text, at, end) is .Some(body_end) {
+        clean.push(text[at..body_end])
+        clean.push("\u{1b}\\")
+    }
+}
+
+priv fn surface_is_style(text: str, at: u64, end: u64) -> bool {
+    if end < at + 3 || end - at > SURFACE_SGR_BYTES_MAX || text.byte(at + 1) != '[' || text.byte(end - 1) != 'm' { return false }
+    for index in at + 2..end - 1 {
+        let byte = text.byte(index)
+        if !((byte >= '0' && byte <= '9') || byte == ';' || byte == ':') { return false }
+    }
+    true
+}
+
+priv fn surface_link_body_end(text: str, at: u64, end: u64) -> Option<u64> {
+    if end - at > SURFACE_LINK_BYTES_MAX { return .None }
+    let body_end = if text.byte(end - 1) == SURFACE_BELL {
+        end - 1
+    } else if text.byte(end - 1) == '\\' && text.byte(end - 2) == SURFACE_ESCAPE {
+        end - 2
+    } else {
+        return .None
+    }
+    let start = at + SURFACE_LINK_START.len()
+    if body_end < start { return .None }
+    let has_address = false
+    for index in start..body_end {
+        let byte = text.byte(index)
+        if byte < ' ' || byte > '~' { return .None }
+        has_address = has_address || byte == ';'
+    }
+    if has_address { .Some(body_end) } else { .None }
+}
+
+/// Returns where the control sequence at `at` ends. An unfinished string sequence reaches to the end of the row.
+priv fn surface_sequence_end(text: str, at: u64) -> u64 {
+    if at + 1 >= text.len() { return text.len() }
+    let kind = text.byte(at + 1)
+    let index = at + 2
+    if kind == '[' {
+        while index < text.len() && text.byte(index) >= ' ' && text.byte(index) <= '?' { index += 1 }
+        return if index < text.len() && text.byte(index) >= '@' && text.byte(index) <= '~' { index + 1 } else { index }
+    }
+    if kind == ']' || kind == '_' || kind == 'P' || kind == '^' || kind == 'X' {
+        while index < text.len() {
+            if text.byte(index) == SURFACE_BELL { return index + 1 }
+            if text.byte(index) == SURFACE_ESCAPE {
+                return if index + 1 < text.len() && text.byte(index + 1) == '\\' { index + 2 } else { index }
+            }
+            index += 1
+        }
+        return text.len()
+    }
+    index = at + 1
+    while index < text.len() && text.byte(index) >= ' ' && text.byte(index) <= '/' { index += 1 }
+    if index < text.len() && text.byte(index) >= '0' && text.byte(index) <= '~' { index + 1 } else { index }
+}

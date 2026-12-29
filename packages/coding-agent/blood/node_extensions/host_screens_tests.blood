@@ -1,0 +1,310 @@
+namespace pi_node_extensions
+
+priv const HOST_SCREEN_TUI: str = r#"exports.renderFakeCursor = (text) => "<" + text + ">";
+exports.setKeybindings = () => {};
+exports.setKittyProtocolActive = (active) => { exports.kitty = active; };
+exports.setCapabilityOverrides = () => {};
+exports.isKeyRelease = (data) => data === "release";
+exports.truncateToWidth = (text, width) => text.slice(0, width);
+exports.dispatchMouseEvent = (component, event) => component.handleMouse?.(event);
+"#
+
+priv const HOST_SCREEN_EXTENSION: str = r#"exports.default = (pi) => {
+	const command = (name, handler) => pi.registerCommand(name, { handler: (input, ctx) => handler(ctx) });
+	const list = (ctx, done) => {
+		let at = 0;
+		return {
+			render: (width) => ["width " + width, ...["one", "two", "three"].map((name, index) => (index === at ? "> " : "  ") + name), "end"],
+			invalidate() {},
+			dispose: () => ctx.ui.notify("disposed"),
+			handleInput(data) {
+				if (data === "down") at += 1;
+				if (data === "ask") ctx.ui.getEditorText();
+				if (data === "close") done("chosen " + at);
+			},
+		};
+	};
+	command("window", async (ctx) => {
+		try {
+			ctx.ui.notify(await ctx.ui.custom((tui, theme, keys, done) => list(ctx, done), { overlay: true, overlayOptions: { width: "50%" } }));
+		} catch (cause) {
+			ctx.ui.notify("rejected: " + cause.message);
+		}
+	});
+	command("placed", (ctx) => {
+		const placing = { width: 20, margin: { top: 1 }, owner: {} };
+		placing.owner.placing = placing;
+		void ctx.ui.custom((tui, theme, keys, done) => ({ render: () => ["placed"], invalidate() {}, handleInput() { placing.margin.top += 1; tui.requestRender(); } }), { overlay: true, overlayOptions: placing });
+	});
+	command("timed", (ctx) => {
+		void ctx.ui.custom((tui, theme, keys, done) => ({ render: () => ["timed"], invalidate() {}, handleInput(data) { if (data === "start") setTimeout(done, 20); } }), { overlay: true });
+	});
+	command("broken", (ctx) => ctx.ui.setWidget("w", () => ({ render() { throw new Error("no lines today"); }, invalidate() {} })));
+	command("widget", (ctx) => ctx.ui.setWidget("w", () => ({ render: () => ["widget"], invalidate() {} }), { placement: "belowEditor" }));
+	const counter = (ctx, key, text) => ctx.ui.setWidget(key, () => ({ render: () => ["title " + key, text, "end"], invalidate() {}, dispose: () => ctx.ui.notify("gone " + key + " " + text) }));
+	command("repeat", async (ctx) => {
+		for (let count = 0; count < 100; count += 1) {
+			counter(ctx, "a", "count " + count);
+			await new Promise((resolve) => setTimeout(resolve, 1));
+		}
+	});
+	command("eager", (ctx) => ctx.ui.setWidget("a", (tui) => { tui.requestRender(); return { render: () => ["eager"], invalidate() {} }; }));
+	command("first", (ctx) => counter(ctx, "a", "first"));
+	command("second", (ctx) => counter(ctx, "b", "second"));
+	command("again", (ctx) => counter(ctx, "a", "again"));
+	command("remove", (ctx) => ctx.ui.setWidget("a", undefined));
+	command("badfactory", (ctx) => ctx.ui.setWidget("a", () => { throw new Error("no component"); }));
+	command("badrender", (ctx) => ctx.ui.setWidget("a", () => ({ render() { throw new Error("no lines today"); }, invalidate() {} })));
+};
+"#
+
+/// A host with a small stand-in for `pi-tui`, so that these tests need no installed pi.
+priv fn host_screen_start(root: str) -> Host needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    put("$root/$FAKE_PI/../pi-tui/package.json", "{\"name\":\"@earendil-works/pi-tui\",\"main\":\"index.js\"}")?
+    put("$root/$FAKE_PI/../pi-tui/index.js", HOST_SCREEN_TUI)?
+    put("$root/$FAKE_PI/../pi-tui/tui.js", HOST_SCREEN_TUI)?
+    put("$root/$FAKE_PI/dist/core/keybindings.js", "exports.KeybindingsManager = { create: () => ({ matches: () => false }) };")?
+    test_host(root, [("screens.js", HOST_SCREEN_EXTENSION)])?
+}
+
+priv fn host_screen_command(mut host: Host, name: str) { let _ = host_call(mut host, "command", "{\"extension\":0,\"name\":\"$name\",\"input\":\"\"}") }
+
+priv fn host_screen_send(mut host: Host, fields_json: str) {
+    let _ = process_send(mut host.process, "{\"type\":\"screen\",\"screen\":1,$fields_json}")
+    process_flush(mut host.process)
+}
+
+/// What the host says until something contains `last`, one message per line.
+priv fn host_screen_until(mut host: Host, last: str) -> str needs { std.sys.Clock } {
+    let said = ""
+    for _message in 0..TEST_ROUNDS_MAX {
+        let line = match next_event(mut host) {
+            .Tell { name, params_json, .. } => "$name $params_json\n",
+            .Result { result_json, error, .. } => "result $result_json$error\n",
+            .Ask { id, name, .. } => "ask $name $id\n",
+            .Ended { reason } => return "${said}ended $reason",
+            _ => "",
+        }
+        said.push(line)
+        if line.contains(last) { return said }
+    }
+    said
+}
+
+test "a window opens, sends only changed lines, answers every input and closes once" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = host_screen_start(folder.path())?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        host_screen_command(mut host, "window")
+        assert host_screen_until(mut host, "open") == "screen {\"action\":\"open\",\"screen\":1,\"place\":\"overlay\",\"options\":{\"width\":\"50%\"},\"releases\":false}\n"
+        host_screen_send(mut host, "\"do\":\"size\",\"width\":30,\"rowsMax\":4,\"columns\":60,\"rows\":20")
+        assert host_screen_until(mut host, "lines") == "screen {\"action\":\"lines\",\"screen\":1,\"at\":0,\"removed\":0,\"lines\":[\"width 30\",\"> one\",\"  two\",\"  three\"],\"width\":30}\n"
+        host_screen_send(mut host, "\"do\":\"key\",\"input\":1,\"data\":\"down\"")
+        let moved = host_screen_until(mut host, "seen")
+        assert moved == "screen {\"action\":\"lines\",\"screen\":1,\"at\":1,\"removed\":2,\"lines\":[\"  one\",\"> two\"],\"width\":30}\nscreen {\"action\":\"seen\",\"screen\":1,\"input\":1}\n"
+        host_screen_send(mut host, "\"do\":\"key\",\"input\":2,\"data\":\"release\"")
+        assert host_screen_until(mut host, "seen") == "screen {\"action\":\"seen\",\"screen\":1,\"input\":2}\n"
+        host_screen_send(mut host, "\"do\":\"key\",\"input\":3,\"data\":\"close\"")
+        let ended = host_screen_until(mut host, "result")
+        assert ended.starts_with("screen {\"action\":\"close\",\"screen\":1,\"input\":3}\nnotify {\"message\":\"disposed\"")
+        assert ended.contains("chosen 1") && ended.split("disposed").len() == 2
+    }
+}
+
+test "screen messages that arrive while an extension waits for an answer are kept" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = host_screen_start(folder.path())?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        host_screen_command(mut host, "window")
+        assert host_screen_until(mut host, "open").contains("overlay")
+        host_screen_send(mut host, "\"do\":\"size\",\"width\":30,\"rowsMax\":9,\"columns\":60,\"rows\":20")
+        host_screen_send(mut host, "\"do\":\"key\",\"input\":1,\"data\":\"ask\"")
+        assert host_screen_until(mut host, "ask ").contains("ask editorText 1\n")
+        host_screen_send(mut host, "\"do\":\"key\",\"input\":2,\"data\":\"down\"")
+        assert host_answer(mut host, 1, Result.Ok("\"text\""))
+        let said = host_screen_until(mut host, "\"input\":2")
+        assert said.contains("\"input\":1") && said.contains("> two")
+    }
+}
+
+test "a refused and a cancelled window reject and a window closed by the app stays pending" {
+    provide { std.sys.Host } {
+        for (fields, wanted) in [("\"reason\":\"refused\",\"message\":\"Too many open windows\"", "rejected: Too many open windows"), ("\"reason\":\"cancelled\"", "rejected: The window was closed because it did not react")] {
+            let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let host = host_screen_start(folder.path())?
+            defer host_release(move host)
+            assert next_event(mut host) is .Ready { .. }
+            host_screen_command(mut host, "window")
+            assert host_screen_until(mut host, "open").contains("overlay")
+            host_screen_send(mut host, "\"do\":\"closed\",$fields")
+            let ended = host_screen_until(mut host, "result")
+            assert ended.contains("disposed") && ended.contains(wanted) && !ended.contains("\"action\"")
+        }
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = host_screen_start(folder.path())?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        host_screen_command(mut host, "window")
+        assert host_screen_until(mut host, "open").contains("overlay")
+        host_screen_send(mut host, "\"do\":\"closed\"")
+        host_screen_command(mut host, "widget")
+        let said = host_screen_until(mut host, "result")
+        assert said.contains("disposed") && !said.contains("rejected") && said.contains("\"screen\":2,\"place\":\"below\"")
+    }
+}
+
+test "a component that throws while drawing shows one error and the process goes on" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = host_screen_start(folder.path())?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        host_screen_command(mut host, "broken")
+        assert host_screen_until(mut host, "result").contains("\"place\":\"above\"")
+        host_screen_send(mut host, "\"do\":\"size\",\"width\":30,\"rowsMax\":9,\"columns\":60,\"rows\":20")
+        assert host_screen_until(mut host, "error ") == "screen {\"action\":\"close\",\"screen\":1,\"input\":0}\nerror {\"event\":\"a widget\",\"message\":\"no lines today\"}\n"
+        host_screen_command(mut host, "widget")
+        assert host_screen_until(mut host, "result").contains("\"screen\":2")
+    }
+}
+
+priv fn host_screen_size(mut host: Host, screen: u64) {
+    let _ = process_send(mut host.process, "{\"type\":\"screen\",\"screen\":$screen,\"do\":\"size\",\"width\":30,\"rowsMax\":9,\"columns\":60,\"rows\":20}")
+    process_flush(mut host.process)
+}
+
+priv fn host_screen_count(said: str, part: str) -> u64 { said.split(part).len() - 1 }
+
+test "a widget that is set again and again keeps its screen and sends only the changed line" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = host_screen_start(folder.path())?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        host_screen_command(mut host, "repeat")
+        let said = host_screen_until(mut host, "\"open\"")
+        host_screen_size(mut host, 1)
+        said.push(host_screen_until(mut host, "result"))
+        if !said.contains("\"count 99\"") { said.push(host_screen_until(mut host, "[\"count 99\"]")) }
+        assert host_screen_count(said, "\"action\":\"open\"") == 1 && host_screen_count(said, "\"action\":\"close\"") == 0
+        assert host_screen_count(said, "\"title a\"") == 1
+        let drawings = host_screen_count(said, "\"action\":\"lines\"")
+        assert drawings > 2 && drawings < 60 && host_screen_count(said, "\"at\":1,\"removed\":1,\"lines\":[\"count ") == drawings - 1
+        assert host_screen_count(said, "gone a count ") == 99
+    }
+}
+
+test "a component that asks for a drawing while it is made replaces the old one" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = host_screen_start(folder.path())?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        host_screen_command(mut host, "first")
+        assert host_screen_until(mut host, "result").contains("\"action\":\"open\",\"screen\":1")
+        host_screen_size(mut host, 1)
+        assert host_screen_until(mut host, "\"lines\":").contains("first")
+        host_screen_command(mut host, "eager")
+        assert host_screen_until(mut host, "[\"eager\"").contains("[\"eager\"")
+    }
+}
+
+test "a widget set again moves behind the others and its old lines stay until the new ones are there" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = host_screen_start(folder.path())?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        for (screen, name) in [(1u64, "first"), (2u64, "second")] {
+            host_screen_command(mut host, name)
+            assert host_screen_until(mut host, "result").contains("\"action\":\"open\",\"screen\":$screen")
+            host_screen_size(mut host, screen)
+            assert host_screen_until(mut host, "\"lines\":").contains(name)
+        }
+        host_screen_command(mut host, "again")
+        let moved = host_screen_until(mut host, "result")
+        assert moved.contains("gone a first") && moved.contains("\"action\":\"open\",\"screen\":3") && !moved.contains("\"action\":\"close\"")
+        host_screen_size(mut host, 3)
+        let drawn = host_screen_until(mut host, "\"close\"")
+        assert drawn.contains("again") && drawn.ends_with("screen {\"action\":\"close\",\"screen\":1,\"input\":0}\n")
+        host_screen_command(mut host, "second")
+        assert host_screen_until(mut host, "result").contains("\"action\":\"open\",\"screen\":4")
+        host_screen_command(mut host, "remove")
+        assert host_screen_until(mut host, "result").contains("\"action\":\"close\",\"screen\":3")
+    }
+}
+
+test "a widget that cannot be set again is gone with one error" {
+    provide { std.sys.Host } {
+        for (name, error) in [("badfactory", "result nullno component"), ("badrender", "error {\"event\":\"a widget\",\"message\":\"no lines today\"}")] {
+            let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let host = host_screen_start(folder.path())?
+            defer host_release(move host)
+            assert next_event(mut host) is .Ready { .. }
+            host_screen_command(mut host, "first")
+            assert host_screen_until(mut host, "result").contains("\"action\":\"open\",\"screen\":1")
+            host_screen_size(mut host, 1)
+            assert host_screen_until(mut host, "\"lines\":").contains("first")
+            host_screen_command(mut host, name)
+            let said = host_screen_until(mut host, error)
+            assert said.contains("gone a first") && host_screen_count(said, "\"action\":\"close\",\"screen\":1,\"input\":0}") == 1 && said.contains(error)
+            host_screen_command(mut host, "again")
+            assert host_screen_until(mut host, "result {}").contains("\"action\":\"open\",\"screen\":2")
+        }
+    }
+}
+
+test "a close names the last input its window began to handle" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = host_screen_start(folder.path())?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        host_screen_command(mut host, "window")
+        assert host_screen_until(mut host, "open").contains("overlay")
+        for (number, data) in [(7u64, "down"), (8u64, "close"), (9u64, "h"), (10u64, "i")] { host_screen_send(mut host, "\"do\":\"key\",\"input\":$number,\"data\":\"$data\"") }
+        let closed = host_screen_until(mut host, "result")
+        assert closed.contains("\"action\":\"close\",\"screen\":1,\"input\":8}") && !closed.contains("\"input\":9") && !closed.contains("\"seen\",\"screen\":1,\"input\":8")
+    }
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = host_screen_start(folder.path())?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        host_screen_command(mut host, "timed")
+        assert host_screen_until(mut host, "open").contains("overlay")
+        host_screen_send(mut host, "\"do\":\"key\",\"input\":4,\"data\":\"start\"")
+        assert host_screen_until(mut host, "\"close\"").contains("\"action\":\"close\",\"screen\":1,\"input\":4}")
+    }
+}
+
+test "placing options are sent again when one of their fields changed, also inside the margin" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let host = host_screen_start(folder.path())?
+        defer host_release(move host)
+        assert next_event(mut host) is .Ready { .. }
+        host_screen_command(mut host, "placed")
+        assert host_screen_until(mut host, "result").contains("\"options\":{\"width\":20,\"margin\":{\"top\":1}}")
+        host_screen_size(mut host, 1)
+        assert !host_screen_until(mut host, "\"lines\":").contains("\"action\":\"options\"")
+        host_screen_send(mut host, "\"do\":\"key\",\"input\":1,\"data\":\"x\"")
+        assert host_screen_until(mut host, "seen").contains("\"action\":\"options\",\"screen\":1,\"options\":{\"width\":20,\"margin\":{\"top\":2}}")
+    }
+}

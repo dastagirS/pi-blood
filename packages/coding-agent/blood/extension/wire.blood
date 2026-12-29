@@ -4,6 +4,7 @@ priv const PROTOCOL: u64 = 1
 priv const READ_BYTES: u64 = 65_536
 priv const LINE_BYTES_MAX: u64 = 33_554_432
 priv const STDIN_FD: i32 = 0
+priv const REDRAW_LINE: str = "{\"type\":\"redraw\"}"
 
 priv struct WireState {
     incoming: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -15,6 +16,10 @@ priv struct WireState {
     index: u64 = 0
     app_state: str = "{}"
     events: Vec<str> = []
+    screens: Vec<ScreenState> = []
+    last_screen: u64 = 0
+    is_in_input: bool = false
+    next_draw_ns: u64 = 0
 }
 
 /// The connection to the app. Only `serve` and the functions of this package use it.
@@ -35,6 +40,17 @@ pub shareable service Wire {
     fn app_state() -> str
     fn set_events(events: Vec<str>)
     fn listens(kind: str) -> bool
+    fn open_screen() -> Option<u64>
+    fn remove_screen(id: u64)
+    fn has_screen(id: u64) -> bool
+    fn begin_input(id: u64, number: u64)
+    fn last_input(id: u64) -> u64
+    fn resize_screen(id: u64, width: u64, rows_max: u64, size_line: str)
+    fn size_lines() -> Vec<str>
+    fn want_lines(id: u64, lines: Vec<str>)
+    fn set_in_input(is_in_input: bool)
+    fn may_draw(now_ns: u64) -> bool
+    fn take_drawings(now_ns: u64) -> Vec<str>
 }
 
 pub layer Wire.Live: Wire {
@@ -63,6 +79,65 @@ pub layer Wire.Live: Wire {
     fn app_state() -> str { state.with { mut wire => wire.app_state.clone() } }
     fn set_events(events: Vec<str>) { state.with { mut wire => wire.events = events.clone() } }
     fn listens(kind: str) -> bool { state.with { mut wire => wire.events.contains(kind) || (kind == "context" && wire.events.contains("context_with_system")) } }
+    fn open_screen() -> Option<u64> {
+        state.with { mut wire =>
+            if wire.screens.len() >= SCREENS_MAX {
+                Option.None
+            } else {
+                wire.last_screen += 1
+                wire.screens.push(ScreenState { id: wire.last_screen })
+                Option.Some(wire.last_screen)
+            }
+        }
+    }
+    fn remove_screen(id: u64) { state.with { mut wire => wire.screens.retain { screen => screen.id != id } } }
+    fn has_screen(id: u64) -> bool { state.with { mut wire => wire.screens.find_index({ screen => screen.id == id }).is_some() } }
+    fn begin_input(id: u64, number: u64) {
+        state.with { mut wire =>
+            for screen in mut wire.screens {
+                if screen.id == id { screen.input = number }
+            }
+        }
+    }
+    fn last_input(id: u64) -> u64 {
+        state.with { mut wire =>
+            let number: u64 = 0
+            for screen in wire.screens {
+                if screen.id == id { number = screen.input }
+            }
+            number
+        }
+    }
+    fn resize_screen(id: u64, width: u64, rows_max: u64, size_line: str) {
+        state.with { mut wire =>
+            for screen in mut wire.screens {
+                if screen.id != id { continue }
+                screen.width = width
+                screen.rows_max = rows_max
+                screen.size_line = size_line.clone()
+            }
+        }
+    }
+    fn size_lines() -> Vec<str> { state.with { mut wire => [screen.size_line.clone() for screen in wire.screens if screen.width > 0] } }
+    fn want_lines(id: u64, lines: Vec<str>) {
+        state.with { mut wire =>
+            for screen in mut wire.screens {
+                if screen.id == id && screen.width > 0 { screen.wanted = Option.Some(lines.clone()) }
+            }
+        }
+    }
+    fn set_in_input(is_in_input: bool) { state.with { mut wire => wire.is_in_input = is_in_input } }
+    fn may_draw(now_ns: u64) -> bool { state.with { mut wire => wire.is_in_input || now_ns >= wire.next_draw_ns } }
+    fn take_drawings(now_ns: u64) -> Vec<str> {
+        state.with { mut wire =>
+            let out: Vec<str> = []
+            for screen in mut wire.screens {
+                for params in take_drawing(mut screen) { out.push(params.clone()) }
+            }
+            if !out.is_empty() { wire.next_draw_ns = now_ns + DRAW_INTERVAL_NS }
+            out
+        }
+    }
 }
 
 priv fn next_line(mut wire: WireState) -> Option<str> {
@@ -105,13 +180,22 @@ priv fn has_input() -> bool needs { std.sys.Poll } {
     } catch { std.sys.IoError { .. } => false }
 }
 
+priv fn theme_of(app_state: str) -> str fails { std.json.Bad } {
+    let .Some(ui) = std.json.Cursor.new(std.bytes.of_str(app_state)).get_field("ui")? else { return "" }
+    if ui.get_field("theme")? is .Some(theme) { std.text.from_utf8_lossy(theme.raw()?) } else { "" }
+}
+
 /// Handles what may arrive at any time. Returns whether `line` was such a message.
 priv fn take_note(line: str) -> bool needs { std.sys.Stdio, Wire } fails { std.json.Bad } {
     let message = std.json.Cursor.new(std.bytes.of_str(line))
     match message.str_or("type", "")? {
         "ping" => send("{\"type\":\"pong\"}"),
         "cancel" => Wire.cancel(message.u64_or("id", 0)?),
-        "state" => Wire.set_app_state(std.text.from_utf8_lossy(message.field("state")?.raw()?)),
+        "state" => {
+            let known = theme_of(Wire.app_state()) ?? ""
+            Wire.set_app_state(std.text.from_utf8_lossy(message.field("state")?.raw()?))
+            if (theme_of(Wire.app_state()) ?? "") != known { Wire.put_back(REDRAW_LINE) }
+        },
         _ => return false,
     }
     true
@@ -119,7 +203,8 @@ priv fn take_note(line: str) -> bool needs { std.sys.Stdio, Wire } fails { std.j
 
 /// Whether the running tool or command should stop. Call it now and then in long work: it also tells the app that the
 /// extension still reacts. Without that, the app ends a command or an event after 15 seconds.
-pub fn is_cancelled() -> bool needs { std.sys.Stdio, std.sys.Poll, Wire } {
+pub fn is_cancelled() -> bool needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, Wire } {
+    if Wire.may_draw(std.sys.Clock.now()) { send_drawings() }
     if !Wire.is_closed() && has_input() {
         read_input()
         while Wire.take_line() is .Some(line) {

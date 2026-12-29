@@ -105,6 +105,15 @@ The binary links native clipboard/modifier/exit-restore integration through `tui
 node packages/coding-agent/blood/typing-bench/run.mjs --pi <path to pi's dist/cli.js>
 ```
 
+`screen-bench` tries to break windows and widgets of extensions. It runs this app and an installed TypeScript pi in a pseudo-terminal with a local mock model and the same fixture extensions. `speed` measures opening, keys, typing, memory and idle CPU, `looks` compares positions, characters and colours, and `break` runs extensions that hang, crash, flood or send control sequences, then checks that the chat works, the terminal is restored and no process is left. Its needs are those of `screen-compare`.
+
+```sh
+node packages/coding-agent/blood/screen-bench/run.mjs --app <app> --pi <path to pi's dist/bundle/cli.js>
+```
+
+- `--group` and `--case` choose what runs, `--list` shows all cases.
+- `PASS` and `FAIL` judge this app, `PI` shows where pi itself misses a check, `KNOWN` a difference made on purpose, `SKIP` why a case cannot run.
+
 `screen-compare` runs this app and the TypeScript pi from this checkout with a local mock model and the same keys. It compares every character, colour and background. It needs Node.js, Python 3, `npm install --ignore-scripts` at the repository root and a built app.
 
 ```bash

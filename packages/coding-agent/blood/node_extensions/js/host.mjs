@@ -1,5 +1,6 @@
 import { Modules, findPi } from "./modules.mjs";
 import { Providers } from "./providers.mjs";
+import { Screens } from "./screens.mjs";
 import { ask, askNow, listen, PROTOCOL, send, sendDirect, tell } from "./wire.mjs";
 
 console.log = console.info = console.debug = console.error;
@@ -11,6 +12,7 @@ const bus = new Map();
 const READ_AHEAD_MAX = 64;
 const session = { id: "", entries: [], places: [], leaf: "" };
 const ahead = new Map();
+const screens = new Screens({ getModules: () => modules, getState: () => state });
 let lastPosition = -1;
 const SENT_EVENTS = new Set(["session_start", "session_shutdown", "session_tree", "session_compact", "before_agent_start", "agent_start", "agent_end", "turn_start", "turn_end", "tool_call", "tool_result", "context", "context_with_system"]);
 let modules;
@@ -83,19 +85,10 @@ function dialog(extension, name, params, options, fallback) {
 	});
 }
 
-const plainTheme = new Proxy({}, {
-	get: (_target, name) => {
-		if (typeof name === "symbol" || name === "then") return undefined;
-		if (name === "getFgAnsi" || name === "getBgAnsi") return () => "";
-		if (name === "name") return "plain";
-		return (...values) => String(values.at(-1) ?? "");
-	},
-});
-
 function createUi(extension) {
 	const say = (name, params) => tell(extension.index, name, params);
 	const own = {
-		theme: plainTheme,
+		get theme() { return screens.uiTheme(); },
 		select: (title, options, settings) => dialog(extension, "select", { title, options }, settings, undefined),
 		confirm: (title, message, settings) => dialog(extension, "confirm", { title, message }, settings, false),
 		input: (title, placeholder, settings) => dialog(extension, "input", { title, placeholder: placeholder ?? "" }, settings, undefined),
@@ -110,10 +103,8 @@ function createUi(extension) {
 		setTheme: () => ({ success: false, error: "Extensions cannot change the theme in this app" }),
 		getToolsExpanded: () => false,
 		getEditorComponent: () => undefined,
-		custom: () => {
-			reportMissing(extension, "ui.custom");
-			return Promise.reject(new Error("Custom screens (ui.custom) do not work in this app yet"));
-		},
+		custom: (factory, options) => screens.custom(extension, factory, options),
+		setWidget: (key, content, options) => screens.setWidget(extension, key, content, options),
 	};
 	return new Proxy(own, {
 		get: (target, name) => {
@@ -443,17 +434,27 @@ const calls = {
 		const extension = extensions.find((one) => one.index === index);
 		const command = extension?.commands.get(name);
 		if (!command) throw new Error(`Command /${name} not found`);
-		await command.handler(input, createContext(extension, signal));
+		try {
+			await command.handler(input, createContext(extension, signal));
+		} catch (cause) {
+			if (!screens.hasShown(cause)) throw cause;
+		}
 		return {};
 	},
 };
+
+function updateState(news) {
+	const previous = state;
+	state = { ...state, ...news };
+	screens.updateState(previous);
+}
 
 async function start(message) {
 	try {
 		if (message.protocol !== PROTOCOL) throw new Error(`The app speaks protocol ${message.protocol}, the extension host ${PROTOCOL}`);
 		cwd = message.cwd;
 		process.env.PI_CODING_AGENT_DIR = message.agentDir;
-		state = message.state;
+		updateState(message.state);
 		modules = new Modules({ piFolder: findPi(message.agentDir), agentDir: message.agentDir, cacheFolder: message.cacheFolder });
 		providers = new Providers(modules, message.agentDir);
 		const loaded = [];
@@ -478,10 +479,16 @@ async function runCall({ id, name, params }) {
 	}
 }
 
+process.on("unhandledRejection", (cause) => {
+	if (!screens.isKnown(cause)) throw cause;
+	console.error("An extension did not handle the end of its window:", messageOf(cause));
+});
+
 listen((message) => {
 	if (message.type === "start") void start(message);
 	else if (message.type === "call") void runCall(message);
 	else if (message.type === "ping") send({ type: "pong" });
 	else if (message.type === "cancel") running.get(message.id)?.abort();
-	else if (message.type === "state") state = { ...state, ...message.state };
+	else if (message.type === "state") updateState(message.state);
+	else if (message.type === "screen") screens.receive(message);
 }, flushChanges);

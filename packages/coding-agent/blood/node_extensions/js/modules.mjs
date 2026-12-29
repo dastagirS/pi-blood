@@ -119,12 +119,17 @@ function openNamespace(namespace) {
 
 const TRUNCATE = "core/tools/truncate.js";
 const SESSIONS = "core/session-manager.js";
+const THEME = "modes/interactive/theme/theme.js";
+const KEY_HINTS = "modes/interactive/components/keybinding-hints.js";
 const AGENT_FILES = {
 	DEFAULT_MAX_BYTES: TRUNCATE, DEFAULT_MAX_LINES: TRUNCATE, formatSize: TRUNCATE, truncateHead: TRUNCATE, truncateTail: TRUNCATE, truncateLine: TRUNCATE,
 	withFileMutationQueue: "core/tools/file-mutation-queue.js",
 	createReadToolDefinition: "core/tools/read.js", createWriteToolDefinition: "core/tools/write.js", createEditToolDefinition: "core/tools/edit.js",
 	createBashToolDefinition: "core/tools/bash.js", createGrepToolDefinition: "core/tools/grep.js", createFindToolDefinition: "core/tools/find.js", createLsToolDefinition: "core/tools/ls.js",
 	SessionManager: SESSIONS, buildContextEntries: SESSIONS, buildSessionContext: SESSIONS, parseSessionEntries: SESSIONS,
+	Theme: THEME, initTheme: THEME, getMarkdownTheme: THEME, getSelectListTheme: THEME, getSettingsListTheme: THEME, highlightCode: THEME, getLanguageFromPath: THEME,
+	DynamicBorder: "modes/interactive/components/dynamic-border.js", BorderedLoader: "modes/interactive/components/bordered-loader.js",
+	keyHint: KEY_HINTS, keyText: KEY_HINTS, rawKeyHint: KEY_HINTS, truncateToVisualLines: "modes/interactive/components/visual-truncate.js",
 	parseFrontmatter: "utils/frontmatter.js", stripFrontmatter: "utils/frontmatter.js",
 };
 const TRANSCRIPT = "utils/transcript.js";
@@ -301,6 +306,10 @@ export class Modules {
 
 	piFile(name) {
 		return this.piRequire(join(this.piFolder, "dist", name));
+	}
+
+	tuiFile(name) {
+		return this.piRequire(join(dirname(this.nativePath("@earendil-works/pi-tui")), name));
 	}
 
 	validate(tool, toolArguments) {

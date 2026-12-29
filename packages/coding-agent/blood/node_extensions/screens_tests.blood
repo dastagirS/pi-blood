@@ -1,0 +1,192 @@
+namespace pi_node_extensions
+
+priv const SCREEN_EXTENSION: str = r#"exports.default = (pi) => {
+	const { writeSync } = require("node:fs");
+	const endsAt = Date.now() + 30_000;
+	setTimeout(() => process.exit(5), 60_000).unref();
+	const write = (text) => {
+		const bytes = Buffer.from(text);
+		for (let sent = 0; sent < bytes.length; ) {
+			try {
+				sent += writeSync(1, bytes, sent);
+			} catch (cause) {
+				if (cause.code !== "EAGAIN") throw cause;
+			}
+		}
+	};
+	const put = (params) => write(JSON.stringify({ type: "tell", extension: 0, name: "screen", params }) + "\n");
+	const open = (screen) => put({ action: "open", screen, place: "overlay", options: {}, releases: false });
+	const commands = {
+		one: () => { open(1); put({ action: "lines", screen: 1, at: 0, removed: 0, lines: ["hello"], width: 10 }); },
+		again: () => { open(1); open(0); open(-3); open(1.5); put({ action: "open", place: "above" }); },
+		unknown: () => { put({ action: "lines", screen: 99, at: 0, removed: 0, lines: ["x"], width: 1 }); },
+		many: () => { for (let screen = 2; screen <= 40; screen++) open(screen); },
+		close: () => { put({ action: "close", screen: 1 }); put({ action: "lines", screen: 1, at: 0, removed: 0, lines: ["late"], width: 1 }); },
+		broken: () => { write("{broken\n[]\n7\n" + JSON.stringify({ type: "tell", extension: 0, name: "screen", params: 5 }) + "\n"); },
+		crash: () => { process.exit(3); },
+		flood: () => { open(1); for (let count = 0; count < 3000; count++) put({ action: "lines", screen: 1, at: 0, removed: 1, lines: ["x".repeat(1000)], width: 10 }); },
+		wait: () => { open(1); return new Promise(() => setInterval(() => {}, 1000)); },
+		hang: () => { open(1); setImmediate(() => { while (Date.now() < endsAt) {} }); return new Promise(() => {}); },
+	};
+	for (const [name, handler] of Object.entries(commands)) pi.registerCommand(name, { description: name, handler: async () => handler() });
+};
+"#
+
+priv fn screen_text(event: view ExtensionEvent) -> str {
+    match event {
+        .Screen { screen, action, .. } => "$action:$screen",
+        .ScreenGone { screen } => "gone:$screen",
+        .Tell { name, params_json, .. } => if name == "error" { "error:$params_json" } else { "" },
+        _ => "",
+    }
+}
+
+priv fn run_screens(mut manager: NodeExtensions, command: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let .Ok(id) = manager.start_command(0, command, "", std.sys.Clock.now()) else { return ["refused"] }
+    for _round in 0..TEST_ROUNDS_MAX {
+        manager.pump(TEST_WAIT_NS, std.sys.Clock.now())
+        for event in manager.take_events() {
+            let text = screen_text(event)
+            if !text.is_empty() { seen.push(text) }
+            if event is .Done { call, .. } && call == id { return seen }
+        }
+    }
+    seen.push("no answer")
+    seen
+}
+
+test "screens get numbers of the app, and unknown, repeated and broken ones change nothing" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-screens")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("screens.js", SCREEN_EXTENSION)])?
+        assert settle(mut manager) == "ready"
+        let first = run_screens(mut manager, "one")
+        assert first.len() == 2 && first[0].starts_with("open:") && first[1].starts_with("lines:")
+        let screen = manager.screens[0].id
+        assert manager.send_screen(screen, "\"do\":\"focus\",\"focused\":true") && !manager.send_screen(screen + 1_000, "\"do\":\"closed\"")
+        let again = run_screens(mut manager, "again")
+        assert again.len() == 1 && again[0].contains("used before") && manager.screens.len() == 1
+        assert run_screens(mut manager, "again").is_empty()
+        assert run_screens(mut manager, "unknown").is_empty() && run_screens(mut manager, "broken").is_empty()
+        assert run_screens(mut manager, "close") == ["close:$screen"]
+        assert manager.screens.is_empty() && !manager.send_screen(screen, "\"do\":\"closed\"")
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a process has at most 32 screens and loses all of them when it ends" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-screens")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("screens.js", SCREEN_EXTENSION)])?
+        assert settle(mut manager) == "ready"
+        let opened = run_screens(mut manager, "many")
+        assert manager.screens.len() == SCREENS_MAX && opened.filter { text => text.starts_with("error:") }.len() == 39 - SCREENS_MAX
+        let ended = run_screens(mut manager, "crash")
+        assert ended.filter { text => text.starts_with("gone:") }.len() == SCREENS_MAX && manager.screens.is_empty()
+        assert run_screens(mut manager, "one").len() == 2
+        manager.begin_shutdown("reload", std.sys.Clock.now())
+        assert manager.screens.is_empty()
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a process with an open screen is not stopped for being idle" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-screens")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("screens.js", SCREEN_EXTENSION)])?
+        assert settle(mut manager) == "ready" && run_screens(mut manager, "one").len() == 2
+        for round in 1..20 { manager.pump(0, std.sys.Clock.now() + round * IDLE_STOP_NS) }
+        assert manager.process_ids().len() == 1 && manager.groups[manager.screens[0].group].closing_call.is_none()
+        manager.close_screen(manager.screens[0].id, "", "")
+        let later_ns = std.sys.Clock.now() + 30 * IDLE_STOP_NS
+        for _round in 0..TEST_ROUNDS_MAX {
+            manager.pump(0, later_ns)
+            if manager.process_ids().is_empty() { break }
+            std.sys.Clock.sleep(std.time.nanos(TEST_WAIT_NS))
+        }
+        assert manager.process_ids().is_empty()
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a command that waits for the user goes on while its process answers pings" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-screens")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("screens.js", SCREEN_EXTENSION)])?
+        assert settle(mut manager) == "ready" && manager.start_command(0, "wait", "", std.sys.Clock.now()).is_ok()
+        for _round in 0..TEST_ROUNDS_MAX {
+            manager.pump(TEST_WAIT_NS, std.sys.Clock.now())
+            if manager.calls[0].host_id.is_some() { break }
+        }
+        let shift_ns: u64 = 0
+        for _minute in 0..4 {
+            shift_ns += EVENT_SILENCE_MAX_NS
+            manager.pump(0, std.sys.Clock.now() + shift_ns)
+            for _round in 0..TEST_ROUNDS_MAX {
+                manager.pump(TEST_WAIT_NS, std.sys.Clock.now() + shift_ns)
+                if manager.groups[0].pinged_ns.is_none() { break }
+            }
+            assert manager.groups[0].pinged_ns.is_none()
+        }
+        assert manager.calls.len() == 1 && manager.process_ids().len() == 1 && manager.screens.len() == 1
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a process that hangs with an open window is stopped and loses the window" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-screens")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("screens.js", SCREEN_EXTENSION)])?
+        assert settle(mut manager) == "ready" && manager.start_command(0, "hang", "", std.sys.Clock.now()).is_ok()
+        for _round in 0..TEST_ROUNDS_MAX {
+            manager.pump(TEST_WAIT_NS, std.sys.Clock.now())
+            if !manager.screens.is_empty() { break }
+        }
+        assert manager.screens.len() == 1
+        for _round in 0..20 { manager.pump(TEST_WAIT_NS, std.sys.Clock.now()) }
+        let _ = manager.take_events()
+        manager.pump(0, std.sys.Clock.now() + PING_AFTER_NS)
+        manager.pump(0, std.sys.Clock.now() + 2 * PING_AFTER_NS + EVENT_SILENCE_MAX_NS)
+        let events = manager.take_events()
+        assert manager.screens.is_empty() && events.filter { event => event is .ScreenGone { .. } }.len() == 1
+        assert events.filter { event => event is .Done { error, .. } && error.contains("did not react") }.len() == 1
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a flood is taken in bounded steps" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("node-screens")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let manager = test_manager(folder.path(), [("screens.js", SCREEN_EXTENSION)])?
+        assert settle(mut manager) == "ready" && manager.start_command(0, "flood", "", std.sys.Clock.now()).is_ok()
+        let total: u64 = 0
+        let is_done = false
+        for _round in 0..TEST_ROUNDS_MAX * 10 {
+            manager.pump(TEST_WAIT_NS, std.sys.Clock.now())
+            let bytes: u64 = 0
+            for event in manager.take_events() {
+                if event is .Screen { action, params_json, .. } && action == "lines" {
+                    total += 1
+                    bytes += params_json.len()
+                }
+                if event is .Done { .. } { is_done = true }
+            }
+            assert bytes <= BYTES_PER_PUMP_MAX + 2_000
+            if is_done { break }
+        }
+        assert is_done && total == 3_000
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "the terminal state is one field of the state" {
+    assert with_ui_state("{\"idle\":true}", "{\"rows\":4}") == "{\"idle\":true,\"ui\":{\"rows\":4}}"
+    assert with_ui_state("{}", "{\"rows\":4}") == "{\"ui\":{\"rows\":4}}" && with_ui_state("{\"idle\":true}", "") == "{\"idle\":true}"
+}

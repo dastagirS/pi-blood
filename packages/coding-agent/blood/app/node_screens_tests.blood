@@ -1,0 +1,600 @@
+namespace pi_coding_agent
+
+priv const SCREEN_TEST_ROUNDS: u64 = 1_000
+priv const SCREEN_TEST_TICK_MS_MAX: u64 = 100
+priv const SCREEN_TEST_SLOW_TICKS_MAX: u64 = 10
+priv const SCREEN_TEST_EXTENSION: str = r#"exports.default = (pi) => {
+	const { writeSync } = require("node:fs");
+	const endsAt = Date.now() + 30_000;
+	setTimeout(() => process.exit(5), 60_000).unref();
+	const write = (message) => {
+		const bytes = Buffer.from(JSON.stringify(message) + "\n");
+		for (let sent = 0; sent < bytes.length; ) {
+			try {
+				sent += writeSync(1, bytes, sent);
+			} catch (cause) {
+				if (cause.code !== "EAGAIN") throw cause;
+			}
+		}
+	};
+	const put = (params) => write({ type: "tell", extension: 0, name: "screen", params });
+	const open = (screen, place = "overlay") => put({ action: "open", screen, place, options: { width: 40 }, releases: false });
+	const lines = (screen, texts) => put({ action: "lines", screen, at: 0, removed: 1000, lines: texts, width: 40 });
+	const gone = new Set();
+	const endings = new Map();
+	let ending = "";
+	const closeOnKey = ({ screen, input }) => {
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+		gone.add(screen);
+		if (ending === "newer") { open(9); lines(9, ["newer window"]); }
+		put({ action: "close", screen, ...(ending !== "blind" && { input }) });
+		if (ending === "late") put({ action: "seen", screen, input: input + 2 });
+	};
+	const closing = (kind) => () => { ending = kind; open(3); lines(3, ["older window"]); if (kind !== "older") { gone.add(3); put({ action: "close", screen: 3 }); } open(4); lines(4, ["closes on Q"]); };
+	let allow = () => {};
+	let deny = () => {};
+	process.stdin.on("data", (chunk) => {
+		for (const line of String(chunk).split("\n")) {
+			if (!line.includes('"type":"screen"')) continue;
+			const message = JSON.parse(line);
+			if (message.do === "closed") deny(new Error("closed " + (message.reason ?? "")));
+			if (message.do === "closed") endings.get(message.screen)?.("closed " + (message.reason ?? ""));
+			if (gone.has(message.screen)) continue;
+			if (message.data === "V") {
+				gone.add(message.screen);
+				lines(message.screen, Array.from({ length: 100 }, () => "x".repeat(50_000)));
+				continue;
+			}
+			if (message.data === "Q") {
+				closeOnKey(message);
+				continue;
+			}
+			if (message.do !== "key") continue;
+			if (message.data === "b") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1600);
+			put({ action: "seen", screen: message.screen, input: message.input });
+			lines(message.screen, ["got " + JSON.stringify(message.data)]);
+			if (message.data === "y" || message.data === "n") {
+				put({ action: "close", screen: message.screen });
+				allow(message.data === "y");
+			}
+			if (message.data === "x") process.exit(4);
+		}
+	});
+	const answer = () => new Promise((resolve, reject) => { allow = resolve; deny = reject; });
+	const commands = {
+		window: () => { open(1); lines(1, ["window text"]); },
+		closing: closing(""), blind: closing("blind"), late: closing("late"), newer: closing("newer"), older: closing("older"),
+		blink: () => { let screen = 10; setInterval(() => { open(++screen); lines(screen, []); put({ action: "close", screen, input: 0 }); }, 20); },
+		hangmany: () => {
+			open(1, "above");
+			for (const screen of [2, 3, 4, 5]) open(screen, screen === 3 ? "editor" : "overlay");
+			for (const screen of [1, 2, 3, 5]) lines(screen, ["many " + screen]);
+			setImmediate(() => { while (Date.now() < endsAt) {} });
+		},
+		odd: () => { open(1, "nowhere"); },
+		hang: () => { open(1); lines(1, ["stuck text"]); setImmediate(() => { while (Date.now() < endsAt) {} }); },
+		flood: () => { open(1); setImmediate(() => { for (let count = 0; Date.now() < endsAt; count++) lines(1, ["flood " + count, "x".repeat(5000)]); }); },
+	};
+	for (const [name, handler] of Object.entries(commands)) pi.registerCommand(name, { description: name, handler: async () => handler() });
+	pi.registerTool({ name: "pair", description: "pair", parameters: { type: "object", properties: {} }, execute: async () => {
+		const ends = [1, 2].map((screen) => new Promise((resolve) => { endings.set(screen, resolve); open(screen); lines(screen, ["pair " + screen]); }));
+		return { content: [{ type: "text", text: (await Promise.all(ends)).join(", ") }] };
+	} });
+	pi.registerTool({ name: "guardednext", description: "guardednext", parameters: { type: "object", properties: {} }, execute: async () => {
+		closing("newer")();
+		if (!(await answer())) throw new Error("denied by the user");
+		return { content: [{ type: "text", text: "written" }] };
+	} });
+	pi.registerTool({ name: "refused", description: "refused", parameters: { type: "object", properties: {} }, execute: async () => {
+		open(1, "nowhere");
+		await answer();
+		return { content: [{ type: "text", text: "written" }] };
+	} });
+	pi.registerTool({ name: "guarded", description: "guarded", parameters: { type: "object", properties: {} }, execute: async () => {
+		open(1);
+		lines(1, ["Really write?"]);
+		if (!(await answer())) throw new Error("denied by the user");
+		return { content: [{ type: "text", text: "written" }] };
+	} });
+};
+"#
+
+priv fn parsed(text: str) -> pi_tui.OverlayOptions { overlay_options(std.json.Value.parse(text) ?? std.json.Value.Null) }
+
+priv fn settle_screen(mut app: CodingApp, wanted: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    for _round in 0..SCREEN_TEST_ROUNDS {
+        let _ = app.stream_tick(pi_tui.runtime_now_ms())
+        if screen_text(app).contains(wanted) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+priv fn press(mut app: CodingApp, data: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let _ = app.stdin_buffer.feed(data, pi_tui.runtime_now_ms())
+    let _ = app.stream_tick(pi_tui.runtime_now_ms())
+}
+
+test "overlay options follow pi and nonsense counts as not given" {
+    let full = parsed("{\"width\":\"60%\",\"minWidth\":20,\"maxHeight\":\"12.5%\",\"anchor\":\"bottom-right\",\"offsetX\":-3,\"offsetY\":2,\"row\":4,\"col\":\"100%\",\"margin\":{\"top\":1,\"left\":-4},\"nonCapturing\":true}")
+    assert full.width == Option.Some(pi_tui.SizeValue.PercentBasisPoints(6_000)) && full.min_width == 20
+    assert full.max_height == Option.Some(pi_tui.SizeValue.PercentBasisPoints(1_250)) && full.anchor == .BottomRight
+    assert full.offset_x == -3 && full.offset_y == 2 && full.non_capturing
+    assert full.row == Option.Some(pi_tui.SizeValue.Cells(4)) && full.col == Option.Some(pi_tui.SizeValue.PercentBasisPoints(10_000))
+    assert full.margin == pi_tui.OverlayMargin { top: 1 }
+    assert parsed("{\"margin\":2}").margin == pi_tui.OverlayMargin { top: 2, right: 2, bottom: 2, left: 2 }
+    let nonsense = parsed("{\"width\":\"wide\",\"minWidth\":-5,\"maxHeight\":\"-5%\",\"anchor\":\"moon\",\"offsetX\":\"3\",\"offsetY\":null,\"margin\":\"big\",\"nonCapturing\":1}")
+    assert nonsense == pi_tui.OverlayOptions {}
+    assert parsed("{\"row\":\"middle\"}").row == Option.Some(pi_tui.SizeValue.PercentBasisPoints(SCREEN_CENTER_BASIS_POINTS))
+    assert parsed("[1]") == pi_tui.OverlayOptions {} && parsed("7") == pi_tui.OverlayOptions {}
+    assert parsed("{\"width\":1e300,\"offsetX\":-1e300}").offset_x == -100_000
+    for text in ["%", "5", "5.%", ".5%", "1.2.3%", "-5%", "+5%", "1e3%", " 5%", "5 %"] { assert percent_of(text).is_none() }
+}
+
+test "a mouse event has pi's names" {
+    let wheel = mouse_json(pi_tui.MouseEvent { kind: .Wheel, x: 2, y: 3, screen_x: 12, screen_y: 13, width: 40, height: 9, wheel_delta: -3 })
+    assert wheel == "{\"type\":\"wheel\",\"button\":\"none\",\"x\":2,\"y\":3,\"screenX\":12,\"screenY\":13,\"width\":40,\"height\":9,\"shift\":false,\"alt\":false,\"ctrl\":false,\"wheelDelta\":-3}"
+    assert mouse_json(pi_tui.MouseEvent { kind: .Click, button: .Left, click_count: 2 }).contains("\"clickCount\":2")
+}
+
+priv fn start_guarded(mut app: CodingApp, name: str = "guarded") -> u64 needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let started = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, Result<u64, str>>(app.node_extensions_feature.handle) { mut manager => manager.start_tool(0, name, "c", "{}", now_ns) } ?? Result.Err(NODE_LOST.clone())
+    match started { .Ok(id) => id, .Err(_) => 0 }
+}
+
+priv fn guarded_end(mut app: CodingApp, id: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    for _round in 0..SCREEN_TEST_ROUNDS {
+        let _ = app.stream_tick(pi_tui.runtime_now_ms())
+        for event in app.node_extensions_feature.kept_events {
+            if event is .Done { call, result_json, error } && call == id { return if error.is_empty() { result_json.clone() } else { "error: $error" } }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    "no answer"
+}
+
+test "a window of a tool decides only by an explicit yes" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        for (key, wanted) in [("y", "written"), ("n", "error: denied by the user"), ("x", "error: The extension stopped")] {
+            let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+            assert app.wait_for_node_extensions().is_none()
+            app.begin_busy(WORKING_ACTIVITY, pi_tui.runtime_now_ms())
+            let id = start_guarded(mut app)
+            assert settle_screen(mut app, "Really write?")
+            press(mut app, key)
+            assert guarded_end(mut app, id).contains(wanted)
+            assert !app.has_node_screens() && !app.abort_requested
+            assert settle_gone(mut app, "Really write?")
+            app.stop_node_extensions()
+        }
+    }
+}
+
+priv fn settle_gone(mut app: CodingApp, text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    for _round in 0..SCREEN_TEST_ROUNDS {
+        let _ = app.stream_tick(pi_tui.runtime_now_ms())
+        if !screen_text(app).contains(text) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+test "escape and ctrl+c reach a window that reacts and stop nothing" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+        assert app.wait_for_node_extensions().is_none()
+        app.begin_busy(WORKING_ACTIVITY, pi_tui.runtime_now_ms())
+        assert app.start_node_command("window", "") && settle_screen(mut app, "window text")
+        press(mut app, "\u{3}")
+        assert settle_screen(mut app, "got \"\\u0003\"")
+        press(mut app, "\u{1b}")
+        assert settle_screen(mut app, "got \"\\u001b\"")
+        assert app.has_node_screens() && !app.abort_requested && !app.exit_requested
+        app.restart_node_extensions("reload")
+        assert !app.has_node_screens() && settle_gone(mut app, "got ")
+        app.stop_node_extensions()
+    }
+}
+
+test "a window that hangs is closed with ctrl+c and typing works again" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+        assert app.wait_for_node_extensions().is_none()
+        app.begin_busy(WORKING_ACTIVITY, pi_tui.runtime_now_ms())
+        assert app.start_node_command("hang", "") && settle_screen(mut app, "stuck text")
+        press(mut app, "a")
+        press(mut app, "\u{3}")
+        assert app.has_node_screens()
+        std.sys.Clock.sleep(std.time.millis(SCREEN_SILENCE_MAX_MS.to_i64()))
+        press(mut app, "\u{3}")
+        assert !app.has_node_screens() && !app.exit_requested && !app.abort_requested
+        press(mut app, "typed")
+        assert app.ui.editor_text() == "typed" && settle_gone(mut app, "stuck text")
+        app.stop_node_extensions()
+    }
+}
+
+test "a flooding widget does not hold up typing" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION.replace("flood: () => { open(1);", "flood: () => { open(1, \"above\");"))])?
+        assert app.wait_for_node_extensions().is_none()
+        app.begin_busy(WORKING_ACTIVITY, pi_tui.runtime_now_ms())
+        assert app.start_node_command("flood", "") && settle_screen(mut app, "flood ")
+        let slow_count: u64 = 0
+        for _key in 0..200 {
+            let started_ms = pi_tui.runtime_now_ms()
+            press(mut app, "k")
+            if pi_tui.runtime_now_ms() - started_ms >= SCREEN_TEST_TICK_MS_MAX { slow_count += 1 }
+        }
+        assert app.ui.editor_text().len() == 200
+        assert slow_count <= SCREEN_TEST_SLOW_TICKS_MAX
+        app.stop_node_extensions()
+    }
+}
+
+test "an unknown place opens nothing" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+        assert app.wait_for_node_extensions().is_none()
+        assert app.start_node_command("odd", "") && settle_screen(mut app, "unknown place") && !app.has_node_screens()
+        app.stop_node_extensions()
+    }
+}
+
+priv fn opened_screen(mut app: CodingApp) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    for _round in 0..SCREEN_TEST_ROUNDS {
+        let _ = app.stream_tick(pi_tui.runtime_now_ms())
+        if app.has_node_screens() { return app.node_extensions_feature.screens.open[0].id }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    0
+}
+
+priv fn send_key(mut app: CodingApp, screen: u64, data: str) needs { std.sys.Clock } {
+    assert app.answer_screen_event(pi_coding_ui.UiEvent.ScreenKey { id: screen, data: data.clone() })
+}
+
+test "a guarded tool runs only after yes, also when its window is refused, cancelled or its process dies" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        for (key, wanted) in [("y", "written"), ("n", "error: denied by the user"), ("x", "error: The extension stopped"), ("b", "error: closed cancelled"), ("", "error: closed refused")] {
+            let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+            assert app.wait_for_node_extensions().is_none()
+            let id = start_guarded(mut app, if key.is_empty() { "refused" } else { "guarded" })
+            if !key.is_empty() {
+                let screen = opened_screen(mut app)
+                assert screen > 0
+                send_key(mut app, screen, key)
+                if key == "b" {
+                    send_key(mut app, screen, "\u{3}")
+                    assert app.has_node_screens()
+                    std.sys.Clock.sleep(std.time.millis(SCREEN_SILENCE_MAX_MS.to_i64()))
+                    send_key(mut app, screen, "\u{3}")
+                    assert !app.has_node_screens()
+                }
+            }
+            assert guarded_end(mut app, id).contains(wanted)
+            assert !app.has_node_screens() && !app.abort_requested && !app.exit_requested
+            app.stop_node_extensions()
+        }
+    }
+}
+
+test "inputs that nobody answers are bounded" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+        assert app.wait_for_node_extensions().is_none() && app.start_node_command("hang", "")
+        let screen = opened_screen(mut app)
+        for _key in 0..2 * SCREEN_INPUTS_MAX { send_key(mut app, screen, "k") }
+        assert app.node_extensions_feature.screens.open[0].waiting.len() == SCREEN_INPUTS_MAX
+        app.stop_node_extensions()
+        assert !app.has_node_screens()
+    }
+}
+
+test "a flood keeps every tick of the app short" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+        assert app.wait_for_node_extensions().is_none() && app.start_node_command("flood", "")
+        assert opened_screen(mut app) > 0
+        let slow_count: u64 = 0
+        for _tick in 0..200 {
+            let started_ms = pi_tui.runtime_now_ms()
+            let _ = app.stream_tick(started_ms)
+            if pi_tui.runtime_now_ms() - started_ms >= SCREEN_TEST_TICK_MS_MAX { slow_count += 1 }
+        }
+        assert slow_count <= SCREEN_TEST_SLOW_TICKS_MAX && app.has_node_screens()
+        app.stop_node_extensions()
+    }
+}
+
+test "the state for extensions follows the size and the theme but not every redraw" {
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), "", [])?
+        app.resources_feature.loaded.themes = pi_agent_resources.builtin_themes()
+        app.show_theme("dark")
+        app.refresh_node_ui()
+        let first = app.node_extensions_feature.ui_json.clone()
+        let ui = std.json.Value.parse(first)?
+        assert ui.get("columns")?.as_u64() == Option.Some(120) && ui.get("rows")?.as_u64() == Option.Some(60)
+        let theme = ui.get("theme")?
+        for (slot, token) in [("fg", "accent"), ("fg", "thinkingMax"), ("bg", "selectedBg"), ("bg", "customMessageBg")] { assert !theme.get(slot)?.get(token)?.is_null() }
+        app.ui.screen.base.full_redraw_count += 5
+        app.refresh_node_ui()
+        assert app.node_extensions_feature.ui_json == first
+        app.ui.screen.terminal.resize(90, 30)
+        app.refresh_node_ui()
+        assert app.node_extensions_feature.ui_json.contains("\"columns\":90,\"rows\":30")
+        assert app.node_extensions_feature.ui_json.contains("\"hasOverlay\":false")
+        app.ui.open_screen(1, .Overlay, pi_tui.OverlayOptions {}, false)
+        app.ui.set_screen_lines(1, 0, 0, ["a window"])
+        app.refresh_node_ui()
+        assert app.node_extensions_feature.ui_json.contains("\"hasOverlay\":true")
+        app.ui.close_screen(1)
+        app.refresh_node_ui()
+        let resized = app.node_extensions_feature.ui_json.clone()
+        app.show_theme("light")
+        app.refresh_node_ui()
+        assert app.node_extensions_feature.ui_json != resized
+    }
+}
+
+priv fn closing_app(root: str, search_path: str, command: str, shown: str = "closes on Q") -> CodingApp needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+    let app = node_app(root, search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+    assert app.wait_for_node_extensions().is_none()
+    app.begin_busy(WORKING_ACTIVITY, pi_tui.runtime_now_ms())
+    assert app.start_node_command(command, "") && settle_screen(mut app, shown)
+    app
+}
+
+priv fn tick_for(mut app: CodingApp, limit_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let end_ms = pi_tui.runtime_now_ms() + limit_ms
+    while pi_tui.runtime_now_ms() < end_ms {
+        let _ = app.stream_tick(pi_tui.runtime_now_ms())
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn settle_closed(mut app: CodingApp) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    for _round in 0..SCREEN_TEST_ROUNDS {
+        let _ = app.stream_tick(pi_tui.runtime_now_ms())
+        if !app.has_node_screens() { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+test "keys after the closing key of a window reach the chat once and in order" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        for (command, keys, wanted) in [("closing", "Qhello", "hello"), ("late", "Qhello", "hello"), ("closing", "cdQhe\u{1b}[200~l l\u{1b}[201~o", "hel lo"), ("blind", "Qhello", "")] {
+            let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let app = closing_app(folder.path(), search_path, command)?
+            press(mut app, keys)
+            assert settle_closed(mut app)
+            tick_for(mut app, 100)
+            assert app.ui.editor_text() == wanted
+            app.stop_node_extensions()
+        }
+    }
+}
+
+test "enter and escape among the keys of a closing window neither send nor stop anything" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = closing_app(folder.path(), search_path, "closing")?
+        press(mut app, "Qhello\rmore\u{1b}[27u")
+        assert settle_closed(mut app)
+        tick_for(mut app, 100)
+        assert !app.abort_requested && app.queue_feature.steering.is_empty() && app.ui.editor_text() == "hellomore"
+        app.stop_node_extensions()
+    }
+}
+
+test "keys that no extension has got yet are given on too" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = closing_app(folder.path(), search_path, "closing")?
+        press(mut app, "Qa")
+        for key in ["b", "c"] { let _ = app.ui.handle_input(key, pi_tui.runtime_now_ms()) }
+        for _round in 0..SCREEN_TEST_ROUNDS {
+            app.tick_node_extensions()
+            if !app.has_node_screens() { break }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        press(mut app, "d")
+        assert app.ui.editor_text() == "abcd"
+        app.stop_node_extensions()
+    }
+}
+
+test "a dialog of the app never gets keys that were typed for a window" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = closing_app(folder.path(), search_path, "closing")?
+        press(mut app, "Qy\u{1b}[200~es\u{1b}[201~\t\u{1b}[A\r\u{1b}[27u")
+        app.ui.show_approval(pi_coding_ui.UiApprovalRequest { title: "do it" }, pi_tui.runtime_now_ms())
+        tick_for(mut app, 200)
+        assert !app.has_node_screens() && app.ui.overlay_kind is .Approval
+        press(mut app, "n!")
+        assert app.ui.overlay_kind is .None && app.ui.editor_text() == "yes!" && app.queue_feature.steering.is_empty()
+        app.stop_node_extensions()
+    }
+}
+
+test "keys go on to a window that was open when they were typed, but not to a newer one" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        for (command, shown) in [("older", "got \"\\r\""), ("newer", "newer window")] {
+            let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let app = closing_app(folder.path(), search_path, command)?
+            press(mut app, "Qz\t\r")
+            assert settle_gone(mut app, "closes on Q")
+            tick_for(mut app, 100)
+            assert screen_text(app).contains(shown) && app.has_node_screens() && app.queue_feature.steering.is_empty()
+            assert app.ui.editor_text() == (if command == "newer" { "z" } else { "" })
+            if command == "newer" {
+                press(mut app, "n")
+                assert settle_gone(mut app, "newer window")
+                tick_for(mut app, 50)
+                assert app.ui.editor_text() == "z"
+            }
+            app.stop_node_extensions()
+        }
+    }
+}
+
+test "no key is given on after a crash, a cancelled or refused window or a reload" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        for (command, keys) in [("closing", "xhello"), ("closing", "Qhello"), ("closing", "Vhello"), ("hang", "hello")] {
+            let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let app = closing_app(folder.path(), search_path, command, if command == "hang" { "stuck text" } else { "closes on Q" })?
+            press(mut app, keys)
+            if command == "hang" {
+                std.sys.Clock.sleep(std.time.millis(SCREEN_SILENCE_MAX_MS.to_i64()))
+                press(mut app, "\u{3}")
+            } else if keys.starts_with("Q") {
+                app.restart_node_extensions("reload")
+            }
+            tick_for(mut app, 200)
+            assert !app.has_node_screens() && app.ui.editor_text().is_empty()
+            app.stop_node_extensions()
+        }
+    }
+}
+
+test "one ctrl+c closes every window of a process that hangs, but no widget" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+        assert app.wait_for_node_extensions().is_none()
+        app.begin_busy(WORKING_ACTIVITY, pi_tui.runtime_now_ms())
+        assert app.start_node_command("hangmany", "") && settle_screen(mut app, "many 5")
+        press(mut app, "a")
+        std.sys.Clock.sleep(std.time.millis(SCREEN_SILENCE_MAX_MS.to_i64()))
+        press(mut app, "\u{3}")
+        assert app.node_extensions_feature.screens.open.len() == 1 && settle_gone(mut app, "many 5")
+        assert screen_text(app).contains("many 1") && !app.abort_requested && !app.exit_requested
+        press(mut app, "typed")
+        assert app.ui.editor_text() == "typed"
+        app.stop_node_extensions()
+    }
+}
+
+test "every window closed that way ends as a rejection" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+        assert app.wait_for_node_extensions().is_none()
+        app.begin_busy(WORKING_ACTIVITY, pi_tui.runtime_now_ms())
+        let id = start_guarded(mut app, "pair")
+        assert settle_screen(mut app, "pair 2")
+        press(mut app, "b")
+        std.sys.Clock.sleep(std.time.millis(SCREEN_SILENCE_MAX_MS.to_i64()))
+        press(mut app, "\u{3}")
+        assert !app.has_node_screens() && guarded_end(mut app, id).contains("closed cancelled, closed cancelled")
+        app.stop_node_extensions()
+    }
+}
+
+test "the idle app looks for answers often after a command, an open and a close, and only for a moment" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+        assert app.wait_for_node_extensions().is_none()
+        assert app.start_node_command("closing", "")
+        let started_ms = pi_tui.runtime_now_ms()
+        assert app.screen_wait_ms(started_ms) == SCREEN_ANSWER_WAIT_MS
+        assert app.screen_wait_ms(started_ms + 2 * SCREEN_ACTIVE_MS) == EVENT_POLL_INTERVAL_MS
+        assert settle_screen(mut app, "closes on Q")
+        tick_for(mut app, 2 * SCREEN_ACTIVE_MS)
+        assert app.screen_wait_ms(pi_tui.runtime_now_ms()) == EVENT_POLL_INTERVAL_MS
+        press(mut app, "Q")
+        assert settle_gone(mut app, "closes on Q") && !app.has_node_screens()
+        let closed_ms = pi_tui.runtime_now_ms()
+        assert app.screen_wait_ms(closed_ms) == SCREEN_ANSWER_WAIT_MS
+        assert app.screen_wait_ms(closed_ms + 2 * SCREEN_ACTIVE_MS) == EVENT_POLL_INTERVAL_MS
+        app.stop_node_extensions()
+    }
+}
+
+test "an extension that opens and closes windows by itself does not keep the app awake" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+        assert app.wait_for_node_extensions().is_none() && app.start_node_command("blink", "")
+        tick_for(mut app, 3_600)
+        for _round in 0..100 {
+            tick_for(mut app, 5)
+            assert app.screen_wait_ms(pi_tui.runtime_now_ms()) == EVENT_POLL_INTERVAL_MS
+        }
+        app.stop_node_extensions()
+    }
+}
+
+test "keys typed before a question was shown do not answer it" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        for (key, wanted) in [("n", "error: denied by the user"), ("y", "written")] {
+            let folder = std.r#test.TempDir.new_in("/tmp", "node-screen")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let app = node_app(folder.path(), search_path, [("screens.js", SCREEN_TEST_EXTENSION)])?
+            assert app.wait_for_node_extensions().is_none()
+            app.begin_busy(WORKING_ACTIVITY, pi_tui.runtime_now_ms())
+            let id = start_guarded(mut app, "guardednext")
+            assert settle_screen(mut app, "closes on Q")
+            press(mut app, "Qy\t\r")
+            assert settle_gone(mut app, "closes on Q")
+            tick_for(mut app, 200)
+            assert app.has_node_screens() && screen_text(app).contains("newer window")
+            assert app.ui.editor_text() == "y" && app.queue_feature.steering.is_empty()
+            press(mut app, key)
+            assert guarded_end(mut app, id).contains(wanted) && app.ui.editor_text() == "y"
+            app.stop_node_extensions()
+        }
+    }
+}

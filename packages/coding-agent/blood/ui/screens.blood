@@ -1,0 +1,431 @@
+namespace pi_coding_ui
+
+priv const SCREENS_MAX: u64 = 256
+priv const SCREEN_LINES_MAX: u64 = 1_000
+priv const SCREEN_LINE_BYTES_MAX: u64 = 65_536
+priv const SCREEN_BYTES_MAX: u64 = 4_194_304
+priv const WIDGET_RESERVED_ROWS: u64 = 12
+priv const LEFT_WIDGET_MS: u64 = 100
+priv const EDITOR_OWNER: u64 = 0
+priv const PANEL_OWNER: u64 = 1
+priv const SCREEN_OWNER_START: u64 = 2
+
+/// Where a screen of an extension is shown.
+@derive(Copy, Eq)
+pub enum UiScreenPlace { Above, Below, Editor, Overlay }
+
+@derive(Copy, Eq)
+priv struct ScreenSize {
+    width: u64 = 0
+    rows_max: u64 = 0
+    columns: u64 = 0
+    rows: u64 = 0
+    bounds: Option<pi_tui.OverlayBounds> = Option.None
+}
+
+/// A closed widget stays on the page until the one that replaces it has drawn, so that the page does not jump.
+priv struct UiScreen {
+    id: u64
+    place: UiScreenPlace
+    options: pi_tui.OverlayOptions
+    wants_releases: bool
+    lines: Vec<str> = Vec.new<str>()
+    has_lines: bool = false
+    /// Whether a frame was drawn since the screen opened.
+    is_framed: bool = false
+    shown_rows: u64 = 0
+    overlay: Option<u64> = Option.None
+    size: ScreenSize = ScreenSize {}
+    left_ms: Option<u64> = Option.None
+}
+
+priv struct ScreenState {
+    open: Vec<UiScreen> = Vec.new<UiScreen>()
+    told_focus: Option<u64> = Option.None
+}
+
+/// Opens a screen of an extension. It shows nothing until its first lines arrive.
+pub fn CodingUi.open_screen(mut ui: CodingUi, id: u64, place: UiScreenPlace, options: pi_tui.OverlayOptions, wants_releases: bool) {
+    if screen_index(ui, id).is_some() { return }
+    if ui.screens.open.len() >= SCREENS_MAX { ui.screens.open = ui.screens.open.filter { screen => screen.left_ms.is_none() } }
+    if ui.screens.open.len() >= SCREENS_MAX { return }
+    let was_requested = ui.screen.base.render_requested
+    let screen = UiScreen { id, place, options, wants_releases }
+    if place == UiScreenPlace.Overlay {
+        screen.overlay = Option.Some(ui.screen.show_overlay(pi_tui.Component.Surface(pi_tui.SurfaceComp { id }), options))
+    }
+    ui.screens.open.push(screen)
+    place_screens(mut ui, place)
+    refresh_screens(mut ui)
+    ui.screen.base.render_requested = was_requested
+}
+
+/// Replaces how a window over the chat is placed.
+pub fn CodingUi.set_screen_options(mut ui: CodingUi, id: u64, options: pi_tui.OverlayOptions) {
+    let .Some(index) = screen_index(ui, id) else { return }
+    ui.screens.open[index].options = options
+    if ui.screens.open[index].overlay is .Some(overlay) { ui.screen.set_overlay_options(overlay, options) }
+    refresh_screens(mut ui)
+}
+
+/// Replaces `removed` lines of a screen from line `at` on. The lines are not trusted.
+pub fn CodingUi.set_screen_lines(mut ui: CodingUi, id: u64, at: u64, removed: u64, lines: Vec<str>) {
+    let .Some(index) = screen_index(ui, id) else { return }
+    if lines.is_empty() && ui.screens.open[index].lines.is_empty() && ui.screens.open[index].overlay.is_some() { return }
+    ui.screens.open[index].lines = changed_lines(ui.screens.open[index].lines, at, removed, lines, panel_width(ui))
+    if ui.screens.open[index].has_lines {
+        draw_screen(mut ui, index)
+        return
+    }
+    ui.screens.open[index].has_lines = true
+    let place = ui.screens.open[index].place
+    if ui.screens.open.find_index({ screen => screen.place == place && screen.left_ms.is_some() }) is .Some(left) { let _ = ui.screens.open.try_remove(left) }
+    if place == UiScreenPlace.Overlay { draw_screen(mut ui, index) } else { place_screens(mut ui, place) }
+}
+
+/// Hides a window over the chat or shows it again.
+pub fn CodingUi.set_screen_hidden(mut ui: CodingUi, id: u64, hidden: bool) {
+    let .Some(overlay) = overlay_of(ui, id) else { return }
+    let _ = ui.screen.set_overlay_hidden(overlay, hidden)
+    settle_screen_focus(mut ui)
+}
+
+/// Gives a window over the chat the keyboard and brings it to the front, or takes the keyboard from it.
+pub fn CodingUi.set_screen_focus(mut ui: CodingUi, id: u64, focused: bool) {
+    let .Some(overlay) = overlay_of(ui, id) else { return }
+    if focused { let _ = ui.screen.focus_overlay_by_id(overlay) } else { ui.screen.unfocus_overlay(overlay, Option.None) }
+    settle_screen_focus(mut ui)
+}
+
+/// Closes a screen. The editor comes back with the text it had.
+pub fn CodingUi.close_screen(mut ui: CodingUi, id: u64) {
+    let .Some(index) = screen_index(ui, id) else { return }
+    if is_widget(ui.screens.open[index].place) && ui.screens.open[index].has_lines {
+        ui.screens.open[index].left_ms = Option.Some(ui.last_now_ms)
+        ui.screen.request_view_render()
+        return
+    }
+    let was_requested = ui.screen.base.render_requested
+    let .Some(closed) = ui.screens.open.try_remove(index) else { return }
+    if ui.screens.told_focus == Option.Some(id) { ui.screens.told_focus = Option.None }
+    if closed.overlay is .Some(overlay) {
+        ui.screen.hide_overlay_by_id(overlay)
+        settle_screen_focus(mut ui)
+    } else {
+        place_screens(mut ui, closed.place)
+        refresh_screens(mut ui)
+    }
+    if !closed.has_lines && !closed.is_framed { ui.screen.base.render_requested = was_requested }
+}
+
+priv fn note_screen_frame(mut ui: CodingUi) {
+    for screen in mut ui.screens.open { screen.is_framed = true }
+}
+
+priv fn screen_index(ui: view CodingUi, id: u64) -> Option<u64> {
+    ui.screens.open.find_index({ screen => screen.id == id && screen.left_ms.is_none() })
+}
+
+priv fn overlay_of(ui: view CodingUi, id: u64) -> Option<u64> {
+    if screen_index(ui, id) is .Some(index) { ui.screens.open[index].overlay } else { Option.None }
+}
+
+priv fn is_widget(place: UiScreenPlace) -> bool {
+    place == UiScreenPlace.Above || place == UiScreenPlace.Below
+}
+
+priv fn changed_lines(old: view Vec<str>, at: u64, removed: u64, lines: Vec<str>, columns: u64) -> Vec<str> {
+    let start = std.num.min<u64>(at, old.len())
+    let next = old.slice(0, start)
+    for line in lines {
+        if next.len() >= SCREEN_LINES_MAX { break }
+        let clean = pi_tui.clean_surface_line(line[0..line.floor_char_boundary(std.num.min<u64>(line.len(), SCREEN_LINE_BYTES_MAX))])
+        next.push(pi_tui.cut_surface_line(clean, columns))
+    }
+    let end = start + std.num.min<u64>(removed, old.len() - start)
+    next.append_move(old.slice(end, std.num.min<u64>(old.len(), end + SCREEN_LINES_MAX - next.len())))
+    let bytes: u64 = 0
+    for index in 0..next.len() {
+        bytes += next[index].len()
+        if bytes > SCREEN_BYTES_MAX {
+            next.truncate(index)
+            break
+        }
+    }
+    next
+}
+
+priv fn screen_surface(ui: view CodingUi, index: u64) -> pi_tui.Component {
+    let screen: view UiScreen = ui.screens.open[index]
+    pi_tui.Component.Surface(pi_tui.SurfaceComp { id: screen.id, lines: screen.lines.clone(), rows_max: screen.shown_rows, shares_wheel: is_widget(screen.place) })
+}
+
+priv fn widget_area(ui: view CodingUi, place: UiScreenPlace) -> pi_tui.Component {
+    let children = Vec.new<pi_tui.Component>()
+    if place == UiScreenPlace.Above { children.push(pi_tui.Component.spacer(1)) }
+    for index in 0..ui.screens.open.len() {
+        if ui.screens.open[index].place == place { children.push(screen_surface(ui, index)) }
+    }
+    pi_tui.Component.container(children)
+}
+
+priv fn widget_root(place: UiScreenPlace) -> u64 {
+    if place == UiScreenPlace.Above { ROOT_WIDGETS_ABOVE } else { ROOT_WIDGETS_BELOW }
+}
+
+/// Builds the part of the page that holds the screens of this place. Nothing else is drawn anew for widgets.
+priv fn place_screens(mut ui: CodingUi, place: UiScreenPlace) {
+    let _ = share_widget_rows(mut ui)
+    if is_widget(place) {
+        let area = widget_area(ui, place)
+        let path: Vec<u64> = [widget_root(place)]
+        let _ = ui.screen.update_part(path) { (mut node: pi_tui.Component) -> bool =>
+            node = area.clone()
+            true
+        }
+    } else if ui.overlay_kind is UiOverlayKind.None {
+        if place == UiScreenPlace.Editor { replace_root_component(mut ui, [ROOT_EDITOR], editor_area(ui)) }
+        focus_page(mut ui)
+    } else {
+        focus_page(mut ui)
+    }
+}
+
+/// Gives all widgets together the rows that the editor, the footer and some lines of the chat do not need. Short ones leave their share to the others.
+priv fn share_widget_rows(mut ui: CodingUi) -> bool {
+    let waiting = Vec.new<(u64, u64)>()
+    for index in 0..ui.screens.open.len() {
+        if is_widget(ui.screens.open[index].place) { waiting.push((ui.screens.open[index].lines.len(), index)) }
+    }
+    waiting.sort()
+    let left = widget_rows(ui)
+    let has_changed = false
+    for position in 0..waiting.len() {
+        let (wanted, index) = waiting[position]
+        let count = waiting.len() - position
+        let rows = std.num.min<u64>(wanted, (left + count - 1) / count)
+        left -= rows
+        has_changed = has_changed || ui.screens.open[index].shown_rows != rows
+        ui.screens.open[index].shown_rows = rows
+    }
+    has_changed
+}
+
+priv fn widget_rows(ui: view CodingUi) -> u64 {
+    std.num.max<u64>(terminal_rows(ui).saturating_sub(WIDGET_RESERVED_ROWS), 1)
+}
+
+/// Shows changed lines in place.
+priv fn draw_screen(mut ui: CodingUi, index: u64) {
+    let place = ui.screens.open[index].place
+    if is_widget(place) && share_widget_rows(mut ui) {
+        place_screens(mut ui, UiScreenPlace.Above)
+        place_screens(mut ui, UiScreenPlace.Below)
+        return
+    }
+    let lines = ui.screens.open[index].lines.clone()
+    let rows_max = ui.screens.open[index].shown_rows
+    if ui.screens.open[index].overlay is .Some(overlay) {
+        let _ = ui.screen.update_overlay(overlay) { mut node => pi_tui.component_set_surface(mut node, lines, rows_max) }
+        return
+    }
+    if place == UiScreenPlace.Editor {
+        if ui.overlay_kind is UiOverlayKind.None && shown_editor_screen(ui) == Option.Some(index) {
+            let path: Vec<u64> = [ROOT_EDITOR]
+            let _ = ui.screen.update_part(path) { mut node => pi_tui.component_set_surface(mut node, lines, rows_max) }
+        }
+        return
+    }
+    let child: u64 = if place == UiScreenPlace.Above { 1 } else { 0 }
+    for before in 0..index {
+        if ui.screens.open[before].place == place { child += 1 }
+    }
+    let path: Vec<u64> = [widget_root(place), child]
+    let _ = ui.screen.update_part(path) { mut node => pi_tui.component_set_surface(mut node, lines, rows_max) }
+}
+
+/// Removes closed widgets, unless another one is about to draw in their place.
+priv fn drop_left_widgets(mut ui: CodingUi) {
+    for place in [UiScreenPlace.Above, UiScreenPlace.Below] {
+        let is_awaited = ui.screens.open.any { screen => screen.place == place && screen.left_ms.is_none() && !screen.has_lines }
+        let now_ms = ui.last_now_ms
+        let count = ui.screens.open.len()
+        ui.screens.open = ui.screens.open.filter { screen =>
+            !(screen.place == place && screen.left_ms is .Some(left_ms) && (!is_awaited || now_ms >= left_ms + LEFT_WIDGET_MS))
+        }
+        if ui.screens.open.len() != count {
+            place_screens(mut ui, UiScreenPlace.Above)
+            place_screens(mut ui, UiScreenPlace.Below)
+        }
+    }
+}
+
+/// The window that stands in place of the editor, whether or not it has drawn anything.
+priv fn top_editor_screen(ui: view CodingUi) -> Option<u64> {
+    let index = ui.screens.open.len()
+    while index > 0 {
+        index -= 1
+        if ui.screens.open[index].place == UiScreenPlace.Editor { return Option.Some(index) }
+    }
+    Option.None
+}
+
+priv fn shown_editor_screen(ui: view CodingUi) -> Option<u64> {
+    let index = top_editor_screen(ui) ?? ui.screens.open.len()
+    if index < ui.screens.open.len() && ui.screens.open[index].has_lines { Option.Some(index) } else { Option.None }
+}
+
+priv fn focused_overlay(ui: view CodingUi) -> Option<u64> {
+    if ui.screen.get_focus_location() is pi_tui.AltScreenFocusLocation.Overlay(overlay) { Option.Some(overlay) } else { Option.None }
+}
+
+/// The screen that gets the keys. Dialogs of the app come first.
+priv fn focused_screen(ui: view CodingUi) -> Option<u64> {
+    if !(ui.overlay_kind is UiOverlayKind.None) { return Option.None }
+    let index = if focused_overlay(ui) is .Some(overlay) && ui.screen.is_overlay_focused(overlay) {
+        ui.screens.open.find_index({ screen => screen.overlay == Option.Some(overlay) })
+    } else {
+        top_editor_screen(ui)
+    }
+    if index is .Some(found) { Option.Some(ui.screens.open[found].id) } else { Option.None }
+}
+
+/// The screen that gets the next key, if one does.
+pub fn CodingUi.key_screen(mut ui: CodingUi) -> Option<u64> {
+    if !(ui.overlay_kind is UiOverlayKind.None) || ui.screen.search_focused { return Option.None }
+    ui.screen.settle_focus()
+    focused_screen(ui)
+}
+
+/// Takes the keys and mouse events for screens that nobody has fetched yet, in order.
+pub fn CodingUi.take_screen_inputs(mut ui: CodingUi) -> Vec<UiEvent> {
+    let inputs = Vec.new<UiEvent>()
+    let others = Vec.new<UiEvent>()
+    for event in std.mem.replace(mut ui.pending_events, Vec.new<UiEvent>()) {
+        if event is UiEvent.ScreenKey { .. } | UiEvent.ScreenMouse { .. } { inputs.push(event.clone()) } else { others.push(event.clone()) }
+    }
+    ui.pending_events = others
+    inputs
+}
+
+/// Puts only the text of a key or a paste into the editor of the chat, which may be covered. Keys without text do nothing.
+pub fn CodingUi.keep_key_text(mut ui: CodingUi, data: str) {
+    if tui_keys.is_key_release(data) { return }
+    if data.starts_with(PASTE_START) && data.ends_with(PASTE_END) {
+        let _ = ui.editor.handle_input(data)
+        mark_dirty(mut ui)
+        return
+    }
+    let decoded = tui_keys.decode_printable_key(data)
+    if decoded.is_none() { decoded = tui_keys.decode_printable(data) }
+    if decoded is .Some(text) { ui.insert_editor_text(text) }
+}
+
+priv fn page_owner(ui: view CodingUi) -> u64 {
+    if !(ui.overlay_kind is UiOverlayKind.None) { return PANEL_OWNER }
+    if top_editor_screen(ui) is .Some(index) { ui.screens.open[index].id + SCREEN_OWNER_START } else { EDITOR_OWNER }
+}
+
+/// Focuses the editor or what stands in its place. A window over the chat keeps the focus when the place only is drawn anew.
+priv fn focus_page(mut ui: CodingUi) {
+    let owner = page_owner(ui)
+    let is_same = ui.screen.root_owner == owner
+    ui.screen.set_root_owner(owner)
+    if is_same && owner != PANEL_OWNER && focused_overlay(ui).is_some() { return }
+    let _ = ui.screen.set_focus_path(editor_path())
+}
+
+priv fn is_terminal_report(ui: view CodingUi, data: str) -> bool {
+    ui.screen.is_mouse_sequence(data) || data == pi_tui.ALT_SCREEN_FOCUS_IN || data == pi_tui.ALT_SCREEN_FOCUS_OUT
+}
+
+priv fn send_screen_key(mut ui: CodingUi, id: u64, data: str) -> bool {
+    let .Some(index) = screen_index(ui, id) else { return false }
+    if tui_keys.is_key_release(data) && !ui.screens.open[index].wants_releases { return false }
+    tell_screen_focus(mut ui)
+    push_event(mut ui, UiEvent.ScreenKey { id, data: data.clone() })
+    true
+}
+
+/// Hands on the mouse events over screens. Of several movements in a row only the last one counts.
+priv fn pass_screen_mouse(mut ui: CodingUi) {
+    for hit in ui.screen.take_surface_events() {
+        if screen_index(ui, hit.id).is_none() { continue }
+        let last = ui.pending_events.len()
+        let follows_move = hit.event.kind == pi_tui.MouseEventType.Move && last > 0
+            && ui.pending_events[last - 1] is UiEvent.ScreenMouse { id, event } && id == hit.id && event.kind == pi_tui.MouseEventType.Move
+        if follows_move { ui.pending_events.truncate(last - 1) }
+        push_event(mut ui, UiEvent.ScreenMouse { id: hit.id, event: hit.event })
+    }
+}
+
+/// Puts the windows aside while a dialog of the app is open.
+priv fn pause_screens(mut ui: CodingUi) {
+    ui.screen.set_overlays_paused(true)
+    focus_page(mut ui)
+}
+
+priv fn resume_screens(mut ui: CodingUi) {
+    ui.screen.set_overlays_paused(false)
+    focus_editor_component(mut ui)
+    ui.screen.settle_focus()
+}
+
+priv fn settle_screen_focus(mut ui: CodingUi) {
+    focus_page(mut ui)
+    refresh_screens(mut ui)
+}
+
+priv fn measure_screen(ui: view CodingUi, screen: view UiScreen) -> ScreenSize {
+    let columns = panel_width(ui)
+    let rows = terminal_rows(ui)
+    let size = ScreenSize { width: columns, rows_max: widget_rows(ui), columns, rows }
+    if screen.place == UiScreenPlace.Editor { size.rows_max = std.num.max<u64>(rows.saturating_sub(PANEL_RESERVED_ROWS), EDITOR_ROWS_MIN) }
+    if screen.overlay is .Some(overlay) {
+        let layout = pi_tui.resolve_overlay_layout(screen.options, 0, columns, rows)
+        let margin_top = std.num.max<i64>(screen.options.margin.top, 0).to_u64()
+        size.width = layout.width
+        size.rows_max = std.num.min<u64>(layout.max_height ?? rows, std.num.max<u64>(rows.saturating_sub(margin_top), 1))
+        size.bounds = if screen.has_lines { ui.screen.overlay_bounds(overlay) } else { Option.None }
+    }
+    size
+}
+
+/// Cuts the screens to the current size of the terminal.
+priv fn fit_screens(mut ui: CodingUi) {
+    let has_resized = false
+    for index in 0..ui.screens.open.len() {
+        let size = measure_screen(ui, ui.screens.open[index])
+        if is_widget(ui.screens.open[index].place) {
+            has_resized = has_resized || size.rows != ui.screens.open[index].size.rows
+        } else if ui.screens.open[index].shown_rows != size.rows_max {
+            ui.screens.open[index].shown_rows = size.rows_max
+            draw_screen(mut ui, index)
+        }
+    }
+    if has_resized {
+        place_screens(mut ui, UiScreenPlace.Above)
+        place_screens(mut ui, UiScreenPlace.Below)
+    }
+}
+
+/// Tells the extensions about a changed size, place or focus of their screens.
+priv fn refresh_screens(mut ui: CodingUi) {
+    fit_screens(mut ui)
+    for index in 0..ui.screens.open.len() {
+        let size = measure_screen(ui, ui.screens.open[index])
+        if size != ui.screens.open[index].size && ui.screens.open[index].left_ms.is_none() {
+            ui.screens.open[index].size = size
+            push_event(mut ui, UiEvent.ScreenSize { id: ui.screens.open[index].id, width: size.width, rows_max: size.rows_max, bounds: size.bounds })
+        }
+    }
+    tell_screen_focus(mut ui)
+}
+
+priv fn tell_screen_focus(mut ui: CodingUi) {
+    let focus = focused_screen(ui)
+    if focus == ui.screens.told_focus { return }
+    if ui.screens.told_focus is .Some(id) { push_event(mut ui, UiEvent.ScreenFocus { id, focused: false }) }
+    if focus is .Some(id) { push_event(mut ui, UiEvent.ScreenFocus { id, focused: true }) }
+    ui.screens.told_focus = focus
+}

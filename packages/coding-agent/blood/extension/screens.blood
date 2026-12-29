@@ -1,0 +1,171 @@
+namespace pi_extension
+
+priv const SCREENS_MAX: u64 = 32
+priv const SCREEN_LINES_MAX: u64 = 1_000
+priv const SCREEN_LINE_BYTES_MAX: u64 = 65_536
+priv const SCREEN_PART_BYTES_MAX: u64 = 1_048_576
+priv const DRAW_INTERVAL_NS: u64 = 16_000_000
+
+/// Where a screen goes: a widget above or below the editor, or a window in place of the editor or over everything.
+@derive(Copy, Eq)
+pub enum ScreenPlace { Above, Below, Editor, Overlay }
+
+/// What happens to an open screen.
+pub enum ScreenEvent {
+    /// Draw now, for `width` columns and at most `rows_max` lines. It comes after opening, on every change of the size and
+    /// when the colours change. `columns` and `rows` are those of the terminal.
+    Size { width: u64, rows_max: u64, columns: u64, rows: u64 },
+    /// The bytes of one key as the terminal sent them.
+    Key { data: str },
+    /// `type`, `button`, `x`, `y`, `wheelDelta` and the other fields of pi's mouse events.
+    Mouse { event: std.json.Value },
+    Focus { is_focused: bool },
+    /// The app closed the screen. `reason` is `refused`, `cancelled` or empty.
+    Closed { reason: str, message: str },
+}
+
+priv struct ScreenState {
+    id: u64
+    /// The last input the extension began to handle.
+    input: u64 = 0
+    size_line: str = ""
+    width: u64 = 0
+    rows_max: u64 = 0
+    sent: Vec<str> = []
+    sent_width: u64 = 0
+    wanted: Option<Vec<str>> = Option.None
+}
+
+priv struct ScreenPart {
+    at: u64
+    removed: u64 = 0
+    lines: Vec<str> = []
+    bytes: u64 = 0
+}
+
+/// What turns `known` into `lines`. Applied in order, each part counts on the ones before it.
+priv fn changed_parts(known: Vec<str>, lines: Vec<str>) -> Vec<ScreenPart> {
+    let shorter = std.num.min<u64>(known.len(), lines.len())
+    let start: u64 = 0
+    while start < shorter && known[start] == lines[start] { start += 1 }
+    let same: u64 = 0
+    while same < shorter - start && known[known.len() - 1 - same] == lines[lines.len() - 1 - same] { same += 1 }
+    let known_end = known.len() - same
+    let end = lines.len() - same
+    let paired = std.num.min<u64>(known_end, end)
+    let parts: Vec<ScreenPart> = []
+    let is_open = false
+    for index in start..end {
+        if index < paired && known[index] == lines[index] {
+            is_open = false
+            continue
+        }
+        if !is_open || parts[parts.len() - 1].bytes + lines[index].len() > SCREEN_PART_BYTES_MAX { parts.push(ScreenPart { at: index }) }
+        is_open = true
+        let last = parts.len() - 1
+        parts[last].lines.push(lines[index].clone())
+        parts[last].bytes += lines[index].len()
+        if index < paired { parts[last].removed += 1 }
+    }
+    if known_end > end { parts.push(ScreenPart { at: end, removed: known_end - end }) }
+    parts
+}
+
+priv fn within_limits(lines: Vec<str>, rows_max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for index in 0..std.num.min<u64>(lines.len(), std.num.min<u64>(rows_max, SCREEN_LINES_MAX)) {
+        let end = lines[index].floor_char_boundary(std.num.min<u64>(lines[index].len(), SCREEN_LINE_BYTES_MAX))
+        out.push(lines[index][0..end].clone())
+    }
+    out
+}
+
+/// The messages that bring the app from the lines it has to the wanted ones.
+priv fn take_drawing(mut screen: ScreenState) -> Vec<str> {
+    let .Some(wanted) = screen.wanted else { return [] }
+    let lines = within_limits(wanted, screen.rows_max)
+    screen.wanted = Option.None
+    let parts = changed_parts(screen.sent, lines)
+    if parts.is_empty() && screen.sent_width != screen.width { parts.push(ScreenPart { at: 0 }) }
+    screen.sent = lines
+    screen.sent_width = screen.width
+    let out: Vec<str> = []
+    for part in parts {
+        let texts = [quoted(line) for line in part.lines]
+        out.push("{\"action\":\"lines\",\"screen\":${screen.id},\"at\":${part.at},\"removed\":${part.removed},\"lines\":[${std.text.join(texts, ",")}],\"width\":${screen.width}}")
+    }
+    out
+}
+
+priv fn send_drawings() needs { std.sys.Stdio, std.sys.Clock, Wire } {
+    for params in Wire.take_drawings(std.sys.Clock.now()) { tell("screen", params) }
+}
+
+priv fn tell_screen(screen: u64, action: str, fields: str) needs { std.sys.Stdio, Wire } {
+    if Wire.has_screen(screen) { tell("screen", "{\"action\":\"$action\",\"screen\":$screen$fields}") }
+}
+
+/// Opens a widget or window and returns its number, or nothing when 32 are open. It appears once it is drawn, which
+/// `ScreenEvent.Size` asks for. `options_json` places an overlay: pi's `OverlayOptions`, such as `{"width":"50%"}`.
+pub fn open_screen(place: ScreenPlace, options_json: str = "{}", wants_releases: bool = false) -> Option<u64> needs { std.sys.Stdio, Wire } {
+    let .Some(screen) = Wire.open_screen() else { return Option.None }
+    let name = match place { .Above => "above", .Below => "below", .Editor => "editor", .Overlay => "overlay" }
+    tell_screen(screen, "open", ",\"place\":\"$name\",\"options\":$options_json,\"releases\":$wants_releases")
+    Option.Some(screen)
+}
+
+/// Shows `lines`, which may hold colours and links. Only the changed ones are sent. Before the first `ScreenEvent.Size`
+/// nothing is drawn.
+pub fn draw_screen(screen: u64, lines: Vec<str>) needs { std.sys.Stdio, std.sys.Clock, Wire } {
+    Wire.want_lines(screen, lines)
+    if Wire.may_draw(std.sys.Clock.now()) { send_drawings() }
+}
+
+pub fn set_screen_options(screen: u64, options_json: str) needs { std.sys.Stdio, Wire } {
+    tell_screen(screen, "options", ",\"options\":$options_json")
+}
+
+pub fn set_screen_hidden(screen: u64, is_hidden: bool) needs { std.sys.Stdio, Wire } {
+    tell_screen(screen, "hidden", ",\"hidden\":$is_hidden")
+}
+
+/// Asks for the keys, or gives them back.
+pub fn focus_screen(screen: u64, is_focused: bool = true) needs { std.sys.Stdio, Wire } {
+    tell_screen(screen, "focus", ",\"focused\":$is_focused")
+}
+
+pub fn close_screen(screen: u64) needs { std.sys.Stdio, Wire } {
+    tell_screen(screen, "close", ",\"input\":${Wire.last_input(screen)}")
+    Wire.remove_screen(screen)
+}
+
+priv fn hex_channel(color: str, at: u64) -> u64 {
+    let value: u64 = 0
+    for index in at..at + 2 {
+        let digit = color.byte(index)
+        value = value * 16 + (if digit >= 'a' { digit - 'a' + 10 } else if digit >= 'A' { digit - 'A' + 10 } else { digit - '0' }).to_u64()
+    }
+    value
+}
+
+priv fn is_hex_color(color: str) -> bool {
+    if color.len() != 7 || !color.starts_with("#") { return false }
+    for index in 1..7 {
+        let digit = color.byte(index)
+        if !((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f') || (digit >= 'A' && digit <= 'F')) { return false }
+    }
+    true
+}
+
+/// `text` in a foreground colour of the user's theme, such as `accent` or `muted`. Unknown names change nothing.
+pub fn colored(token: str, text: str) -> str needs { Wire } {
+    let state = std.json.Value.parse(Wire.app_state()) ?? std.json.Value.Null
+    let .Some(ui) = state.get_view("ui") else { return text.clone() }
+    let .Some(theme) = ui.get_view("theme") else { return text.clone() }
+    let .Some(colors) = theme.get_view("fg") else { return text.clone() }
+    let .Some(color) = colors.get_view(token) else { return text.clone() }
+    if color.as_u64() is .Some(number) { return "\u{1b}[38;5;${number}m$text\u{1b}[39m" }
+    let hex = color.as_str() ?? ""
+    if !is_hex_color(hex) { return text.clone() }
+    "\u{1b}[38;2;${hex_channel(hex, 1)};${hex_channel(hex, 3)};${hex_channel(hex, 5)}m$text\u{1b}[39m"
+}

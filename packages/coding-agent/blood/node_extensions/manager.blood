@@ -4,6 +4,7 @@ priv const CRASHES_MAX: u64 = 3
 priv const IDLE_STOP_NS: u64 = 300_000_000_000
 priv const CLOSING_LIMIT_NS: u64 = 2_000_000_000
 priv const MESSAGES_PER_PUMP_MAX: u64 = 256
+priv const BYTES_PER_PUMP_MAX: u64 = 262_144
 priv const CALLS_MAX: u64 = 64
 priv const PING_AFTER_NS: u64 = 1_000_000_000
 priv const EVENT_SILENCE_MAX_NS: u64 = 15_000_000_000
@@ -23,6 +24,8 @@ pub enum ExtensionEvent {
     Progress { call: u64, text: str },
     Done { call: u64, result_json: str, error: str },
     Dismiss { ask: u64 },
+    Screen { screen: u64, extension: u64, action: str, params_json: str },
+    ScreenGone { screen: u64 },
     Greeted { result_json: str, error: str },
     Changed,
 }
@@ -79,6 +82,9 @@ pub struct NodeExtensions {
     priv calls: Vec<ActiveCall> = []
     priv runs: Vec<EventRun> = []
     priv asks: Vec<OpenAsk> = []
+    priv screens: Vec<OpenScreen> = []
+    priv session_json: str = ""
+    priv ui_json: str = ""
     priv events: Vec<ExtensionEvent> = []
     priv last_id: u64 = 0
     priv is_grouped: bool = false
@@ -223,6 +229,7 @@ priv fn drop_host(mut manager: NodeExtensions, index: u64) needs { std.sys.Proce
         if open.group == index { manager.events.push(ExtensionEvent.Dismiss { ask: open.id }) } else { kept.push(open) }
     }
     manager.asks = kept
+    lose_screens(mut manager, index)
 }
 
 priv fn fail_calls(mut manager: NodeExtensions, index: u64, reason: str, only_sent: bool) {
@@ -287,12 +294,23 @@ priv fn silence_ns(group: view Group, now_ns: u64) -> u64 {
     if group.pinged_ns is .Some(since_ns) { now_ns.saturating_sub(since_ns) } else { 0 }
 }
 
+/// The JSON object `state_json` with `ui_json` as its field `ui`.
+pub fn with_ui_state(state_json: str, ui_json: str) -> str {
+    if ui_json.is_empty() || !state_json.ends_with("}") { return state_json.clone() }
+    let separator = if state_json == "{}" { "" } else { "," }
+    "${state_json[0..state_json.len() - 1]}$separator\"ui\":$ui_json}"
+}
+
 /// What extensions can read without asking: the session, the model and whether the agent is idle.
-pub fn NodeExtensions.set_state(mut manager: NodeExtensions, state_json: str) {
-    if manager.settings.state_json == state_json { return }
-    manager.settings.state_json = state_json.clone()
+pub fn NodeExtensions.set_state(mut manager: NodeExtensions, state_json: str, ui_json: str) {
+    if manager.session_json == state_json && manager.ui_json == ui_json { return }
+    manager.session_json = state_json.clone()
+    manager.ui_json = ui_json.clone()
+    let whole = with_ui_state(state_json, ui_json)
+    if manager.settings.state_json == whole { return }
+    manager.settings.state_json = whole.clone()
     for index in 0..manager.groups.len_linear() {
-        if manager.groups[index].hosts.len_linear() > 0 { host_state(mut manager.groups[index].hosts[0], state_json) }
+        if manager.groups[index].hosts.len_linear() > 0 { host_state(mut manager.groups[index].hosts[0], whole) }
     }
 }
 
@@ -396,9 +414,11 @@ priv fn accept_event(mut manager: NodeExtensions, group: u64, event: HostEvent) 
         HostEvent.Tell { extension, name, params_json } => match name {
             "registered" => note_registration(mut manager, extension, params_json),
             "dismiss" => dismiss_ask(mut manager, group, params_json),
+            "screen" => accept_screen(mut manager, group, extension, params_json),
             "loading" => manager.groups[group].loading = Option.Some(extension),
             _ => manager.events.push(ExtensionEvent.Tell { extension, name: name.clone(), params_json: params_json.clone() }),
         },
+        HostEvent.Unknown => (),
         HostEvent.Pong => manager.groups[group].is_doubted = false,
         HostEvent.Progress { id, text } => for call in manager.calls {
             if call.group == group && call.host_id == Option.Some(id) { manager.events.push(ExtensionEvent.Progress { call: call.id, text: text.clone() }) }
@@ -460,12 +480,15 @@ priv fn pump_group(mut manager: NodeExtensions, index: u64, wait_ns: u64, now_ns
         if manager.is_closing || !is_needed || !manager.groups[index].problem.is_empty() { return }
         start_host(mut manager, index, now_ns)
     }
+    let taken_bytes: u64 = 0
     for step in 0..MESSAGES_PER_PUMP_MAX {
         if manager.groups[index].hosts.len_linear() == 0 { return }
         let .Some(event) = host_poll(mut manager.groups[index].hosts[0], if step == 0 { wait_ns } else { 0 }, now_ns) else { break }
         manager.groups[index].heard_ns = now_ns
         manager.groups[index].pinged_ns = Option.None
+        taken_bytes += manager.groups[index].hosts[0].process.line_bytes
         accept_event(mut manager, index, event)
+        if taken_bytes >= BYTES_PER_PUMP_MAX { break }
     }
     if manager.groups[index].hosts.len_linear() == 0 { return }
     if manager.groups[index].closing_deadline_ns is .Some(deadline_ns) {
@@ -480,6 +503,7 @@ priv fn pump_group(mut manager: NodeExtensions, index: u64, wait_ns: u64, now_ns
     }
     watch_silence(mut manager, index, now_ns)
     if manager.groups[index].hosts.len_linear() == 0 { return }
+    if has_screens(manager, index) { manager.groups[index].used_ns = now_ns }
     if manager.groups[index].kind is .Single && !has_calls(manager, index) && now_ns >= manager.groups[index].used_ns + IDLE_STOP_NS {
         begin_close(mut manager, index, now_ns, "quit")
     }
@@ -527,6 +551,7 @@ pub fn NodeExtensions.process_ids(manager: view NodeExtensions) -> Vec<u64> {
 
 /// Sends `session_shutdown` everywhere without waiting. Call `pump` until `is_closed`, then `shutdown`.
 pub fn NodeExtensions.begin_shutdown(mut manager: NodeExtensions, reason: str, now_ns: u64) needs { std.sys.Process } {
+    close_all_screens(mut manager)
     manager.is_closing = true
     manager.calls.clear()
     manager.runs.clear()
