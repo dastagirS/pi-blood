@@ -33,6 +33,8 @@ priv enum GroupKind { Scan, Listeners, Single }
 priv struct Slot {
     file: ExtensionFile
     info: Option<ExtensionInfo> = Option.None
+    /// The stamp of a native file from just before it started.
+    stamps: str = "[]"
 }
 
 priv struct Group {
@@ -58,6 +60,8 @@ priv struct ActiveCall {
     name: str
     params_json: str
     host_id: Option<u64> = Option.None
+    /// The event this call is a part of, when several processes get it.
+    run: Option<u64> = Option.None
 }
 
 @derive(Copy)
@@ -67,12 +71,13 @@ priv struct OpenAsk {
     host_id: u64
 }
 
-/// The TypeScript and JavaScript extensions of one session. It owns processes, so it must end in `NodeExtensions.shutdown`.
+/// The extensions of one session: TypeScript and JavaScript in Node, native ones each in its own process. It owns processes, so it must end in `NodeExtensions.shutdown`.
 pub struct NodeExtensions {
     priv settings: HostSettings
     priv slots: Vec<Slot>
     priv groups: Vec<Group>
     priv calls: Vec<ActiveCall> = []
+    priv runs: Vec<EventRun> = []
     priv asks: Vec<OpenAsk> = []
     priv events: Vec<ExtensionEvent> = []
     priv last_id: u64 = 0
@@ -86,24 +91,27 @@ pub struct NodeExtensions {
 pub fn NodeExtensions.new(settings: HostSettings, files: Vec<ExtensionFile>, reason: str) -> NodeExtensions needs { std.sys.Fs, std.sys.Env } {
     let slots = [Slot { file: file.clone(), info: recall(settings.cache_folder, file.path) } for file in files]
     let unknown: Vec<u64> = []
-    for index in 0..slots.len() {
-        if slots[index].info.is_none() { unknown.push(index) }
-    }
     let groups: Vec<Group> = Vec.new_linear()
+    for index in 0..slots.len() {
+        if slots[index].info.is_some() { continue }
+        if slots[index].file.is_native { groups.push_linear(Group { kind: GroupKind.Scan, members: [index] }) } else { unknown.push(index) }
+    }
     if !unknown.is_empty() { groups.push_linear(Group { kind: GroupKind.Scan, members: unknown }) }
     NodeExtensions { settings: settings.clone(), slots, groups, start_reason: reason.clone() }
 }
 
 priv fn group_extensions(mut manager: NodeExtensions) {
-    let listeners: Vec<u64> = []
-    let singles: Vec<u64> = []
+    let shared: Option<u64> = Option.None
     for index in 0..manager.slots.len() {
-        if manager.slots[index].info is .Some(info) && info.error.is_empty() {
-            if info.listens() { listeners.push(index) } else { singles.push(index) }
+        let listens = if manager.slots[index].info is .Some(info) && info.error.is_empty() { info.listens() } else { continue }
+        let is_native = manager.slots[index].file.is_native
+        if listens && !is_native && shared is .Some(group) {
+            manager.groups[group].members.push(index)
+            continue
         }
+        if listens && !is_native { shared = Option.Some(manager.groups.len_linear()) }
+        manager.groups.push_linear(Group { kind: if listens { GroupKind.Listeners } else { GroupKind.Single }, members: [index] })
     }
-    if !listeners.is_empty() { manager.groups.push_linear(Group { kind: GroupKind.Listeners, members: listeners }) }
-    for index in singles { manager.groups.push_linear(Group { kind: GroupKind.Single, members: [index] }) }
     manager.is_grouped = true
 }
 
@@ -182,22 +190,6 @@ pub fn NodeExtensions.start_model(mut manager: NodeExtensions, extension: u64, p
     add_call(mut manager, group, "model", "{\"provider\":${quoted(provider)},\"request\":$request_json,\"options\":$options_json}", now_ns)
 }
 
-/// Whether a listening extension wants events of this type.
-pub fn NodeExtensions.wants(manager: view NodeExtensions, event: str) -> bool {
-    for slot in manager.slots {
-        if slot.info is .Some(info) && info.error.is_empty() && info.listens() && info.events.contains(event) { return true }
-    }
-    false
-}
-
-/// Sends an event to the listening extensions.
-pub fn NodeExtensions.start_event(mut manager: NodeExtensions, event_json: str, now_ns: u64) -> Result<u64, str> {
-    for index in 0..manager.groups.len_linear() {
-        if manager.groups[index].kind is .Listeners { return add_call(mut manager, index, "event", "{\"event\":$event_json}", now_ns) }
-    }
-    Result.Err("no extension listens")
-}
-
 pub fn NodeExtensions.answer(mut manager: NodeExtensions, ask: u64, answer: Result<str, str>) -> bool {
     let place = manager.asks.find_index({ open => open.id == ask }) ?? manager.asks.len()
     if place == manager.asks.len() { return false }
@@ -206,10 +198,10 @@ pub fn NodeExtensions.answer(mut manager: NodeExtensions, ask: u64, answer: Resu
     host_answer(mut manager.groups[open.group].hosts[0], open.host_id, answer)
 }
 
-/// Asks a call to stop. It still ends with `Done`; use `kill_call` when it does not.
+/// Asks a call to stop. It still ends with `Done`; use `give_up_call` when it does not.
 pub fn NodeExtensions.cancel_call(mut manager: NodeExtensions, id: u64) {
     for call in manager.calls {
-        if call.id != id { continue }
+        if call.id != id && call.run != Option.Some(id) { continue }
         if call.host_id is .Some(host_id) && manager.groups[call.group].hosts.len_linear() > 0 {
             host_cancel(mut manager.groups[call.group].hosts[0], host_id)
         }
@@ -235,14 +227,12 @@ priv fn drop_host(mut manager: NodeExtensions, index: u64) needs { std.sys.Proce
 
 priv fn fail_calls(mut manager: NodeExtensions, index: u64, reason: str, only_sent: bool) {
     let kept: Vec<ActiveCall> = []
+    let failed: Vec<ActiveCall> = []
     for call in manager.calls {
-        if call.group != index || (only_sent && call.host_id.is_none()) {
-            kept.push(call.clone())
-        } else {
-            manager.events.push(ExtensionEvent.Done { call: call.id, result_json: "null", error: reason.clone() })
-        }
+        if call.group != index || (only_sent && call.host_id.is_none()) { kept.push(call.clone()) } else { failed.push(call.clone()) }
     }
     manager.calls = kept
+    for call in failed { complete_call(mut manager, call, "null", reason) }
 }
 
 priv fn group_name(manager: view NodeExtensions, index: u64) -> str {
@@ -265,13 +255,20 @@ priv fn host_ended(mut manager: NodeExtensions, index: u64, reason: str) needs {
 
 /// Gives up on a cancelled call. A process that still reacts stays and its late result is ignored. One that does not is killed, and starts again on the next use.
 pub fn NodeExtensions.give_up_call(mut manager: NodeExtensions, id: u64, now_ns: u64) needs { std.sys.Process } {
-    let place = manager.calls.find_index({ call => call.id == id }) ?? manager.calls.len()
-    if place == manager.calls.len() { return }
-    let call = manager.calls.remove(place) catch { std.NotFound { .. } => return }
+    let kept: Vec<ActiveCall> = []
+    let given_up: Vec<ActiveCall> = []
+    for call in manager.calls {
+        if call.id == id || call.run == Option.Some(id) { given_up.push(call.clone()) } else { kept.push(call.clone()) }
+    }
+    if given_up.is_empty() { return }
+    manager.calls = kept
+    manager.runs = manager.runs.filter { run => run.id != id }
     manager.events.push(ExtensionEvent.Done { call: id, result_json: "null", error: "cancelled" })
-    if call.host_id.is_some() && manager.groups[call.group].hosts.len_linear() > 0 {
-        manager.groups[call.group].is_doubted = true
-        stop_doubted(mut manager, call.group, now_ns)
+    for call in given_up {
+        if call.host_id.is_some() && manager.groups[call.group].hosts.len_linear() > 0 {
+            manager.groups[call.group].is_doubted = true
+            stop_doubted(mut manager, call.group, now_ns)
+        }
     }
 }
 
@@ -301,13 +298,18 @@ pub fn NodeExtensions.set_state(mut manager: NodeExtensions, state_json: str) {
 
 priv fn start_host(mut manager: NodeExtensions, index: u64, now_ns: u64) needs { std.sys.Process, std.sys.Fs } {
     let members = [HostMember { index: member, path: manager.slots[member].file.path.clone() } for member in manager.groups[index].members]
+    let first = members[0].index
+    let native: Option<str> = if manager.slots[first].file.is_native { Option.Some(members[0].path.clone()) } else { Option.None }
+    if native is .Some(path) { manager.slots[first].stamps = file_stamps(path) }
     let problem: str = try {
-        let host = host_start(manager.settings, members, now_ns)?
+        let host = host_start(manager.settings, members, native, now_ns)?
         manager.groups[index].hosts.push_linear(move host)
         manager.groups[index].heard_ns = now_ns
         ""
     } catch {
-        std.sys.IoError { kind, path } => if kind is .NotFound && path == manager.settings.program {
+        std.sys.IoError { kind, path } => if native is .Some(program) {
+            "Extension $program could not start: ${kind.message()}"
+        } else if kind is .NotFound && path == manager.settings.program {
             "Node.js was not found. TypeScript and JavaScript extensions need Node.js 22.19 or newer."
         } else {
             "The extension process could not start: $path: ${kind.message()}"
@@ -333,7 +335,8 @@ priv fn accept_info(mut manager: NodeExtensions, group: u64, json: str) needs { 
     for slot in mut manager.slots {
         if slot.file.path != info.path { continue }
         if info.error.is_empty() {
-            remember(manager.settings.cache_folder, info.path, json) catch {
+            let kept = if slot.file.is_native && json.starts_with("{") { "{\"files\":${slot.stamps},${json[1..]}" } else { json.clone() }
+            remember(manager.settings.cache_folder, info.path, kept) catch {
                 std.sys.IoError { kind, path } => manager.events.push(ExtensionEvent.Tell { extension: 0, name: "error", params_json: "{\"event\":\"remembering its tools\",\"message\":${quoted("$path: ${kind.message()}")}}" }),
             }
         }
@@ -362,7 +365,7 @@ priv fn finish_call(mut manager: NodeExtensions, group: u64, host_id: u64, resul
     let place = manager.calls.find_index({ call => call.group == group && call.host_id == Option.Some(host_id) }) ?? manager.calls.len()
     if place == manager.calls.len() { return }
     let call = manager.calls.remove(place) catch { std.NotFound { .. } => return }
-    manager.events.push(ExtensionEvent.Done { call: call.id, result_json: result_json.clone(), error: error.clone() })
+    complete_call(mut manager, call, result_json, error)
 }
 
 priv fn dismiss_ask(mut manager: NodeExtensions, group: u64, params_json: str) {
@@ -526,6 +529,7 @@ pub fn NodeExtensions.process_ids(manager: view NodeExtensions) -> Vec<u64> {
 pub fn NodeExtensions.begin_shutdown(mut manager: NodeExtensions, reason: str, now_ns: u64) needs { std.sys.Process } {
     manager.is_closing = true
     manager.calls.clear()
+    manager.runs.clear()
     for index in 0..manager.groups.len_linear() {
         if manager.groups[index].hosts.len_linear() == 0 || manager.groups[index].closing_call.is_some() { continue }
         if manager.groups[index].hosts[0].phase is .Ready { begin_close(mut manager, index, now_ns, reason) } else { drop_host(mut manager, index) }

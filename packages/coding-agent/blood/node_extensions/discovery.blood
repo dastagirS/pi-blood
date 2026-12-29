@@ -5,6 +5,7 @@ priv const EXTENSIONS_FOLDER: str = "extensions"
 priv const MANIFEST_FILE: str = "package.json"
 priv const MANIFEST_BYTES_MAX: u64 = 1_048_576
 priv const EXTENSIONS_MAX: u64 = 64
+priv const SCRIPT_ENDING_BYTES: u64 = 3
 priv const IGNORE_FILES: [str; 3] = [".gitignore", ".ignore", ".fdignore"]
 priv const GIT_PREFIXES: [str; 5] = ["git:", "https://", "http://", "ssh://", "git://"]
 
@@ -16,6 +17,8 @@ pub struct ExtensionFile {
     pub path: str = ""
     pub origin: ExtensionOrigin = ExtensionOrigin.User
     pub source: str = ""
+    /// Whether the file is a program of its own and needs no Node.
+    pub is_native: bool = false
 }
 
 /// Where extensions are looked for. `*_entries` are the `extensions` settings, `*_packages` the `packages` settings as JSON. Packages named in `built_in` are part of the app and left out.
@@ -29,6 +32,8 @@ pub struct ExtensionPlaces {
     pub user_packages: str = "[]"
     pub project_packages: str = "[]"
     pub built_in: Vec<str> = []
+    /// The ending of native extensions for this system. Without one they are ignored.
+    pub native_suffix: str = ""
 }
 
 pub struct FoundExtensions {
@@ -39,6 +44,32 @@ pub struct FoundExtensions {
 priv struct Finder {
     found: FoundExtensions = FoundExtensions {}
     seen: Set<str> = Set.new()
+    native_suffix: str = ""
+}
+
+/// The ending of a native extension file, such as `.darwin-arm64`. Empty on systems without native extensions.
+pub fn native_suffix() -> str needs { std.sys.Env } {
+    let system = if std.os.macos() { "darwin" } else if std.os.linux() { "linux" } else { return "" }
+    match std.os.host_arch() {
+        .Some(.Aarch64) => ".$system-arm64",
+        .Some(.X86_64) => ".$system-x64",
+        .None => "",
+    }
+}
+
+priv fn is_native_file(path: str, suffix: str) -> bool { !suffix.is_empty() && path.ends_with(suffix) }
+
+/// The native build that lies next to the script at `path`.
+priv fn native_twin(path: str, suffix: str) -> Option<str> needs { std.sys.Fs } {
+    if suffix.is_empty() || !is_script(path) { return Option.None }
+    let twin = "${path[0..path.len() - SCRIPT_ENDING_BYTES]}$suffix"
+    if is_file(twin) { Option.Some(twin) } else { Option.None }
+}
+
+/// Whether a script of the same name lies next to the native file at `path`.
+priv fn has_script_twin(path: str, suffix: str) -> bool needs { std.sys.Fs } {
+    let stem = path[0..path.len() - suffix.len()]
+    is_file("$stem.ts") || is_file("$stem.js")
 }
 
 priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
@@ -168,16 +199,16 @@ priv fn manifest_entries(folder: str) -> Option<Vec<str>> needs { std.sys.Fs } {
     Option.None
 }
 
-priv fn folder_entries(folder: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn folder_entries(folder: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
     let declared: Vec<str> = []
     for entry in manifest_entries(folder) ?? [] {
         let path = std.path.normalize(std.path.join(folder, entry))
         if kind_of(path).is_some() { declared.push(path) }
     }
     if !declared.is_empty() { return declared }
-    for name in ["index.ts", "index.js"] {
+    for name in ["index.ts", "index.js", "index$suffix"] {
         let path = std.path.join(folder, name)
-        if is_file(path) { return [path] }
+        if is_file(path) && (is_script(name) || is_native_file(name, suffix)) { return [path] }
     }
     []
 }
@@ -209,8 +240,8 @@ priv fn is_ignored(rules: Vec<str>, name: str, is_directory: bool) -> bool {
     ignored
 }
 
-priv fn scripts_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
-    let own = folder_entries(folder)
+priv fn scripts_in(folder: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let own = folder_entries(folder, suffix)
     if !own.is_empty() { return own }
     let rules = ignore_rules(folder)
     let found: Vec<str> = []
@@ -220,16 +251,16 @@ priv fn scripts_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
         let is_directory = is_folder(path)
         if is_ignored(rules, name, is_directory) { continue }
         if is_directory {
-            found.append_move(folder_entries(path))
-        } else if is_script(name) && is_file(path) {
+            found.append_move(folder_entries(path, suffix))
+        } else if is_file(path) && (is_script(name) || (is_native_file(name, suffix) && !has_script_twin(path, suffix))) {
             found.push(path)
         }
     }
     found
 }
 
-priv fn scripts_at(path: str) -> Vec<str> needs { std.sys.Fs } {
-    if is_file(path) { [path.clone()] } else if is_folder(path) { scripts_in(path) } else { [] }
+priv fn scripts_at(path: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    if is_file(path) { [path.clone()] } else if is_folder(path) { scripts_in(path, suffix) } else { [] }
 }
 
 priv fn add_script(mut finder: Finder, path: str, origin: ExtensionOrigin, source: str, enabled: bool) needs { std.sys.Fs } {
@@ -239,18 +270,19 @@ priv fn add_script(mut finder: Finder, path: str, origin: ExtensionOrigin, sourc
         finder.found.problems.push("Only the first $EXTENSIONS_MAX extensions are used. $path is left out.")
         return
     }
-    finder.found.files.push(ExtensionFile { path: path.clone(), origin, source: source.clone() })
+    let used = native_twin(path, finder.native_suffix) ?? path.clone()
+    finder.found.files.push(ExtensionFile { path: used, origin, source: source.clone(), is_native: is_native_file(used, finder.native_suffix) })
 }
 
 priv fn add_scope(mut finder: Finder, base: str, home: str, entries: Vec<str>, origin: ExtensionOrigin) needs { std.sys.Fs } {
     for entry in entries {
         if is_override(entry) || has_wildcard(entry) { continue }
-        for path in scripts_at(placed_path(entry, base, home)) {
+        for path in scripts_at(placed_path(entry, base, home), finder.native_suffix) {
             add_script(mut finder, path, origin, "settings", is_enabled(path, entries, base, home, true))
         }
     }
     let folder = std.path.join(base, EXTENSIONS_FOLDER)
-    for path in scripts_in(folder) {
+    for path in scripts_in(folder, finder.native_suffix) {
         add_script(mut finder, path, origin, "folder", is_enabled(path, entries, base, home, false))
     }
 }
@@ -295,22 +327,22 @@ priv fn package_folder(source: str, base: str, home: str) -> Option<str> {
     Option.Some(placed_path(source, base, home))
 }
 
-priv fn package_scripts(folder: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn package_scripts(folder: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
     let .Some(entries) = manifest_entries(folder) else {
-        let own = scripts_in(std.path.join(folder, EXTENSIONS_FOLDER))
-        return if own.is_empty() { folder_entries(folder) } else { own }
+        let own = scripts_in(std.path.join(folder, EXTENSIONS_FOLDER), suffix)
+        return if own.is_empty() { folder_entries(folder, suffix) } else { own }
     }
     let found: Vec<str> = []
     for entry in entries {
         if is_override(entry) { continue }
         if !has_wildcard(entry) {
-            found.append_move(scripts_at(std.path.normalize(std.path.join(folder, entry))))
+            found.append_move(scripts_at(std.path.normalize(std.path.join(folder, entry)), suffix))
             continue
         }
         let parent = std.path.normalize(std.path.join(folder, std.path.parent(entry) ?? ""))
         for name in sorted_names(parent) {
             let path = std.path.join(parent, name)
-            if !name.starts_with(".") && glob_matches(entry.replace("./", ""), std.path.relative(folder, path)) { found.append_move(scripts_at(path)) }
+            if !name.starts_with(".") && glob_matches(entry.replace("./", ""), std.path.relative(folder, path)) { found.append_move(scripts_at(path, suffix)) }
         }
     }
     found.filter { path => is_enabled(path, entries, folder, "", false) }
@@ -349,7 +381,7 @@ priv fn add_packages(mut finder: Finder, json: str, base: str, home: str, origin
             finder.found.problems.push("The package \"${entry.source}\" is not installed. Install it with pi: pi install ${entry.source}")
             continue
         }
-        let paths: Vec<str> = if is_file(folder) { [folder.clone()] } else { package_scripts(folder) }
+        let paths: Vec<str> = if is_file(folder) { [folder.clone()] } else { package_scripts(folder, finder.native_suffix) }
         for path in paths {
             let enabled = if entry.filter is .Some(chosen) { !chosen.is_empty() && is_enabled(path, chosen, folder, home, true) } else { entry.loads_all }
             add_script(mut finder, path, origin, entry.source, enabled)
@@ -359,7 +391,7 @@ priv fn add_packages(mut finder: Finder, json: str, base: str, home: str, origin
 
 /// Finds the extension files in pi's order: project settings and folder, user settings and folder, then packages.
 pub fn find_extensions(places: view ExtensionPlaces) -> FoundExtensions needs { std.sys.Fs } {
-    let finder = Finder {}
+    let finder = Finder { native_suffix: places.native_suffix.clone() }
     let project = std.path.join(places.workspace, PROJECT_FOLDER)
     if places.is_trusted { add_scope(mut finder, project, places.home, places.project_entries, ExtensionOrigin.Project) }
     add_scope(mut finder, places.agent_dir, places.home, places.user_entries, ExtensionOrigin.User)

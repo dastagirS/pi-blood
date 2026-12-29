@@ -1,0 +1,88 @@
+namespace pi_extension
+
+priv fn tool_json(tool: view ToolSpec) -> str {
+    "{\"name\":${quoted(tool.name)},\"label\":${quoted(tool.name)},\"description\":${quoted(tool.description)},\"parameters\":${tool.parameters_json},\"readOnly\":${tool.is_read_only},\"destructive\":${tool.is_destructive}}"
+}
+
+priv fn description_json(path: str, offered: view Description) -> str {
+    let tools = [tool_json(tool) for tool in offered.tools]
+    let commands = ["{\"name\":${quoted(command.name)},\"description\":${quoted(command.description)}}" for command in offered.commands]
+    let events = [quoted(event) for event in offered.events]
+    "{\"path\":${quoted(path)},\"error\":\"\",\"tools\":[${std.text.join(tools, ",")}],\"commands\":[${std.text.join(commands, ",")}],\"events\":[${std.text.join(events, ",")}],\"missing\":[],\"providers\":[],\"environment\":[]}"
+}
+
+priv fn start(message: std.json.Cursor) needs { std.sys.Stdio, Wire, Extension } fails { std.json.Bad } {
+    let protocol = message.u64_or("protocol", 0)?
+    if protocol != PROTOCOL {
+        send("{\"type\":\"failed\",\"error\":\"The app speaks protocol $protocol, the extension $PROTOCOL. Build the extension again.\"}")
+        return
+    }
+    Wire.set_app_state(std.text.from_utf8_lossy(message.field("state")?.raw()?))
+    let members = message.field("extensions")?
+    let .Some(own) = members.next_elem()? else { return }
+    Wire.set_index(own.field("index")?.as_u64()?)
+    let offered = Extension.describe()
+    Wire.set_events(offered.events)
+    send("{\"type\":\"ready\",\"protocol\":$PROTOCOL,\"extensions\":[${description_json(own.field("path")?.as_str()?, offered)}]}")
+}
+
+priv fn event_result(kind: str, event: std.json.Value, answer: EventAnswer) -> str {
+    let was_error = if event.get_view("isError") is .Some(field) { field.as_bool() ?? false } else { false }
+    match answer {
+        .Block { reason } if kind == "tool_call" => "{\"block\":true,\"reason\":${quoted(reason)}}",
+        .ChangeInput { input_json } if kind == "tool_call" => "{\"block\":false,\"input\":$input_json}",
+        .ChangeResult { text, is_error } if kind == "tool_result" => "{\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}],\"isError\":$is_error}",
+        .AddSystem { text } if kind == "context" || kind == "before_agent_start" => "{\"system\":${quoted(text)}}",
+        _ => if kind == "tool_result" { "{\"isError\":$was_error}" } else { "{}" },
+    }
+}
+
+priv fn run_call(message: std.json.Cursor) needs { std.sys.Stdio, Wire, Extension } fails { std.json.Bad } {
+    let id = message.field("id")?.as_u64()?
+    let params = message.field("params")?
+    Wire.start_call(id)
+    let failure = ""
+    let result = "{}"
+    match message.field("name")?.as_str()? {
+        "tool" => {
+            let done = Extension.run_tool(params.field("name")?.as_str()?, std.json.Value.parse_bytes(params.field("input")?.raw()?)?)
+            result = "{\"content\":[{\"type\":\"text\",\"text\":${quoted(done.text)}}],\"isError\":${done.is_error}}"
+        },
+        "command" => failure = Extension.run_command(params.field("name")?.as_str()?, params.str_or("input", "")?),
+        "event" => {
+            let source = params.field("event")?
+            let kind = source.str_or("type", "")?
+            if Wire.listens(kind) {
+                let event = std.json.Value.parse_bytes(source.raw()?)?
+                result = event_result(kind, event, Extension.handle_event(kind, event))
+            }
+        },
+        other => failure = "A native extension cannot run a $other",
+    }
+    Wire.start_call(0)
+    send(if failure.is_empty() { "{\"type\":\"result\",\"id\":$id,\"result\":$result}" } else { "{\"type\":\"result\",\"id\":$id,\"error\":${quoted(failure)}}" })
+}
+
+priv fn accept(line: str) needs { std.sys.Stdio, Wire, Extension } fails { std.json.Bad } {
+    if take_note(line)? { return }
+    let message = std.json.Cursor.new(std.bytes.of_str(line))
+    match message.str_or("type", "")? {
+        "start" => start(message)?,
+        "call" => run_call(message)?,
+        _ => (),
+    }
+}
+
+/// Serves the app until it closes the connection. Nothing else may write to the standard output; the standard error is
+/// free and is shown when the extension ends unexpectedly.
+pub fn serve() needs { std.sys.Stdio, Wire, Extension } {
+    while !Wire.is_closed() {
+        let line = Wire.take_waiting()
+        if line.is_none() { line = Wire.take_line() }
+        if line is .Some(text) {
+            accept(text) catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("The app sent a message this extension does not understand") }
+        } else {
+            read_input()
+        }
+    }
+}

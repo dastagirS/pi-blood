@@ -2,6 +2,8 @@
 
 Runs pi's TypeScript and JavaScript extensions in separate Node processes. Without extension files nothing starts and nothing is written.
 
+It also runs [native extensions](../extension/README.md), each in its own process and without Node.
+
 ## What a user needs
 
 - Node.js 22.19 or newer on `PATH`, and an installed pi. The app takes pi's own functions and its TypeScript converter from there.
@@ -17,6 +19,7 @@ Runs pi's TypeScript and JavaScript extensions in separate Node processes. Witho
 - A crash ends one process. After three crashes it stays off until `/reload`. Listening extensions that are off block tools and requests.
 - An event without any reaction for 15 seconds counts as a crash. Escape ends a tool; a process that ignores it is killed.
 - Extension tools ask for approval like built-in ones, also when they replace one.
+- When several processes listen to an event, `tool_call`, `tool_result` and `before_agent_start` go through them one after another, so each sees what the ones before changed. Other events go to all at once. All TypeScript listeners count as one, at the place of the first of them.
 - Order and name rules are pi's: project, user, packages. The first tool of a name wins, equal commands become `/name:1` and `/name:2`, and built-in commands win.
 
 - A package named like a provider that is built into the app is left out, so `pi-claude-cli` does not run twice.

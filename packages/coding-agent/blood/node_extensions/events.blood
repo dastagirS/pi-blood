@@ -1,0 +1,161 @@
+namespace pi_node_extensions
+
+priv const CHANGED_FIELDS: [str; 4] = ["input", "content", "isError", "systemPrompt"]
+
+/// Whether handlers see what the ones before them changed, so that their processes are asked one after another.
+priv fn is_chained_event(kind: str) -> bool { kind == "tool_call" || kind == "tool_result" || kind == "before_agent_start" }
+
+priv fn is_changed_field(name: str) -> bool {
+    for known in CHANGED_FIELDS {
+        if known == name { return true }
+    }
+    false
+}
+
+/// One event that several processes get. Its answers become one.
+priv struct EventRun {
+    id: u64
+    is_chained: bool
+    event: std.json.Value
+    waiting: Vec<u64>
+    open_count: u64 = 0
+    answers: Vec<(u64, std.json.Value)> = []
+    failures: Vec<str> = []
+}
+
+priv fn info_wants(info: view ExtensionInfo, event: str) -> bool {
+    info.error.is_empty() && info.listens() && (info.events.contains(event) || (event == "context" && info.events.contains("context_with_system")))
+}
+
+/// Whether a listening extension wants events of this type.
+pub fn NodeExtensions.wants(manager: view NodeExtensions, event: str) -> bool {
+    for slot in manager.slots {
+        if slot.info is .Some(info) && info_wants(info, event) { return true }
+    }
+    false
+}
+
+priv fn group_wants(manager: view NodeExtensions, index: u64, event: str) -> bool {
+    for member in manager.groups[index].members {
+        if manager.slots[member].info is .Some(info) && info_wants(info, event) { return true }
+    }
+    false
+}
+
+/// Sends an event to the processes that want it. With only one of them, which is the usual case, its answer is passed on as it is.
+pub fn NodeExtensions.start_event(mut manager: NodeExtensions, event_json: str, now_ns: u64) -> Result<u64, str> {
+    let kind = std.json.Cursor.new(std.bytes.of_str(event_json)).str_or("type", "") catch { std.json.Bad { .. } => return Result.Err("the event is damaged") }
+    let targets: Vec<u64> = []
+    for index in 0..manager.groups.len_linear() {
+        if manager.groups[index].kind is .Listeners && group_wants(manager, index, kind) { targets.push(index) }
+    }
+    if targets.is_empty() { return Result.Err("no extension listens") }
+    if targets.len() == 1 { return add_call(mut manager, targets[0], "event", "{\"event\":$event_json}", now_ns) }
+    for index in targets {
+        if !manager.groups[index].problem.is_empty() { return Result.Err(manager.groups[index].problem.clone()) }
+    }
+    if manager.calls.len() + targets.len() > CALLS_MAX { return Result.Err("too many extension calls are running") }
+    let id = next_id(mut manager)
+    let is_chained = is_chained_event(kind)
+    let event = if is_chained { std.json.Value.parse(event_json) ?? std.json.Value.Null } else { std.json.Value.Null }
+    if is_chained {
+        targets.reverse()
+        manager.runs.push(EventRun { id, is_chained, event, waiting: targets })
+        ask_next(mut manager, id)
+    } else {
+        manager.runs.push(EventRun { id, is_chained, event, waiting: [], open_count: targets.len() })
+        for index in targets { add_part(mut manager, id, index, event_json) }
+    }
+    Result.Ok(id)
+}
+
+priv fn add_part(mut manager: NodeExtensions, run: u64, group: u64, event_json: str) {
+    let id = next_id(mut manager)
+    manager.calls.push(ActiveCall { id, group, name: "event", params_json: "{\"event\":$event_json}", run: Option.Some(run) })
+}
+
+/// Asks the next process of a chained event. The last one in `waiting` is next.
+priv fn ask_next(mut manager: NodeExtensions, run: u64) {
+    for index in 0..manager.runs.len() {
+        if manager.runs[index].id != run { continue }
+        if manager.runs[index].waiting.try_pop() is .Some(group) {
+            manager.runs[index].open_count = 1
+            let event_json = manager.runs[index].event.encode()
+            add_part(mut manager, run, group, event_json)
+        }
+        return
+    }
+}
+
+priv fn complete_call(mut manager: NodeExtensions, call: ActiveCall, result_json: str, error: str) {
+    let .Some(run) = call.run else {
+        manager.events.push(ExtensionEvent.Done { call: call.id, result_json: result_json.clone(), error: error.clone() })
+        return
+    }
+    let place = manager.runs.find_index({ open => open.id == run }) ?? manager.runs.len()
+    if place == manager.runs.len() { return }
+    let answer = std.json.Value.parse(result_json) ?? std.json.Value.Null
+    let ends = !error.is_empty() || flag_of(answer, "block")
+    if !error.is_empty() { manager.runs[place].failures.push(error.clone()) }
+    manager.runs[place].open_count -= 1
+    if manager.runs[place].is_chained {
+        manager.runs[place].event = with_changes(manager.runs[place].event, answer)
+        if ends { manager.runs[place].waiting.clear() }
+    }
+    manager.runs[place].answers.push((call.group, answer))
+    if manager.runs[place].open_count > 0 { return }
+    if !manager.runs[place].waiting.is_empty() {
+        ask_next(mut manager, run)
+        return
+    }
+    let finished = manager.runs.remove(place) catch { std.NotFound { .. } => return }
+    manager.events.push(ExtensionEvent.Done { call: run, result_json: merged_answer(finished), error: std.text.join(finished.failures, "; ") })
+}
+
+priv fn flag_of(value: view std.json.Value, name: str) -> bool {
+    if value.get_view(name) is .Some(field) { field.as_bool() ?? false } else { false }
+}
+
+/// `event` with the fields that `answer` changed.
+priv fn with_changes(event: std.json.Value, answer: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if event is .Object { keys, values } {
+        for index in 0..keys.len() {
+            if !is_changed_field(keys.get(index)) || answer.get_view(keys.get(index)).is_none() { out.push(keys.get(index), values.get(index)) }
+        }
+    }
+    for name in CHANGED_FIELDS {
+        if answer.get_view(name) is .Some(value) && !value.is_null() { out.push(name, value.to_owned()) }
+    }
+    out.finish()
+}
+
+/// One answer out of all: the last word on what the event carried, and every error, message and added text in the order of the extensions.
+priv fn merged_answer(run: view EventRun) -> str {
+    let answers = run.answers.clone()
+    answers.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let lists: Vec<(str, Vec<str>)> = [("errors", []), ("messages", [])]
+    let texts: Vec<str> = []
+    let out = std.json.Writer.new()
+    out.begin_object()
+    for (_, answer) in answers {
+        for (name, items) in mut lists {
+            let .Some(list) = answer.get_view(name) else { continue }
+            for index in 0..list.len() {
+                if list.at_view(index) is .Some(item) { items.push(item.encode()) }
+            }
+        }
+        if answer.get_view("system") is .Some(field) && field.as_str() is .Some(text) && !text.is_empty() { texts.push(text) }
+        if flag_of(answer, "block") {
+            out.field_bool("block", true)
+            out.field_str("reason", if answer.get_view("reason") is .Some(field) { field.as_str() ?? "" } else { "" })
+        }
+    }
+    for (name, items) in lists { out.field_raw(name, "[${std.text.join(items, ",")}]") catch { std.json.Bad { .. } => () } }
+    out.field_str("system", std.text.join(texts, "\n\n"))
+    for name in CHANGED_FIELDS {
+        if run.is_chained && run.event.get_view(name) is .Some(value) { out.field_raw(name, value.encode()) catch { std.json.Bad { .. } => () } }
+    }
+    out.end_object()
+    out.finish()
+}

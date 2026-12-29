@@ -1,0 +1,134 @@
+namespace pi_node_extensions
+
+priv const EXECUTABLE_MODE: u32 = 0o700
+/// Speaks the protocol by itself, as a compiled extension does. `HANDLE` stands for its event handler and `EVENTS` for what it listens to.
+priv const NATIVE_SCRIPT: str = r#"#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+const handle = HANDLE;
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+	const message = JSON.parse(line);
+	if (message.type === "ping") return send({ type: "pong" });
+	if (message.type === "start") {
+		appendFileSync(__filename + ".starts", "x");
+		return send({ type: "ready", protocol: 1, extensions: [{ path: message.extensions[0].path, error: "", tools: [], commands: [], events: EVENTS, missing: [], providers: [], environment: [] }] });
+	}
+	if (message.type === "call") send({ type: "result", id: message.id, result: (EVENTS.some((name) => name.startsWith(message.params.event.type)) ? handle(message.params.event) : undefined) ?? {} });
+}).on("close", () => process.exit(0));
+"#
+
+priv fn put_native(path: str, events: str, handle: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, EXECUTABLE_MODE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, NATIVE_SCRIPT.replace("HANDLE", handle).replace("EVENTS", events))?
+}
+
+priv fn native_manager(root: str, names: Vec<str>) -> NodeExtensions needs { std.sys.Fs, std.sys.Env } {
+    let files = [ExtensionFile { path: "$root/$name", is_native: !is_script(name) } for name in names]
+    NodeExtensions.new(HostSettings { cache_folder: "$root/cache", agent_dir: "$root/agent", workspace: root.clone() }, files, "startup")
+}
+
+priv fn param(value: view std.json.Value, name: str) -> str { if value.get_view(name) is .Some(field) { field.encode() } else { "" } }
+
+priv fn send_event(mut manager: NodeExtensions, event_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let started = manager.start_event(event_json, std.sys.Clock.now())
+    finish(mut manager, started)
+}
+
+/// Adds `mark` to the command, or blocks one that asks for it.
+priv fn marks_input(mark: str) -> str {
+    "(event) => (event.input.command.includes('stop$mark') ? { block: true, reason: 'by $mark' } : { input: { ...event.input, command: event.input.command + '$mark' } })"
+}
+
+test "a tool call passes through every process in order and a block ends it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("native-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        write_fake_pi(root)?
+        put_native("$root/a", "['tool_call']", marks_input("A"))?
+        put("$root/b.js", "exports.default = (pi) => { pi.on('tool_call', (event) => { event.input.command += 'B'; }); };")?
+        put_native("$root/c", "['tool_call']", marks_input("C"))?
+        put_native("$root/d", "['agent_start']", "() => ({ errors: [{ extension: 3, message: 'must not be asked' }] })")?
+        let manager = native_manager(root, ["a", "b.js", "c", "d"])
+        assert settle(mut manager) == "ready" && manager.process_ids().len() == 4
+        assert call_event(mut manager, "ls-").contains("\"command\":\"ls-ABC\"")
+        let blocked = call_event(mut manager, "stopA")
+        assert blocked.contains("\"block\":true") && blocked.contains("by A")
+        assert manager.runs.is_empty() && manager.calls.is_empty()
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "answers of several processes become one in the order of the extensions" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("native-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        put_native("$root/a", "['context', 'tool_result', 'before_agent_start']", "(event) => (event.type === 'context' ? { system: 'one', errors: [{ extension: 0, message: 'e1' }] } : event.type === 'tool_result' ? { content: [{ type: 'text', text: event.content[0].text + '1' }], isError: true } : { systemPrompt: 'first' })")?
+        put_native("$root/b", "['context_with_system', 'tool_result', 'before_agent_start']", "(event) => (event.type === 'context' ? { system: 'two', errors: [{ extension: 1, message: 'e2' }] } : event.type === 'tool_result' ? { content: [{ type: 'text', text: event.content[0].text + '2' }], isError: event.isError } : { systemPrompt: event.systemPrompt + ' second' })")?
+        let manager = native_manager(root, ["a", "b"])
+        assert settle(mut manager) == "ready"
+        let context = std.json.Value.parse(send_event(mut manager, "{\"type\":\"context\"}")) ?? std.json.Value.Null
+        assert param(context, "system") == "\"one\\n\\ntwo\"" && param(context, "errors") == "[{\"extension\":0,\"message\":\"e1\"},{\"extension\":1,\"message\":\"e2\"}]"
+        let result = send_event(mut manager, "{\"type\":\"tool_result\",\"content\":[{\"type\":\"text\",\"text\":\"r\"}],\"isError\":false}")
+        assert result.contains("\"text\":\"r12\"") && result.contains("\"isError\":true")
+        assert send_event(mut manager, "{\"type\":\"before_agent_start\"}").contains("\"systemPrompt\":\"first second\"")
+        assert send_event(mut manager, "{\"type\":\"turn_end\"}") == "refused: no extension listens"
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a native listener that dies fails the whole event and is started again" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("native-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        put_native("$root/a", "['tool_call']", "() => ({})")?
+        put_native("$root/b", "['tool_call']", "(event) => { if (event.input.command === 'die') process.exit(3); return { input: { command: 'seen' } }; }")?
+        let manager = native_manager(root, ["a", "b"])
+        assert settle(mut manager) == "ready"
+        assert call_event(mut manager, "die").starts_with("error: The extension stopped")
+        assert manager.runs.is_empty() && manager.calls.is_empty() && !(manager.readiness() is .Ready)
+        assert settle(mut manager) == "ready" && call_event(mut manager, "ls").contains("seen")
+        let .Ok(id) = manager.start_event("{\"type\":\"tool_call\",\"input\":{\"command\":\"ls\"}}", std.sys.Clock.now()) else { assert false; return }
+        manager.give_up_call(id, std.sys.Clock.now())
+        let events = manager.take_events()
+        assert events[events.len() - 1] is .Done { call, error, .. } && call == id && error == "cancelled"
+        assert manager.runs.is_empty() && manager.calls.is_empty()
+        NodeExtensions.shutdown(move manager)
+    }
+}
+
+test "a native extension is remembered until its file changes and needs no Node host" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("native-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        put_native("$root/a", "[]", "() => ({})")?
+        let first = native_manager(root, ["a"])
+        assert first.info(0).is_none() && settle(mut first) == "ready"
+        NodeExtensions.shutdown(move first)
+        let second = native_manager(root, ["a"])
+        assert second.info(0).is_some() && settle(mut second) == "ready" && second.process_ids().is_empty()
+        NodeExtensions.shutdown(move second)
+        assert std.sys.Fs.read_text("$root/a.starts")? == "x"
+        for entry in std.sys.Fs.list("$root/cache")? { assert !entry.name.starts_with("host-") }
+        put_native("$root/a", "['tool_call']", "() => ({})")?
+        let third = native_manager(root, ["a"])
+        assert third.info(0).is_none() && settle(mut third) == "ready" && third.wants("tool_call")
+        NodeExtensions.shutdown(move third)
+    }
+}
+
+test "a native extension that cannot start blocks with its name" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("native-extensions")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        put("${folder.path()}/plain", "not a program")?
+        let manager = native_manager(folder.path(), ["plain"])
+        let reason = settle(mut manager)
+        assert reason.contains("plain") && !reason.contains("Node.js")
+        NodeExtensions.shutdown(move manager)
+    }
+}
