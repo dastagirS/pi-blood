@@ -202,6 +202,18 @@ const start = async (value) => {
 		finish("end_turn");
 		return result();
 	}
+	if (value.includes("drip")) {
+		begin();
+		stream({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+		stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "streaming-now " } });
+		for (let index = 0; index < 6000; index++) {
+			stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: index % 40 === 39 ? "end.\n\n" : "some reply words " } });
+			await pause(15);
+		}
+		stream({ type: "content_block_stop", index: 0 });
+		finish("end_turn");
+		return result();
+	}
 	if (value.includes("think")) {
 		begin();
 		thought(0);

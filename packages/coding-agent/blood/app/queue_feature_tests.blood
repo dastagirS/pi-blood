@@ -1,0 +1,80 @@
+namespace pi_coding_agent
+
+priv fn sent_users(request: str) -> Vec<str> fails { std.json.Bad } {
+    let texts = Vec.new<str>()
+    let messages = std.json.Value.parse(request)?.get_view("messages") ?? return texts
+    for index in 0..messages.len() {
+        if messages.at_view(index) is .Some(message) && param_text(message, "role") == "user" { texts.push(message.get_view("content").map({ move content => content.encode() }) ?? "") }
+    }
+    texts
+}
+
+priv fn queue_run(mode: str) -> Vec<str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { std.sys.IoError } {
+    let listener = login_gateway()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let app = long_turn_app(port, 200_000)
+    std.sys.Fs.make_dir_all("$LOGIN_TEST_ROOT/ws")?
+    app.change_setting("steering-mode", mode)
+    app.change_setting("follow-up-mode", mode)
+    app.record_user_prompt("go", 2)
+    app.queue_typed("later one", true, 2)
+    app.queue_typed("now one", false, 2)
+    app.queue_typed("later two", true, 2)
+    app.queue_typed("now two", false, 2)
+    let requests = Vec.new<str>()
+    scope {
+        let server = fork { question_serve(listener, question_calls([("list", "{\"path\":\".\"}")], "tool_calls")) }
+        app.run_agent_turn(3)
+        let _ = long_turn_stop(port)
+        requests = std.tasks.Task.join_ok(move server)
+    }
+    assert !app.has_queued() && !app.busy
+    requests
+}
+
+test "steering goes in before the next request and follow-ups once the agent would stop" {
+    provide { LoginFeatureHost } {
+        let seen = [sent_users(request)?.len() for request in queue_run("one-at-a-time")?]
+        assert seen == [2, 3, 4, 5]
+    }
+    provide { LoginFeatureHost } {
+        let requests = queue_run("all")?
+        assert [sent_users(request)?.len() for request in requests] == [3, 3, 5]
+        let last = sent_users(requests[2])?
+        for (index, text) in [(0u64, "go"), (1, "now one"), (2, "now two"), (3, "later one"), (4, "later two")] { assert last[index].contains(text) }
+    }
+}
+
+test "queued messages show above the editor and go back into it" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        app.begin_busy("Working", 2)
+        app.queue_typed("first line\nsecond line", false, 3)
+        app.queue_typed("afterwards", true, 3)
+        let shown = drawn_session(mut app)
+        assert shown.contains("Steering: first line") && !shown.contains("second line") && shown.contains("Follow-up: afterwards") && shown.contains("to edit all queued messages")
+        app.ui.set_editor_text("typed since")
+        app.run_stream_key_action("app.message.dequeue", 4)
+        assert app.ui.editor_text() == "first line\nsecond line\n\nafterwards\n\ntyped since"
+        assert !app.has_queued() && !drawn_session(mut app).contains("Steering:")
+        app.run_stream_key_action("app.message.followUp", 5)
+        assert app.has_queued() && app.ui.editor_is_blank()
+        assert app.ui.handle_input("\u{1b}", 6)
+        app.consume_stream_events(6)
+        assert app.abort_requested && !app.has_queued() && app.ui.editor_text().ends_with("typed since")
+    }
+}
+
+test "own commands stay in the editor while the agent works" {
+    provide { LoginFeatureHost } {
+        let app = login_app(LOGIN_TEST_ROOT)
+        app.begin_busy("Working", 2)
+        app.queue_typed("/model abc", false, 3)
+        assert !app.has_queued() && app.ui.editor_text() == "/model abc"
+        app.queue_typed("/unknown words", false, 3)
+        assert app.has_queued()
+        app.queue_typed("/quit", false, 3)
+        assert app.exit_requested
+    }
+}

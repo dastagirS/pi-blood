@@ -2,30 +2,62 @@ namespace pi_provider
 
 priv const LIVE_EVENT_QUEUE: u64 = 256
 priv const LIVE_IDLE_WAIT_NS: u64 = 16_000_000
+priv const LIVE_BATCH_EVENTS: u64 = 32
+priv const INPUT_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+priv const EVENT_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
 
 /// Streams a reply on a background task and calls `on_tick` on the calling task: with each event,
-/// and without one at short intervals while the provider sends nothing. Returning false stops the reply.
+/// and without one as soon as `input_fd` is readable and at short intervals while the provider sends nothing.
+/// An input that cannot be watched only leaves the intervals. Returning false stops the reply.
 @inline
 pub fn stream_provider_live(
     config: ProviderConfig,
     request: ProviderRequest,
+    input_fd: i32,
     on_tick: Option<ProviderEvent> -> bool,
 ) -> ProviderStreamResult from {} needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => return live_failure(kind) }
+    defer std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => () }
+    let waker = poller.waker(EVENT_TOKEN) catch { std.sys.IoError { kind, .. } => return live_failure(kind) }
+    defer std.sys.Waker.release(move waker)
+    std.sys.Poll.register(mut poller, input_fd, INPUT_TOKEN, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => () }
+    let ready = Vec.new<std.sys.PollEvent>()
     let events = std.sync.Channel.new<ProviderEvent>(LIVE_EVENT_QUEUE)
     let stop = std.tasks.CancelSource.new()
     let result = ProviderStreamResult { status: ProviderStatus.Aborted, stop_reason: StopReason.Aborted }
     scope {
         let token = stop.token()
         let worker = fork {
-            let finished = stream_provider(config, request, Option.Some(token), { event => events.send(event.clone()).is_ok() })
+            let finished = stream_provider(config, request, Option.Some(token), { event =>
+                let is_sent = events.send(event.clone()).is_ok()
+                waker.wake()
+                is_sent
+            })
             events.close()
+            waker.wake()
             finished
         }
+        let taken: u64 = 0
         loop {
-            let received: Option<ProviderEvent> = match move events.recv_timeout(LIVE_IDLE_WAIT_NS) {
-                Result.Ok(event) => Option.Some(event.clone()),
-                Result.Err(std.sync.RecvTimeoutError.Timeout) => Option.None,
-                Result.Err(std.sync.RecvTimeoutError.Closed) => break,
+            let received: Option<ProviderEvent> = Option.None
+            let is_waiting = taken == LIVE_BATCH_EVENTS
+            if !is_waiting {
+                match move events.recv_timeout(0) {
+                    Result.Ok(event) => {
+                        received = Option.Some(event.clone())
+                        taken += 1
+                    },
+                    Result.Err(std.sync.RecvTimeoutError.Timeout) => { is_waiting = true },
+                    Result.Err(std.sync.RecvTimeoutError.Closed) => break,
+                }
+            }
+            if is_waiting {
+                let wait_ns = if taken == LIVE_BATCH_EVENTS { 0 } else { LIVE_IDLE_WAIT_NS }
+                taken = 0
+                let count = std.sys.Poll.wait(mut poller, mut ready, Option.Some(wait_ns)) catch { std.sys.IoError { .. } => 0 }
+                let has_input = false
+                for event in ready { has_input = has_input || event.token.raw == INPUT_TOKEN.raw }
+                if !has_input && (count > 0 || wait_ns == 0) { continue }
             }
             if !on_tick(received) {
                 stop.cancel()
@@ -38,4 +70,8 @@ pub fn stream_provider_live(
     std.sync.Channel.release(move events)
     std.tasks.CancelSource.close(move stop)
     result
+}
+
+priv fn live_failure(kind: std.sys.IoKind) -> ProviderStreamResult {
+    ProviderStreamResult { status: ProviderStatus.Failed, stop_reason: StopReason.Error, error_message: "The reply cannot be waited for: ${kind.message()}" }
 }

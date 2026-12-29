@@ -31,7 +31,7 @@ async function open(name, { files = {}, env = {}, latest } = {}) {
 		const installation = createHash("sha256").update(`${fake}\0`).digest("hex").slice(0, 12);
 		writeFileSync(join(kept, `cli-update-${installation}.json`), JSON.stringify({ checkedAt: Date.now(), latest }));
 	}
-	screen = new Screen([app], { cwd: work, cols: 120, rows: 40, env: { HOME: home, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", TERM: "xterm-256color", COLORTERM: "truecolor", PATH: process.env.PATH, TMPDIR: home, LANG: "en_US.UTF-8", FAKE_CLAUDE_DIR: state, FAKE_CLAUDE_KEEP: "1", PI_CLAUDE_CLI_COMMAND: fake, ...env } });
+	screen = new Screen([app], { cwd: work, cols: 120, rows: 40, env: { HOME: home, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_CODING_AUTO_APPROVE: "0", TERM: "xterm-256color", COLORTERM: "truecolor", PATH: process.env.PATH, TMPDIR: home, LANG: "en_US.UTF-8", FAKE_CLAUDE_DIR: state, FAKE_CLAUDE_KEEP: "1", PI_CLAUDE_CLI_COMMAND: fake, ...env } });
 	const log = (event) => {
 		let text = "";
 		try { text = readFileSync(join(state, "log.jsonl"), "utf8"); } catch { return []; }

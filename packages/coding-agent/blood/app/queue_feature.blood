@@ -1,0 +1,139 @@
+namespace pi_coding_agent
+
+/// Messages typed while the agent works. Steering goes in before the next request, follow-ups once the agent would stop.
+pub struct QueueFeature {
+    priv steering: Vec<QueuedMessage> = Vec.new<QueuedMessage>()
+    priv due: Vec<QueuedMessage> = Vec.new<QueuedMessage>()
+    priv follow_ups: Vec<QueuedMessage> = Vec.new<QueuedMessage>()
+    priv was_delivered: bool = false
+}
+
+priv struct QueuedMessage {
+    text: str
+    attached: Vec<AttachedImage>
+}
+
+/// Handles a message sent while the agent works: shell and extension commands start at once, prompts wait.
+pub fn CodingApp.queue_typed(mut app: CodingApp, text: str, is_follow_up: bool, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let prompt = text.trim()
+    if prompt.is_empty() || app.submit_shell(prompt, now_ms) { return }
+    if app.abort_requested {
+        app.ui.set_editor_text(text)
+        return
+    }
+    if prompt.starts_with("/") && pi_coding_core.parse_slash_command(prompt) is .Some(command) {
+        let name = normalize_command_name(command.name)
+        if name == "quit" || name == "exit" {
+            app.abort_requested = true
+            app.finish_exit(0)
+            return
+        }
+        if is_own_command(name) {
+            app.ui.set_editor_text(text)
+            app.ui.flash("/$name is not available while the agent works", now_ms)
+            return
+        }
+        if app.start_node_command(name, command.argument) { return }
+        match app.expand_command(name, command.argument) {
+            .NotCommand => (),
+            .Failed { diagnostic } => {
+                app.ui.add_error_message("/$name failed: ${diagnostic.message} (${diagnostic.path})")
+                return
+            },
+            .Expanded { text: expanded } => {
+                prompt = expanded.trim()
+                if prompt.is_empty() {
+                    app.ui.add_error_message("/$name is empty, so nothing was sent")
+                    return
+                }
+            },
+        }
+    }
+    let message = QueuedMessage { text: prompt, attached: app.images_feature.attached.clone() }
+    app.clear_attachments()
+    if is_follow_up { app.queue_feature.follow_ups.push(message) } else { app.queue_feature.steering.push(message) }
+    app.show_queued()
+}
+
+pub fn CodingApp.has_queued(app: view CodingApp) -> bool {
+    !app.queue_feature.steering.is_empty() || !app.queue_feature.due.is_empty() || !app.queue_feature.follow_ups.is_empty()
+}
+
+priv fn CodingApp.show_queued(mut app: CodingApp) {
+    let follow_ups = [message.text.clone() for message in app.queue_feature.due]
+    for message in app.queue_feature.follow_ups { follow_ups.push(message.text.clone()) }
+    app.ui.set_queued([message.text.clone() for message in app.queue_feature.steering], follow_ups)
+}
+
+priv fn take_queued(mut messages: Vec<QueuedMessage>, takes_all: bool) -> Vec<QueuedMessage> {
+    let rest = std.mem.replace(mut messages, Vec.new<QueuedMessage>())
+    if takes_all { return rest }
+    let taken = Vec.new<QueuedMessage>()
+    for message in move rest {
+        if taken.is_empty() { taken.push(message) } else { messages.push(message) }
+    }
+    taken
+}
+
+/// Whether a queued message keeps the agent working after a reply without tool calls.
+pub fn CodingApp.has_next_message(mut app: CodingApp) -> bool {
+    if !app.queue_feature.steering.is_empty() { return true }
+    if app.queue_feature.due.is_empty() {
+        let takes_all = app.setting_text("followUpMode") == Option.Some("all")
+        app.queue_feature.due = take_queued(mut app.queue_feature.follow_ups, takes_all)
+    }
+    !app.queue_feature.due.is_empty()
+}
+
+/// Adds the messages that are due to the session, before a request is built.
+pub fn CodingApp.deliver_queued(mut app: CodingApp) needs { std.sys.Fs, std.sys.Clock } {
+    let messages = std.mem.replace(mut app.queue_feature.due, Vec.new<QueuedMessage>())
+    if messages.is_empty() {
+        let takes_all = app.setting_text("steeringMode") == Option.Some("all")
+        messages = take_queued(mut app.queue_feature.steering, takes_all)
+    }
+    app.queue_feature.was_delivered = !messages.is_empty()
+    if messages.is_empty() { return }
+    for message in move messages {
+        let newer = std.mem.replace(mut app.images_feature.attached, message.attached)
+        app.images_feature.attached_session_id = app.session.id.clone()
+        app.record_user_prompt(message.text, pi_tui.runtime_now_ms())
+        app.images_feature.attached = newer
+        app.show_attachments()
+    }
+    app.show_queued()
+}
+
+/// Adds steering typed while the context was compacted, unless this request already got a message.
+pub fn CodingApp.deliver_late_steering(mut app: CodingApp) needs { std.sys.Fs, std.sys.Clock } {
+    if !app.queue_feature.was_delivered { app.deliver_queued() }
+}
+
+/// Moves every queued message back into the editor, before the text that is there. Returns how many there were.
+pub fn CodingApp.restore_queued(mut app: CodingApp) -> u64 {
+    let messages = std.mem.replace(mut app.queue_feature.steering, Vec.new<QueuedMessage>())
+    messages.append_move(std.mem.replace(mut app.queue_feature.due, Vec.new<QueuedMessage>()))
+    messages.append_move(std.mem.replace(mut app.queue_feature.follow_ups, Vec.new<QueuedMessage>()))
+    if messages.is_empty() { return 0 }
+    let texts = [message.text.clone() for message in messages]
+    let current = app.ui.expanded_editor_text()
+    if !current.trim().is_empty() { texts.push(current) }
+    for message in messages {
+        for image in message.attached {
+            app.images_feature.attached.push(image.clone())
+            app.images_feature.attached_session_id = app.session.id.clone()
+        }
+    }
+    app.show_attachments()
+    app.ui.set_editor_text(std.text.join(texts, "\n\n"))
+    app.show_queued()
+    messages.len()
+}
+
+/// Starts a turn for messages that were queued while something other than a turn ran, such as `/compact`.
+pub fn CodingApp.poll_queue(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if app.busy || app.exit_requested || !(app.ui.overlay_kind is .None) || !app.has_next_message() { return }
+    app.settle_shells()
+    app.deliver_queued()
+    app.run_agent_turn(pi_tui.runtime_now_ms())
+}

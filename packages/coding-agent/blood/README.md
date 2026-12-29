@@ -39,7 +39,7 @@ Defaults to the deterministic faux provider with no network access or credential
 | `PI_CODING_WORKSPACE` | Workspace root used for file tools and session storage (default `.`) |
 | `PI_CODING_SESSION_DIR` | Session directory override for this app only. Wins over the two TypeScript options below |
 | `PI_CODING_AGENT_SESSION_DIR` | Session directory, as in the TypeScript pi. Wins over the `sessionDir` setting. Default: `<agent folder>/sessions/--<workspace path with dashes>--` |
-| `PI_CODING_AUTO_APPROVE` | Enable tool auto-approval (`1`/`true`/`on`) |
+| `PI_CODING_AUTO_APPROVE` | Set to `0` to be asked before `write`, `edit`, `run_command`, MCP and extension tools run. Default: on, as the TypeScript pi has no such question |
 | `PI_CODING_SHOW_THINKING` | Show thinking sections (`1`/`true`/`on`, default on) |
 | `PI_CODING_SHOW_TOOL_DETAILS` | Show tool detail text (default on) |
 | `PI_CODING_TIMEOUT_MS` / `PI_PROVIDER_TIMEOUT_MS` | Request timeout override |
@@ -51,7 +51,7 @@ Requests select the transport from the resolved model API: OpenAI-compatible sen
 ## Tools and approval
 
 - `list` and `read` are read-only and run without approval.
-- `write`, `edit`, and `run_command` require confirmation unless `PI_CODING_AUTO_APPROVE=1` or auto-approve is enabled in settings.
+- Tools run without asking, as in the TypeScript pi. With `PI_CODING_AUTO_APPROVE=0`, or auto-approve turned off in `/settings`, `write`, `edit`, `run_command`, MCP and extension tools ask first.
 - At the question, No or `n` refuses only that tool. Escape and Ctrl+C refuse it and stop the turn; Ctrl+C twice or Ctrl+D quits. MCP tools ask the same question.
 - Tool calls of a reply cut off at the output token limit never run and never ask. Each gets an error result, and the model can send them again.
 - Commands you type yourself with `!` or `!!` run without a question (see below). Tool calls cannot start them.
@@ -97,6 +97,12 @@ The binary links native clipboard/modifier/exit-restore integration through `tui
 - End-to-end PTY smoke checks verified alternate-screen enter/exit, faux streaming, tool approval writing `faux-demo.txt`, session persistence, model refresh/cache fallback, and all provider drivers against local SSE/EventStream mock servers (auth headers, request payloads, rendered responses, usage totals, pi-messages tool-call round trip).
 
 ## Comparing the screen with Pi
+
+`typing-bench` starts the built app in a pseudo-terminal, presses keys at uneven intervals and measures the time from each key to the finished redraw: idle, in a long session, during a reply, a shell command and a Claude reply. `floor` is the smallest C program that redraws a line, so it shows what the terminal and the measuring cost. It needs Node.js and Python 3, and uses only local mock models. With `--pi` it also measures an installed TypeScript pi and the case with an extension:
+
+```sh
+node packages/coding-agent/blood/typing-bench/run.mjs --pi <path to pi's dist/cli.js>
+```
 
 `screen-compare` runs this app and the TypeScript pi from this checkout with a local mock model and the same keys. It compares every character, colour and background. It needs Node.js, Python 3, `npm install --ignore-scripts` at the repository root and a built app.
 
