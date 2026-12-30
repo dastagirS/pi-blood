@@ -1,4 +1,4 @@
-import fcntl, json, os, pty, select, shutil, signal, struct, subprocess, sys, termios, time
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
 
 FRAME_END = b"\x1b[?2026l"
 CHUNK_BYTES = 1 << 16
@@ -125,10 +125,7 @@ def pump(limit):
     if 0 in ready:
         got = os.read(0, CHUNK_BYTES)
         if not got:
-            try:
-                finish()
-            finally:
-                shutil.rmtree(os.path.dirname(spec["root"]), ignore_errors=True)
+            finish()
         received.extend(got)
         while b"\n" in received:
             line, _, rest = received.partition(b"\n")
