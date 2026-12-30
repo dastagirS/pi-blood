@@ -26,6 +26,10 @@ pub struct ModelsFeature {
     priv unsaved: bool = false,
     priv shows_scope: bool = false,
     priv config_error: str = "",
+    /// What was found wrong with models.json before the app opened.
+    pub checked_error: Option<str> = Option.None,
+    /// Whether `available` was read during this start, so that the footer need not read it again.
+    pub is_just_read: bool = false,
     priv opened_at_ms: Option<u64> = Option.None,
 }
 
@@ -38,8 +42,9 @@ pub fn models_commands() -> Vec<pi_coding_ui.UiCommand> {
 
 pub fn CodingApp.start_models(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     app.report_models_error()
-    app.models_feature.available = pi_provider.available_models(app.config.provider.external)
-    let patterns = app.enabled_model_patterns()
+    app.models_feature.available = pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key)
+    app.models_feature.is_just_read = true
+    let patterns = app.start_model_patterns()
     if !patterns.is_empty() {
         let scope = pi_provider.resolve_model_scope(patterns, app.models_feature.available)
         app.models_feature.scoped = scope.models.clone()
@@ -49,8 +54,13 @@ pub fn CodingApp.start_models(mut app: CodingApp, now_ms: u64) needs { std.sys.S
     }
     if app.session.messages.is_empty() && app.first_scoped_model() is .Some(first) {
         app.switch_model(first.model, first.thinking_level, now_ms)
+    } else if app.session.messages.is_empty() && app.lacks_model() && pi_provider.initial_model(app.models_feature.available) is .Some(found) {
+        app.switch_model(found, Option.None, now_ms)
     }
+    app.use_model_options(now_ms)
+    if app.lacks_model() { app.add_cli_problem(false, no_models_message()) }
     app.session.thinking_level = pi_provider.ThinkingLevel.name(app.current_thinking_level())
+    app.accept_opened_choice()
     app.refresh_startup()
 }
 
@@ -123,6 +133,7 @@ pub fn CodingApp.current_thinking_level(app: view CodingApp) -> pi_provider.Thin
 /// Add the session id, the thinking level and the budgets from the settings to a request.
 pub fn CodingApp.add_thinking(app: view CodingApp, mut request: pi_provider.ProviderRequest) {
     request.session_id = app.session.id.clone()
+    request.avoids_strict = app.strict_refused_in == app.session.id
     request.thinking_level = Option.Some(app.current_thinking_level())
     request.thinking_budgets = pi_provider.ThinkingBudgets {
         minimal: app.thinking_budget_setting("minimal"),
@@ -151,7 +162,7 @@ pub fn CodingApp.cycle_thinking_level(mut app: CodingApp) needs { std.sys.Fs, st
 }
 
 pub fn CodingApp.cycle_model(mut app: CodingApp, forward: bool, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let available = pi_provider.available_models(app.config.provider.external)
+    let available = pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key)
     let is_scoped = !app.models_feature.scoped.is_empty()
     let choices: Vec<pi_provider.ScopedModel> = []
     if is_scoped {
@@ -194,7 +205,7 @@ pub fn CodingApp.run_model_command(mut app: CodingApp, argument: str, now_ms: u6
     if !text.is_empty() {
         let candidates: Vec<pi_provider.ModelSpec> = []
         if app.models_feature.scoped.is_empty() {
-            candidates = pi_provider.available_models(app.config.provider.external)
+            candidates = pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key)
             app.models_feature.available = candidates.clone()
         }
         for item in app.models_feature.scoped {
@@ -217,7 +228,7 @@ pub fn CodingApp.run_model_command(mut app: CodingApp, argument: str, now_ms: u6
 
 /// Read models.json again and show what is wrong with it.
 pub fn CodingApp.report_models_error(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env } {
-    app.models_feature.config_error = pi_provider.models_config_error()
+    app.models_feature.config_error = std.mem.take(mut app.models_feature.checked_error) ?? pi_provider.models_config_error()
     if !app.models_feature.config_error.is_empty() {
         app.ui.add_warning_message("models.json error: ${app.models_feature.config_error}")
     }
@@ -237,7 +248,7 @@ pub fn CodingApp.set_thinking_level(mut app: CodingApp, level: pi_provider.Think
     }
 }
 
-priv fn CodingApp.switch_model(mut app: CodingApp, model: pi_provider.ModelSpec, level: Option<pi_provider.ThinkingLevel>, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn CodingApp.switch_model(mut app: CodingApp, model: pi_provider.ModelSpec, level: Option<pi_provider.ThinkingLevel>, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let next = level ?? app.preferred_thinking_level(model)
     let kind = if model.provider == "faux" { pi_provider.ProviderKind.Faux } else { pi_provider.ProviderKind.OpenAiCompatible }
     app.update_model(model.clone(), kind)
@@ -266,16 +277,16 @@ priv fn CodingApp.thinking_budget_setting(app: view CodingApp, name: str) -> Opt
     (try std.json.decode<u64>(json)).ok()
 }
 
-priv fn CodingApp.enabled_model_patterns(app: view CodingApp) -> Vec<str> {
+pub fn CodingApp.enabled_model_patterns(app: view CodingApp) -> Vec<str> {
     let json = app.setting_json(ENABLED_MODELS_SETTING) ?? return []
     std.json.decode<Vec<str>>(json) catch { std.json.Bad { .. } => [] }
 }
 
+pub fn CodingApp.saved_model_key(app: view CodingApp) -> str { "${app.text_setting("defaultProvider")}/${app.text_setting("defaultModel")}" }
+
 priv fn CodingApp.first_scoped_model(app: view CodingApp) -> Option<pi_provider.ScopedModel> needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("PI_CODING_PROVIDER").is_some() || std.sys.Env.var_non_empty("PI_CODING_MODEL").is_some() {
-        return Option.None
-    }
-    starting_model(app.models_feature.scoped, "${app.text_setting("defaultProvider")}/${app.text_setting("defaultModel")}")
+    if is_model_from_environment() { return Option.None }
+    starting_model(app.models_feature.scoped, app.saved_model_key())
 }
 
 pub fn CodingApp.save_or_report(mut app: CodingApp, name: str, value_json: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -419,7 +430,7 @@ priv fn CodingApp.save_default_model(mut app: CodingApp, model: pi_provider.Mode
 priv fn CodingApp.model_picker(app: view CodingApp, move search: Option<str>) -> pi_coding_ui.UiPicker {
     let opens = search.is_some()
     let current = model_key(app.config.provider.model)
-    let saved = "${app.text_setting("defaultProvider")}/${app.text_setting("defaultModel")}"
+    let saved = app.saved_model_key()
     let has_scope = !app.models_feature.scoped.is_empty()
     let models: Vec<pi_provider.ModelSpec> = []
     if has_scope && app.models_feature.shows_scope {
@@ -498,7 +509,7 @@ priv fn CodingApp.reload_open_model_list(mut app: CodingApp, now_ms: u64) needs 
     if !(app.ui.overlay_kind is .Picker) || (!shows_scopes && app.ui.overlay_request_id != SELECT_REQUEST) {
         return
     }
-    let available = pi_provider.available_models(app.config.provider.external)
+    let available = pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key)
     let config_error = pi_provider.models_config_error()
     if available == app.models_feature.available && config_error == app.models_feature.config_error {
         return

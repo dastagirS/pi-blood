@@ -1,0 +1,142 @@
+namespace pi_coding_agent
+
+/// `pi --help` and `pi --list-models`.
+pub fn run_listing_command(cli: view pi_agent_cli.CliArgs) -> u8 needs { pi_agent_assets.AssetFiles, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let app = new_cli_app(cli, start_config())
+    app.load_cli_state(.Print)
+    app.note_cli_problems()
+    let text = if cli.help {
+        app.extension_help(std.sys.Stdio.is_tty(1))
+    } else {
+        model_table(pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key), cli.list_models_search ?? "")
+    }
+    app.stop_cli_state()
+    cli_print(text)
+}
+
+/// Checks the options before the app opens and reads the first message. Returns the exit code when the app must not start.
+pub fn CodingApp.prepare_cli_options(mut app: CodingApp, mode: AppMode) -> Option<u8> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if mode is .Interactive && app.cli.tui_mode == Option.Some(.Regular) {
+        cli_note("Error: --tui-mode regular is not available, this version of pi only has the full screen. Leave the option out or use --tui-mode fullscreen", .Error)
+        return Option.Some(1)
+    }
+    app.load_cli_state(mode)
+    let read: Result<FirstMessage, str> = if mode is .Rpc { Result.Ok(FirstMessage {}) } else { app.read_first_message() }
+    match move read {
+        .Ok(first) => {
+            app.cli_feature.is_waiting = mode is .Interactive && (first.text.is_some() || !app.cli_feature.messages.is_empty())
+            app.cli_feature.first = first
+        },
+        .Err(reason) => {
+            cli_note("Error: $reason", .Error)
+            app.stop_cli_state()
+            return Option.Some(1)
+        },
+    }
+    let has_error = false
+    for problem in app.cli_feature.problems { has_error = has_error || problem.is_error }
+    if has_error || !(mode is .Interactive) {
+        app.check_available_models()
+        app.note_cli_problems()
+    }
+    if !has_error { return Option.None }
+    if app.extension_hint() is .Some(hint) { cli_note(hint, .Warning) }
+    app.stop_cli_state()
+    Option.Some(1)
+}
+
+priv fn CodingApp.read_first_message(mut app: CodingApp) -> Result<FirstMessage, str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let piped = read_piped_input()?
+    let messages = app.cli.messages.clone()
+    let first = build_first_message(app.cli.file_args, mut messages, piped)
+    app.cli_feature.messages = messages
+    first
+}
+
+priv fn CodingApp.note_cli_problems(app: view CodingApp) needs { std.sys.Stdio, std.sys.Env } {
+    for problem in app.cli_feature.problems {
+        cli_note("${if problem.is_error { "Error" } else { "Warning" }}: ${problem.message}", if problem.is_error { .Error } else { .Warning })
+    }
+}
+
+priv fn CodingApp.stop_cli_state(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    app.stop_node_extensions()
+    app.stop_claude()
+}
+
+/// Loads settings, models and, if an option needs them, extensions, and resolves the options against them.
+pub fn CodingApp.load_cli_state(mut app: CodingApp, mode: AppMode = .Interactive) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    app.start_claude()
+    app.read_settings_files()
+    app.settings_feature.read_for = Option.Some(app.config.workspace_root.clone())
+    app.refresh_tool_choice(false)
+    for problem in app.settings_feature.settings.problems.clone() { app.add_cli_problem(false, "Invalid settings file ${problem.path}: ${problem.message}", true) }
+    let config_error = pi_provider.models_config_error()
+    app.models_feature.checked_error = Option.Some(config_error.clone())
+    if !config_error.is_empty() { app.add_cli_problem(false, "models.json error: $config_error", true) }
+    app.install_packages_at_start(mode)
+    app.load_cli_extensions(mode)
+    app.check_tool_names()
+    app.resolve_model_options()
+}
+
+/// Shows what is wrong with the options.
+pub fn CodingApp.start_cli_options(mut app: CodingApp) {
+    for notice in std.mem.replace(mut app.cli_feature.notices, Vec.new<str>()) { app.ui.add_warning_message(notice) }
+}
+
+/// Sends the next prompt of the command line once the interactive app is ready for it. The other modes send them on their own.
+pub fn CodingApp.poll_cli_options(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if !app.cli_feature.is_waiting || app.busy || app.exit_requested || !(app.ui.overlay_kind is .None) || app.resources_feature.trust_question_pending { return }
+    let first = std.mem.replace(mut app.cli_feature.first, FirstMessage {})
+    if first.text is .None {
+        if app.cli_feature.messages.is_empty() {
+            app.cli_feature.is_waiting = false
+            return
+        }
+        first.text = Option.Some(app.cli_feature.messages[0].clone())
+        app.cli_feature.messages = app.cli_feature.messages.slice(1, app.cli_feature.messages.len())
+    }
+    if app.node_readiness() is .Loading && !app.wait_before_cli_message(first.text ?? "") { return }
+    if app.send_cli_message(first, pi_tui.runtime_now_ms()) is .Err(reason) { app.ui.add_error_message(reason) }
+}
+
+/// Waits for the extensions, whose commands and models the prompt may need. Returns false when Escape stopped the prompt.
+priv fn CodingApp.wait_before_cli_message(mut app: CodingApp, prompt: str) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random } {
+    app.begin_busy(WORKING_ACTIVITY, pi_tui.runtime_now_ms())
+    let _ = app.wait_for_node_extensions()
+    let is_stopped = app.abort_requested || app.exit_requested
+    if is_stopped && !app.exit_requested {
+        let now_ms = pi_tui.runtime_now_ms()
+        app.record_prompt_with_images(prompt, Vec.new<pi_coding_core.ImageRef>(), now_ms)
+        app.ui.begin_assistant_message(now_ms)
+        app.ui.finish_assistant_message(now_ms)
+        app.ui.end_reply(false, ABORTED_REPLY)
+    }
+    app.end_busy(pi_tui.runtime_now_ms())
+    !is_stopped
+}
+
+/// Sends a prompt of the command line as pi does: commands of extensions, skills and templates work, the app's own commands are plain text.
+/// Waits for the reply. Returns why nothing was sent, if nothing was.
+pub fn CodingApp.send_cli_message(mut app: CodingApp, message: view FirstMessage, now_ms: u64) -> Result<(), str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let prompt = message.text.clone() ?? ""
+    if prompt.starts_with("/") {
+        let end = prompt.find(" ") ?? prompt.len()
+        let name = prompt[1..end].clone()
+        let argument = if end < prompt.len() { prompt[end + 1..].clone() } else { "" }
+        if app.run_node_command(name, argument) { return Result.Ok(()) }
+        match app.expand_command(name, argument) {
+            .NotCommand => (),
+            .Failed { diagnostic } => return Result.Err("/$name failed: ${diagnostic.message} (${diagnostic.path})"),
+            .Expanded { text } => prompt = text.clone(),
+        }
+    }
+    if app.missing_key_message() is .Some(reason) { return Result.Err(reason) }
+    let (images, hints) = app.keep_first_images(message.images)
+    if !hints.is_empty() { prompt.push("\n\n${std.text.join(hints, "\n")}") }
+    app.settle_shells()
+    app.record_prompt_with_images(prompt, images, now_ms)
+    app.run_agent_turn(now_ms)
+    Result.Ok(())
+}

@@ -1,0 +1,132 @@
+namespace pi_coding_agent
+
+priv const RESOURCE_CHOICE_CASES: str = "coding-agent/blood/app/test/resource-choice.jsonl"
+/// Deep enough that no compared path leaves it.
+priv const CHOICE_ROOT: str = "/tests/one"
+priv const RESOURCE_CHOICE_CASES_MIN: u64 = 300
+priv const RESOURCE_CHOICE_FAILURES_SHOWN: u64 = 12
+
+@derive(std.Json)
+priv struct ChoiceFile {
+    path: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct ChoiceFiles { files: Vec<ChoiceFile> }
+
+@derive(std.Json)
+priv struct ResourceChoiceCase {
+    kind: str
+    user: Vec<str>
+    project: Vec<str>
+    given: Vec<str>
+    off: bool
+    trusted: bool
+    system: Option<str>
+    append: Vec<str>
+    found: Vec<str>
+    problems: Vec<str>
+}
+
+priv fn sorted_texts(texts: Vec<str>) -> Vec<str> {
+    let sorted = texts.clone()
+    sorted.sort_by { a, b => std.text.cmp(a, b) }
+    sorted
+}
+
+/// Agreed difference: pi reports a file that is given directly and with its folder as a conflict with itself.
+priv fn is_own_collision(problem: str, found: Vec<str>) -> bool {
+    for path in found {
+        if problem.contains(" collision: ") && problem.ends_with(": $path") { return true }
+    }
+    false
+}
+
+priv fn set_choice_options(mut app: CodingApp, compared: view ResourceChoiceCase) {
+    let given = [value.replace("<root>", CHOICE_ROOT) for value in compared.given]
+    app.cli = pi_agent_cli.CliArgs { system_prompt: if compared.system is .Some(text) { Option.Some(text.replace("<root>", CHOICE_ROOT)) } else { Option.None }, append_system_prompt: [text.replace("<root>", CHOICE_ROOT) for text in compared.append] }
+    match compared.kind {
+        "extensions" => {
+            app.cli.extensions = given
+            app.cli.no_extensions = compared.off
+        },
+        "skills" => {
+            app.cli.skills = given
+            app.cli.no_skills = compared.off
+        },
+        "prompts" => {
+            app.cli.prompt_templates = given
+            app.cli.no_prompt_templates = compared.off
+        },
+        _ => (),
+    }
+    app.cli.trusts_project = Option.Some(compared.trusted)
+}
+
+test "resources are chosen as the real pi 1.11.0 chose them on generated settings and options" {
+    let lines = provide { std.sys.Host } { std.sys.Fs.read_text(RESOURCE_CHOICE_CASES)?.lines() }
+    provide { ModelsTestHost } {
+        for file in std.json.decode<ChoiceFiles>(lines[0])?.files {
+            let path = "$CHOICE_ROOT/${file.path}"
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+            std.sys.write_text(path, file.text)?
+        }
+        std.sys.Env.Test.set("HOME", "$CHOICE_ROOT/home")
+        std.sys.Env.Test.set(pi_provider.BLOOD_AGENT_DIR_ENV, "$CHOICE_ROOT/home/.pi/agent")
+        let config = pi_coding_core.AppConfig.default("$CHOICE_ROOT/work")
+        let app = test_log_app(CodingApp.new(pi_tui.Terminal.memory(140, 50), config, 1))
+        let count: u64 = 0
+        let failures: Vec<str> = []
+        for index in 1..lines.len() {
+            if lines[index].is_empty() { continue }
+            count += 1
+            let compared = std.json.decode<ResourceChoiceCase>(lines[index])?
+            let name = if compared.kind == "system" { "skills" } else { compared.kind.clone() }
+            for (path, entries) in [("$CHOICE_ROOT/home/.pi/agent/settings.json", compared.user.clone()), ("$CHOICE_ROOT/work/.pi/settings.json", compared.project.clone())] {
+                std.sys.write_text(path, "{\"$name\":${json_strings([entry.replace("<root>", CHOICE_ROOT) for entry in entries])}}")?
+            }
+            set_choice_options(mut app, compared)
+            app.read_settings_files()
+            let found: Vec<str> = []
+            let problems: Vec<str> = []
+            if compared.kind == "extensions" {
+                let places = pi_node_extensions.find_extensions(app.node_places())
+                found = [file.path.clone() for file in places.files]
+                found.append_move(places.empty.clone())
+                if app.mcp_is_on() { found.push("builtin:mcp") }
+            } else {
+                app.load_app_resources()
+                let loaded: view pi_agent_resources.Resources = app.resources_feature.loaded
+                found = match compared.kind {
+                    "skills" => [skill.path.clone() for skill in loaded.skills],
+                    "prompts" => [template.path.clone() for template in loaded.prompt_templates],
+                    _ => [loaded.system_prompt.clone() ?? "", loaded.append_system_prompt.clone() ?? ""],
+                }
+                if compared.kind != "system" { problems = ["${problem.message}: ${problem.path}" for problem in loaded.diagnostics] }
+            }
+            let wanted = [path.replace("<root>", CHOICE_ROOT) for path in compared.found if path != "builtin:codemode"]
+            let wanted_problems = [problem.replace("<root>", CHOICE_ROOT) for problem in compared.problems if !is_own_collision(problem, compared.found)]
+            if compared.kind != "system" { found = sorted_texts(found) }
+            if found != (if compared.kind == "system" { wanted } else { sorted_texts(wanted) }) || sorted_texts(problems) != sorted_texts(wanted_problems) {
+                failures.push("${lines[index]}\n    here: ${std.text.join(found, " ")} | ${std.text.join(problems, " | ")}")
+            }
+        }
+        assert count >= RESOURCE_CHOICE_CASES_MIN
+        std.test.assert_msg(failures.is_empty(), "${failures.len()} of $count differ:\n${std.text.join(failures.slice(0, std.num.min<u64>(failures.len(), RESOURCE_CHOICE_FAILURES_SHOWN)), "\n")}")
+    }
+}
+
+test "the start options decide trust, theme and startup details for this run only" {
+    provide { ModelsTestHost } {
+        std.sys.Fs.make_dir_all("/ws/.pi/skills")?
+        let trusting = cli_app(["-a", "--use-theme", "light", "--verbose"], "{\"theme\":\"dark\",\"quietStartup\":true}")?
+        start_cli_app(mut trusting)
+        assert trusting.resources_feature.project_trusted && !trusting.resources_feature.trust_question_pending
+        assert trusting.theme_setting() == "light" && !trusting.resources_feature.implicitly_trusted
+        assert !std.sys.Fs.exists("/agent/trust.json")? && std.sys.Fs.read_text("/agent/settings.json")?.contains("dark")
+        let refusing = cli_app(["-na"], "{\"defaultProjectTrust\":\"always\"}")?
+        start_cli_app(mut refusing)
+        assert !refusing.resources_feature.project_trusted && !refusing.resources_feature.trust_question_pending
+    }
+}

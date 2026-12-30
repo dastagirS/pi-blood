@@ -1,0 +1,349 @@
+namespace pi_agent_packages
+
+@derive(Copy, Eq)
+pub enum ConfigMark { On, Off, Loaded, Unloaded }
+
+@derive(Eq)
+pub struct ConfigItem {
+    pub resource: ResolvedResource
+    pub name: str
+    pub group: str
+    priv key: str = ""
+    priv group_index: u64 = 0
+}
+
+@derive(Eq)
+pub enum ConfigRow {
+    Group { label: str, is_project: bool },
+    Kind { kind: ResourceType, is_project: bool },
+    Item { index: u64 },
+}
+
+/// A setting to save, and what the selected item becomes with it.
+@derive(Eq)
+pub struct ConfigChange {
+    pub name: str
+    pub value_json: str
+    pub is_project: bool
+    priv is_enabled: bool
+}
+
+@derive(Copy, Eq)
+priv enum OverrideState { Inherit, Load, Unload }
+
+/// The list of `pi config`: every resource, and which of them is selected.
+pub struct ConfigList {
+    pub places: PackagePlaces
+    pub is_project: bool
+    pub selected: u64 = 0
+    pub rows: Vec<ConfigRow> = Vec.new<ConfigRow>()
+    priv query: str = ""
+    priv user_items: Vec<ConfigItem> = Vec.new<ConfigItem>()
+    priv project_items: Vec<ConfigItem> = Vec.new<ConfigItem>()
+    priv inherited: Map<str, bool> = Map.new<str, bool>()
+}
+
+priv fn shown_folder(folder: str, home: str) -> str {
+    let shown = folder.clone()
+    if !home.is_empty() && (folder == home || folder.starts_with("$home/")) { shown = "~${folder[home.len()..]}" }
+    if shown.ends_with("/") { shown } else { "$shown/" }
+}
+
+priv fn group_label(resource: view ResolvedResource, home: str) -> str {
+    let scope = if resource.is_project { "Project" } else { "User" }
+    match resource.owner {
+        .Package => "${resource.source} (${std.text.ascii_lower_str(scope)})",
+        .Folder => "$scope (${shown_folder(resource.base_dir, home)})",
+        .Settings => "$scope settings",
+    }
+}
+
+priv fn item_name(resource: view ResolvedResource) -> str {
+    let file = std.path.file_name(resource.path) ?? resource.path.clone()
+    let folder = std.path.file_name(std.path.parent(resource.path) ?? "") ?? ""
+    if resource.kind == .Extensions && folder != "extensions" { return "$folder/$file" }
+    if resource.kind == .Skills && file == "SKILL.md" { folder } else { file }
+}
+
+priv fn owner_name(resource: view ResolvedResource) -> str {
+    match resource.owner { .Package => resource.source.clone(), .Folder => "auto", .Settings => "local" }
+}
+
+priv fn kind_index(kind: ResourceType) -> u64 { match kind { .Extensions => 0, .Skills => 1, .Prompts => 2, .Themes => 3 } }
+
+priv fn compare_items(left: view ConfigItem, right: view ConfigItem) -> Ordering {
+    let is_package = left.resource.owner == .Package
+    if is_package != (right.resource.owner == .Package) { return if is_package { .Less } else { .Greater } }
+    if left.resource.is_project != right.resource.is_project { return if right.resource.is_project { .Less } else { .Greater } }
+    let by_owner = pi_provider.compare_model_ids(owner_name(left.resource), owner_name(right.resource))
+    if !(by_owner is .Equal) { return by_owner }
+    if left.group_index != right.group_index { return if left.group_index < right.group_index { .Less } else { .Greater } }
+    if left.resource.kind != right.resource.kind { return if kind_index(left.resource.kind) < kind_index(right.resource.kind) { .Less } else { .Greater } }
+    pi_provider.compare_model_ids(left.name, right.name)
+}
+
+priv fn config_items(resolved: view ResolvedPackages, home: str) -> Vec<ConfigItem> needs { std.sys.Fs } {
+    let items = Vec.new<ConfigItem>()
+    let index_by_group = Map.new<str, u64>()
+    for resource in resolved.resources {
+        let group = "${resource.is_project} ${owner_name(resource)} ${resource.base_dir}"
+        if !index_by_group.contains(group) { index_by_group.insert(group.clone(), index_by_group.len()) }
+        let real_path = std.sys.Fs.resolve(resource.path) catch { std.sys.IoError { .. } => resource.path.clone() }
+        items.push(ConfigItem {
+            resource: resource.clone(),
+            name: item_name(resource),
+            group: group_label(resource, home),
+            key: "${ResourceType.name(resource.kind)}:$real_path",
+            group_index: index_by_group.lookup(group) ?? 0,
+        })
+    }
+    items.sort_by { a, b => compare_items(a, b) }
+    items
+}
+
+pub fn ConfigList.new(places: PackagePlaces, user: view ResolvedPackages, project: view ResolvedPackages, is_project: bool) -> ConfigList needs { std.sys.Fs } {
+    let list = ConfigList { places: places.clone(), is_project, user_items: config_items(user, places.home), project_items: config_items(project, places.home) }
+    for item in list.user_items { list.inherited.insert(item.key.clone(), item.resource.is_enabled) }
+    list.rebuild()
+    list
+}
+
+pub fn ConfigList.items(list: view ConfigList) -> view Vec<ConfigItem> { if list.is_project { list.project_items } else { list.user_items } }
+
+priv fn ConfigList.rebuild(mut list: ConfigList) {
+    let wanted = if list.query.trim().is_empty() { "" } else { std.text.lower(list.query) }
+    let rows = Vec.new<ConfigRow>()
+    let last: Option<(u64, ResourceType)> = Option.None
+    let items: Vec<ConfigItem> = list.items().to_owned()
+    for index in 0..items.len() {
+        let resource: view ResolvedResource = items[index].resource
+        let kind = resource.kind
+        let group_index = items[index].group_index
+        let texts: Vec<str> = [std.text.lower(items[index].name), ResourceType.name(kind), std.text.lower(resource.path)]
+        let is_shown = wanted.is_empty()
+        for text in texts { is_shown = is_shown || text.contains(wanted) }
+        if !is_shown { continue }
+        let is_same_group = last is .Some(before) && before.0 == group_index
+        let is_same_kind = last is .Some(before) && before.1 == kind
+        if !is_same_group { rows.push(ConfigRow.Group { label: items[index].group.clone(), is_project: resource.is_project }) }
+        if !is_same_group || !is_same_kind { rows.push(ConfigRow.Kind { kind, is_project: resource.is_project }) }
+        rows.push(ConfigRow.Item { index })
+        last = Option.Some((group_index, kind))
+    }
+    list.rows = rows
+    list.selected = list.item_row_from(0, true) ?? 0
+}
+
+/// The first row from `start` on that holds an item.
+priv fn ConfigList.item_row_from(list: view ConfigList, start: u64, goes_down: bool) -> Option<u64> {
+    let row = start
+    while row < list.rows.len() {
+        if list.rows[row] is .Item { .. } { return Option.Some(row) }
+        if !goes_down && row == 0 { return Option.None }
+        row = if goes_down { row + 1 } else { row - 1 }
+    }
+    Option.None
+}
+
+pub fn ConfigList.set_query(mut list: ConfigList, query: str) {
+    if list.query == query { return }
+    list.query = query.clone()
+    list.rebuild()
+}
+
+pub fn ConfigList.switch_scope(mut list: ConfigList) {
+    list.is_project = !list.is_project
+    list.rebuild()
+}
+
+pub fn ConfigList.move_by(mut list: ConfigList, goes_down: bool) {
+    if !goes_down && list.selected == 0 { return }
+    list.selected = list.item_row_from(if goes_down { list.selected + 1 } else { list.selected - 1 }, goes_down) ?? list.selected
+}
+
+pub fn ConfigList.move_page(mut list: ConfigList, goes_down: bool, row_count: u64) {
+    if list.rows.is_empty() { return }
+    let target = if goes_down { std.num.min<u64>(list.rows.len() - 1, list.selected + row_count) } else { list.selected.saturating_sub(row_count) }
+    list.selected = list.item_row_from(target, !goes_down) ?? list.selected
+}
+
+/// The number of the selected item and how many there are.
+pub fn ConfigList.position(list: view ConfigList) -> (u64, u64) {
+    let number: u64 = 1
+    let count: u64 = 0
+    for row in 0..list.rows.len() {
+        if !(list.rows[row] is .Item { .. }) { continue }
+        count += 1
+        if row < list.selected { number += 1 }
+    }
+    (number, count)
+}
+
+priv fn relative_name(list: view ConfigList, resource: view ResolvedResource) -> str {
+    let base = if resource.base_dir.is_empty() { list.places.scope_dir(resource.is_project) } else { resource.base_dir.clone() }
+    std.path.relative(base, resource.path)
+}
+
+pub fn ConfigList.is_inherited(list: view ConfigList, item: view ConfigItem) -> bool { !item.resource.is_project || list.inherited.contains(item.key) }
+
+priv fn inherited_state(list: view ConfigList, item: view ConfigItem) -> bool {
+    list.inherited.lookup(item.key) ?? (item.resource.is_project || item.resource.is_enabled)
+}
+
+priv fn project_pattern(list: view ConfigList, resource: view ResolvedResource) -> str {
+    if resource.is_project { relative_name(list, resource) } else { resource.path.clone() }
+}
+
+priv fn override_names(list: view ConfigList, resource: view ResolvedResource) -> Vec<str> {
+    let names: Vec<str> = [project_pattern(list, resource), resource.path.clone(), std.path.relative(list.places.scope_dir(true), resource.path)]
+    if !resource.base_dir.is_empty() { names.push(std.path.relative(resource.base_dir, resource.path)) }
+    names
+}
+
+priv fn names_same_package(list: view ConfigList, resource: view ResolvedResource, source: str) -> bool {
+    if resource.source == source { return true }
+    if !is_local_source(resource.source) || !is_local_source(source) { return false }
+    resolve_local(resource.source, list.places.scope_dir(resource.is_project), list.places.home) == resolve_local(source, list.places.scope_dir(true), list.places.home)
+}
+
+priv fn state_of(entries: Vec<str>, names: Vec<str>) -> OverrideState {
+    let state = OverrideState.Inherit
+    for entry in entries {
+        if names.contains(entry_target(entry)) { state = if entry.starts_with("!") || entry.starts_with("-") { .Unload } else { .Load } }
+    }
+    state
+}
+
+priv fn override_state(list: view ConfigList, item: view ConfigItem) -> OverrideState {
+    let resource: view ResolvedResource = item.resource
+    if !list.is_project { return .Inherit }
+    if resource.owner != .Package { return state_of(list.places.project.entries(resource.kind).to_owned(), override_names(list, resource)) }
+    for package in package_items(list.places.project.packages) {
+        if !names_same_package(list, resource, item_source(package)) { continue }
+        let .Some(entries) = text_list(pi_agent_settings.field_of(package, ResourceType.name(resource.kind))) else { return .Inherit }
+        if entries.is_empty() && (pi_agent_settings.field_of(package, "autoload").as_bool() ?? true) { return .Unload }
+        return state_of(entries, [relative_name(list, resource)])
+    }
+    .Inherit
+}
+
+pub fn ConfigList.mark(list: view ConfigList, item: view ConfigItem) -> ConfigMark {
+    match override_state(list, item) {
+        .Load => .Loaded,
+        .Unload => .Unloaded,
+        .Inherit => if item.resource.is_enabled { .On } else { .Off },
+    }
+}
+
+priv fn texts_value(texts: Vec<str>) -> std.json.Value {
+    let json = "[${std.text.join([std.json.encode<str>(text) for text in texts], ",")}]"
+    std.json.Value.parse(json) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn package_with(package: view std.json.Value, kind: ResourceType, entries: Vec<str>) -> std.json.Value {
+    let whole = if package.is_object() { package.to_owned() } else { pi_agent_settings.with_field(std.json.Value.Null, "source", Option.Some(package.to_owned())) }
+    pi_agent_settings.with_field(whole, ResourceType.name(kind), if entries.is_empty() { Option.None } else { Option.Some(texts_value(entries)) })
+}
+
+/// What switching the selected item writes. Nothing when it cannot be switched here.
+pub fn ConfigList.change(list: view ConfigList) -> Option<ConfigChange> {
+    if list.selected >= list.rows.len() { return Option.None }
+    let .Item { index } = list.rows[list.selected] else { return Option.None }
+    let item: ConfigItem = list.items()[index].clone()
+    if list.is_project { project_change(list, item) } else { user_change(list, item) }
+}
+
+priv fn user_change(list: view ConfigList, item: view ConfigItem) -> Option<ConfigChange> {
+    let resource: view ResolvedResource = item.resource
+    if resource.is_project { return Option.None }
+    let is_enabled = !resource.is_enabled
+    let name = relative_name(list, resource)
+    let entry = "${if is_enabled { "+" } else { "-" }}$name"
+    if resource.owner != .Package {
+        let entries: Vec<str> = list.places.user.entries(resource.kind).to_owned()
+        entries.retain { each => entry_target(each) != name }
+        entries.push(entry)
+        return Option.Some(ConfigChange { name: ResourceType.name(resource.kind), value_json: texts_value(entries).encode(), is_project: false, is_enabled })
+    }
+    let packages = package_items(list.places.user.packages)
+    for index in 0..packages.len() {
+        if item_source(packages[index]) != resource.source { continue }
+        let entries = text_list(pi_agent_settings.field_of(packages[index], ResourceType.name(resource.kind))) ?? []
+        entries.retain { each => entry_target(each) != name }
+        entries.push(entry)
+        packages[index] = package_with(packages[index], resource.kind, entries)
+        return Option.Some(ConfigChange { name: "packages", value_json: items_json(packages), is_project: false, is_enabled })
+    }
+    Option.None
+}
+
+priv fn next_state(list: view ConfigList, item: view ConfigItem) -> OverrideState {
+    let is_on = inherited_state(list, item)
+    match override_state(list, item) {
+        .Inherit => if is_on { .Unload } else { .Load },
+        .Unload => if is_on { .Load } else { .Inherit },
+        .Load => if is_on { .Inherit } else { .Unload },
+    }
+}
+
+priv fn project_change(list: view ConfigList, item: view ConfigItem) -> Option<ConfigChange> {
+    let state = next_state(list, item)
+    let is_enabled = match state { .Inherit => inherited_state(list, item), .Load => true, .Unload => false }
+    if item.resource.owner == .Package { return project_package_change(list, item.resource, state, is_enabled) }
+    let resource: view ResolvedResource = item.resource
+    let is_inherited = list.is_inherited(item)
+    let name = if is_inherited { resource.path.clone() } else { project_pattern(list, resource) }
+    let names = override_names(list, resource)
+    let entries: Vec<str> = list.places.project.entries(resource.kind).to_owned()
+    entries.retain { each => !(is_override(each) && names.contains(entry_target(each))) && !(state == .Inherit && is_inherited && entry_target(each) == name) }
+    if state != .Inherit {
+        if is_inherited && !entries.contains(name) { entries.push(name.clone()) }
+        entries.push("${if state == .Load { "+" } else { "-" }}$name")
+    }
+    Option.Some(ConfigChange { name: ResourceType.name(resource.kind), value_json: texts_value(entries).encode(), is_project: true, is_enabled })
+}
+
+priv fn project_package_change(list: view ConfigList, resource: view ResolvedResource, state: OverrideState, is_enabled: bool) -> Option<ConfigChange> {
+    let packages = package_items(list.places.project.packages)
+    let at: u64 = 0
+    while at < packages.len() && !names_same_package(list, resource, item_source(packages[at])) { at += 1 }
+    if at == packages.len() {
+        if state == .Inherit { return Option.None }
+        packages.push(delta_package(list, resource))
+    }
+    let name = relative_name(list, resource)
+    let entries = text_list(pi_agent_settings.field_of(packages[at], ResourceType.name(resource.kind))) ?? []
+    entries.retain { each => entry_target(each) != name }
+    if state != .Inherit { entries.push("${if state == .Load { "+" } else { "-" }}$name") }
+    let changed = package_with(packages[at], resource.kind, entries)
+    let has_filter = false
+    for kind in RESOURCE_TYPES { has_filter = has_filter || changed.get_view(ResourceType.name(kind)).is_some() }
+    let loads_all = pi_agent_settings.field_of(changed, "autoload").as_bool() ?? true
+    let kept = Vec.new<std.json.Value>()
+    for index in 0..packages.len() {
+        if index != at {
+            kept.push(packages[index].clone())
+        } else if has_filter {
+            kept.push(changed.clone())
+        } else if loads_all {
+            kept.push(std.json.Value.Str(item_source(changed)))
+        }
+    }
+    Option.Some(ConfigChange { name: "packages", value_json: items_json(kept), is_project: true, is_enabled })
+}
+
+/// A new project entry that only changes what the user's package loads.
+priv fn delta_package(list: view ConfigList, resource: view ResolvedResource) -> std.json.Value {
+    let source = resource.source.clone()
+    if is_local_source(source) { source = std.path.relative(list.places.scope_dir(true), resolve_local(source, list.places.scope_dir(resource.is_project), list.places.home)) }
+    let package = pi_agent_settings.with_field(std.json.Value.Null, "source", Option.Some(std.json.Value.Str(source)))
+    pi_agent_settings.with_field(package, "autoload", Option.Some(std.json.Value.Bool(false)))
+}
+
+/// Takes over a change that was saved.
+pub fn ConfigList.accept(mut list: ConfigList, change: view ConfigChange, saved: ScopeSettings) {
+    if change.is_project { list.places.project = saved.clone() } else { list.places.user = saved.clone() }
+    if list.selected >= list.rows.len() { return }
+    let .Item { index } = list.rows[list.selected].clone() else { return }
+    if list.is_project { list.project_items[index].resource.is_enabled = change.is_enabled } else { list.user_items[index].resource.is_enabled = change.is_enabled }
+}

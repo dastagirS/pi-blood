@@ -1,0 +1,212 @@
+namespace pi_agent_packages
+
+priv const MANIFEST_FILE: str = "package.json"
+priv const MANIFEST_BYTES_MAX: u64 = 4_194_304
+priv const GLOB_ENTRIES_MAX: u64 = 50_000
+priv const BYTE_ORDER_MARK: str = "\u{feff}"
+
+@derive(Copy, Eq)
+pub enum ResourceType { Extensions, Skills, Prompts, Themes }
+
+pub const RESOURCE_TYPES: [ResourceType; 4] = [ResourceType.Extensions, ResourceType.Skills, ResourceType.Prompts, ResourceType.Themes]
+
+/// The name of a kind of resource in settings, manifests and folders.
+pub fn ResourceType.name(kind: ResourceType) -> str {
+    match kind { .Extensions => "extensions", .Skills => "skills", .Prompts => "prompts", .Themes => "themes" }
+}
+
+priv struct GlobStep {
+    path: str
+    segment: u64
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { kind_of(path).is_some() }
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(std.sys.FileKind.File) }
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(std.sys.FileKind.Dir) }
+
+priv fn is_script(name: str) -> bool { name.ends_with(".ts") || name.ends_with(".js") }
+
+priv fn is_override(entry: str) -> bool { entry.starts_with("!") || entry.starts_with("+") || entry.starts_with("-") }
+
+priv fn has_wildcard(entry: str) -> bool { entry.contains("*") || entry.contains("?") }
+
+/// The target of an entry without its mark.
+priv fn entry_target(entry: str) -> str { if is_override(entry) { entry[1..].clone() } else { entry.clone() } }
+
+priv fn read_json_file(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MANIFEST_BYTES_MAX) catch { std.sys.IoError { .. } => return std.json.Value.Null }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    if text.starts_with(BYTE_ORDER_MARK) { text = text[BYTE_ORDER_MARK.len()..].clone() }
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+/// The texts of a list, or nothing when it is no list or holds something else.
+priv fn text_list(list: view std.json.Value) -> Option<Vec<str>> {
+    if !list.is_array() { return Option.None }
+    let texts = Vec.new<str>()
+    for index in 0..list.len() {
+        let .Some(item) = list.at_view(index) else { return Option.None }
+        texts.push(item.as_str()?)
+    }
+    Option.Some(texts)
+}
+
+/// The resources that a package names in `pi` of its `package.json`.
+priv fn read_manifest(folder: str) -> std.json.Value needs { std.sys.Fs } {
+    let section = pi_agent_settings.field_of(read_json_file(std.path.join(folder, MANIFEST_FILE)), "pi")
+    if section.is_object() { section } else { std.json.Value.Null }
+}
+
+priv fn manifest_entries(manifest: view std.json.Value, kind: ResourceType) -> Option<Vec<str>> {
+    text_list(manifest.get_view(ResourceType.name(kind))?)
+}
+
+priv fn extension_entries(folder: str, native_suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let declared = Vec.new<str>()
+    for entry in manifest_entries(read_manifest(folder), .Extensions) ?? [] {
+        let path = std.path.normalize(std.path.join(folder, entry))
+        if exists(path) { declared.push(path) }
+    }
+    if !declared.is_empty() { return declared }
+    let names: Vec<str> = ["index.ts", "index.js"]
+    if !native_suffix.is_empty() { names.push("index$native_suffix") }
+    for name in names {
+        let path = std.path.join(folder, name)
+        if is_file(path) { return [path] }
+    }
+    []
+}
+
+priv fn is_lone_native(path: str, native_suffix: str) -> bool needs { std.sys.Fs } {
+    if native_suffix.is_empty() || !path.ends_with(native_suffix) { return false }
+    let stem = path[0..path.len() - native_suffix.len()]
+    !is_file("$stem.ts") && !is_file("$stem.js")
+}
+
+priv fn extensions_in(folder: str, native_suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let own = extension_entries(folder, native_suffix)
+    if !own.is_empty() { return own }
+    let found = Vec.new<str>()
+    for entry in pi_agent_resources.visible_entries(folder) {
+        if entry.is_folder {
+            found.append_move(extension_entries(entry.path, native_suffix))
+        } else if is_script(entry.name) || is_lone_native(entry.path, native_suffix) {
+            found.push(entry.path.clone())
+        }
+    }
+    found
+}
+
+priv fn files_in(folder: str, kind: ResourceType, native_suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    match kind {
+        .Extensions => extensions_in(folder, native_suffix),
+        .Skills => pi_agent_resources.find_resource_files(folder, .PiSkills),
+        .Prompts => pi_agent_resources.find_resource_files(folder, .PromptTree),
+        .Themes => pi_agent_resources.find_resource_files(folder, .ThemeTree),
+    }
+}
+
+priv fn files_at(paths: Vec<str>, kind: ResourceType, native_suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let found = Vec.new<str>()
+    for path in paths {
+        if is_file(path) {
+            found.push(path.clone())
+        } else if is_folder(path) {
+            found.append_move(files_in(path, kind, native_suffix))
+        }
+    }
+    found
+}
+
+/// The visible paths that a glob of a manifest names. `**` does not follow links.
+priv fn expand_glob(pattern: str, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let segments = Vec.new<str>()
+    for segment in pattern.split("/") {
+        if !segment.is_empty() && segment != "." { segments.push(segment.clone()) }
+    }
+    let found = Set.new<str>()
+    let steps: Vec<GlobStep> = [GlobStep { path: root.clone(), segment: 0 }]
+    let entry_count: u64 = 0
+    let at: u64 = 0
+    while at < steps.len() && entry_count < GLOB_ENTRIES_MAX {
+        let path = steps[at].path.clone()
+        let segment = steps[at].segment
+        at += 1
+        if segment == segments.len() {
+            if exists(path) { found.insert(path) }
+            continue
+        }
+        let wanted = segments[segment].clone()
+        if wanted != "**" && !has_wildcard(wanted) {
+            if exists(path) { steps.push(GlobStep { path: std.path.normalize(std.path.join(path, wanted)), segment: segment + 1 }) }
+            continue
+        }
+        if wanted == "**" { steps.push(GlobStep { path: path.clone(), segment: segment + 1 }) }
+        let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => continue }
+        entry_count += entries.len()
+        for entry in entries {
+            if entry.name.starts_with(".") { continue }
+            let child = std.path.join(path, entry.name)
+            if wanted == "**" {
+                if entry.kind is .Dir { steps.push(GlobStep { path: child, segment }) } else if segment + 1 == segments.len() { found.insert(child) }
+            } else if pi_agent_resources.matches_resource_pattern("/${entry.name}", "/", wanted, "") {
+                steps.push(GlobStep { path: child, segment: segment + 1 })
+            }
+        }
+    }
+    let paths = Vec.new<str>()
+    for path in found.items_view() {
+        let is_visible = true
+        for part in std.path.relative(root, path).split("/") { is_visible = is_visible && (part == ".." || !part.starts_with(".")) }
+        if is_visible { paths.push(path.clone()) }
+    }
+    paths.sort_by { a, b => std.text.cmp(a, b) }
+    paths
+}
+
+priv fn fits_pattern(path: str, entries: Vec<str>, mark: str, base: str, home: str) -> bool {
+    for entry in entries {
+        if entry.starts_with(mark) && pi_agent_resources.matches_resource_pattern(path, base, entry[mark.len()..].clone(), home) { return true }
+    }
+    false
+}
+
+priv fn fits_path(path: str, entries: Vec<str>, mark: str, base: str, home: str) -> bool {
+    for entry in entries {
+        if entry.starts_with(mark) && pi_agent_resources.matches_resource_path(path, base, entry[mark.len()..].clone(), home) { return true }
+    }
+    false
+}
+
+/// Whether the entries leave a file switched on: `!` excludes, then `+` includes and `-` excludes exact paths.
+priv fn is_switched_on(path: str, entries: Vec<str>, base: str, home: str) -> bool {
+    if fits_path(path, entries, "-", base, home) { return false }
+    !fits_pattern(path, entries, "!", base, home) || fits_path(path, entries, "+", base, home)
+}
+
+/// As `is_switched_on`, and entries without a mark leave only what they name.
+priv fn is_chosen(path: str, entries: Vec<str>, base: str, home: str) -> bool {
+    let includes = [entry.clone() for entry in entries if !is_override(entry)]
+    if !includes.is_empty() && !fits_pattern(path, includes, "", base, home) {
+        return fits_path(path, entries, "+", base, home) && !fits_path(path, entries, "-", base, home)
+    }
+    is_switched_on(path, entries, base, home)
+}
+
+/// What the entries of a delta say about a file, or nothing. The last one counts.
+priv fn delta_choice(path: str, entries: Vec<str>, base: str, home: str) -> Option<bool> {
+    let choice: Option<bool> = Option.None
+    for entry in entries {
+        let target = entry_target(entry)
+        let is_exact = entry.starts_with("+") || entry.starts_with("-")
+        let fits = if is_exact { pi_agent_resources.matches_resource_path(path, base, target, home) } else { pi_agent_resources.matches_resource_pattern(path, base, target, home) }
+        if fits { choice = Option.Some(!entry.starts_with("-") && !entry.starts_with("!")) }
+    }
+    choice
+}

@@ -1,0 +1,303 @@
+namespace pi_coding_agent
+
+priv const SESSION_ID_RULE: str = "Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character"
+priv const ANSWER_BYTES_MAX: u64 = 4_096
+priv const STDOUT_FD: i32 = 1
+
+/// What the app opens first and where it keeps its sessions, decided before it starts.
+pub struct SessionStart {
+    pub opening: SessionOpening = SessionOpening.Fresh { id: "", path: "" }
+    /// The folder of `--session-dir`, the environment or the settings. Empty means the standard one. Without a value nothing was decided.
+    pub folder: Option<str> = Option.None
+    /// Whether the open session is never written to a file.
+    pub in_memory: bool = false
+    pub name: str = ""
+    /// Whether the app runs only to let the user choose a session, before the chat.
+    pub is_choosing: bool = false
+}
+
+pub enum SessionOpening {
+    /// A new session. An empty id or path is chosen by the app.
+    Fresh { id: str, path: str },
+    File { found: std.Box<pi_coding_core.FileSession> },
+}
+
+pub enum ChosenSession {
+    New { id: str, path: str },
+    /// `keeps_folder`: the app stays in the current folder, wherever the session was.
+    Saved { path: str, keeps_folder: bool },
+}
+
+priv fn given(value: view Option<str>) -> bool {
+    if value is .Some(text) { !text.is_empty() } else { false }
+}
+
+priv fn is_session_id(id: str) -> bool {
+    if id.is_empty() || !std.text.is_ascii_alnum(id.byte(0)) || !std.text.is_ascii_alnum(id.byte(id.len() - 1)) { return false }
+    for index in 0..id.len() {
+        let byte = id.byte(index)
+        if !std.text.is_ascii_alnum(byte) && byte != '.' && byte != '_' && byte != '-' { return false }
+    }
+    true
+}
+
+/// Why the options that choose a session cannot be used together, if they cannot.
+pub fn session_flags_problem(cli: view pi_agent_cli.CliArgs) -> Option<str> {
+    let conflicts = Vec.new<str>()
+    if given(cli.session) { conflicts.push("--session") }
+    if cli.continues { conflicts.push("--continue") }
+    if cli.resumes { conflicts.push("--resume") }
+    if given(cli.fork) {
+        let with_fork = conflicts.clone()
+        if cli.no_session { with_fork.push("--no-session") }
+        if !with_fork.is_empty() { return Option.Some("--fork cannot be combined with ${std.text.join(with_fork, ", ")}") }
+    }
+    let .Some(id) = cli.session_id else { return Option.None }
+    if !conflicts.is_empty() { return Option.Some("--session-id cannot be combined with ${std.text.join(conflicts, ", ")}") }
+    if is_session_id(id) { Option.None } else { Option.Some(SESSION_ID_RULE.clone()) }
+}
+
+pub fn refuse(problem: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    cli_note(problem, .Error)
+    1
+}
+
+priv fn file_problem(path: str, kind: std.sys.IoKind) -> str {
+    if kind is .Denied { "Error: EACCES: permission denied, open '$path'" } else { "Error: $path: ${kind.message()}" }
+}
+
+pub fn open_problem(path: str, error: view pi_coding_core.SessionError, invalid: str) -> str needs { std.sys.Fs } {
+    let is_folder = try { std.sys.Fs.stat(path)?.kind is std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+    if is_folder { return "Error: EISDIR: illegal operation on a directory, read" }
+    match error {
+        pi_coding_core.SessionError.UnknownFormat | pi_coding_core.SessionError.NotFound => "Error: $invalid: $path",
+        pi_coding_core.SessionError.Io { kind, path: failed } => file_problem(failed, kind),
+        _ => "Error: ${error.message()}",
+    }
+}
+
+priv fn SessionPlaces.fork(places: view SessionPlaces, source_path: str, wanted_id: str) -> Result<ChosenSession, u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let created_ms = unix_ms()
+    let id: str = if !wanted_id.is_empty() { wanted_id.clone() } else {
+        match new_log_id(created_ms) {
+            Result.Ok(id) => id.clone(),
+            Result.Err(reason) => return Result.Err(refuse("Error: $reason")),
+        }
+    }
+    let path = pi_coding_core.session_log_path(places.folder.directory, id, created_ms)
+    pi_coding_core.fork_session_file(source_path, path, id, places.workspace, created_ms) catch {
+        pi_coding_core.SessionError.Io { kind, path: failed } if failed != source_path => return Result.Err(refuse(file_problem(path, kind))),
+        error => return Result.Err(refuse(open_problem(source_path, error, "Cannot fork: source session file is empty or invalid"))),
+    }
+    Result.Ok(ChosenSession.Saved { path, keeps_folder: true })
+}
+
+/// Shows a line where pi shows it: on standard output, or on standard error when that belongs to the answer.
+priv fn tell(text: str, tone: CliTone, ending: str, mode: AppMode) needs { std.sys.Stdio, std.sys.Env } {
+    if mode == .Interactive {
+        let _ = cli_print("${cli_toned(text, tone, STDOUT_FD)}$ending")
+    } else {
+        std.sys.Stdio.write_err_bytes("${cli_toned(text, tone, 2)}$ending") catch { std.sys.IoError { .. } => () }
+    }
+}
+
+/// Reads one line and leaves what follows it. Nothing when the input ended before an answer.
+priv fn read_answer() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    for _ in 0..ANSWER_BYTES_MAX {
+        let got = std.sys.Stdio.read_in_max(mut line, 1) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 && line.is_empty() { return Option.None }
+        if got == 0 || line.byte(line.len() - 1) == '\n' { break }
+    }
+    Option.Some(std.text.from_utf8_lossy(line.view_of()).replace("\r", "").replace("\n", ""))
+}
+
+/// Asks before a session of another project is copied into this one.
+priv fn SessionPlaces.ask_fork(places: view SessionPlaces, path: str, cwd: str, mode: AppMode) -> Result<ChosenSession, u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    tell("Session found in different project: $cwd", .Warning, "\n", mode)
+    tell("Fork this session into current directory? [y/N] ", .Plain, "", mode)
+    let .Some(answer) = read_answer() else { return Result.Err(0) }
+    let lower = std.text.lower(answer)
+    if lower == "y" || lower == "yes" { return places.fork(path, "") }
+    tell("Aborted.", .Dim, "\n", mode)
+    Result.Err(0)
+}
+
+/// Takes the file at `path` as it is. One that is missing starts with the first message, an empty one starts now.
+priv fn SessionPlaces.take_path(places: view SessionPlaces, path: str) -> Result<ChosenSession, u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return Result.Ok(ChosenSession.New { id: "", path: path.clone() }) }
+            return Result.Err(refuse(file_problem(path, kind)))
+        },
+    }
+    if !(stat.kind is std.sys.FileKind.File) || stat.len > 0 { return Result.Ok(ChosenSession.Saved { path: path.clone(), keeps_folder: false }) }
+    let created_ms = unix_ms()
+    let id: str = match new_log_id(created_ms) {
+        Result.Ok(id) => id.clone(),
+        Result.Err(reason) => return Result.Err(refuse("Error: $reason")),
+    }
+    pi_coding_core.start_empty_session_file(real_file(path), id, places.workspace, created_ms) catch {
+        error => return Result.Err(refuse(open_problem(path, error, "Session file is not a valid pi session"))),
+    }
+    Result.Ok(ChosenSession.Saved { path: path.clone(), keeps_folder: false })
+}
+
+/// The file behind a link, as a session is only written through its own name.
+priv fn real_file(path: str) -> str needs { std.sys.Fs } {
+    let is_link = try { std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Symlink } catch { std.sys.IoError { .. } => false }
+    if is_link { resolved_path(path) } else { path.clone() }
+}
+
+priv fn SessionPlaces.choose(places: view SessionPlaces, cli: view pi_agent_cli.CliArgs, mode: AppMode) -> Result<ChosenSession, u8> needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let id = (cli.session_id ?? "").clone()
+    let wanted = (cli.fork ?? "").clone()
+    if !wanted.is_empty() {
+        if !id.is_empty() && places.find_id(id).is_some() { return Result.Err(refuse("Session already exists with id '$id'")) }
+        return match places.find(wanted) {
+            Option.Some(FoundSession.Named { path }) | Option.Some(FoundSession.Own { path }) | Option.Some(FoundSession.Other { path, .. }) => places.fork(path, id),
+            Option.None => Result.Err(refuse("No session found matching '$wanted'")),
+        }
+    }
+    wanted = (cli.session ?? "").clone()
+    if !wanted.is_empty() {
+        return match places.find(wanted) {
+            Option.Some(FoundSession.Named { path }) | Option.Some(FoundSession.Own { path }) => places.take_path(path),
+            Option.Some(FoundSession.Other { path, cwd }) => places.ask_fork(path, cwd, mode),
+            Option.None => Result.Err(refuse("No session found matching '$wanted'")),
+        }
+    }
+    if cli.resumes {
+        let path = places.ask_start(StartQuestion.Sessions, mode)?
+        if path.is_empty() {
+            tell("No session selected", .Dim, "\n", mode)
+            return Result.Err(0)
+        }
+        return Result.Ok(ChosenSession.Saved { path, keeps_folder: false })
+    }
+    if cli.continues {
+        return match places.find_last() {
+            Option.Some(path) => Result.Ok(ChosenSession.Saved { path: path.clone(), keeps_folder: true }),
+            Option.None => Result.Ok(ChosenSession.New { id: "", path: "" }),
+        }
+    }
+    if !id.is_empty() {
+        if places.find_id(id) is .Some(path) { return Result.Ok(ChosenSession.Saved { path: path.clone(), keeps_folder: false }) }
+        cli_note("Warning: No project session found with id '$id'; creating a new session with that id.", .Warning)
+    }
+    Result.Ok(ChosenSession.New { id, path: "" })
+}
+
+/// The folder a saved session runs in, and the session to open there.
+priv fn SessionPlaces.settle_folder(places: view SessionPlaces, path: str, mode: AppMode) -> Result<(ChosenSession, str), u8> needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let header = pi_coding_core.read_pi_header(path) catch {
+        error => return Result.Err(refuse(open_problem(path, error, "Session file is not a valid pi session"))),
+    }
+    let folder = if header.cwd.is_empty() { places.workspace.clone() } else { pi_coding_core.resolve_user_path(header.cwd, places.workspace, places.home) }
+    let chosen = ChosenSession.Saved { path: path.clone(), keeps_folder: true }
+    if !folder_is_missing(folder) { return Result.Ok((chosen, folder)) }
+    if mode != .Interactive {
+        return Result.Err(refuse("Stored session working directory does not exist: $folder\nSession file: $path\nCurrent working directory: ${places.workspace}"))
+    }
+    match places.ask_start(StartQuestion.MissingFolder { cwd: folder }, mode)? {
+        choice if choice == CONTINUE_CHOICE => Result.Ok((chosen, places.workspace.clone())),
+        choice if choice == FORK_CHOICE => Result.Ok((places.fork(path, "")?, places.workspace.clone())),
+        _ => Result.Err(0),
+    }
+}
+
+/// Reads the session and gives it the name of `--name`, before the app draws anything.
+priv fn read_start_file(path: str, workspace: str, name: str) -> pi_coding_core.FileSession needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { pi_coding_core.SessionError } {
+    let file = real_file(path)
+    let _ = pi_coding_core.migrate_session_file(file)?
+    let found = pi_coding_core.read_session_file(file, pi_provider.ModelSpec { id: "", name: "", provider: "" })?
+    found.session.workspace_root = workspace.clone()
+    if !name.is_empty() {
+        let log = pi_coding_core.SessionLog.open(found.log)?
+        defer pi_coding_core.SessionLog.close(move log)
+        found.session.name = log.add_name(name, unix_ms())?
+        found.session.title = name.clone()
+        found.log = log.file_log()
+    }
+    found
+}
+
+/// The folder for sessions that the options, the environment or the settings name, as a whole path.
+pub fn named_session_folder(cli: view pi_agent_cli.CliArgs, config: view pi_coding_core.AppConfig, workspace: str, home: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let named = (cli.session_dir ?? "").clone()
+    if named.is_empty() && config.session_dir != pi_coding_core.AppConfig.default(config.workspace_root).session_dir { named = config.session_dir.clone() }
+    if named.is_empty() { named = std.sys.Env.var(SESSION_DIR_ENV) ?? "" }
+    if named.is_empty() {
+        let settings = pi_agent_settings.Settings.new()
+        settings.read(pi_provider.auth_dir())
+        settings.read_project(workspace, true)
+        named = (std.json.Value.parse(settings.value_json("sessionDir") ?? "null") ?? std.json.Value.Null).as_str() ?? ""
+    }
+    if named.is_empty() { "" } else { pi_coding_core.resolve_user_path(named, workspace, home) }
+}
+
+/// Finds and reads the session that the options name, and sets the folder the app runs in. Shows why when there is none and returns the exit code.
+pub fn choose_start_session(cli: view pi_agent_cli.CliArgs, mode: AppMode, mut config: pi_coding_core.AppConfig) -> Result<SessionStart, u8> needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let workspace = resolved_path(config.workspace_root)
+    let home = std.sys.Env.var("HOME") ?? ""
+    let folder = named_session_folder(cli, config, workspace, home)
+    let places = SessionPlaces {
+        folder: pi_coding_core.choose_session_folder(pi_coding_core.SessionFolderChoice { agent_dir: pi_provider.auth_dir(), workspace_root: workspace.clone(), home_dir: home.clone(), environment: folder.clone() }),
+        workspace: workspace.clone(),
+        home,
+    }
+    let chosen = if cli.no_session { ChosenSession.New { id: (cli.session_id ?? "").clone(), path: "" } } else { places.choose(cli, mode)? }
+    if chosen is .Saved { path, keeps_folder: false } {
+        let (settled, session_folder) = places.settle_folder(path, mode)?
+        chosen = settled.clone()
+        workspace = session_folder.clone()
+    }
+    let name = ""
+    if cli.name is .Some(written) {
+        name = pi_coding_core.clean_session_name(written)
+        if name.is_empty() { return Result.Err(refuse("Error: --name requires a non-empty value")) }
+    }
+    let opening = match chosen {
+        .New { id, path } => SessionOpening.Fresh { id: id.clone(), path: path.clone() },
+        .Saved { path, .. } => {
+            let found = read_start_file(path, workspace, name) catch {
+                error => return Result.Err(refuse(open_problem(path, error, "Session file is not a valid pi session"))),
+            }
+            SessionOpening.File { found: std.Box.new(found) }
+        },
+    }
+    if workspace != places.workspace { config.workspace_root = workspace }
+    let standard = pi_coding_core.AppConfig.default(config.workspace_root)
+    config.session_dir = standard.session_dir.clone()
+    Result.Ok(SessionStart { opening, folder: Option.Some(folder), in_memory: cli.no_session, name })
+}
+
+/// Shows the session that was chosen before the app started. Called once settings and trust are loaded.
+pub fn CodingApp.start_cli_session(mut app: CodingApp, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    match move std.mem.replace(mut app.session_start.opening, SessionOpening.Fresh { id: "", path: "" }) {
+        SessionOpening.Fresh { id, path } => {
+            app.start_first_log(id, path, now_ms)
+            if !app.session_start.name.is_empty() {
+                app.session.name = app.session_start.name.clone()
+                app.session.title = app.session_start.name.clone()
+                app.refresh_chrome()
+            }
+        },
+        SessionOpening.File { found } => app.show_start_file(std.Box.take(mut found), now_ms),
+    }
+}
+
+/// Opens the file in its place. The current model stays when the one of the session cannot be used.
+priv fn CodingApp.show_start_file(mut app: CodingApp, move found: pi_coding_core.FileSession, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let saved = std.mem.replace(mut found.session.model, app.config.provider.model.clone())
+    let level = found.session.thinking_level.clone()
+    app.continue_in_log(move found, now_ms)
+    if app.session.messages.is_empty() { return }
+    app.session.thinking_level = if level.is_empty() { pi_provider.ThinkingLevel.name(app.saved_default_level() ?? pi_provider.ThinkingLevel.Medium) } else { level }
+    if app.cli_feature.model.is_some() || (!saved.id.is_empty() && app.restore_default_model(saved.provider, saved.id)) { return }
+    if !saved.id.is_empty() && app.waits_for_node_model(saved.provider, saved.id) { return }
+    if app.lacks_model() && pi_provider.initial_model(pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key)) is .Some(first) {
+        let _ = app.restore_default_model(first.provider, first.id)
+    }
+    if !saved.id.is_empty() { app.report_lost_model(saved.provider, saved.id) }
+}

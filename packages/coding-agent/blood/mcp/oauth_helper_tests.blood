@@ -1,0 +1,100 @@
+namespace pi_agent_mcp
+
+priv fn helper_script(folder: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder, "helper.sh")
+    pi_provider.write_in_place(path, "#!/bin/sh\nprintf '%s ' \"$$@\" >> \"$folder/arguments\"\ncat > \"$folder/job\"\n$body\n", 0o700)?
+    path
+}
+
+test "oauth renews by itself when the renewing process gives no usable answer" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        let round: u64 = 1
+        for program in ["/nonexistent/helper", "/usr/bin/false", helper_script(folder.path(), "echo nonsense")?] {
+            manager.renew_with(program)
+            tell(mut mock, "{\"expire\":true}")?
+            assert run(mut manager, TOOL, "{}").text == "you"
+            round += 1
+            assert stored(folder.path()).contains("refresh-$round")
+        }
+        let arguments = std.sys.Fs.read_text(std.path.join(folder.path(), "arguments"))?
+        assert arguments.trim() == RENEW_OPTION && !holds_secret(arguments)
+        assert std.sys.Fs.read_text(std.path.join(folder.path(), "job"))?.contains("access-")
+    }
+}
+
+test "oauth reports what the renewing process answers" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        for (answer, expected) in [
+            ("{\\\"outcome\\\":\\\"needs-user\\\",\\\"message\\\":\\\"\\\",\\\"is_network\\\":false}", "requires sign-in"),
+            ("{\\\"outcome\\\":\\\"failed\\\",\\\"message\\\":\\\"no renewal today\\\",\\\"is_network\\\":false}", "no renewal today"),
+        ] {
+            let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+            defer { std.r#test.TempDir.close(move folder) ?? () }
+            let mock = start_mock("mock-oauth.mjs", "{}")?
+            defer stop_mock_http(move mock)
+            let manager = oauth_manager(mock, folder.path(), "")?
+            defer McpManager.shutdown(move manager)
+            assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+            manager.renew_with(helper_script(folder.path(), "printf \"%s\" \"$answer\"")?)
+            tell(mut mock, "{\"expire\":true}")?
+            assert run(mut manager, TOOL, "{}").text.contains(expected)
+            assert seen(mock_log(mut mock)?, "tokenRequests") == 1
+        }
+    }
+}
+
+test "oauth renewing process stores new tokens and names no secret in its answer" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        let job = RenewalJob {
+            folder: folder.path().clone(),
+            name: "issues",
+            url: "http://127.0.0.1:${mock.port}/mcp",
+            settings: McpOAuthConfig {},
+            challenge: OAuthChallenge {},
+            stale_token: "access-1",
+            redirect_url: "",
+            is_sign_in: false,
+        }
+        for expected in [ANSWER_SIGNED_IN, ANSWER_SIGNED_IN] {
+            let answer = renewal_answer(job)
+            assert answer.outcome == expected && !holds_secret(std.json.encode(answer))
+        }
+        assert stored(folder.path()).contains("access-2") && seen(mock_log(mut mock)?, "tokenRequests") == 2
+        tell(mut mock, "{\"revoke\":true}")?
+        assert renewal_answer(RenewalJob { stale_token: "access-2", ..job }).outcome == ANSWER_NEEDS_USER
+    }
+}
+
+test "the closing process waits for a token that is being renewed" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        manager.connections[0].http[0].awaits_renewal = true
+        let servers = open_servers(mut manager)
+        assert servers.sessions[0].server == "issues" && servers.sessions[0].credentials_dir == folder.path()
+        assert renewed_token(servers.sessions[0]).is_none()
+        tell(mut mock, "{\"expire\":true}")?
+        assert run(mut manager, TOOL, "{}").text == "you"
+        close_servers(servers, CLOSING_LIMIT_NS)
+        assert seen_at(mock_log(mut mock)?, "deletes", 0).as_str() == .Some("access-2")
+    }
+}

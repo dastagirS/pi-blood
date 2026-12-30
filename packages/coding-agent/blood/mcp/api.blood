@@ -8,6 +8,7 @@ priv const MAX_PUMP_ROUNDS: u64 = 256
 priv const IDLE_WAIT_NS: u64 = 2_000_000
 priv const CALL_CONNECT_WAIT_NS: u64 = 60_000_000_000
 priv const SHUTDOWN_LIMIT_NS: u64 = 3_000_000_000
+priv const MAX_SETTLE_ROUNDS: u64 = 20_000
 priv const MAX_SHUTDOWN_ROUNDS: u64 = 2_000
 priv const MAX_CALL_ATTEMPTS: u64 = 2
 
@@ -16,6 +17,8 @@ pub struct McpServerStatus {
     pub state: McpServerState
     pub error: str
     pub tool_count: u64
+    pub tools: Vec<str>
+    pub uses_oauth: bool
     pub has_resources: bool
     pub exposure: McpExposure
     pub scope: McpScope
@@ -75,11 +78,15 @@ priv struct ActiveCall {
     items: std.bytes.Bytes = std.bytes.Bytes.new()
     errors: std.bytes.Bytes = std.bytes.Bytes.new()
     cursors: Vec<str> = []
+    secrets: Vec<str> = []
+    is_signed_in: bool = false
 }
 
 /// The MCP servers of one session. It owns child processes, so it must end in `McpManager.shutdown`.
 pub struct McpManager {
     priv cwd: str
+    priv credentials_dir: str = ""
+    priv renewal_program: str = ""
     priv connections: Vec<Connection>
     priv names: Vec<Vec<str>> = []
     priv owners: Map<str, str> = Map.new()
@@ -119,7 +126,10 @@ pub fn McpManager.update_config(mut manager: McpManager, config: McpConfig) {
         if index < known {
             connection_configure(mut manager.connections[index], server)
         } else {
-            manager.connections.push_linear(connection_new(server))
+            let added = connection_new(server)
+            added.credentials_dir = manager.credentials_dir.clone()
+            added.renewal_program = manager.renewal_program.clone()
+            manager.connections.push_linear(move added)
             manager.names.push([])
             connection_start(mut manager.connections[manager.connections.len_linear() - 1])
         }
@@ -183,6 +193,8 @@ pub fn McpManager.statuses(manager: McpManager) -> Vec<McpServerStatus> {
             state: c.state,
             error: clean_text(c.error),
             tool_count: c.tools.len(),
+            tools: [clean_text(tool.name) for tool in c.tools],
+            uses_oauth: c.config.uses_oauth(),
             has_resources: c.has_resources,
             exposure: c.config.exposure,
             scope: c.config.scope,
@@ -424,7 +436,8 @@ pub fn McpManager.start_ping(mut manager: McpManager, server: str) -> Result<u64
 }
 
 priv fn finish_call(mut call: ActiveCall, server: str, text: str, is_error: bool) {
-    let shown = clean_text(text)
+    let cleaned = clean_text(text)
+    let shown = if is_error || call.is_signed_in { hide_forms(cleaned, call.secrets) } else { cleaned }
     let limited = limit_text(shown)
     call.result = .Some(McpCallResult {
         server: if call.all_servers { "" } else { server.clone() },
@@ -474,7 +487,7 @@ priv fn call_failed(mut call: ActiveCall, server: str, message: str, now_ns: u64
         return
     }
     if !call.errors.is_empty() { call.errors.push_byte(',') }
-    call.errors.push_str("{\"server\":${json_quote(server)},\"error\":${json_quote(message)}}")
+    call.errors.push_str("{\"server\":${json_quote(server)},\"error\":${json_quote(hide_forms(clean_text(message), call.secrets))}}")
     next_listing_server(mut call, server, now_ns)
 }
 
@@ -590,6 +603,10 @@ priv fn deliver_completions(mut manager: McpManager, now_ns: u64) {
                     break
                 }
                 call.request_id = 0
+                call.is_signed_in = call.is_signed_in || connection_sends_tokens(manager.connections[i])
+                for secret in manager.connections[i].secrets {
+                    if !call.secrets.contains(secret) { call.secrets.push(secret.clone()) }
+                }
                 if completion.failure is .Some(failure) {
                     call_request_failed(mut call, mut manager.connections[i], failure, now_ns)
                 } else {
@@ -601,7 +618,7 @@ priv fn deliver_completions(mut manager: McpManager, now_ns: u64) {
     }
 }
 
-priv fn pump_once(mut manager: McpManager) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+priv fn pump_once(mut manager: McpManager) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
     let now_ns = std.sys.Clock.now()
     let progressed = false
     for i in 0..manager.connections.len_linear() {
@@ -623,7 +640,7 @@ priv fn pump_once(mut manager: McpManager) -> bool needs { std.sys.Process, std.
 }
 
 /// Moves every connection and call forward, waiting at most `max_wait_ms` (capped at 100) for something to happen.
-pub fn McpManager.pump(mut manager: McpManager, max_wait_ms: u64) needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+pub fn McpManager.pump(mut manager: McpManager, max_wait_ms: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
     let deadline_ns = std.sys.Clock.now() + std.num.min(max_wait_ms, MAX_POLL_WAIT_MS) * NANOS_PER_MILLI
     for _round in 0..MAX_PUMP_ROUNDS {
         if pump_once(mut manager) || std.sys.Clock.now() >= deadline_ns { return }
@@ -639,7 +656,7 @@ priv fn call_index(manager: McpManager, call_id: u64) -> Option<u64> {
 }
 
 /// Pumps for at most `max_wait_ms` (capped at 100) and reports a call. `Done` is delivered once.
-pub fn McpManager.poll(mut manager: McpManager, call_id: u64, max_wait_ms: u64) -> McpCallPoll needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+pub fn McpManager.poll(mut manager: McpManager, call_id: u64, max_wait_ms: u64) -> McpCallPoll needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
     let .Some(index) = call_index(manager, call_id) else { return McpCallPoll.Unknown }
     if manager.calls[index].result is .None { manager.pump(max_wait_ms) }
     if manager.calls[index].result is .None { return McpCallPoll.Running { progress: manager.calls[index].progress.clone() } }
@@ -651,7 +668,7 @@ pub fn McpManager.poll(mut manager: McpManager, call_id: u64, max_wait_ms: u64) 
 }
 
 /// Gives up on a call and tells the server. Its id is unknown afterwards.
-pub fn McpManager.cancel(mut manager: McpManager, call_id: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+pub fn McpManager.cancel(mut manager: McpManager, call_id: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
     let .Some(index) = call_index(manager, call_id) else { return false }
     let request_id = manager.calls[index].request_id
     let server = manager.calls[index].server_index
@@ -673,7 +690,8 @@ pub fn McpManager.process_ids(manager: McpManager) -> Vec<u64> {
 }
 
 /// Ends every session and process. Takes at most about three seconds, then kills what is left.
-pub fn McpManager.shutdown(move manager: McpManager) needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+pub fn McpManager.shutdown(move manager: McpManager) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    for i in 0..manager.connections.len_linear() { connection_settle_tokens(mut manager.connections[i]) }
     let deadline_ns = std.sys.Clock.now() + SHUTDOWN_LIMIT_NS
     for i in 0..manager.connections.len_linear() {
         connection_stop(mut manager.connections[i], McpServerState.Disabled, link_failure("MCP is shutting down"))

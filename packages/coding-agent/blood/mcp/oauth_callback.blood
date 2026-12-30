@@ -1,0 +1,184 @@
+namespace pi_agent_mcp
+
+priv const CALLBACK_HOST: str = "127.0.0.1"
+priv const CALLBACK_PATH: str = "/callback"
+priv const CALLBACK_BACKLOG: i32 = 8
+priv const SUCCESS_TITLE: str = "Authentication successful"
+priv const FAILURE_TITLE: str = "Authentication failed"
+priv const SUCCESS_MESSAGE: str = "Signed in to the MCP server. You may now close this page."
+
+/// The loopback address that a sign-in returns to.
+priv struct LoopbackAddress {
+    host: str
+    port: u16
+    path: str
+    /// The exact redirect address when its port is fixed.
+    fixed: str
+}
+
+priv struct CallbackServer {
+    listener: Option<std.os.Fd>
+    peers: Vec<pi_agent_login.CallbackPeer>
+    redirect_url: str = ""
+}
+
+priv struct AuthorizationResponse {
+    code: str
+    state: str
+    iss: Option<str> = .None
+}
+
+priv enum CallbackStep {
+    Waiting,
+    Answered { response: AuthorizationResponse },
+    Refused { message: str },
+}
+
+priv fn loopback_address(settings: McpOAuthConfig) -> LoopbackAddress {
+    let address = LoopbackAddress { host: CALLBACK_HOST, port: settings.callback_port, path: CALLBACK_PATH, fixed: "" }
+    if parsed_url(settings.callback_url) is .Some(url) {
+        address.host = url.host.clone()
+        address.path = url.path.clone()
+        if url.port is .Some(port) {
+            address.port = port
+            address.fixed = settings.callback_url.clone()
+            return address
+        }
+    }
+    if address.port != 0 { address.fixed = redirect_address(address, address.port) }
+    address
+}
+
+priv fn redirect_address(address: LoopbackAddress, port: u16) -> str { "http://${address.host}:$port${address.path}" }
+
+priv fn callback_listen(address: LoopbackAddress, port: u16) -> CallbackServer needs { std.sys.Net } fails { OAuthProblem } {
+    let socket = if address.host == "[::1]" { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+    let fd = std.sys.Net.listen(socket, std.sys.ListenOptions { backlog: CALLBACK_BACKLOG }) catch {
+        std.sys.IoError { kind, .. } => fail oauth_problem("Could not listen for the sign-in on ${address.host}:$port: ${kind.message()}"),
+    }
+    let bound = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    if bound == 0 {
+        std.sys.Net.close_quiet(move fd)
+        fail oauth_problem("Could not listen for the sign-in on ${address.host}:$port")
+    }
+    CallbackServer {
+        listener: .Some(move fd),
+        peers: Vec.new_linear(),
+        redirect_url: if address.fixed.is_empty() { redirect_address(address, bound) } else { address.fixed.clone() },
+    }
+}
+
+priv fn callback_server_none() -> CallbackServer { CallbackServer { listener: .None, peers: Vec.new_linear() } }
+
+priv fn callback_close_listener(move listener: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move listener {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+priv fn callback_close(mut server: CallbackServer) needs { std.sys.Net } {
+    callback_close_listener(move std.mem.replace<Option<std.os.Fd>>(mut server.listener, Option.None))
+    pi_agent_login.close_callback_peers(mut server.peers)
+}
+
+priv fn callback_release(move server: CallbackServer) needs { std.sys.Net } {
+    let CallbackServer { listener, peers, .. } = move server
+    callback_close_listener(move listener)
+    Vec.drain_with(move peers) { move peer => pi_agent_login.close_peer(move peer) }
+}
+
+priv fn html_text(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn callback_reply(status_line: str, title: str, message: str, details: str) -> std.bytes.Bytes {
+    let note = if details.is_empty() { "" } else { "<pre>${html_text(details)}</pre>" }
+    let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>$title</title><style>:root{color-scheme:light dark}body{font-family:system-ui,sans-serif;text-align:center;margin:20vh 24px}pre{white-space:pre-wrap}</style></head><body><h1>$title</h1><p>${html_text(message)}</p>$note</body></html>"
+    let reply = std.bytes.Bytes.new()
+    reply.push_str("HTTP/1.1 $status_line\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n$html")
+    reply
+}
+
+priv fn query_value(query: str, name: str) -> Option<str> {
+    try { .Some(std.url.query_param(query, name)?) } catch { std.NotFound { .. } => .None, std.Malformed { .. } => .None }
+}
+
+/// Reads a sign-in's answer out of a query. `Err` holds what the authorization server or the address got wrong.
+priv fn read_authorization_response(query: str, state: str, missing_code: str) -> Result<AuthorizationResponse, str> {
+    let error = query_value(query, "error") ?? ""
+    if !error.is_empty() { return .Err(clean_text(query_value(query, "error_description") ?? error)) }
+    let code = query_value(query, "code") ?? ""
+    if code.is_empty() { return .Err(missing_code.clone()) }
+    let iss = query_value(query, "iss")
+    .Ok(AuthorizationResponse { code, state: state.clone(), iss: if (iss ?? "").is_empty() { .None } else { iss } })
+}
+
+priv fn answer_callback(peer: pi_agent_login.CallbackPeer, end: u64, paths: Vec<str>, path: str, state: str) -> CallbackStep needs { std.sys.Net } {
+    let bytes: [u8] = peer.received.view_of()
+    let head = http.parse_head(bytes, end) catch {
+        http.Rejected { .. } => {
+            pi_agent_login.answer_peer(peer.fd, callback_reply("400 Bad Request", FAILURE_TITLE, "Bad request", ""))
+            return .Waiting
+        },
+    }
+    let requested = http.path(bytes, head)
+    if !paths.contains(requested) {
+        pi_agent_login.answer_peer(peer.fd, callback_reply("404 Not Found", FAILURE_TITLE, "Not found", ""))
+        return .Waiting
+    }
+    let query = http.query_text(bytes, head)
+    if state.is_empty() || !std.crypto.ct_eq(query_value(query, "state") ?? "", state) {
+        pi_agent_login.answer_peer(peer.fd, callback_reply("400 Bad Request", FAILURE_TITLE, "Invalid or expired OAuth state", ""))
+        return .Waiting
+    }
+    if requested != path {
+        pi_agent_login.answer_peer(peer.fd, callback_reply("400 Bad Request", FAILURE_TITLE, "Unexpected redirect URI", ""))
+        return .Refused("The authorization response arrived on another redirect URI")
+    }
+    match read_authorization_response(query, state, "OAuth callback did not include an authorization code") {
+        .Ok(response) => {
+            pi_agent_login.answer_peer(peer.fd, callback_reply("200 OK", SUCCESS_TITLE, SUCCESS_MESSAGE, ""))
+            .Answered(response.clone())
+        },
+        .Err(message) => {
+            pi_agent_login.answer_peer(peer.fd, callback_reply("200 OK", FAILURE_TITLE, "Authorization failed. You may close this window.", message))
+            .Refused(message)
+        },
+    }
+}
+
+/// Serves the browser. Only a request with the sign-in's own `state` can end the wait.
+priv fn callback_pump(mut server: CallbackServer, paths: Vec<str>, path: str, state: str) -> CallbackStep needs { std.sys.Net, std.sys.Clock } {
+    match server.listener {
+        .Some(listener) => pi_agent_login.accept_callback_peers(listener, mut server.peers),
+        .None => { return .Waiting },
+    }
+    let step = CallbackStep.Waiting
+    pi_agent_login.serve_callback_peers(mut server.peers) { peer, end =>
+        if step is .Waiting { step = answer_callback(peer, end, paths, path, state) }
+    }
+    step
+}
+
+/// The answer in an address that the user copied out of the browser.
+priv fn read_pasted_redirect(input: str, redirect_url: str, state: str) -> AuthorizationResponse fails { OAuthProblem } {
+    let .Some(url) = parsed_url(input.trim()) else { fail oauth_problem("Expected the full redirect URL from the browser address bar") }
+    let .Some(expected) = parsed_url(redirect_url) else { fail oauth_problem("The redirect URL does not match this sign-in's redirect URI") }
+    if url.origin() != expected.origin() || url.path != expected.path { fail oauth_problem("The redirect URL does not match this sign-in's redirect URI") }
+    let query = url.query ?? ""
+    let answer = read_authorization_response(query, state, "The redirect URL does not contain an authorization code")
+    let is_refusal = !(query_value(query, "error") ?? "").is_empty()
+    if !is_refusal && (state.is_empty() || !std.crypto.ct_eq(query_value(query, "state") ?? "", state)) {
+        fail oauth_problem("The redirect URL belongs to a different sign-in")
+    }
+    match answer {
+        .Ok(response) => response.clone(),
+        .Err(message) => fail oauth_problem(message),
+    }
+}

@@ -1,0 +1,477 @@
+namespace pi_agent_search
+
+priv const NO_MATCHES: str = "No matches found"
+/// Enough bytes of a line to fill `LINE_UNITS_MAX`, also when each unit takes three bytes.
+priv const SHOWN_LINE_BYTES: u64 = 2_048
+priv const PROBLEMS_MAX: u64 = 100
+priv const SEARCHERS_MAX: u64 = 8
+/// Cores that a search leaves to the app and the rest of the computer.
+priv const CORES_SPARED: u64 = 2
+/// How many files per searching task are under way or wait for their turn in the results.
+priv const FILES_PER_SEARCHER: u64 = 32
+/// How many files a task takes at once, after the first files of a folder.
+priv const BATCH_FILES: u64 = 8
+/// How long the walk waits for a result before it looks whether the search was cancelled.
+priv const RESULT_WAIT_NS: u64 = 5_000_000
+
+/// What a running search has found, kept as pi keeps the events of ripgrep.
+priv struct GrepResult {
+    limit: u64
+    context: u64
+    lines: Vec<str> = []
+    output_bytes: u64 = 0
+    output_lines: u64 = 0
+    matches: u64 = 0
+    /// The last line that belongs to the last allowed match, in `last_file`.
+    last_line: u64 = 0
+    last_file: u64 = 0
+    is_limit_passed: bool = false
+    has_cut_line: bool = false
+    is_done: bool = false
+    problems: Vec<str> = []
+    /// Lines that were not searched, because a look at them would take too long.
+    skipped: Vec<str> = []
+}
+
+priv struct SearchedFile {
+    number: u64
+    shown_path: str
+    /// The path as ripgrep names it in its errors.
+    given_path: str
+    path: str
+    binary: BinaryFiles
+}
+
+/// Searches file contents as pi's grep tool does with ripgrep.
+pub fn run_grep(request: GrepRequest, folders: SearchFolders, stop: std.sync.Atomic<bool>) -> SearchOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let path = match grep_place(request.path, folders) {
+        Result.Ok(found) => found,
+        Result.Err(message) => return search_error(message),
+    }
+    if is_stopped(stop) { return search_error(ABORTED) }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => return search_error(if kind is .NotFound { "Path not found: $path" } else { "Could not check $path: ${system_error_text(kind, "stat", path)}" }),
+    }
+    let glob = without_dot_folder(request.glob)
+    if glob_problem(glob) is .Some(problem) { return search_error(problem) }
+    let pattern = LinePattern.compile(request.pattern, request.literal, request.ignore_case) catch {
+        PatternError { message } => return search_error(message),
+    }
+    let result = GrepResult { limit: request.limit, context: request.context }
+    if stat.kind is .Dir {
+        search_folder(FolderFiles.new(path, glob, folders), pattern, mut result, stop)
+    } else {
+        let reader = FileReader.new(pattern)
+        reader.search_file(SearchedFile { number: 1, shown_path: std.path.file_name(path) ?? path.clone(), given_path: path.clone(), path: path.clone(), binary: BinaryFiles.ReadNulAsNewline }, pattern, mut result, stop)
+    }
+    if is_stopped(stop) { return search_error(ABORTED) }
+    result.outcome()
+}
+
+priv fn grep_place(typed: str, folders: SearchFolders) -> Result<str, str> needs { std.sys.Fs } {
+    let candidates = read_candidates(if typed.is_empty() { "." } else { typed }, folders.cwd, folders.home_dir) catch {
+        PlaceError { message } => return Result.Err(message),
+    }
+    match find_existing(candidates) {
+        .Unchecked { candidate } => Result.Ok(candidate.absolute_path.clone()),
+        .Found { candidate, .. } => Result.Ok(candidate.absolute_path.clone()),
+        .Missing { candidate } => Result.Err("Path not found: ${candidate.absolute_path}"),
+        .Failed { candidate, kind } => Result.Err(lookup_failure(candidate, kind)),
+    }
+}
+
+/// The glob without the `./` at its start, which ripgrep never matches.
+priv fn without_dot_folder(glob: str) -> str {
+    let sign = if glob.starts_with("!") { "!" } else { "" }
+    let rest = glob[sign.len()..].clone()
+    while rest.starts_with("./") { rest = rest[2..].clone() }
+    "$sign$rest"
+}
+
+/// A place in the results: a file to search, or the message about a folder that could not be read.
+priv enum FolderItem { File { file: SearchedFile }, Problem { text: str } }
+
+/// The files of a folder in the order in which their matches are shown.
+priv struct FolderFiles {
+    root: str
+    walker: walk.Walk
+    globs: Vec<walk.Glob>
+    queued: std.VecDeque<FolderItem> = std.VecDeque.new<FolderItem>()
+    /// How many items were queued so far. Each file has its place among them as its number.
+    count: u64 = 0
+    known_errors: u64 = 0
+    is_walked: bool = false
+}
+
+priv fn FolderFiles.new(path: str, glob: str, folders: SearchFolders) -> FolderFiles needs { std.sys.Fs } {
+    let options = walk.Options.new([path.clone()])
+    options.hidden = true
+    options.enter_git = true
+    options.global_ignore = walk.resolve_global_ignore(folders.home_dir, folders.config_dir)
+    let globs: Vec<walk.Glob> = []
+    if !glob.is_empty() {
+        globs.push(walk.Glob.parse(glob))
+        let turned = walk.Glob.parse(glob)
+        turned.negated = !turned.negated
+        if !turned.pattern.is_empty() { options.excludes = [turned] }
+    }
+    FolderFiles { root: path.clone(), walker: walk.Walk.new(options), globs }
+}
+
+/// Walks on until `count` items are queued or the folder ends.
+priv fn FolderFiles.fill(mut files: FolderFiles, count: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Fs } {
+    while !files.is_walked && files.queued.len() < count && !is_stopped(stop) {
+        let next = files.walker.next()
+        while files.known_errors < files.walker.errors.len() {
+            if folder_problem(files.walker.errors[files.known_errors], files.root) is .Some(text) {
+                files.queued.push_back(FolderItem.Problem { text: text.clone() })
+                files.count += 1
+            }
+            files.known_errors += 1
+        }
+        match next {
+            Option.Some(entry) => if entry.kind is .File && walk.allowed(files.globs, entry.rel, walk.EntryKind.File) {
+                files.queued.push_back(FolderItem.File { file: SearchedFile { number: files.count, shown_path: entry.rel.clone(), given_path: "./${entry.rel}", path: entry.path.clone(), binary: BinaryFiles.Leave } })
+                files.count += 1
+            },
+            Option.None => files.is_walked = true,
+        }
+    }
+}
+
+priv struct FoundInFile {
+    number: u64
+    result: GrepResult
+}
+
+priv struct FileBatch { files: Vec<SearchedFile> }
+
+priv struct FoundBatch { results: Vec<FoundInFile> }
+
+/// Searches the files of a folder on several tasks. The results are the same as those of one task.
+priv fn search_folder(move files: FolderFiles, pattern: LinePattern, mut result: GrepResult, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let searchers = std.num.clamp<u64>(std.tasks.Tasks.width().saturating_sub(CORES_SPARED), 1, SEARCHERS_MAX)
+    files.fill(searchers + 1, stop)
+    searchers = std.num.min(searchers, files.queued.len())
+    let reader = FileReader.new(pattern)
+    if searchers <= 1 {
+        while !result.is_done && !is_stopped(stop) && files.queued.pop_front() is .Some(item) {
+            match item {
+                .File { file } => reader.search_file(file, pattern, mut result, stop),
+                .Problem { text } => result.add_problem(text),
+            }
+        }
+        return
+    }
+    let window = searchers * FILES_PER_SEARCHER
+    let jobs = std.sync.Channel.new<FileBatch>(window)
+    let done = std.sync.Channel.new<FoundBatch>(window)
+    let halt = std.sync.Atomic.new(false)
+    let limit = result.limit
+    let context = result.context
+    scope {
+        let searching = fork { std.tasks.run_workers<()>(searchers, |_index: u64| -> () { search_queued(jobs, done, pattern, limit, context, halt) }) }
+        merge_in_order(mut files, window, jobs, done, mut reader, pattern, mut result, stop)
+        halt.store(true, .Relaxed)
+        std.sync.Channel.close(jobs)
+        let _ = std.tasks.Task.join_ok(move searching)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+/// Searches one batch of files after the other, each file with a result of its own.
+priv fn search_queued(jobs: std.sync.Channel<FileBatch>, done: std.sync.Channel<FoundBatch>, pattern: LinePattern, limit: u64, context: u64, halt: std.sync.Atomic<bool>) needs { std.sys.Fs } {
+    let reader = FileReader.new(pattern)
+    while !is_stopped(halt) {
+        let batch = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let results: Vec<FoundInFile> = []
+        for file in batch.files {
+            let result = GrepResult { limit, context }
+            reader.search_file(file, pattern, mut result, halt)
+            results.push(FoundInFile { number: file.number, result })
+        }
+        let _ = done.send(FoundBatch { results })
+    }
+}
+
+/// Hands out files and takes their results in the order of the walk. At most `window` files are under way or wait, which
+/// is also the room in both channels, so that no send ever waits.
+priv fn merge_in_order(mut files: FolderFiles, window: u64, jobs: std.sync.Channel<FileBatch>, done: std.sync.Channel<FoundBatch>, mut reader: FileReader, pattern: LinePattern, mut result: GrepResult, stop: std.sync.Atomic<bool>) needs { std.sys.Fs } {
+    let waiting = std.VecDeque.new<FolderItem>()
+    let arrived: Vec<Option<GrepResult>> = [Option.None for _ in 0..window]
+    let merged: u64 = 0
+    while !result.is_done && !is_stopped(stop) {
+        let batch_files = if merged + waiting.len() < window { 1 } else { BATCH_FILES }
+        let has_room = waiting.len() + batch_files <= window
+        if has_room { files.fill(batch_files, stop) }
+        if has_room && !files.queued.is_empty() {
+            let batch = FileBatch { files: [] }
+            for _ in 0..batch_files {
+                let .Some(item) = files.queued.pop_front() else { break }
+                if item is .File { file } { batch.files.push(file.clone()) }
+                waiting.push_back(item)
+            }
+            if !batch.files.is_empty() { let _ = jobs.send(batch) }
+        } else if waiting.is_empty() {
+            return
+        } else if waiting.front() is .Some(next) && next is .File { .. } && arrived[merged % window].is_none() {
+            if done.recv_timeout(RESULT_WAIT_NS) is .Ok(batch) { keep_arrived(mut arrived, batch) }
+        }
+        while done.try_recv() is .Ok(batch) { keep_arrived(mut arrived, batch) }
+        let is_ready = true
+        while is_ready && !result.is_done && !is_stopped(stop) {
+            is_ready = match waiting.front() {
+                Option.Some(next) => next is .Problem { .. } || arrived[merged % window].is_some(),
+                Option.None => false,
+            }
+            if is_ready && waiting.pop_front() is .Some(next) {
+                match next {
+                    .File { file } => if std.mem.take(mut arrived[merged % window]) is .Some(found) { result.take_file(file, found, mut reader, pattern, stop) },
+                    .Problem { text } => result.add_problem(text),
+                }
+                merged += 1
+            }
+        }
+    }
+}
+
+priv fn keep_arrived(mut arrived: Vec<Option<GrepResult>>, batch: FoundBatch) {
+    for found in batch.results { arrived[found.number % arrived.len()] = Option.Some(found.result.clone()) }
+}
+
+/// Adds what was found in the next file. A file that reaches the limit is searched again, this time with the matches
+/// before it counted: that ends soon, because the search ends there.
+priv fn GrepResult.take_file(mut result: GrepResult, file: SearchedFile, found: GrepResult, mut reader: FileReader, pattern: LinePattern, stop: std.sync.Atomic<bool>) needs { std.sys.Fs } {
+    if found.matches > 0 && result.matches + found.matches >= result.limit {
+        reader.search_file(file, pattern, mut result, stop)
+        return
+    }
+    let bytes = result.output_bytes
+    for line in found.lines {
+        if bytes > RESULT_BYTES_MAX + 1 { break }
+        bytes += line.len() + 1
+        result.lines.push(line.clone())
+    }
+    result.output_bytes += found.output_bytes
+    result.output_lines += found.output_lines
+    result.matches += found.matches
+    result.has_cut_line = result.has_cut_line || found.has_cut_line
+    for text in found.problems { result.add_problem(text) }
+    for text in found.skipped { result.add_skipped(text) }
+}
+
+/// ripgrep's message for a folder that could not be read. An ignore file that could not be read changes nothing.
+priv fn folder_problem(path: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    let _ = std.sys.Fs.list(path) catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotDir { Option.None } else { Option.Some("rg: ${if path == root { "." } else { "./${std.path.relative(root, path)}" }}: ${rust_error_text(kind)}") },
+    }
+    Option.None
+}
+
+priv fn GrepResult.add_problem(mut result: GrepResult, text: str) {
+    if result.problems.len() < PROBLEMS_MAX { result.problems.push(text.clone()) }
+}
+
+priv fn GrepResult.add_skipped(mut result: GrepResult, text: str) {
+    if result.skipped.len() < PROBLEMS_MAX { result.skipped.push(text.clone()) }
+}
+
+priv fn skipped_line(file: SearchedFile, line_number: u64) -> str {
+    "${file.shown_path}: line $line_number is too long for a pattern of this size and was not searched"
+}
+
+/// An error of the operating system as programs in Rust word it.
+priv fn rust_error_text(kind: std.sys.IoKind) -> str {
+    let code = match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Other { code } => code,
+        _ => return kind.message(),
+    }
+    "${(std.os.Errno { code }).message()} (os error $code)"
+}
+
+/// What one task reuses from file to file.
+priv struct FileReader {
+    window: FileWindow
+    scratch: regex.Scratch
+}
+
+priv fn FileReader.new(pattern: LinePattern) -> FileReader { FileReader { window: FileWindow.new(BinaryFiles.Leave), scratch: pattern.scratch() } }
+
+priv fn FileReader.search_file(mut reader: FileReader, file: SearchedFile, pattern: LinePattern, mut result: GrepResult, stop: std.sync.Atomic<bool>) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(file.path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => {
+            result.add_problem("rg: ${file.given_path}: ${rust_error_text(kind)}")
+            return
+        },
+    }
+    reader.search_open_file(fd, file, pattern, mut result, stop) catch {
+        std.sys.IoError { kind, .. } => result.add_problem("rg: ${file.given_path}: ${rust_error_text(kind)}"),
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn FileReader.search_open_file(mut reader: FileReader, fd: std.os.Fd, file: SearchedFile, pattern: LinePattern, mut result: GrepResult, stop: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    reader.window.reuse(file.binary)
+    let dropped: u64 = 0
+    let kept: u64 = 0
+    let first_line: u64 = 1
+    let after_left: u64 = 0
+    while !result.is_done && !is_stopped(stop) {
+        match reader.window.advance(fd, dropped, stop)? {
+            .End => return,
+            .TooLong => {
+                first_line += std.bytes.count_byte(reader.window.bytes.view_of()[0..kept], '\n')
+                result.add_skipped("${file.shown_path}: line $first_line is longer than ${format_size(WINDOW_BYTES_MAX)} and was not searched")
+                reader.window.skip_line(fd, stop)?
+                first_line += 1
+                after_left = after_left.saturating_sub(1)
+                dropped = 0
+                kept = 0
+                continue
+            },
+            .Lines => (),
+        }
+        if is_stopped(stop) { return }
+        let lines: [u8] = reader.window.bytes.view_of()[0..reader.window.lines_end]
+        let shown_end: u64 = 0
+        let counted: u64 = 0
+        let line_number = first_line
+        let at = kept
+        while at < lines.len && !result.is_done && !is_stopped(stop) {
+            let skipped: Vec<u64> = []
+            let start = pattern.next_line(lines, at, mut reader.scratch, mut skipped, stop)
+            for place in skipped { result.add_skipped(skipped_line(file, line_number + std.bytes.count_byte(lines[counted..place], '\n'))) }
+            let end = line_end(lines, start)
+            let next = shown_end
+            while after_left > 0 && shown_end < start {
+                next = line_end(lines, shown_end)
+                line_number += std.bytes.count_byte(lines[counted..shown_end], '\n')
+                counted = shown_end
+                result.add_line(file, line_number, lines[shown_end..next], false)
+                shown_end = next
+                after_left -= 1
+            }
+            if start < lines.len {
+                shown_end = std.num.max(shown_end, preceding(lines[0..start], result.context))
+                while shown_end < end {
+                    next = line_end(lines, shown_end)
+                    line_number += std.bytes.count_byte(lines[counted..shown_end], '\n')
+                    counted = shown_end
+                    result.add_line(file, line_number, lines[shown_end..next], shown_end == start)
+                    shown_end = next
+                }
+                after_left = result.context
+            }
+            at = end
+        }
+        if reader.window.is_last() { return }
+        dropped = std.num.max(preceding(lines, result.context), shown_end)
+        kept = lines.len - dropped
+        first_line = line_number + std.bytes.count_byte(lines[counted..dropped], '\n')
+    }
+}
+
+/// The start of the next line that matches at or after `from`, or the end of `lines`. Lines that are too long to be looked
+/// at are left out and noted in `skipped`.
+priv fn LinePattern.next_line(pattern: LinePattern, lines: [u8], from: u64, mut scratch: regex.Scratch, mut skipped: Vec<u64>, stop: std.sync.Atomic<bool>) -> u64 {
+    let at = from
+    while at < lines.len && !is_stopped(stop) {
+        let place = pattern.next_place(lines, at)
+        if place >= lines.len { break }
+        let start = line_start(lines, at, place)
+        let end = line_end(lines, start)
+        match pattern.look(trimmed_newline(lines[start..end]), mut scratch, stop) {
+            .Match => return start,
+            .Other => (),
+            .TooCostly => skipped.push(start),
+        }
+        at = end
+    }
+    lines.len
+}
+
+/// The start of the line that holds `place`, not before `from`, which is the start of a line.
+priv fn line_start(lines: [u8], from: u64, place: u64) -> u64 {
+    if std.bytes.rfind_byte(lines[from..place], '\n') is .Some(newline) { from + newline + 1 } else { from }
+}
+
+/// The end of the line that starts at `start`, with its newline.
+priv fn line_end(lines: [u8], start: u64) -> u64 {
+    std.num.min(std.bytes.find_byte(lines, start, lines.len, '\n') + 1, lines.len)
+}
+
+priv fn trimmed_newline(line: [u8]) -> [u8] {
+    if line.len > 0 && line[line.len - 1] == '\n' { line[0..line.len - 1] } else { line }
+}
+
+/// The start of the last `count` lines of `lines`.
+priv fn preceding(lines: [u8], count: u64) -> u64 {
+    let start = lines.len
+    let left = count
+    while left > 0 && start > 0 {
+        start = if std.bytes.rfind_byte(lines[0..start - 1], '\n') is .Some(newline) { newline + 1 } else { 0 }
+        left -= 1
+    }
+    start
+}
+
+/// Takes a line that matches or surrounds a match, in the order ripgrep reports them.
+priv fn GrepResult.add_line(mut result: GrepResult, file: SearchedFile, line_number: u64, line: [u8], is_match: bool) {
+    if result.is_done { return }
+    if result.matches < result.limit {
+        result.push_line(file, line_number, line, is_match)
+        if !is_match { return }
+        result.matches += 1
+        result.last_file = file.number
+        result.last_line = line_number.saturating_add(result.context)
+        return
+    }
+    let belongs = file.number == result.last_file && line_number <= result.last_line
+    if belongs { result.push_line(file, line_number, line, false) }
+    result.is_limit_passed = result.is_limit_passed || is_match
+    result.is_done = result.is_limit_passed && !(belongs && line_number < result.last_line)
+}
+
+priv fn GrepResult.push_line(mut result: GrepResult, file: SearchedFile, line_number: u64, line: [u8], is_match: bool) {
+    let bytes = trimmed_newline(line)
+    if bytes.len > 0 && bytes[bytes.len - 1] == '\r' { bytes = bytes[0..bytes.len - 1] }
+    let short = truncate_line(std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len, SHOWN_LINE_BYTES)]), LINE_UNITS_MAX)
+    result.has_cut_line = result.has_cut_line || short.was_truncated
+    let sign = if is_match { ":" } else { "-" }
+    let shown = "${file.shown_path}$sign$line_number$sign ${short.text}"
+    result.output_bytes += shown.len() + 1
+    result.output_lines += 1
+    if result.output_bytes - shown.len() - 1 <= RESULT_BYTES_MAX + 1 { result.lines.push(shown) }
+}
+
+priv fn GrepResult.outcome(result: GrepResult) -> SearchOutcome {
+    if !result.is_done && !result.problems.is_empty() { return search_error(std.text.join(result.problems, "\n")) }
+    if result.matches == 0 && !result.skipped.is_empty() { return search_error(std.text.join(result.skipped, "\n")) }
+    if result.matches == 0 { return SearchOutcome { output: NO_MATCHES } }
+    let truncation = truncate_head(std.text.join(result.lines, "\n"), LINES_UNLIMITED, RESULT_BYTES_MAX)
+    truncation.total_lines = result.output_lines
+    truncation.total_bytes = result.output_bytes - 1
+    let notices: Vec<str> = []
+    let details: Vec<str> = []
+    if result.is_limit_passed {
+        notices.push("${result.limit} matches limit reached. Use limit=${result.limit * 2} for more, or refine pattern")
+        details.push("\"matchLimitReached\":${result.limit}")
+    }
+    if truncation.is_truncated() {
+        notices.push("${format_size(RESULT_BYTES_MAX)} limit reached")
+        details.push("\"truncation\":${truncation.to_json()}")
+    }
+    if result.has_cut_line {
+        notices.push("Some lines truncated to $LINE_UNITS_MAX chars. Use read tool to see full lines")
+        details.push("\"linesTruncated\":true")
+    }
+    for text in result.skipped { notices.push(text.clone()) }
+    let output = truncation.content.clone()
+    if !notices.is_empty() { output.push("\n\n[${std.text.join(notices, ". ")}]") }
+    SearchOutcome { output, details_json: if details.is_empty() { "" } else { "{${std.text.join(details, ",")}}" } }
+}

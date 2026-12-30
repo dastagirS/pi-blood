@@ -1,0 +1,189 @@
+namespace pi_coding_core
+
+/// A tool as a session file declares it. `json` is the whole declaration.
+@derive(Eq)
+pub struct DeclaredTool {
+    pub name: str
+    pub json: str
+}
+
+/// A named part of the system prompt. Without a text the part is taken away.
+@derive(Eq)
+pub struct SectionChange {
+    pub name: str
+    pub text: Option<str>
+}
+
+/// What changed in the system prompt and the tools at one place of the conversation. Requests never carry it.
+@derive(Eq)
+pub struct SystemEntry {
+    pub id: u64 = 0
+    pub at_ms: u64 = 0
+    /// How many messages and compactions stand before it.
+    pub message_count: u64 = 0
+    pub compaction_count: u64 = 0
+    pub content: str = ""
+    pub sections: Vec<SectionChange> = Vec.new<SectionChange>()
+    pub added: Vec<DeclaredTool> = Vec.new<DeclaredTool>()
+    pub removed: Vec<str> = Vec.new<str>()
+}
+
+/// The prompt and the tools after every change so far.
+pub struct SystemState {
+    pub at_ms: Option<u64> = Option.None
+    pub content: str = ""
+    pub sections: Vec<SectionChange> = Vec.new<SectionChange>()
+    pub tools: Vec<DeclaredTool> = Vec.new<DeclaredTool>()
+}
+
+pub fn declared_tool(spec: view pi_provider.ProviderToolSpec) -> DeclaredTool {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, spec.name)
+    pi_push_str(mut out, "description", spec.description)
+    let parameters = std.json.Value.parse(spec.parameters_json) ?? std.json.Value.Null
+    out.push_str(",\"parameters\":")
+    out.push_str(if parameters.is_object() { parameters.encode() } else { "{}" })
+    if !spec.sampling_json.is_empty() {
+        out.push_str(",\"constrainedSampling\":")
+        out.push_str(spec.sampling_json)
+    }
+    out.push_byte('}')
+    let json = out.into_str_lossy()
+    let value = std.json.Value.parse(json) ?? std.json.Value.Null
+    DeclaredTool { name: spec.name.clone(), json: if value.is_object() { value.encode() } else { json } }
+}
+
+pub fn SystemState.apply(mut state: SystemState, entry: view SystemEntry) {
+    if state.at_ms.is_none() { state.at_ms = Option.Some(entry.at_ms) }
+    if !entry.content.is_empty() {
+        if !state.content.is_empty() { state.content.push("\n\n") }
+        state.content.push(entry.content)
+    }
+    for change in entry.sections {
+        let place = state.sections.find_index({ known => known.name == change.name })
+        if change.text.is_none() {
+            state.sections.retain { known => known.name != change.name }
+        } else if place is .Some(index) {
+            state.sections[index].text = change.text.clone()
+        } else {
+            state.sections.push(change.clone())
+        }
+    }
+    for name in entry.removed { state.tools.retain { tool => tool.name != name } }
+    for tool in entry.added {
+        if state.tools.find_index({ known => known.name == tool.name }) is .Some(index) {
+            state.tools[index] = tool.clone()
+        } else {
+            state.tools.push(tool.clone())
+        }
+    }
+}
+
+/// What leads from `state` to these sections and tools, or nothing when they are the same.
+pub fn SystemState.change_to(state: view SystemState, sections: Vec<SectionChange>, tools: Vec<DeclaredTool>) -> Option<SystemEntry> {
+    let entry = SystemEntry {
+        sections: [section.clone() for section in sections if !state.sections.contains(section)],
+        added: [tool.clone() for tool in tools if !state.tools.contains(tool)],
+        removed: [tool.name.clone() for tool in state.tools if !tools.contains(tool)],
+    }
+    for known in state.sections {
+        if sections.find_index({ section => section.name == known.name }).is_none() { entry.sections.push(SectionChange { name: known.name.clone(), text: Option.None }) }
+    }
+    if entry.sections.is_empty() && entry.added.is_empty() && entry.removed.is_empty() { Option.None } else { Option.Some(entry) }
+}
+
+/// The system message as pi writes it.
+pub fn SystemEntry.to_json(entry: view SystemEntry) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"role\":\"system\"")
+    pi_push_str(mut out, "content", entry.content)
+    if !entry.sections.is_empty() {
+        out.push_str(",\"sections\":{")
+        for index in 0..entry.sections.len() {
+            if index > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, entry.sections[index].name)
+            out.push_byte(':')
+            if entry.sections[index].text is .Some(text) { std.json.push_str(mut out, text) } else { out.push_str("null") }
+        }
+        out.push_byte('}')
+    }
+    pi_push_u64(mut out, "timestamp", entry.at_ms)
+    if !entry.added.is_empty() { out.push_str(",\"toolsAdded\":[${std.text.join([tool.json.clone() for tool in entry.added], ",")}]") }
+    if !entry.removed.is_empty() { out.push_str(",\"toolsRemoved\":[${std.text.join(["{\"name\":${std.json.encode(name)}}" for name in entry.removed], ",")}]") }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// The whole state as one system message, or nothing when no change was recorded.
+pub fn SystemState.to_entry(state: view SystemState) -> Option<SystemEntry> {
+    let at_ms = state.at_ms ?? return Option.None
+    Option.Some(SystemEntry { at_ms, content: state.content.clone(), sections: state.sections.clone(), added: state.tools.clone() })
+}
+
+/// The state that the next request of `session` starts from. A compaction holds the whole state at its place.
+pub fn AgentSession.system_state(session: view AgentSession) -> SystemState {
+    let state = SystemState {}
+    let count = session.compactions.len()
+    if count > 0 && session.compactions[count - 1].system is .Some(kept) { state.apply(kept) }
+    for entry in session.systems {
+        if entry.compaction_count == count { state.apply(entry) }
+    }
+    state
+}
+
+/// Notes what is new in the prompt and the tools since the last note, before the message at `place` or at the end. Returns the entry, or nothing when all is the same.
+pub fn AgentSession.record_system_change(mut session: AgentSession, sections: Vec<SectionChange>, tools: Vec<DeclaredTool>, at_ms: u64, place: Option<u64> = Option.None) -> Option<SystemEntry> {
+    let entry = session.system_state().change_to(sections, tools)?
+    entry.at_ms = at_ms
+    entry.message_count = place ?? session.messages.len()
+    entry.compaction_count = session.compactions.len()
+    let body = std.bytes.Bytes.new()
+    body.push_str("${session.systems.len()}:${entry.to_json()}")
+    entry.id = log_id(hash_id(session_leaf(session) ^ session.id_seed, body))
+    session.systems.push(entry.clone())
+    Option.Some(entry)
+}
+
+priv fn pi_read_system(source: std.json.Cursor, content: str) -> SystemEntry fails { std.json.Bad } {
+    let entry = SystemEntry { at_ms: pi_number(source, "timestamp").to_u64(), content: content.clone() }
+    if source.opt_field("sections")? is .Some(found) {
+        let fields = found
+        while fields.next_field()? is .Some(field) {
+            let name = field.key_str()?
+            let is_removed = pi_is_kind(field.value, .Null)
+            entry.sections.push(SectionChange { name, text: if is_removed { Option.None } else { Option.Some(field.value.as_str()?) } })
+        }
+    }
+    if source.opt_field("toolsAdded")? is .Some(found) {
+        let items = found
+        while items.next_elem()? is .Some(item) {
+            entry.added.push(DeclaredTool { name: item.field("name")?.as_str()?, json: std.json.Value.parse(std.text.from_utf8_lossy(item.raw()?))?.encode() })
+        }
+    }
+    if source.opt_field("toolsRemoved")? is .Some(found) {
+        let items = found
+        while items.next_elem()? is .Some(item) { entry.removed.push(item.field("name")?.as_str()?) }
+    }
+    entry
+}
+
+/// The tools a branch declares at its end, and every tool it ever added or removed.
+pub struct SavedTools {
+    pub current: Vec<str> = Vec.new<str>()
+    pub mentioned: Vec<str> = Vec.new<str>()
+}
+
+/// Replays the tools of the whole branch, also of the part before a compaction. Nothing is returned when none were recorded.
+pub fn AgentSession.saved_tools(session: view AgentSession) -> Option<SavedTools> {
+    if session.systems.is_empty() { return Option.None }
+    let state = SystemState {}
+    let saved = SavedTools {}
+    for entry in session.systems {
+        state.apply(entry)
+        for tool in entry.added { saved.mentioned.push(tool.name.clone()) }
+        for name in entry.removed { saved.mentioned.push(name.clone()) }
+    }
+    saved.current = [tool.name.clone() for tool in state.tools]
+    Option.Some(saved)
+}

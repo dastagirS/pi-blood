@@ -9,6 +9,7 @@ priv const MAX_CONFIG_ERRORS: u64 = 256
 priv const MAX_CONFIG_ENTRIES: u64 = 4_096
 priv const MILLIS_PER_SECOND: f64 = 1_000.0
 priv const MAX_TIMEOUT_MS: f64 = 604_800_000.0
+priv const PORT_MAX: f64 = 65_535.0
 priv const EXPOSURE_CHOICES: str = "\"codemode\", \"deferred\", \"direct\", \"hidden\""
 
 @derive(Copy, Eq, Show)
@@ -35,6 +36,22 @@ pub enum McpEndpoint {
 @derive(Copy, Eq, Show)
 pub enum McpScope { User, Project }
 
+@derive(Copy, Eq, Show, std.Json)
+pub enum McpClientRegistration { Auto, Dynamic, MetadataDocument }
+
+/// OAuth client settings of an HTTP server. `client_secret` is unexpanded.
+@derive(Eq, std.Json)
+pub struct McpOAuthConfig {
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub callback_port: u16 = 0
+    pub callback_url: str = ""
+    pub scope: str = ""
+    pub client_name: str = ""
+    pub registration: McpClientRegistration = McpClientRegistration.Auto
+    pub metadata_url: str = ""
+}
+
 /// One validated server entry. `env` and `headers` values are unexpanded.
 pub struct McpServerConfig {
     pub name: str
@@ -45,6 +62,7 @@ pub struct McpServerConfig {
     pub exposure: McpExposure = McpExposure.Codemode
     pub tool_exposure: Vec<McpToolExposure> = []
     pub stateless_only: bool = false
+    pub oauth: McpOAuthConfig = McpOAuthConfig {}
     pub source: str = ""
     pub scope: McpScope = McpScope.User
     pub override_source: str = ""
@@ -84,7 +102,7 @@ priv fn json_document(raw: [u8]) -> std.json.Cursor from { raw } fails { std.jso
 
 priv fn json_problem(error: std.json.Bad, raw: [u8]) -> str {
     let location = error.location(raw)
-    "invalid JSON at line ${location.line}, column ${location.column}"
+    pi_provider.json_syntax_problem(std.text.from_utf8_lossy(raw)) ?? "invalid JSON at line ${location.line}, column ${location.column}"
 }
 
 priv fn read_string(value: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
@@ -134,7 +152,10 @@ priv fn read_exposure(value: std.json.Cursor) -> Option<McpExposure> fails { std
     .None
 }
 
-priv struct BadEntry { message: str }
+priv struct BadEntry {
+    message: str
+    is_whole: bool = false
+}
 
 priv fn is_server_name(name: str) -> bool {
     if name.is_empty() { return false }
@@ -213,9 +234,6 @@ priv fn read_http_endpoint(entry: std.json.Cursor, url: str) -> McpEndpoint fail
         let .Some(pairs) = read_string_map(value)? else { fail BadEntry { message: "headers must map names to strings" } }
         headers = pairs
     }
-    if entry.get_field("oauth")? is .Some(value) {
-        if !(value.kind()? is .Object) { fail BadEntry { message: "oauth must be an object" } }
-    }
     McpEndpoint.Http { url: url.clone(), headers, auth_provider: read_auth_provider(entry, parsed)? }
 }
 
@@ -236,6 +254,86 @@ priv fn read_stdio_endpoint(entry: std.json.Cursor, command: str) -> McpEndpoint
         cwd = text
     }
     McpEndpoint.Stdio { command: command.clone(), args, env, cwd }
+}
+
+priv fn read_oauth_text(oauth: std.json.Cursor, name: str) -> str fails { std.json.Bad, BadEntry } {
+    let .Some(value) = oauth.get_field(name)? else { return "" }
+    read_string(value)? ?? fail BadEntry { message: "oauth.$name must be a string" }
+}
+
+priv fn read_callback_port(oauth: std.json.Cursor) -> u16 fails { std.json.Bad, BadEntry } {
+    let .Some(value) = oauth.get_field("callbackPort")? else { return 0 }
+    if value.kind()? is .Number {
+        let port = value.as_f64()?
+        if port >= 1.0 && port <= PORT_MAX && port == port.to_u64().to_f64() { return port.to_u64().to_u16() }
+    }
+    fail BadEntry { message: "oauth.callbackPort must be a port number" }
+}
+
+priv fn parsed_url(text: str) -> Option<std.url.Url> {
+    let url = std.url.parse(text) catch { std.Malformed { .. } => return .None }
+    if (url.scheme == "http" || url.scheme == "https") && !url.host.is_empty() { .Some(url) } else { .None }
+}
+
+priv fn is_loopback_redirect(url: std.url.Url) -> bool {
+    url.scheme == "http" && is_loopback_host(url.host) && (url.query ?? "").is_empty() && (url.fragment ?? "").is_empty()
+}
+
+priv fn read_callback_url(oauth: std.json.Cursor, port: u16) -> str fails { std.json.Bad, BadEntry } {
+    let .Some(value) = oauth.get_field("callbackUrl")? else { return "" }
+    let text = read_string(value)? ?? ""
+    let problem = "oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment"
+    let .Some(url) = parsed_url(text) else { fail BadEntry { message: problem } }
+    if !is_loopback_redirect(url) { fail BadEntry { message: problem } }
+    if url.port is .Some(named) && port != 0 && named != port {
+        fail BadEntry { message: "oauth.callbackUrl and oauth.callbackPort name different ports" }
+    }
+    text
+}
+
+/// Whether pi's published client documents list the loopback callback.
+priv fn is_document_callback(callback_url: str) -> bool {
+    if callback_url.is_empty() { return true }
+    if parsed_url(callback_url) is .Some(url) { url.host != "[::1]" && url.path == "/callback" } else { false }
+}
+
+priv fn read_registration(oauth: std.json.Cursor, settings: McpOAuthConfig) -> McpClientRegistration fails { std.json.Bad, BadEntry } {
+    let .Some(value) = oauth.get_field("clientRegistration")? else { return .Auto }
+    let name = read_string(value)? ?? ""
+    if name == "auto" { return .Auto }
+    if name == "dcr" { return .Dynamic }
+    if name != "cimd" { fail BadEntry { message: "oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"" } }
+    if oauth.get_field("clientId")? is .Some(_) || oauth.get_field("clientName")? is .Some(_) {
+        fail BadEntry { message: "oauth.clientRegistration \"cimd\" cannot be combined with oauth.clientId or oauth.clientName" }
+    }
+    if !is_document_callback(settings.callback_url) {
+        fail BadEntry { message: "oauth.clientRegistration \"cimd\" requires oauth.callbackUrl on localhost or 127.0.0.1 with path /callback" }
+    }
+    .MetadataDocument
+}
+
+priv fn read_metadata_url(oauth: std.json.Cursor) -> str fails { std.json.Bad, BadEntry } {
+    let .Some(value) = oauth.get_field("authServerMetadataUrl")? else { return "" }
+    let text = read_string(value)? ?? ""
+    if parsed_url(text) is .Some(url) && (url.scheme == "https" || is_loopback_host(url.host)) { return url.href() }
+    fail BadEntry { message: "oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]" }
+}
+
+priv fn read_oauth(oauth: std.json.Cursor) -> McpOAuthConfig fails { std.json.Bad, BadEntry } {
+    if !(oauth.kind()? is .Object) { fail BadEntry { message: "oauth must be an object" } }
+    let settings = McpOAuthConfig {}
+    settings.client_id = read_oauth_text(oauth, "clientId")?
+    settings.client_secret = read_oauth_text(oauth, "clientSecret")?
+    settings.callback_port = read_callback_port(oauth)?
+    settings.callback_url = read_callback_url(oauth, settings.callback_port)?
+    settings.scope = read_oauth_text(oauth, "scope")?
+    if oauth.get_field("clientName")? is .Some(value) {
+        settings.client_name = read_string(value)? ?? ""
+        if settings.client_name.trim().is_empty() { fail BadEntry { message: "oauth.clientName must be a non-empty string" } }
+    }
+    settings.registration = read_registration(oauth, settings)?
+    settings.metadata_url = read_metadata_url(oauth)?
+    settings
 }
 
 priv fn read_field_string(entry: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } {
@@ -275,8 +373,9 @@ priv fn read_server(name: str, entry: std.json.Cursor) -> McpServerConfig fails 
     } else if command is .Some(program) && (!has_type || kind == "stdio") {
         config.endpoint = read_stdio_endpoint(entry, program)?
     } else {
-        fail BadEntry { message: "needs either \"command\" (stdio) or \"url\" (streamable HTTP)" }
+        fail BadEntry { message: "server \"$name\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)", is_whole: true }
     }
+    if config.endpoint is .Http { .. } && entry.get_field("oauth")? is .Some(value) { config.oauth = read_oauth(value)? }
     apply_exposure(mut config, entry)?
     config
 }
@@ -297,7 +396,7 @@ priv fn is_override(entry: std.json.Cursor) -> bool fails { std.json.Bad } {
 
 priv fn merge_override(mut config: McpConfig, name: str, entry: std.json.Cursor, path: str) fails { std.json.Bad, BadEntry } {
     let .Some(index) = find_server(config.servers, name) else {
-        fail BadEntry { message: "needs \"command\" or \"url\", or a user-level server to override" }
+        fail BadEntry { message: "server \"$name\" needs \"command\" or \"url\", or a global server to override", is_whole: true }
     }
     let fields = entry
     while fields.next_field()? is .Some(field) {
@@ -313,8 +412,8 @@ priv fn merge_override(mut config: McpConfig, name: str, entry: std.json.Cursor,
 }
 
 priv fn merge_server(mut config: McpConfig, name: str, entry: std.json.Cursor, path: str, scope: McpScope) fails { std.json.Bad, BadEntry } {
-    if !is_server_name(name) { fail BadEntry { message: "invalid server name (use letters, digits, \"_\" and \"-\")" } }
-    if !(entry.kind()? is .Object) { fail BadEntry { message: "must be an object" } }
+    if !is_server_name(name) { fail BadEntry { message: "invalid server name \"$name\" (use letters, digits, \"_\" and \"-\")", is_whole: true } }
+    if !(entry.kind()? is .Object) { fail BadEntry { message: "server \"$name\" must be an object", is_whole: true } }
     let overrides = scope is .Project && is_override(entry)?
     if overrides {
         merge_override(mut config, name, entry, path)?
@@ -324,12 +423,12 @@ priv fn merge_server(mut config: McpConfig, name: str, entry: std.json.Cursor, p
     let namespace_name = mcp_namespace(name)
     for other in config.servers {
         if other.name != name && mcp_namespace(other.name) == namespace_name {
-            fail BadEntry { message: "conflicts with \"${other.name}\"" }
+            fail BadEntry { message: "server \"$name\" conflicts with \"${other.name}\"", is_whole: true }
         }
     }
     let wants_credential = server.endpoint is .Http { auth_provider, .. } && !auth_provider.is_empty()
     if wants_credential && scope is .Project {
-        fail BadEntry { message: "auth is only allowed in the user-level mcp.json" }
+        fail BadEntry { message: "auth is only allowed in the global mcp.json" }
     }
     server.source = path.clone()
     server.scope = scope
@@ -370,7 +469,7 @@ pub fn McpConfig.merge_text(mut config: McpConfig, text: str, path: str, scope: 
             try {
                 merge_server(mut config, name, field.value, path, scope)?
             } catch {
-                BadEntry { message } => push_config_error(mut config, "$path: server \"$name\": $message"),
+                BadEntry { message, is_whole } => push_config_error(mut config, "$path: ${if is_whole { message.clone() } else { "server \"$name\": $message" }}"),
                 std.json.Bad { .. } => push_config_error(mut config, "$path: server \"$name\": invalid value"),
             }
         }

@@ -1,0 +1,102 @@
+namespace pi_coding_agent
+
+/// What is asked in the terminal before the chat starts.
+pub enum StartQuestion {
+    Sessions,
+    MissingFolder { cwd: str },
+}
+
+/// Shows the question in the terminal. The answer is empty when it was closed. Fails with the exit code when nothing can be asked.
+pub fn SessionPlaces.ask_start(places: view SessionPlaces, question: StartQuestion, mode: AppMode) -> Result<str, u8> needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let dimensions = pi_tui.query_process_terminal_size()
+    let app = CodingApp.new(pi_tui.Terminal.process(dimensions.0, dimensions.1), pi_coding_core.AppConfig.default(places.workspace), pi_tui.runtime_now_ms())
+    app.session_start = SessionStart { folder: Option.Some(if places.folder.is_custom { places.folder.directory.clone() } else { "" }), is_choosing: true }
+    if !app.raw.enter() { return Result.Err(refuse("Error: Choosing a session needs a terminal")) }
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])
+    match move opened {
+        Result.Ok(watcher) => {
+            if std.sys.Signals.poll_fd(watcher) is .Some(fd) { app.signal_fd = Option.Some(fd.raw_fd()) }
+            let answer = app.run_start_question(question, mode)
+            std.sys.Signals.close(move watcher) catch { std.sys.IoError { .. } => return Result.Err(1) }
+            answer
+        },
+        Result.Err(_) => app.run_start_question(question, mode),
+    }
+}
+
+/// Draws on standard output, or on standard error when standard output belongs to the answer.
+priv fn CodingApp.flush_start_output(mut app: CodingApp, mode: AppMode) needs { std.sys.Stdio } {
+    if mode == .Interactive {
+        let _ = app.flush_output()
+        return
+    }
+    std.sys.Stdio.write_err_bytes(app.ui.screen.terminal.take_output()) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn CodingApp.run_start_question(mut app: CodingApp, question: StartQuestion, mode: AppMode) -> Result<str, u8> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let start_ms = pi_tui.runtime_now_ms()
+    app.configure_native_input()
+    app.ui.screen.start(start_ms)
+    app.sync_exit_restore_sequence()
+    if mode == .Interactive { app.query_terminal_colors() }
+    app.load_settings()
+    app.start_info(start_ms)
+    app.load_app_resources()
+    app.use_session_folder()
+    app.ui.set_startup(pi_coding_ui.UiStartup { has_header: false, has_details: false })
+    app.ui.clear_transcript()
+    app.ui.set_footer(pi_coding_ui.UiFooter {})
+    match question {
+        .Sessions => app.show_resume(false),
+        .MissingFolder { cwd } => app.ask_missing_folder(cwd, app.config.workspace_root.clone()),
+    }
+    let _ = app.ui.screen.render_now(true, start_ms)
+    app.flush_start_output(mode)
+    let answer: Option<str> = Option.None
+    while answer.is_none() && !app.exit_requested {
+        app.check_signals()
+        let now_ms = pi_tui.runtime_now_ms()
+        let _ = app.refresh_dimensions()
+        let _ = app.apply_advance(now_ms)
+        app.flush_start_output(mode)
+        match runtime_poll_readable(STDIN_FD, app.next_poll_timeout_ms(now_ms)) {
+            Option.None => app.finish_exit(1),
+            Option.Some(true) => {
+                app.ui.screen.terminal.refresh_native_shift_pressed()
+                if !app.read_input_chunk(pi_tui.runtime_now_ms()) { app.finish_exit(0) }
+            },
+            Option.Some(false) => (),
+        }
+        app.drain_stdin_events(pi_tui.runtime_now_ms())
+        answer = app.take_start_answer(pi_tui.runtime_now_ms())
+        app.poll_session(pi_tui.runtime_now_ms())
+        app.sync_exit_restore_sequence()
+    }
+    app.ui.screen.stop(pi_tui.TuiStopOptions { preserve_screen: true }, pi_tui.runtime_now_ms())
+    app.flush_start_output(mode)
+    let _ = pi_tui.drain_process_input(EVENT_DRAIN_MAX_MS, EVENT_DRAIN_IDLE_MS)
+    app.sync_exit_restore_sequence()
+    app.raw.exit()
+    if app.exit_requested { Result.Err(app.exit_code) } else { Result.Ok(answer ?? "") }
+}
+
+/// Handles what the user did. Returns the answer once there is one.
+pub fn CodingApp.take_start_answer(mut app: CodingApp, now_ms: u64) -> Option<str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    for _ in 0..MAX_UI_EVENTS_PER_PASS {
+        let .Some(event) = app.ui.take_event() else { return Option.None }
+        match event {
+            pi_coding_ui.UiEvent.PickerAction { request } => app.run_session_picker_action(request, now_ms),
+            pi_coding_ui.UiEvent.PickerSelected { picker_id, value } => {
+                if picker_id != DELETE_REQUEST { return Option.Some(value.clone()) }
+                app.finish_resume_change(picker_id, Option.Some(value.clone()), now_ms)
+            },
+            pi_coding_ui.UiEvent.PickerCancelled { picker_id } => {
+                if picker_id != DELETE_REQUEST { return Option.Some("") }
+                app.finish_resume_change(picker_id, Option.None, now_ms)
+            },
+            pi_coding_ui.UiEvent.QuitRequested => return Option.Some(""),
+            _ => (),
+        }
+    }
+    Option.None
+}

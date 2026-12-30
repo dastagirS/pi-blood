@@ -1,0 +1,791 @@
+namespace pi_agent_mcp
+
+priv const OAUTH_REQUEST_NS: u64 = 15_000_000_000
+priv const REFRESH_LOCK_STALE_MS: u64 = 20_000
+priv const REFRESH_LOCK_WAIT_NS: u64 = 25_000_000_000
+priv const REFRESH_LOCK_RETRY_NS: u64 = 100_000_000
+priv const STORE_RETRY_NS: u64 = 20_000_000
+priv const BROWSER_WAIT_NS: u64 = 300_000_000_000
+priv const REFRESH_LOCK_LOSSES_MAX: u64 = 3
+priv const STORE_WAIT_NS: u64 = 12_000_000_000
+priv const SECRET_BYTES: u64 = 32
+priv const MAX_REDIRECTS: u64 = 5
+priv const MAX_SHOWN_REPLY_BYTES: u64 = 500
+priv const REFRESH_BUSY_MESSAGE: str = "Another process is refreshing the MCP server's tokens"
+priv const JSON_TYPE: str = "application/json"
+priv const FORM_TYPE: str = "application/x-www-form-urlencoded"
+
+@derive(Copy, Eq)
+priv enum FlowGoal { Refresh, Browser, Exchange }
+
+@derive(Copy, Eq)
+priv enum FetchStage { Resource, RootResource, Server, ConfiguredServer, Register, Token }
+
+/// What follows once the credential file was read or written.
+@derive(Copy, Eq)
+priv enum StoreNext { Started, Locked, Browser, Run, Client, Discovered, Opened, Answered, Tokens, Renewed }
+
+@derive(Copy, Eq)
+priv enum FlowStep { Secret, Lock, Storing { next: StoreNext }, Fetching { stage: FetchStage }, Browser, Helper, Finished }
+
+priv enum FlowOutcome {
+    SignedIn,
+    NeedsUser,
+    Failed { message: str, is_network: bool },
+    Cancelled,
+}
+
+/// One renewal of a server's tokens, or one sign-in through the browser. It never waits: `flow_pump` moves it on.
+priv struct OAuthFlow {
+    name: str
+    server_url: str
+    store: OAuthStore
+    settings: McpOAuthConfig
+    challenge: OAuthChallenge
+    is_sign_in: bool
+    /// Set for a sign-in, which renews whatever token is stored.
+    takes_any_token: bool = false
+    stale_token: str = ""
+    goal: FlowGoal = FlowGoal.Refresh
+    step: FlowStep = FlowStep.Secret
+    links: Vec<HttpLink>
+    locks: Vec<pi_provider.FileLock>
+    resolver: Vec<StdioLink>
+    helpers: Vec<std.sys.IoChild>
+    helper_answer: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The app itself, which renews tokens in a process of its own. Empty when this process has to do it.
+    program: str = ""
+    callback: CallbackServer
+    deadline_ns: u64 = 0
+    next_attempt_ns: u64 = 0
+    lock_loss_count: u64 = 0
+    stored: std.json.Value = std.json.Value.Null
+    changes: Vec<(str, Option<std.json.Value>)> = []
+    prepared_url: str = ""
+    fetch_url: str = ""
+    fetch_body: str = ""
+    fetch_headers: str = ""
+    redirect_count: u64 = 0
+    server_index: u64 = 0
+    server_address: str = ""
+    server_metadata: Option<std.json.Value> = .None
+    resource_metadata: Option<std.json.Value> = .None
+    resource: str = ""
+    client: std.json.Value = std.json.Value.Null
+    is_stored_client: bool = false
+    redirect_base: str = ""
+    redirect_url: str = ""
+    scope: str = ""
+    state: str = ""
+    refresh_token: str = ""
+    verifier: str = ""
+    response: Option<AuthorizationResponse> = .None
+    has_restarted: bool = false
+    authorization_url: str = ""
+    outcome: Option<FlowOutcome> = .None
+}
+
+priv fn flow_new(config: McpServerConfig, store: OAuthStore, challenge: OAuthChallenge, is_sign_in: bool) -> OAuthFlow {
+    OAuthFlow {
+        name: config.name.clone(),
+        server_url: if config.endpoint is .Http { url, .. } { url.clone() } else { "" },
+        store: store.clone(),
+        settings: config.oauth.clone(),
+        challenge: challenge.clone(),
+        is_sign_in,
+        links: Vec.new_linear(),
+        locks: Vec.new_linear(),
+        resolver: Vec.new_linear(),
+        helpers: Vec.new_linear(),
+        callback: callback_server_none(),
+    }
+}
+
+/// Renews the tokens of a server. `stale_token` is the one that expired or was rejected.
+priv fn renewal_flow(config: McpServerConfig, store: OAuthStore, challenge: OAuthChallenge, stale_token: str) -> OAuthFlow {
+    let flow = flow_new(config, store, challenge, false)
+    flow.stale_token = stale_token.clone()
+    flow
+}
+
+priv fn flow_is_finished(flow: OAuthFlow) -> bool { flow.step is .Finished }
+
+/// Whether a refresh token is being spent. Its answer must be stored, or the sign-in is lost.
+priv fn flow_is_spending(flow: OAuthFlow) -> bool { flow.goal is .Refresh && (flow.step == FlowStep.Fetching(FetchStage.Token) || flow.step == FlowStep.Storing(StoreNext.Tokens)) }
+
+priv fn flow_finish(mut flow: OAuthFlow, outcome: FlowOutcome) needs { std.sys.Net, std.sys.Fs, std.sys.Process, http.Tls } {
+    flow.step = FlowStep.Finished
+    flow.outcome = .Some(match outcome {
+        FlowOutcome.Failed { message, is_network } => FlowOutcome.Failed { message: flow_redacted(flow, message), is_network },
+        _ => outcome.clone(),
+    })
+    flow.authorization_url = ""
+    flow.prepared_url = ""
+    flow.changes = []
+    std.text.zeroize(mut flow.state)
+    std.text.zeroize(mut flow.refresh_token)
+    std.text.zeroize(mut flow.verifier)
+    std.text.zeroize(mut flow.fetch_body)
+    std.text.zeroize(mut flow.fetch_headers)
+    flow_close_link(mut flow)
+    flow_unlock(mut flow)
+    callback_close(mut flow.callback)
+    Vec.drain_with(move std.mem.replace(mut flow.helpers, Vec.new_linear())) { move helper => helper_leave(move helper) }
+    Vec.drain_with(move std.mem.replace(mut flow.resolver, Vec.new_linear())) { move link => stdio_release(move link) }
+}
+
+priv fn flow_close_link(mut flow: OAuthFlow) needs { std.sys.Net, http.Tls } {
+    Vec.drain_with(move std.mem.replace(mut flow.links, Vec.new_linear())) { move link => http_link_release(move link) }
+}
+
+priv fn flow_unlock(mut flow: OAuthFlow) needs { std.sys.Fs } {
+    Vec.drain_with(move std.mem.replace(mut flow.locks, Vec.new_linear())) { move lock => pi_provider.FileLock.release(move lock) }
+}
+
+priv fn flow_release(move flow: OAuthFlow) needs { std.sys.Net, std.sys.Fs, std.sys.Process, http.Tls } {
+    if !flow_is_finished(flow) { flow_finish(mut flow, FlowOutcome.Cancelled) }
+    let OAuthFlow { links, locks, resolver, helpers, callback, .. } = move flow
+    Vec.drain_with(move helpers) { move helper => helper_leave(move helper) }
+    Vec.drain_with(move links) { move link => http_link_release(move link) }
+    Vec.drain_with(move locks) { move lock => pi_provider.FileLock.release(move lock) }
+    Vec.drain_with(move resolver) { move link => stdio_release(move link) }
+    callback_release(move callback)
+}
+
+/// Moves the flow on without waiting. Answers whether something happened.
+priv fn flow_pump(mut flow: OAuthFlow, now_ns: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    for index in 0..flow.locks.len_linear() { let _ = flow.locks[index].keep_fresh() }
+    if flow_has_lost_lock(flow) {
+        flow_reclaim_lock(mut flow, now_ns)
+        return true
+    }
+    try {
+        match flow.step {
+            FlowStep.Finished => false,
+            FlowStep.Secret => flow_resolve_secret(mut flow, now_ns)?,
+            FlowStep.Lock => flow_take_lock(mut flow, now_ns)?,
+            FlowStep.Storing { next } => flow_pump_store(mut flow, next, now_ns)?,
+            FlowStep.Fetching { stage } => flow_pump_fetch(mut flow, stage, now_ns)?,
+            FlowStep.Browser => flow_pump_browser(mut flow, now_ns)?,
+            FlowStep.Helper => flow_pump_helper(mut flow, now_ns)?,
+        }
+    } catch {
+        OAuthProblem { message, .. } => {
+            flow_finish(mut flow, FlowOutcome.Failed { message, is_network: false })
+            true
+        },
+    }
+}
+
+/// Takes the sign-in's own secrets out of a text that a server sent.
+priv fn flow_redacted(flow: OAuthFlow, text: str) -> str {
+    let client_secret = text_of(flow.client, "client_secret")
+    let secrets: Vec<str> = [flow.refresh_token.clone(), flow.verifier.clone(), flow.state.clone(), flow.settings.client_secret.clone(), client_secret.clone(), flow.stale_token.clone()]
+    if !client_secret.is_empty() { secrets.push(basic_credentials(flow.client)) }
+    for name in ["access_token", "refresh_token", "id_token"] { secrets.push(stored_token(flow.stored, name)) }
+    for name in ["codeVerifier", "oauthState"] { secrets.push(text_of(flow.stored, name)) }
+    if flow.response is .Some(response) { secrets.push(response.code.clone()) }
+    hide_secrets(text, secrets)
+}
+
+/// Reads or writes the credential file in a later step, so that a file that another pi holds never stops the caller.
+priv fn flow_store(mut flow: OAuthFlow, next: StoreNext, changes: Vec<(str, Option<std.json.Value>)>, now_ns: u64) {
+    flow.changes = changes.clone()
+    flow.step = FlowStep.Storing(next)
+    flow.deadline_ns = now_ns + STORE_WAIT_NS
+    flow.next_attempt_ns = now_ns
+}
+
+priv fn flow_pump_store(mut flow: OAuthFlow, next: StoreNext, now_ns: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    if now_ns < flow.next_attempt_ns { return false }
+    flow.next_attempt_ns = now_ns + STORE_RETRY_NS
+    let spent = if flow.goal is .Refresh && (next is .Discovered || next is .Tokens || next is .Run) { flow.refresh_token.clone() } else { "" }
+    let stored = try {
+        if flow.changes.is_empty() { store_load(flow.store)? } else { store_change(flow.store, flow.changes, spent)? }
+    } catch {
+        problem => {
+            if !problem.is_busy || now_ns >= flow.deadline_ns { fail problem.clone() }
+            return false
+        },
+    }
+    flow.stored = stored
+    flow.changes = []
+    match next {
+        StoreNext.Started => flow_start(mut flow, now_ns)?,
+        StoreNext.Locked => flow_begin_refresh(mut flow, now_ns)?,
+        StoreNext.Browser => flow_prepare_browser(mut flow, now_ns)?,
+        StoreNext.Run => flow_begin_run(mut flow, now_ns)?,
+        StoreNext.Client => flow_with_client(mut flow, now_ns)?,
+        StoreNext.Discovered => flow_choose_client(mut flow, now_ns)?,
+        StoreNext.Opened => {
+            flow.authorization_url = std.mem.replace(mut flow.prepared_url, "")
+            flow.step = FlowStep.Browser
+            flow.deadline_ns = now_ns + BROWSER_WAIT_NS
+        },
+        StoreNext.Answered => {
+            if text_of(flow.stored, "oauthState") != flow.state { fail oauth_problem("Another sign-in to this MCP server started since; sign in again") }
+            flow.goal = FlowGoal.Exchange
+            flow.has_restarted = false
+            flow_begin_run(mut flow, now_ns)?
+        },
+        StoreNext.Tokens | StoreNext.Renewed => flow_finish(mut flow, FlowOutcome.SignedIn),
+    }
+    true
+}
+
+priv fn flow_resolve_secret(mut flow: OAuthFlow, now_ns: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    let configured = flow.settings.client_secret.clone()
+    let label = "MCP server \"${flow.name}\" oauth.clientSecret"
+    if configured.starts_with("!") {
+        let resolved = resolve_command(mut flow.resolver, mut flow.deadline_ns, configured, label, now_ns) catch {
+            LinkFailure { message, .. } => fail oauth_problem(message),
+        }
+        let .Some(value) = resolved else { return false }
+        flow.settings.client_secret = value
+    } else {
+        flow.settings.client_secret = expand_variables(configured) catch {
+            McpUnresolved { variables } => fail oauth_problem(unresolved_message(label, variables)),
+        }
+    }
+    if flow.is_sign_in {
+        let _ = secure_endpoint(flow.server_url)?
+        flow_store(mut flow, StoreNext.Started, [], now_ns)
+    } else {
+        flow_await_lock(mut flow, now_ns)
+    }
+    true
+}
+
+priv fn flow_start(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    flow_listen(mut flow, flow.stored)?
+    let replaces_client = flow.settings.registration is .MetadataDocument && member_of(flow.stored, "clientInformation").is_some()
+    if flow.challenge.error != INSUFFICIENT_SCOPE && !stored_token(flow.stored, "refresh_token").is_empty() && !replaces_client {
+        flow_await_lock(mut flow, now_ns)
+    } else {
+        flow_begin_browser(mut flow, now_ns)
+    }
+}
+
+priv fn flow_await_lock(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
+    flow.goal = FlowGoal.Refresh
+    if flow_start_helper(mut flow, now_ns) { return }
+    flow.step = FlowStep.Lock
+    flow.deadline_ns = now_ns + REFRESH_LOCK_WAIT_NS
+    flow.next_attempt_ns = now_ns
+}
+
+/// Whether another process took over the lock while the refresh token is not sent yet, so that both would spend it.
+priv fn flow_has_lost_lock(flow: OAuthFlow) -> bool needs { std.sys.Fs } {
+    if flow.locks.len_linear() == 0 { return false }
+    let is_sent = flow.step == FlowStep.Storing(StoreNext.Tokens) || (flow.step == FlowStep.Fetching(FetchStage.Token) && (flow.links.len_linear() == 0 || http_link_has_sent(flow.links[0])))
+    !is_sent && !flow.locks[0].is_held()
+}
+
+priv fn flow_reclaim_lock(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, http.Tls } {
+    flow_close_link(mut flow)
+    flow_unlock(mut flow)
+    flow.changes = []
+    flow.lock_loss_count += 1
+    if flow.lock_loss_count > REFRESH_LOCK_LOSSES_MAX {
+        flow_finish(mut flow, FlowOutcome.Failed { message: REFRESH_BUSY_MESSAGE, is_network: false })
+    } else {
+        flow_await_lock(mut flow, now_ns)
+    }
+}
+
+/// Listens where the settings say, else on the port that the stored client was registered with, else on a free one.
+priv fn flow_listen(mut flow: OAuthFlow, state: std.json.Value) needs { std.sys.Net } fails { OAuthProblem } {
+    let address = loopback_address(flow.settings)
+    let wanted: u16 = address.port
+    if wanted == 0 {
+        for redirect in registered_redirects(member_of(state, "clientInformation")) {
+            if parsed_url(redirect) is .Some(url) { wanted = url.port ?? 0 }
+            break
+        }
+    }
+    let server = callback_listen(address, wanted) catch {
+        OAuthProblem { message, .. } => {
+            if address.port != 0 || wanted == 0 { fail oauth_problem(message) }
+            callback_listen(address, 0)?
+        },
+    }
+    let old = std.mem.replace(mut flow.callback, move server)
+    callback_release(move old)
+}
+
+priv fn flow_take_lock(mut flow: OAuthFlow, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    if now_ns < flow.next_attempt_ns { return false }
+    flow.next_attempt_ns = now_ns + REFRESH_LOCK_RETRY_NS
+    match move pi_provider.FileLock.try_acquire(refresh_lock_path(flow.store), REFRESH_LOCK_STALE_MS) {
+        .Ok(lock) => flow.locks.push_linear(move lock),
+        .Err(error) => {
+            if error is .Io { message } { fail oauth_problem(message) }
+            if now_ns < flow.deadline_ns { return false }
+            if flow.takes_any_token {
+                flow_finish(mut flow, FlowOutcome.NeedsUser)
+                return true
+            }
+            if !flow.is_sign_in { fail oauth_problem(REFRESH_BUSY_MESSAGE) }
+            flow_begin_browser(mut flow, now_ns)
+            return true
+        },
+    }
+    flow_store(mut flow, StoreNext.Locked, [], now_ns)
+    true
+}
+
+priv fn flow_begin_refresh(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    if !flow.is_sign_in && !flow.takes_any_token && stored_token(flow.stored, "access_token") != flow.stale_token {
+        flow_finish(mut flow, FlowOutcome.SignedIn)
+        return
+    }
+    flow.redirect_base = DEFAULT_REDIRECT_URL
+    let candidates: Vec<str> = [flow.callback.redirect_url.clone(), loopback_address(flow.settings).fixed]
+    candidates.append_move(registered_redirects(member_of(flow.stored, "clientInformation")))
+    for candidate in candidates {
+        if !candidate.is_empty() && is_document_callback(candidate) {
+            flow.redirect_base = candidate.clone()
+            break
+        }
+    }
+    flow_begin_run(mut flow, now_ns)?
+}
+
+/// The stored tokens cannot be renewed, so the user has to sign in.
+priv fn flow_needs_browser(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    if flow.is_sign_in { flow_begin_browser(mut flow, now_ns) } else { flow_finish(mut flow, FlowOutcome.NeedsUser) }
+}
+
+priv fn flow_begin_browser(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Fs } {
+    flow_unlock(mut flow)
+    flow.goal = FlowGoal.Browser
+    flow_store(mut flow, StoreNext.Browser, [], now_ns)
+}
+
+priv fn flow_prepare_browser(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    flow.has_restarted = false
+    flow.redirect_base = flow.callback.redirect_url.clone()
+    let state = flow.stored.clone()
+    let asked = if flow.challenge.error == INSUFFICIENT_SCOPE && !flow.challenge.scope.is_empty() {
+        merged_scopes([stored_token(state, "scope"), flow.challenge.scope.clone()])
+    } else {
+        flow.challenge.scope.clone()
+    }
+    flow.scope = merged_scopes([flow.settings.scope.clone(), asked])
+    let client = member_of(state, "clientInformation")
+    let keeps_client = if !flow.settings.client_id.is_empty() {
+        true
+    } else if client.is_some() {
+        !(flow.settings.registration is .MetadataDocument) && registered_redirects(client).contains(flow.redirect_base)
+    } else {
+        offers_document(flow.settings, flow.redirect_base)
+    }
+    let changes: Vec<(str, Option<std.json.Value>)> = [("oauthState", .None)]
+    if !keeps_client {
+        for name in ["clientInformation", "tokens", "tokensExpireAt"] { changes.push((name.clone(), .None)) }
+    }
+    if state.len() > 1 { flow_store(mut flow, StoreNext.Run, changes, now_ns) } else { flow_begin_run(mut flow, now_ns)? }
+}
+
+priv fn flow_begin_run(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    let state = flow.stored.clone()
+    flow.server_metadata = .None
+    flow.resource_metadata = .None
+    flow.server_index = 0
+    if flow.goal is .Refresh {
+        flow.refresh_token = stored_token(state, "refresh_token")
+        if flow.refresh_token.is_empty() {
+            flow_needs_browser(mut flow, now_ns)?
+            return
+        }
+    }
+    let discovery = member_of(state, "discovery") ?? std.json.Value.Null
+    let known = text_of(discovery, "authorizationServerUrl")
+    if flow.settings.metadata_url.is_empty() && !known.is_empty() {
+        flow.server_address = known
+        flow.server_metadata = member_of(discovery, "authorizationServerMetadata")
+        flow.resource_metadata = member_of(discovery, "resourceMetadata")
+        if flow.server_metadata.is_some() { flow_discovered(mut flow, now_ns) } else { flow_fetch_server(mut flow, now_ns)? }
+        return
+    }
+    let .Some(server) = parsed_url(flow.server_url) else { fail oauth_problem("Invalid MCP server URL") }
+    let address = if flow.challenge.resource_metadata_url.is_empty() {
+        "${server.origin()}/.well-known/oauth-protected-resource${well_known_path(server.path)}"
+    } else {
+        flow.challenge.resource_metadata_url.clone()
+    }
+    flow_get(mut flow, FetchStage.Resource, address, now_ns)?
+}
+
+priv fn flow_fetch_server(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    let addresses = metadata_addresses(flow.server_address)?
+    if flow.server_index >= addresses.len() {
+        flow_discovered(mut flow, now_ns)
+        return
+    }
+    let address = addresses[flow.server_index].clone()
+    flow.server_index += 1
+    flow_get(mut flow, FetchStage.Server, address, now_ns)?
+}
+
+priv fn flow_get(mut flow: OAuthFlow, stage: FetchStage, address: str, now_ns: u64) needs { std.sys.Net, http.Tls } fails { OAuthProblem } {
+    flow.redirect_count = 0
+    flow.fetch_body = ""
+    flow.fetch_headers = "Accept: $JSON_TYPE\r\nMCP-Protocol-Version: $LATEST_PROTOCOL_VERSION\r\n"
+    flow_send(mut flow, stage, address, now_ns)?
+}
+
+/// Sends credentials or a registration. Only to https or this machine.
+priv fn flow_post(mut flow: OAuthFlow, stage: FetchStage, address: str, content_type: str, move body: str, extra_headers: str, now_ns: u64) needs { std.sys.Net, http.Tls } fails { OAuthProblem } {
+    let endpoint = secure_endpoint(address)?
+    flow.redirect_count = 0
+    flow.fetch_body = body
+    flow.fetch_headers = "Accept: $JSON_TYPE\r\nContent-Type: $content_type\r\n$extra_headers"
+    flow_send(mut flow, stage, endpoint.href(), now_ns)?
+}
+
+priv fn flow_send(mut flow: OAuthFlow, stage: FetchStage, address: str, now_ns: u64) needs { std.sys.Net, http.Tls } fails { OAuthProblem } {
+    flow_close_link(mut flow)
+    flow.fetch_url = without_fragment(address)
+    let .Some(checked) = parsed_url(flow.fetch_url) else { fail oauth_problem("Invalid OAuth endpoint") }
+    let url = http.parse_url(flow.fetch_url) catch { http.BadUrl { .. } => fail oauth_problem("Invalid OAuth endpoint") }
+    if url.host != checked.host || !checked.userinfo.is_empty() { fail oauth_problem("Invalid OAuth endpoint") }
+    let link = HttpLink {
+        address: flow.fetch_url.clone(),
+        url,
+        header_lines: "User-Agent: $HTTP_USER_AGENT\r\n${flow.fetch_headers}",
+        exchanges: Vec.new_linear(),
+    }
+    let is_sent = http_link_send(mut link, ExchangePurpose.Fetch { is_post: !flow.fetch_body.is_empty() }, flow.fetch_body)
+    flow.links.push_linear(move link)
+    if !is_sent { fail oauth_problem("Could not send an OAuth request") }
+    flow.step = FlowStep.Fetching(stage)
+    flow.deadline_ns = now_ns + OAUTH_REQUEST_NS
+}
+
+priv fn flow_pump_fetch(mut flow: OAuthFlow, stage: FetchStage, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, http.Tls, http.HostLookup } fails { OAuthProblem } {
+    let events: Vec<LinkEvent> = []
+    let progressed = flow.links.len_linear() > 0 && http_link_pump(mut flow.links[0], now_ns, mut events)
+    for event in events {
+        match event {
+            LinkEvent.Fetched { reply } => flow_fetched(mut flow, stage, reply, now_ns)?,
+            LinkEvent.FetchFailed { failure } => flow_fetch_failed(mut flow, stage, failure.message, false, now_ns)?,
+            _ => {},
+        }
+        return true
+    }
+    if now_ns >= flow.deadline_ns {
+        flow_fetch_failed(mut flow, stage, "The operation was aborted due to timeout", true, now_ns)?
+        return true
+    }
+    progressed
+}
+
+priv fn flow_fetch_failed(mut flow: OAuthFlow, stage: FetchStage, message: str, is_timeout: bool, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    flow_close_link(mut flow)
+    if stage is .Token && flow.goal is .Refresh {
+        flow_needs_browser(mut flow, now_ns)?
+    } else if is_timeout && (stage is .Resource || stage is .RootResource) {
+        flow_after_resource(mut flow, now_ns)?
+    } else {
+        flow_finish(mut flow, FlowOutcome.Failed { message: message.clone(), is_network: true })
+    }
+}
+
+priv fn is_missing_page(status: u64) -> bool { (status >= 400 && status < 500) || status == 502 }
+
+priv fn is_success(status: u64) -> bool { status >= 200 && status < 300 }
+
+/// Follows a redirect of a request without credentials. One with credentials may only move within its own origin.
+priv fn flow_redirected(mut flow: OAuthFlow, stage: FetchStage, reply: FetchReply, now_ns: u64) needs { std.sys.Net, http.Tls } fails { OAuthProblem } {
+    flow.redirect_count += 1
+    let target = std.url.resolve(flow.fetch_url, reply.location) catch { std.Malformed { .. } => fail oauth_problem("The OAuth server sent an invalid redirect") }
+    let .Some(from) = parsed_url(flow.fetch_url) else { fail oauth_problem("Invalid OAuth endpoint") }
+    let is_web = target.scheme == "https" || (target.scheme == "http" && (from.scheme == "http" || is_loopback_host(target.host)))
+    if flow.redirect_count > MAX_REDIRECTS || !is_web { fail oauth_problem("The OAuth server sent a redirect that cannot be followed") }
+    let is_post = !flow.fetch_body.is_empty()
+    if is_post && (target.origin() != from.origin() || (reply.status != 307 && reply.status != 308)) {
+        fail oauth_problem("Refusing to follow a redirect of an OAuth request to ${target.origin()}")
+    }
+    flow_send(mut flow, stage, target.href(), now_ns)?
+}
+
+priv fn reply_excerpt(flow: OAuthFlow, body: std.bytes.Bytes) -> str {
+    let text = flow_redacted(flow, clean_text(std.text.from_utf8_lossy(body)))
+    text[0..text.floor_char_boundary(std.num.min(text.len(), MAX_SHOWN_REPLY_BYTES))].clone()
+}
+
+priv fn flow_fetched(mut flow: OAuthFlow, stage: FetchStage, reply: FetchReply, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    flow_close_link(mut flow)
+    if reply.status >= 300 && reply.status < 400 && !reply.location.is_empty() {
+        flow_redirected(mut flow, stage, reply, now_ns)?
+        return
+    }
+    match stage {
+        FetchStage.Resource | FetchStage.RootResource => {
+            let .Some(server) = parsed_url(flow.server_url) else { fail oauth_problem("Invalid MCP server URL") }
+            if stage is .Resource && is_missing_page(reply.status) && flow.challenge.resource_metadata_url.is_empty() && server.path != "/" {
+                flow_get(mut flow, FetchStage.RootResource, "${server.origin()}/.well-known/oauth-protected-resource", now_ns)?
+                return
+            }
+            if is_success(reply.status) {
+                flow.resource_metadata = try { .Some(parse_resource_metadata(reply.body)?) } catch { OAuthProblem { .. } => .None }
+            }
+            flow_after_resource(mut flow, now_ns)?
+        },
+        FetchStage.Server | FetchStage.ConfiguredServer => flow_accept_server(mut flow, stage, reply, now_ns)?,
+        FetchStage.Register => {
+            if !is_success(reply.status) {
+                fail oauth_problem("OAuth dynamic client registration failed with status ${reply.status}: ${reply_excerpt(flow, reply.body)}")
+            }
+            flow.client = parse_client_information(reply.body)?
+            flow_store(mut flow, StoreNext.Client, [("clientInformation", .Some(flow.client.clone()))], now_ns)
+        },
+        FetchStage.Token => flow_accept_tokens(mut flow, reply, now_ns)?,
+    }
+}
+
+priv fn flow_after_resource(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    if !flow.settings.metadata_url.is_empty() {
+        let address = secure_endpoint(flow.settings.metadata_url)?.href()
+        flow_get(mut flow, FetchStage.ConfiguredServer, address, now_ns)?
+        return
+    }
+    let named: Vec<str> = if flow.resource_metadata is .Some(metadata) { texts_of(metadata, "authorization_servers")? ?? [] } else { [] }
+    flow.server_address = if named.is_empty() { endpoint_at(flow.server_url, "/")? } else { named[0].clone() }
+    flow_fetch_server(mut flow, now_ns)?
+}
+
+priv fn flow_accept_server(mut flow: OAuthFlow, stage: FetchStage, reply: FetchReply, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    let is_configured = stage is .ConfiguredServer
+    if !is_success(reply.status) {
+        if !is_configured && is_missing_page(reply.status) {
+            flow_fetch_server(mut flow, now_ns)?
+            return
+        }
+        fail oauth_problem("HTTP ${reply.status} loading authorization server metadata from ${flow.fetch_url}")
+    }
+    let metadata = parse_server_metadata(reply.body)?
+    let issuer = text_of(metadata, "issuer")
+    if is_configured {
+        flow.server_address = issuer
+    } else if without_final_slash(issuer) != without_final_slash(flow.server_address) {
+        fail issuer_mismatch(.Some(flow.server_address.clone()), .Some(issuer))
+    }
+    flow.server_metadata = .Some(metadata)
+    flow_discovered(mut flow, now_ns)
+}
+
+priv fn flow_discovered(mut flow: OAuthFlow, now_ns: u64) {
+    if !flow.settings.metadata_url.is_empty() {
+        flow_store(mut flow, StoreNext.Discovered, [], now_ns)
+        return
+    }
+    let discovery = std.json.object()
+    discovery.push("authorizationServerUrl", text_value(flow.server_address))
+    if flow.server_metadata is .Some(metadata) { discovery.push("authorizationServerMetadata", metadata) }
+    if flow.resource_metadata is .Some(metadata) { discovery.push("resourceMetadata", metadata) }
+    if !flow.challenge.resource_metadata_url.is_empty() { discovery.push("resourceMetadataUrl", text_value(flow.challenge.resource_metadata_url)) }
+    flow_store(mut flow, StoreNext.Discovered, [("discovery", .Some(discovery.finish()))], now_ns)
+}
+
+priv fn flow_choose_client(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    flow.resource = select_resource(flow.server_url, flow.resource_metadata)?
+    if flow.scope.is_empty() && flow.resource_metadata is .Some(metadata) {
+        flow.scope = std.text.join(texts_of(metadata, "scopes_supported")? ?? [], " ")
+    }
+    let configured = configured_client(flow.settings)
+    let stored = if configured.is_some() { configured } else { member_of(flow.stored, "clientInformation") }
+    flow.is_stored_client = stored.is_some()
+    let document: Option<ClientDocument> = if stored.is_some() { .None } else { client_document(flow.settings, flow.server_url, flow.redirect_base, flow.server_metadata)? }
+    let redirect_url = if document is .Some(found) { found.redirect_url.clone() } else { flow.redirect_base.clone() }
+    if flow.goal is .Exchange && redirect_url != flow.redirect_url {
+        fail oauth_problem("The code exchange would use the redirect URI $redirect_url, but the authorization request used ${flow.redirect_url}")
+    }
+    flow.redirect_url = redirect_url
+    if stored is .Some(client) {
+        flow.client = client
+    } else if document is .Some(found) {
+        let client = std.json.object()
+        client.push("client_id", text_value(found.url))
+        flow.client = client.finish()
+    } else {
+        match flow.goal {
+            FlowGoal.Refresh => flow_needs_browser(mut flow, now_ns)?,
+            FlowGoal.Exchange => fail oauth_problem("OAuth client information is missing during code exchange: the authorization request's client was removed, or the client settings changed"),
+            FlowGoal.Browser => flow_register(mut flow, now_ns)?,
+        }
+        return
+    }
+    flow_with_client(mut flow, now_ns)?
+}
+
+priv fn flow_register(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Net, http.Tls } fails { OAuthProblem } {
+    let endpoint = if flow.server_metadata is .Some(metadata) { text_of(metadata, "registration_endpoint") } else { endpoint_at(flow.server_address, "/register")? }
+    if endpoint.is_empty() { fail oauth_problem("Authorization server does not support dynamic client registration") }
+    let body = registration_body(flow.settings, flow.redirect_url, flow.scope)
+    flow_post(mut flow, FetchStage.Register, endpoint, JSON_TYPE, body, "", now_ns)?
+}
+
+priv fn random_bytes() -> Vec<u8> needs { std.sys.Random } fails { OAuthProblem } {
+    let bytes = std.sys.Random.bytes(SECRET_BYTES) catch { std.os.Errno { .. } => fail oauth_problem("Could not read random data from the system") }
+    if bytes.len() != SECRET_BYTES { fail oauth_problem("Could not read random data from the system") }
+    bytes
+}
+
+priv fn flow_with_client(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    match flow.goal {
+        FlowGoal.Refresh => flow_request_tokens(mut flow, [
+            FormField { name: "grant_type", value: "refresh_token" },
+            FormField { name: "refresh_token", value: flow.refresh_token.clone() },
+        ], now_ns)?,
+        FlowGoal.Exchange => flow_exchange_code(mut flow, now_ns)?,
+        FlowGoal.Browser => flow_open_browser(mut flow, now_ns)?,
+    }
+}
+
+priv fn flow_open_browser(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Random } fails { OAuthProblem } {
+    let endpoint = endpoint_at(flow.server_address, "/authorize")?
+    if flow.server_metadata is .Some(metadata) {
+        if !(texts_of(metadata, "response_types_supported")? ?? []).contains("code") { fail oauth_problem("Authorization server does not support authorization codes") }
+        if texts_of(metadata, "code_challenge_methods_supported")? is .Some(methods) && !methods.contains("S256") { fail oauth_problem("Authorization server does not support PKCE S256") }
+        endpoint = text_of(metadata, "authorization_endpoint")
+    }
+    let verifier = std.enc.base64_str(random_bytes()?, std.enc.Base64.UrlNoPad)
+    flow.state = ""
+    std.enc.push_hex(mut flow.state, random_bytes()?, SECRET_BYTES)
+    let fields: Vec<FormField> = [
+        FormField { name: "response_type", value: "code" },
+        FormField { name: "client_id", value: text_of(flow.client, "client_id") },
+        FormField { name: "code_challenge", value: pi_agent_login.pkce_challenge(verifier) },
+        FormField { name: "code_challenge_method", value: "S256" },
+        FormField { name: "redirect_uri", value: flow.redirect_url.clone() },
+        FormField { name: "state", value: flow.state.clone() },
+    ]
+    if !flow.scope.is_empty() { fields.push(FormField { name: "scope", value: flow.scope.clone() }) }
+    if flow.scope.split(" ").contains("offline_access") { fields.push(FormField { name: "prompt", value: "consent" }) }
+    if !flow.resource.is_empty() { fields.push(FormField { name: "resource", value: flow.resource.clone() }) }
+    flow.prepared_url = authorization_address(endpoint, fields)?
+    flow_store(mut flow, StoreNext.Opened, [("oauthState", .Some(text_value(flow.state))), ("codeVerifier", .Some(text_value(verifier)))], now_ns)
+    std.text.zeroize(mut verifier)
+}
+
+priv fn flow_pump_browser(mut flow: OAuthFlow, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    if now_ns >= flow.deadline_ns { fail oauth_problem("OAuth callback timed out") }
+    let .Some(redirect) = parsed_url(flow.redirect_url) else { fail oauth_problem("Invalid redirect URI") }
+    let base = loopback_address(flow.settings).path
+    let paths: Vec<str> = [base.clone(), server_callback_path(base, flow.server_url)]
+    match callback_pump(mut flow.callback, paths, redirect.path, flow.state) {
+        CallbackStep.Waiting => false,
+        CallbackStep.Refused { message } => fail oauth_problem(message),
+        CallbackStep.Answered { response } => {
+            flow_answered(mut flow, response, now_ns)?
+            true
+        },
+    }
+}
+
+/// Takes the address that the browser was sent to, from a user whose browser cannot reach this machine.
+priv fn flow_submit_redirect(mut flow: OAuthFlow, input: str, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } {
+    if !(flow.step is .Browser) { return }
+    try {
+        flow_answered(mut flow, read_pasted_redirect(input, flow.redirect_url, flow.state)?, now_ns)?
+    } catch {
+        OAuthProblem { message, .. } => flow_finish(mut flow, FlowOutcome.Failed { message, is_network: false }),
+    }
+}
+
+priv fn flow_answered(mut flow: OAuthFlow, response: AuthorizationResponse, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    if response.state != flow.state { fail oauth_problem("The authorization response belongs to a different sign-in") }
+    callback_close(mut flow.callback)
+    flow.authorization_url = ""
+    flow.response = .Some(response.clone())
+    flow_store(mut flow, StoreNext.Answered, [], now_ns)
+}
+
+priv fn flow_exchange_code(mut flow: OAuthFlow, now_ns: u64) needs { std.sys.Fs, std.sys.Net, http.Tls } fails { OAuthProblem } {
+    let .Some(response) = flow.response else { fail oauth_problem("OAuth callback did not include an authorization code") }
+    let issuer: Option<str> = if flow.server_metadata is .Some(metadata) { .Some(text_of(metadata, "issuer")) } else { .None }
+    let promises_issuer = flow.server_metadata is .Some(metadata) && is_true(metadata, "authorization_response_iss_parameter_supported")
+    if (response.iss.is_some() || promises_issuer) && response.iss != issuer { fail issuer_mismatch(issuer, response.iss) }
+    flow.verifier = text_of(flow.stored, "codeVerifier")
+    if flow.verifier.is_empty() { fail oauth_problem("No OAuth PKCE code verifier is stored") }
+    flow_request_tokens(mut flow, [
+        FormField { name: "grant_type", value: "authorization_code" },
+        FormField { name: "code", value: response.code.clone() },
+        FormField { name: "code_verifier", value: flow.verifier.clone() },
+        FormField { name: "redirect_uri", value: flow.redirect_url.clone() },
+    ], now_ns)?
+}
+
+priv fn basic_credentials(client: std.json.Value) -> str {
+    std.enc.base64_str("${text_of(client, "client_id")}:${text_of(client, "client_secret")}", std.enc.Base64.Standard)
+}
+
+priv fn flow_request_tokens(mut flow: OAuthFlow, move fields: Vec<FormField>, now_ns: u64) needs { std.sys.Net, http.Tls } fails { OAuthProblem } {
+    let endpoint = if flow.server_metadata is .Some(metadata) { text_of(metadata, "token_endpoint") } else { endpoint_at(flow.server_address, "/token")? }
+    let supported: Vec<str> = if flow.server_metadata is .Some(metadata) { texts_of(metadata, "token_endpoint_auth_methods_supported")? ?? [] } else { [] }
+    if !flow.resource.is_empty() { fields.push(FormField { name: "resource", value: flow.resource.clone() }) }
+    let id = text_of(flow.client, "client_id")
+    let secret = text_of(flow.client, "client_secret")
+    let headers = ""
+    let method = client_auth_method(flow.client, supported)
+    if method == "client_secret_basic" {
+        if secret.is_empty() { fail oauth_problem("client_secret_basic requires a client secret") }
+        headers = "Authorization: Basic ${basic_credentials(flow.client)}\r\n"
+    } else {
+        fields.push(FormField { name: "client_id", value: id })
+        if method == "client_secret_post" && !secret.is_empty() { fields.push(FormField { name: "client_secret", value: secret }) }
+    }
+    flow_post(mut flow, FetchStage.Token, endpoint, FORM_TYPE, form_text(fields), headers, now_ns)?
+}
+
+priv fn flow_accept_tokens(mut flow: OAuthFlow, reply: FetchReply, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    let body = std.json.Value.parse_bytes(reply.body) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let is_refresh = flow.goal is .Refresh
+    let code = text_of(body, "error")
+    if !code.is_empty() {
+        flow_refused(mut flow, code, text_of(body, "error_description"), now_ns)?
+        return
+    }
+    let parsed: Result<std.json.Value, str> = if !is_success(reply.status) {
+        .Err("HTTP ${reply.status} from the token endpoint")
+    } else if !body.is_object() {
+        .Err("Invalid OAuth token response")
+    } else {
+        try {
+            .Ok(parse_tokens(body, if is_refresh { stored_token(flow.stored, "scope") } else { flow.scope }, if is_refresh { flow.refresh_token } else { "" })?)
+        } catch {
+            OAuthProblem { message, .. } => .Err(message),
+        }
+    }
+    match parsed {
+        .Ok(tokens) => {
+            flow_store(mut flow, StoreNext.Tokens, token_changes(tokens), now_ns)
+        },
+        .Err(message) => {
+            if !is_refresh { fail oauth_problem(message) }
+            flow_needs_browser(mut flow, now_ns)?
+        },
+    }
+}
+
+/// Forgets what the authorization server rejected and tries once more.
+priv fn flow_refused(mut flow: OAuthFlow, code: str, description: str, now_ns: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    let is_refresh = flow.goal is .Refresh
+    if is_refresh && code == "server_error" {
+        flow_needs_browser(mut flow, now_ns)?
+        return
+    }
+    let is_client = code == "invalid_client" || code == "unauthorized_client"
+    if flow.has_restarted || !(is_client || code == "invalid_grant") { fail oauth_problem(if description.is_empty() { code } else { description }) }
+    let forgotten: Vec<str> = ["tokens", "tokensExpireAt"]
+    if is_client {
+        forgotten.append_move(["clientInformation", "discovery"])
+        if !is_refresh { forgotten.append_move(["codeVerifier", "oauthState"]) }
+    }
+    let changes: Vec<(str, Option<std.json.Value>)> = []
+    for name in forgotten { changes.push((name.clone(), .None)) }
+    flow.has_restarted = true
+    flow_store(mut flow, StoreNext.Run, changes, now_ns)
+}

@@ -1,0 +1,191 @@
+namespace pi_agent_tools
+
+pub struct TextEdit {
+    pub old_text: str = ""
+    pub new_text: str = ""
+}
+
+/// `length` bytes at `start` that `new_text` replaces.
+priv struct Replacement {
+    edit_index: u64 = 0
+    start: u64
+    length: u64
+    new_text: str
+}
+
+priv struct FoundText { start: u64, length: u64, is_fuzzy: bool }
+
+@derive(Copy)
+priv struct LineSpan { start: u64, end: u64 }
+
+priv fn edit_failure(message: str) -> ToolFailure { ToolFailure { message: message.clone() } }
+
+priv fn line_feeds_only(text: str) -> str {
+    if !text.contains("\r") { return text.clone() }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn place_of(text: str, part: str) -> Option<u64> { .Some(text.find(part) catch { NotFound { .. } => return .None }) }
+
+/// Finds a text as written, or else in the plain form of both texts. The place then counts in the plain form.
+priv fn find_text(content: str, old_text: str) -> Option<FoundText> {
+    if place_of(content, old_text) is .Some(start) { return .Some(FoundText { start, length: old_text.len(), is_fuzzy: false }) }
+    let plain = fuzzy_text(old_text)
+    if place_of(fuzzy_text(content), plain) is .Some(start) { .Some(FoundText { start, length: plain.len(), is_fuzzy: true }) } else { .None }
+}
+
+/// How often pi counts a plain text. An empty one splits the content into its UTF-16 code units.
+priv fn count_text(plain_content: str, plain_old: str) -> i64 {
+    if !plain_old.is_empty() { return std.text.count(plain_content, plain_old).to_i64() }
+    let units: i64 = 0
+    for scalar in plain_content.chars() { units += if scalar >= 0x10000 { 2 } else { 1 } }
+    units - 1
+}
+
+/// The replacements of `content` for all edits, in their order in the text. Every edit is matched against `content`.
+priv fn match_edits(content: str, edits: Vec<TextEdit>, path: str) -> Vec<Replacement> fails { ToolFailure } {
+    let is_single = edits.len() == 1
+    for index in 0..edits.len() {
+        if edits[index].old_text.is_empty() {
+            fail edit_failure(if is_single { "oldText must not be empty in $path." } else { "edits[$index].oldText must not be empty in $path." })
+        }
+    }
+    let is_fuzzy = false
+    for edit in edits {
+        if is_fuzzy { break }
+        if find_text(content, edit.old_text) is .Some(place) { is_fuzzy = place.is_fuzzy }
+    }
+    let plain_content = fuzzy_text(content)
+    let base = if is_fuzzy { plain_content.clone() } else { content.clone() }
+    if is_fuzzy { plain_content = fuzzy_text(base) }
+    let found: Vec<Replacement> = []
+    for index in 0..edits.len() {
+        let edit: view TextEdit = edits[index]
+        let .Some(place) = find_text(base, edit.old_text) else {
+            fail edit_failure(if is_single {
+                "Could not find the exact text in $path. The old text must match exactly including all whitespace and newlines."
+            } else {
+                "Could not find edits[$index] in $path. The oldText must match exactly including all whitespace and newlines."
+            })
+        }
+        let count = count_text(plain_content, fuzzy_text(edit.old_text))
+        if count > 1 {
+            fail edit_failure(if is_single {
+                "Found $count occurrences of the text in $path. The text must be unique. Please provide more context to make it unique."
+            } else {
+                "Found $count occurrences of edits[$index] in $path. Each oldText must be unique. Please provide more context to make it unique."
+            })
+        }
+        let at = found.len()
+        while at > 0 && found[at - 1].start > place.start { at -= 1 }
+        found.insert(at, Replacement { edit_index: index, start: place.start, length: place.length, new_text: edit.new_text.clone() }) catch { NotFound { .. } => fail edit_failure("Replacement range is outside the base content.") }
+    }
+    for index in 1..std.num.max<u64>(found.len(), 1) {
+        if found[index - 1].start + found[index - 1].length > found[index].start {
+            fail edit_failure("edits[${found[index - 1].edit_index}] and edits[${found[index].edit_index}] overlap in $path. Merge them into one edit or target disjoint regions.")
+        }
+    }
+    if is_fuzzy { widened(content, base, found)? } else { found }
+}
+
+priv fn line_spans(text: str) -> Vec<LineSpan> {
+    let spans: Vec<LineSpan> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = std.num.min<u64>(std.text.find_byte_in(text, start, text.len(), '\n') + 1, text.len())
+        spans.push(LineSpan { start, end })
+        start = end
+    }
+    spans
+}
+
+/// Widens replacements of the plain text `base` to whole lines of `content`, so that every other line keeps its text.
+priv fn widened(content: str, base: str, replacements: Vec<Replacement>) -> Vec<Replacement> fails { ToolFailure } {
+    let own_lines = line_spans(content)
+    let base_lines = line_spans(base)
+    if own_lines.len() != base_lines.len() { fail edit_failure("Cannot preserve unchanged lines because the base content has a different line count.") }
+    let out: Vec<Replacement> = []
+    let index: u64 = 0
+    let line: u64 = 0
+    while index < replacements.len() {
+        while line < base_lines.len() && base_lines[line].end <= replacements[index].start { line += 1 }
+        let first_line = line
+        let last_line = line
+        let group_end = index
+        while group_end < replacements.len() {
+            let replacement: view Replacement = replacements[group_end]
+            if group_end > index && replacement.start >= base_lines[last_line].end { break }
+            while last_line < base_lines.len() && base_lines[last_line].end < replacement.start + replacement.length { last_line += 1 }
+            if last_line >= base_lines.len() { fail edit_failure("Replacement range is outside the base content.") }
+            group_end += 1
+        }
+        let group = [replacements[place].clone() for place in index..group_end]
+        let start = own_lines[first_line].start
+        out.push(Replacement {
+            start,
+            length: own_lines[last_line].end - start,
+            new_text: replaced_range(base, group, base_lines[first_line].start, base_lines[last_line].end),
+        })
+        index = group_end
+        line = last_line + 1
+    }
+    out
+}
+
+/// `text[from..to]` with the replacements in it.
+priv fn replaced_range(text: str, replacements: Vec<Replacement>, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let at = from
+    for replacement in replacements {
+        out.push_str(text[at..replacement.start])
+        out.push_str(replacement.new_text)
+        at = replacement.start + replacement.length
+    }
+    out.push_str(text[at..to])
+    out.into_str_lossy()
+}
+
+priv fn line_ending_at(text: str, at: u64) -> str {
+    let feed = std.text.find_byte_in(text, at, text.len(), '\n')
+    if feed == text.len() {
+        feed = std.num.min<u64>(at, text.len().saturating_sub(1))
+        while feed > 0 && text.byte(feed) != '\n' { feed -= 1 }
+        if text.is_empty() || text.byte(feed) != '\n' { return if text.contains("\r") { "\r" } else { "\n" } }
+    }
+    if feed > 0 && text.byte(feed - 1) == '\r' { "\r\n" } else { "\n" }
+}
+
+@derive(Copy)
+priv struct OriginalPlace { at: u64 = 0, passed: u64 = 0 }
+
+/// Moves on to the place in `text` that `offset` has once every line end is a single line feed.
+priv fn OriginalPlace.move_to(mut place: OriginalPlace, text: str, offset: u64) {
+    while place.passed < offset {
+        let is_pair = text.byte(place.at) == '\r' && place.at + 1 < text.len() && text.byte(place.at + 1) == '\n'
+        place.at += if is_pair { 2 } else { 1 }
+        place.passed += 1
+    }
+}
+
+priv fn push_seam(mut out: std.bytes.Bytes, part: view str) {
+    if part.len() == 0 { return }
+    if part.byte(0) == '\n' && out.len() > 0 && out.byte(out.len() - 1) == '\r' { out.push_byte('\n') }
+    out.push_str(part)
+}
+
+/// Applies replacements that were matched with single line feeds to the text with its own line ends.
+priv fn replaced_original(text: str, replacements: Vec<Replacement>) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let place = OriginalPlace {}
+    let from: u64 = 0
+    for replacement in replacements {
+        place.move_to(text, replacement.start)
+        push_seam(mut out, text[from..place.at])
+        let ending = line_ending_at(text, place.at)
+        push_seam(mut out, if ending == "\n" { replacement.new_text.clone() } else { replacement.new_text.replace("\n", ending) })
+        place.move_to(text, replacement.start + replacement.length)
+        from = place.at
+    }
+    push_seam(mut out, text[from..])
+    out.into_str_lossy()
+}

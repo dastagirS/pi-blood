@@ -1,0 +1,108 @@
+namespace pi_coding_agent
+
+priv const NO_INPUT_FD: i32 = -1
+priv const SINK_OUTPUT_FD: i32 = 1
+priv const OUTPUT_PIECE_BYTES: u64 = 512
+priv const OUTPUT_WAIT_MS: u64 = 50
+priv const OUTPUT_STALL_LIMIT_MS: u64 = 600_000
+priv const OUTPUT_EXIT_WAIT_MS: u64 = 2_000
+priv const OUTPUT_LOST_CODE: u8 = 1
+
+/// Images that came with a prompt instead of being named in it.
+pub struct SentImages {
+    pub prompt: str
+    pub images: Vec<pi_coding_core.ImageRef>
+}
+
+/// What an app without a screen writes to standard output, and what it needs to know to report a run.
+pub struct OutputSink {
+    pub mode: AppMode = .Interactive
+    /// How long nobody may read before the output counts as lost.
+    pub stall_limit_ms: u64 = OUTPUT_STALL_LIMIT_MS
+    pub is_lost: bool = false
+    priv waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The wall clock and the steady clock when the last request was sent.
+    pub sent_at_ms: u64 = 0
+    pub sent_ms: u64 = 0
+    /// Retries before the reply that just succeeded.
+    pub passed_retries: u64 = 0
+    pub attached: Vec<SentImages> = Vec.new<SentImages>()
+    pub is_retry_waiting: bool = false
+    /// Set by a client that wants no further attempt.
+    pub stops_retry: bool = false
+    /// Why the context is being compacted now, if it is.
+    pub compaction_reason: str = ""
+    pub compaction_json: str = ""
+    /// Whether the call whose result is recorded next was carried out.
+    pub has_run_tool: bool = false
+    /// Set once the app is ending. What is queued is still written, but nothing new is added.
+    pub is_closed: bool = false
+    priv run: RunReport = RunReport {}
+    priv reply: ReplyReport = ReplyReport {}
+}
+
+/// Whether the app runs without a screen, so that nothing may be drawn, asked or read as a key.
+pub fn CodingApp.has_sink(app: view CodingApp) -> bool { !(app.sink.mode is .Interactive) }
+
+/// The input that wakes a waiting app. An app that reads nothing has none.
+pub fn CodingApp.watched_input(app: view CodingApp) -> i32 { if app.sink.mode is .Print | .Json { NO_INPUT_FD } else { STDIN_FD } }
+
+pub fn CodingApp.is_compacting(app: view CodingApp) -> bool { !app.sink.compaction_reason.is_empty() }
+
+/// Takes the images that were sent with `prompt`.
+pub fn CodingApp.take_attached(mut app: CodingApp, prompt: str) -> Vec<pi_coding_core.ImageRef> {
+    let place = app.sink.attached.find_index({ sent => sent.prompt == prompt }) ?? app.sink.attached.len()
+    if app.sink.attached.try_remove(place) is .Some(sent) { sent.images.clone() } else { Vec.new<pi_coding_core.ImageRef>() }
+}
+
+/// Whether events of a run are written.
+pub fn CodingApp.reports_events(app: view CodingApp) -> bool { app.sink.mode is .Json | .Rpc }
+
+/// Queues one record. It is written as a line of its own.
+pub fn OutputSink.push_line(mut sink: OutputSink, record: str) {
+    if sink.is_lost || sink.is_closed { return }
+    sink.waiting.push_str(record)
+    sink.waiting.push_byte('\n')
+}
+
+/// Asks whether standard output takes more now. A file cannot be watched and always does.
+priv fn takes_output(wait_ms: u64) -> bool needs { std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return true }
+    defer std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => () }
+    std.sys.Poll.register(mut poller, SINK_OUTPUT_FD, std.sys.Token { raw: EVENT_POLL_TOKEN_STDIN }, std.sys.Interest.of(.Writable)) catch { std.sys.IoError { .. } => return true }
+    let events = Vec.new<std.sys.PollEvent>()
+    (std.sys.Poll.wait(mut poller, mut events, Option.Some(wait_ms * 1_000_000)) catch { std.sys.IoError { .. } => 0 }) > 0
+}
+
+/// Writes what is queued while somebody reads. A reader that is closed, or does not read for too long, ends the app; the session is kept.
+pub fn CodingApp.write_sink(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    let read_ms = pi_tui.runtime_now_ms()
+    let written: u64 = 0
+    while written < app.sink.waiting.len() && !app.sink.is_lost {
+        if !takes_output(OUTPUT_WAIT_MS) {
+            app.check_signals()
+            let limit_ms = if app.exit_requested { std.num.min<u64>(OUTPUT_EXIT_WAIT_MS, app.sink.stall_limit_ms) } else { app.sink.stall_limit_ms }
+            if pi_tui.runtime_now_ms() >= read_ms.saturating_add(limit_ms) { app.lose_output() }
+            continue
+        }
+        let count = std.num.min<u64>(app.sink.waiting.len() - written, OUTPUT_PIECE_BYTES)
+        let is_written = std.sys.Stdio.write_out_or_broken_pipe(app.sink.waiting.view_range(written, written + count)) catch { std.sys.IoError { .. } => false }
+        if !is_written {
+            app.lose_output()
+            return
+        }
+        written += count
+        read_ms = pi_tui.runtime_now_ms()
+    }
+    if !app.sink.is_lost { app.sink.waiting.consume(written) }
+}
+
+/// Queues a record. The next tick writes it.
+pub fn CodingApp.write_record(mut app: CodingApp, record: str) { app.sink.push_line(record) }
+
+priv fn CodingApp.lose_output(mut app: CodingApp) {
+    app.sink.is_lost = true
+    app.sink.waiting = std.bytes.Bytes.new()
+    app.abort_requested = true
+    if !app.exit_requested { app.finish_exit(OUTPUT_LOST_CODE) }
+}

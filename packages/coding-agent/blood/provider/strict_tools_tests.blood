@@ -1,0 +1,65 @@
+namespace pi_provider
+
+priv const STRICT_TEST_SCHEMA: str = r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"limit":{"type":"number"}}}"#
+
+priv fn strict_test_tool(sampling_json: str) -> ProviderToolSpec {
+    ProviderToolSpec { name: "read", description: "Read", parameters_json: STRICT_TEST_SCHEMA.clone(), sampling_json: sampling_json.clone() }
+}
+
+test "a schema is made strict as pi makes it" {
+    assert strict_schema(STRICT_TEST_SCHEMA, .Common) == Result.Ok(r#"{"type":"object","required":["path","limit"],"properties":{"path":{"type":"string"},"limit":{"anyOf":[{"type":"number"},{"type":"null"}]}},"additionalProperties":false}"#)
+    assert strict_schema(r#"{"type":"object"}"#, .Common) == Result.Ok(r#"{"type":"object","required":[],"additionalProperties":false}"#)
+    for refused in [
+        r#"{"type":"string"}"#,
+        r#"{"type":"object","properties":{"a":{}}}"#,
+        r#"{"type":"object","properties":{"a":{"$ref":"x"}}}"#,
+        r#"{"type":"object","additionalProperties":true}"#,
+        r#"{"type":"object","required":["b"],"properties":{"a":{"type":"string"}}}"#,
+        r#"{"type":"object","properties":{"a":{"anyOf":[{"type":"object"}]}}}"#,
+    ] {
+        assert strict_schema(refused, .Common).is_err()
+    }
+    let bounded = r#"{"type":"object","properties":{"a":{"type":"number","minimum":1}}}"#
+    assert strict_schema(bounded, .Common).is_ok() && strict_schema(bounded, .Anthropic) == Result.Err("minimum: 1 is unsupported")
+}
+
+test "Anthropic gets properties and required, and no other keywords at the root" {
+    assert anthropic_input_schema("{\"type\":\"object\"}", false) == r#"{"type":"object","properties":{},"required":[]}"#
+    assert anthropic_input_schema(r#"{"anyOf":[],"required":["a"],"properties":{"a":{"type":"string"}},"additionalProperties":true}"#, false) == r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":true}"#
+    assert anthropic_input_schema(r#"{"type":"object","title":"t","required":[],"additionalProperties":false}"#, true) == r#"{"type":"object","title":"t","required":[],"additionalProperties":false,"properties":{}}"#
+}
+
+test "Gemini 3 and later are known by their ids" {
+    for (id, wanted) in [("gemini-2.5-flash", false), ("gemini-3-pro", true), ("x-Gemini-4-argon", true), ("gemini-live-3.1", true), ("gemini-flash-latest", false), ("gpt-5", false)] {
+        assert is_strict_gemini(id) == wanted
+    }
+}
+
+test "refusals of strict tools are told from other errors" {
+    assert refuses_strict_tools("HTTP 400: Too many strict tools (32). The maximum") && !refuses_strict_tools("prompt is too long")
+    let payload = anthropic_parse_error_payload(r#"{"type":"error","error":{"type":"invalid_request_error","message":"no"}}"#)
+    assert payload.kind == "invalid_request_error" && payload.message == "no"
+}
+
+test "only tools that prefer it are sent strict, and none once Claude refused" {
+    let config = ProviderConfig { model: ModelSpec { id: "claude-x" }, traits: Option.Some(ModelTraits { supports_strict_tools: true }) }
+    let request = ProviderRequest { tools: [strict_test_tool(STRICT_PREFERENCE_JSON), strict_test_tool("")] }
+    let sent = anthropic_encode_request(config, request, AnthropicPlan { max_tokens: 5 }, false)?
+    assert std.text.count(sent, "\"strict\":true") == 1 && std.text.count(sent, "\"additionalProperties\":false") == 1
+    request.avoids_strict = true
+    assert !anthropic_encode_request(config, request, AnthropicPlan { max_tokens: 5 }, false)?.contains("strict")
+}
+
+test "every value of constrainedSampling is taken as pi takes it" {
+    let require = r#"{"type":"json_schema","strict":"require"}"#
+    for (sampling, wanted) in [("", StrictChoice.Unasked), ("false", .Unasked), ("null", .Unasked), ("\"prefer\"", .Unasked), ("[1]", .Unasked), (r#"{"type":"grammar","variants":{}}"#, .Unasked), (STRICT_PREFERENCE_JSON.clone(), .Prefer), (require.clone(), .Require), (r#"{"type":"json_schema","strict":7}"#, .Other), (r#"{"type":"json_schema"}"#, .Other)] {
+        assert strict_choice(strict_test_tool(sampling)) == wanted
+    }
+    let request = ProviderRequest { tools: [strict_test_tool(require)] }
+    let config = ProviderConfig { api: ProviderApi.OpenAiCompletions, model: ModelSpec { id: "m" }, traits: Option.Some(ModelTraits {}) }
+    assert strict_problem(config, request) == Option.Some("Tool \"read\" requires JSON-schema constrained sampling, but strict tools are unsupported.")
+    config.traits = Option.Some(ModelTraits { supports_strict_mode: Option.Some(true) })
+    assert strict_problem(config, request).is_none()
+    request.tools[0].parameters_json = r#"{"type":"object","properties":{"a":{"oneOf":[]}}}"#
+    assert strict_problem(config, request) == Option.Some("Tool \"read\" requires JSON-schema constrained sampling, but oneOf schemas are unsupported.")
+}

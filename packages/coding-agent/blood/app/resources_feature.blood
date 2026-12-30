@@ -3,12 +3,12 @@ namespace pi_coding_agent
 priv const TRUST_REQUEST_ID: str = "resources:trust"
 priv const SKILL_REQUEST_ID: str = "resources:skill"
 priv const SKILL_COMMAND_NAME: str = "skill:"
-priv const OUTSIDE_SKILL_NOTE: str = "\n\nThe skill folder is outside the workspace. The read and list tools cannot open files in it; use run_command with an absolute path if you need one."
 
 pub struct ResourcesFeature {
     pub project_trusted: bool = false,
     pub loaded: pi_agent_resources.Resources = pi_agent_resources.Resources {},
-    pub prompt_sections: str = "",
+    pub docs: Option<pi_agent_resources.PromptDocs> = Option.None,
+    pub prompt_cwd: str = "",
     pub session_trust: Option<bool> = Option.None,
     pub implicitly_trusted: bool = false,
     pub trust_question_pending: bool = false,
@@ -40,7 +40,7 @@ pub fn CodingApp.resolve_trust(mut app: CodingApp) needs { std.sys.Fs, std.sys.E
         cwd: app.config.workspace_root.clone(),
         agent_dir: pi_provider.auth_dir(),
         home_dir: std.sys.Env.var("HOME") ?? "",
-        override_decision: app.resources_feature.session_trust,
+        override_decision: if app.resources_feature.session_trust.is_some() { app.resources_feature.session_trust } else { app.cli.trusts_project },
         default_trust: match app.setting_text("defaultProjectTrust") ?? "" {
             "always" => .Always,
             "never" => .Never,
@@ -57,7 +57,7 @@ pub fn CodingApp.resolve_trust(mut app: CodingApp) needs { std.sys.Fs, std.sys.E
 }
 
 pub fn CodingApp.note_implicit_trust(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env } {
-    app.resources_feature.implicitly_trusted = app.resources_feature.project_trusted && !app.has_protected_files()
+    app.resources_feature.implicitly_trusted = app.cli.trusts_project.is_none() && app.resources_feature.project_trusted && !app.has_protected_files()
 }
 
 priv fn CodingApp.has_protected_files(app: view CodingApp) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -105,40 +105,47 @@ priv fn CodingApp.settings_paths(app: view CodingApp, scope: pi_agent_settings.S
 
 pub fn CodingApp.load_app_resources(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env } {
     let workspace = resolved_path(app.config.workspace_root)
-    let loaded = pi_agent_resources.load_resources(pi_agent_resources.ResourceOptions {
+    let package_files = app.package_files()
+    let options = pi_agent_resources.ResourceOptions {
         cwd: workspace.clone(),
         agent_dir: pi_provider.auth_dir(),
         home_dir: std.sys.Env.var("HOME") ?? "",
         project_trusted: app.resources_feature.project_trusted,
         project_settings: app.settings_paths(.Project),
         user_settings: app.settings_paths(.Global),
-    })
+        package_files,
+    }
+    app.add_resource_options(mut options)
+    let loaded = pi_agent_resources.load_resources(options)
     if app.resources_feature.trust_problem is .Some(problem) {
         loaded.diagnostics.push(problem.clone())
     }
     let commands = ui_commands()
     app.push_node_commands(mut commands)
-    add_resource_commands(mut loaded, mut commands, app.setting_flag("enableSkillCommands"))
-    app.resources_feature.prompt_sections = pi_agent_resources.build_prompt_sections(loaded, .Some(.Command), workspace)
+    add_resource_commands(mut loaded, mut commands, app.setting_flag("enableSkillCommands"), app.package_tags())
+    app.resources_feature.docs = pi_agent_resources.find_prompt_docs(package_folder(app.mcp_feature.closer_program), std.sys.Env.var("HOME") ?? "")
+    app.ui.docs_dir = if app.resources_feature.docs is .Some(docs) { std.path.parent(docs.readme) ?? "" } else { "" }
+    app.resources_feature.prompt_cwd = workspace
     app.resources_feature.loaded = loaded
     app.ui.set_slash_commands(commands)
     app.apply_theme_setting()
     app.refresh_startup()
 }
 
-priv fn tagged_description(origin: pi_agent_resources.ResourceOrigin, description: str) -> str {
+priv fn tagged_description(origin: pi_agent_resources.ResourceOrigin, description: str, package_tag: str = "") -> str {
     let tag = match origin {
         .User => "u",
         .Project => "p",
         .Explicit => "t",
     }
-    if description.len() > 0 { "[$tag] $description" } else { "[$tag]" }
+    if description.len() > 0 { "[$tag$package_tag] $description" } else { "[$tag$package_tag]" }
 }
 
 priv fn add_resource_commands(
     mut loaded: pi_agent_resources.Resources,
     mut commands: Vec<pi_coding_ui.UiCommand>,
     lists_skills: bool,
+    package_tags: Map<str, str>,
 ) {
     let taken = Set.new<str>()
     taken.insert("exit")
@@ -160,7 +167,7 @@ priv fn add_resource_commands(
         }
         commands.push(pi_coding_ui.UiCommand {
             name: template.name.clone(),
-            description: tagged_description(template.origin, template.description),
+            description: tagged_description(template.origin, template.description, package_tags.lookup(template.path) ?? ""),
             argument_hint: if template.argument_hint is .Some(hint) { hint.clone() } else { "" },
         })
     }
@@ -168,7 +175,7 @@ priv fn add_resource_commands(
         for skill in loaded.skills {
             commands.push(pi_coding_ui.UiCommand {
                 name: "${SKILL_COMMAND_NAME}${skill.name}",
-                description: tagged_description(skill.origin, skill.description),
+                description: tagged_description(skill.origin, skill.description, package_tags.lookup(skill.path) ?? ""),
             })
         }
     }
@@ -176,6 +183,7 @@ priv fn add_resource_commands(
 
 priv fn CodingApp.ask_pending_trust(mut app: CodingApp) needs { std.sys.Fs } {
     if app.resources_feature.trust_question_pending
+        && !app.has_sink()
         && !app.busy
         && app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.None {
         app.show_trust_picker(
@@ -258,7 +266,7 @@ priv fn CodingApp.show_trust_selector(mut app: CodingApp, state: str) needs { st
     })
 }
 
-priv fn CodingApp.apply_trust_answer(mut app: CodingApp, answer: str, at_start: bool, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn CodingApp.apply_trust_answer(mut app: CodingApp, answer: str, at_start: bool, now_ms: u64) needs { std.sys.Tty, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
     let index = std.num.parse_u64(answer) ?? std.u64.MAX
     if index >= app.resources_feature.trust_options.len() {
         return
@@ -274,9 +282,11 @@ priv fn CodingApp.apply_trust_answer(mut app: CodingApp, answer: str, at_start: 
         }
     }
     app.load_settings()
+    app.refresh_tool_choice(!at_start)
     if at_start && app.session.messages.len() == 0 {
         app.apply_start_settings()
     }
+    app.install_packages_now()
     app.load_app_resources()
     let state = if choice.trusted { "trusted" } else { "untrusted" }
     app.ui.show_status(if choice.updates.len() > 0 { "Saved trust decision: $state." } else { "Project is $state for this session." })
@@ -285,6 +295,7 @@ priv fn CodingApp.apply_trust_answer(mut app: CodingApp, answer: str, at_start: 
 pub fn CodingApp.start_resources(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let _ = now_ms
     app.load_app_resources()
+    app.show_package_warnings()
     app.ask_pending_trust()
 }
 
@@ -305,11 +316,14 @@ pub fn CodingApp.run_resources_command(mut app: CodingApp, name: str, argument: 
             let saved_trust = app.save_implicit_trust()
             app.query_terminal_colors()
             app.load_settings()
+            app.refresh_tool_choice(true)
+            app.install_packages_now()
             app.load_app_resources()
             app.reload_info()
             app.report_models_error()
             app.ask_pending_trust()
             app.reload_node_extensions()
+            if app.mcp_is_on() != (app.mcp_feature.handle != 0) { app.switch_mcp(now_ms) }
             app.ui.show_status("Reloaded keybindings, skills, prompts, themes, and context files${if saved_trust { "; saved project trust" } else { "" }}")
             true
         },
@@ -340,8 +354,8 @@ priv fn CodingApp.show_skill_picker(mut app: CodingApp) {
 
 /// The prompt that a skill or prompt template command stands for.
 pub fn CodingApp.expand_command(app: view CodingApp, name: str, argument: str) -> pi_agent_resources.CommandExpansion needs { std.sys.Fs } {
-    if name.starts_with(SKILL_COMMAND_NAME) { return app.expand_loaded_skill(name, argument) }
     let typed = if argument.len() > 0 { "/${name} ${argument}" } else { "/${name}" }
+    if name.starts_with(SKILL_COMMAND_NAME) { return pi_agent_resources.expand_skill_command(typed, app.resources_feature.loaded.skills) }
     pi_agent_resources.expand_prompt_template(typed, app.resources_feature.loaded.prompt_templates)
 }
 
@@ -374,23 +388,6 @@ priv fn CodingApp.run_loaded_command(mut app: CodingApp, name: str, argument: st
     }
 }
 
-priv fn CodingApp.expand_loaded_skill(app: view CodingApp, name: str, argument: str) -> pi_agent_resources.CommandExpansion needs { std.sys.Fs } {
-    let expansion = pi_agent_resources.expand_skill_command("/${name}", app.resources_feature.loaded.skills)
-    let .Expanded { text } = expansion else { return expansion }
-    let prompt = text.clone()
-    let workspace = resolved_path(app.config.workspace_root)
-    for skill in app.resources_feature.loaded.skills {
-        if name[SKILL_COMMAND_NAME.len()..] == skill.name && !is_inside(resolved_path(skill.base_dir), workspace) {
-            prompt.push(OUTSIDE_SKILL_NOTE)
-            break
-        }
-    }
-    if argument.len() > 0 {
-        prompt.push("\n\n${argument}")
-    }
-    .Expanded { text: prompt }
-}
-
 pub fn CodingApp.answer_resources_request(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     if request_id == TRUST_REQUEST_ID {
         let was_pending = app.resources_feature.trust_question_pending
@@ -405,19 +402,4 @@ pub fn CodingApp.answer_resources_request(mut app: CodingApp, request_id: str, a
     if request_id == SKILL_REQUEST_ID && answer is .Some(name) {
         app.ui.set_editor_text("/${SKILL_COMMAND_NAME}${name} ")
     }
-}
-
-pub fn CodingApp.effective_system_prompt(app: view CodingApp) -> str {
-    let prompt = if app.resources_feature.loaded.system_prompt is .Some(custom) {
-        custom.clone()
-    } else if app.session.system_prompt.trim_view().len() == 0 {
-        pi_coding_core.default_system_prompt(app.session.workspace_root)
-    } else {
-        app.session.system_prompt.clone()
-    }
-    if app.resources_feature.prompt_sections.len() > 0 {
-        prompt.push("\n\n")
-        prompt.push(app.resources_feature.prompt_sections)
-    }
-    prompt
 }

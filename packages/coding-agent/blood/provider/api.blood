@@ -86,9 +86,12 @@ pub struct ModelSpec {
     pub supports_tools: bool = true
     pub supports_reasoning: bool = true
     pub supports_images: bool = false
+    pub cache_read_cost_per_million: f64 = 0.0
+    pub cache_write_cost_per_million: f64 = 0.0
+    /// The listed model a custom id behaves like.
+    pub based_on: str = ""
 }
 
-@derive(std.Json)
 pub struct ProviderConfig {
     pub kind: ProviderKind = ProviderKind.Faux
     pub provider_id: str = "faux"
@@ -110,6 +113,7 @@ pub struct ProviderConfig {
     pub traits: Option<ModelTraits> = .None
     pub extra_headers: Vec<AuthHeader> = Vec.new<AuthHeader>()
     pub external: Vec<ExternalProvider> = Vec.new<ExternalProvider>()
+    pub runtime_key: RuntimeKey = RuntimeKey {}
 }
 
 @derive(Eq, Copy, std.Json)
@@ -149,6 +153,7 @@ pub struct ReplyDetails {
     pub thinking_level: str = ""
     pub provider_thinking_level: str = ""
     pub blocks: Vec<ReplyBlock> = Vec.new<ReplyBlock>()
+    pub raw_stop_reason: str = ""
 }
 
 @derive(std.Json)
@@ -169,6 +174,8 @@ pub struct ProviderToolSpec {
     pub name: str = ""
     pub description: str = ""
     pub parameters_json: str = "{}"
+    /// pi's `constrainedSampling` as JSON, exactly as the tool gives it. Empty when it gives none.
+    pub sampling_json: str = ""
 }
 
 @derive(std.Json)
@@ -185,10 +192,21 @@ pub struct ProviderRequest {
     pub thinking_level: Option<ThinkingLevel> = .None
     pub thinking_budgets: ThinkingBudgets = ThinkingBudgets {}
     pub session_id: str = ""
+    /// Set once Claude refused the strict tools of this session.
+    pub avoids_strict: bool = false
 }
 
 @derive(Eq, Copy, std.Json)
 pub enum StopReason { Stop, Length, ToolCalls, ContentFilter, Aborted, Error }
+
+/// The parts of a price in US dollars.
+@derive(Eq, Copy, std.Json)
+pub struct CostParts {
+    pub input: f64 = 0.0
+    pub output: f64 = 0.0
+    pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
+}
 
 @derive(Eq, Copy, std.Json)
 pub struct TokenUsage {
@@ -197,6 +215,30 @@ pub struct TokenUsage {
     pub cache_read_tokens: u64 = 0
     pub cache_write_tokens: u64 = 0
     pub cost_usd: f64 = 0.0
+    pub cost_parts: CostParts = CostParts {}
+    /// The part of the output that was reasoning, if the provider tells.
+    pub reasoning_tokens: Option<u64> = .None
+    /// Whether the provider billed `cost_usd`. Nothing while no price is known.
+    pub is_total_from_provider: Option<bool> = .None
+}
+
+priv const COST_UNIT_TOKENS: f64 = 1_000_000.0
+
+priv fn cost_parts_of(input: u64, output: u64, cache_read: u64, cache_write: u64, input_rate: f64, output_rate: f64) -> CostParts {
+    CostParts {
+        input: input.to_f64() * input_rate / COST_UNIT_TOKENS,
+        output: output.to_f64() * output_rate / COST_UNIT_TOKENS,
+        cache_read: cache_read.to_f64() * input_rate / COST_UNIT_TOKENS,
+        cache_write: cache_write.to_f64() * input_rate / COST_UNIT_TOKENS,
+    }
+}
+
+/// Reads a count from the object `details` of a usage report.
+priv fn usage_detail(usage: std.json.Cursor, details: str, name: str) -> Option<u64> {
+    try {
+        let .Some(part) = usage.opt_field(details)? else { return .None }
+        if part.kind()? is .Object { part.opt_u64(name)? } else { Option<u64>.None }
+    } catch { std.json.Bad { .. } => .None }
 }
 
 @derive(std.Json)
@@ -224,6 +266,8 @@ pub struct ProviderStreamResult {
     pub retryable: bool = false
     pub status_code: u16 = 0
     pub attempts: u64 = 1
+    /// Whether Claude refused the strict tools or could not follow them. Later requests should avoid them.
+    pub refused_strict: bool = false
     pub reply: ReplyDetails = ReplyDetails {}
 }
 
@@ -279,6 +323,10 @@ pub fn stream_provider(
             retryable: false,
             status_code: 0u16,
         }
+    }
+    if strict_problem(config, request) is .Some(message) {
+        let _ = on_event(ProviderEvent.Error { message: message.clone(), retryable: false, status_code: 0 })
+        return ProviderStreamResult { status: ProviderStatus.Failed, stop_reason: StopReason.Error, error_message: message.clone() }
     }
     match config.api {
         ProviderApi.Faux => faux_stream(config, request, cancel, on_event),

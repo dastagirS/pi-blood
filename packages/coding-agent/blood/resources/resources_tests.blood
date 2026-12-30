@@ -222,17 +222,9 @@ test "the skills section escapes text and leaves out hidden skills" {
     let hidden = Skill {
         name: "h", description: "x", path: "/s/h/SKILL.md", base_dir: "/s/h", origin: .User, disable_model_invocation: true,
     }
-    let section = format_skills_section([visible, hidden.clone()], .Read)
+    let section = format_skills_section([visible, hidden.clone()], .Read { name: "read" })
     assert section == "The following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n  <skill>\n    <name>a</name>\n    <description>&lt;b&gt; &amp; &quot;c&quot;</description>\n    <location>/s/a/SKILL.md</location>\n  </skill>\n</available_skills>"
-    assert format_skills_section([hidden], .Bash) == ""
-}
-
-test "skills offered by command never name a file to read" {
-    let skill = Skill { name: "a", description: "d", path: "/s/a/SKILL.md", base_dir: "/s/a", origin: .User }
-    let section = format_skills_section([skill], .Command)
-    assert section.contains("/skill:<name>")
-    assert section.ends_with("<available_skills>\n  <skill>\n    <name>a</name>\n    <description>d</description>\n  </skill>\n</available_skills>")
-    assert !section.contains("/s/a") && !section.contains("SKILL.md")
+    assert format_skills_section([hidden], .Bash { name: "bash" }) == ""
 }
 
 test "a skill command reads the file and appends its arguments" {
@@ -370,19 +362,74 @@ test "untrusted projects load only context files" {
     }
 }
 
+priv fn prompt_tools(names: Vec<str>) -> Vec<PromptTool> {
+    [built_in_prompt_tool(name) for name in names]
+}
+
 test "the system prompt keeps pi section order and text" {
     let skill = Skill { name: "s", description: "d", path: "/s/SKILL.md", base_dir: "/s", origin: .User }
     let resources = Resources {
         context_files: [ContextFile { path: "/p/AGENTS.md", content: "Rules." }],
         skills: [skill.clone()],
-        prompt_templates: [],
-        themes: [],
-        system_prompt: .None,
         append_system_prompt: .Some("More."),
-        diagnostics: [],
     }
-    let start = "Base.\n\n<addendum>\nMore.\n</addendum>\n\n<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path=\"/p/AGENTS.md\">\nRules.\n</project_instructions>\n</project_context>\n\n"
-    let skills = "<skills>\n${format_skills_section([skill], .Bash)}\n</skills>\n\n"
-    assert build_system_prompt("Base.", resources, .Some(.Bash), "/p") == "${start}${skills}<cwd>\n/p\n</cwd>"
-    assert build_system_prompt("Base.", resources, .None, "C:\\p") == "${start}<cwd>\nC:/p\n</cwd>"
+    let options = PromptOptions {
+        tools: prompt_tools(["read", "bash"]),
+        docs: .Some(PromptDocs { readme: "/pi/README.md", docs: "/pi/docs", examples: "/pi/examples" }),
+        model: .Some(PromptModel { id: "m1", name: "Model 1", provider: "p" }),
+        cwd: "C:\\p",
+    }
+    let sections = build_prompt_sections(resources, options)
+    assert [section.name.clone() for section in sections] == ["preamble", "tools", "rules", "docs", "addendum", "project_context", "skills", "model", "cwd"]
+    assert sections[1].text == "<tools>\n- read: Read file contents\n- bash: Execute bash commands (ls, grep, find, etc.)\n\nAdditional tools may be available.\n</tools>"
+    assert sections[2].text == "<rules>\n- Use bash for file operations like ls, rg, find\n- Use read to examine files instead of cat or sed.\n- You can inspect PI_* environment variables for current model and session details.\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>"
+    assert sections[3].text.contains("- Main documentation: /pi/README.md\n- Additional docs: /pi/docs\n- Examples: /pi/examples (extensions")
+    assert sections[4].text == "<addendum>\nMore.\n</addendum>"
+    assert sections[5].text == "<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path=\"/p/AGENTS.md\">\nRules.\n</project_instructions>\n</project_context>"
+    assert sections[6].text == "<skills>\n${format_skills_section([skill], .Read { name: "read" })}\n</skills>"
+    assert sections[7].text == "<model>\nYou are powered by the model Model 1 (id: m1, provider: p).\n</model>"
+    assert sections[8].text == "<cwd>\nC:/p\n</cwd>"
+    assert join_prompt_sections(sections).starts_with("${sections[0].text}\n\n<tools>\n")
+}
+
+priv fn section_names(resources: view Resources, move tools: Vec<PromptTool>) -> str {
+    std.text.join([section.name.clone() for section in build_prompt_sections(resources, PromptOptions { tools, cwd: "/p" })], " ")
+}
+
+test "SYSTEM.md leaves out tools, rules and docs, and skills need a tool that reads" {
+    let skill = Skill { name: "s", description: "d", path: "/s/SKILL.md", base_dir: "/s", origin: .User }
+    let resources = Resources { skills: [skill], system_prompt: .Some("Mine.") }
+    assert section_names(resources, move prompt_tools(["bash"])) == "preamble skills cwd"
+    assert section_names(resources, move prompt_tools(["write"])) == "preamble cwd"
+}
+
+test "rules follow the offered tools and never repeat" {
+    let twice = PromptTool { name: "own", snippet: " one\r\n  two ", guidelines: [" Be concise in your responses ", "", "Own rule"] }
+    let tools = prompt_tools(["bash", "ls"])
+    tools.push(twice)
+    let sections = build_prompt_sections(Resources {}, PromptOptions { tools, cwd: "/p" })
+    assert sections[1].text.contains("- ls: List directory contents\n- own: one two\n\nAdditional")
+    assert !sections[2].text.contains("rg, find")
+    assert sections[2].text.ends_with("- Be concise in your responses\n- Own rule\n- Show file paths clearly when working with files\n</rules>")
+    let none = build_prompt_sections(Resources {}, PromptOptions { cwd: "/p" })
+    assert none[1].text == "<tools>\n(none)\n\nAdditional tools may be available.\n</tools>"
+}
+
+test "a file that an option names is loaded although a setting switches it off" {
+    provide { std.sys.MemFs } {
+        put("${AGENT}/prompts/ask.md", "Ask")?
+        let off = ResourcePaths { prompts: ["-prompts/ask.md"] }
+        assert load_resources(ResourceOptions { user_settings: off.clone(), ..test_options(false) }).prompt_templates.len() == 0
+        let given = ResourcePaths { prompts: ["${AGENT}/prompts/ask.md", "${AGENT}/prompts/ask.md", "/gone", "/gone"] }
+        let loaded = load_resources(ResourceOptions { user_settings: off, explicit_paths: given, ..test_options(false) })
+        assert loaded.prompt_templates.len() == 1 && loaded.prompt_templates[0].origin == ResourceOrigin.Explicit
+        assert [problem.message.clone() for problem in loaded.diagnostics] == ["Prompt template path does not exist"]
+    }
+}
+
+test "sections of extensions replace the one of their name in its place or come last" {
+    let options = PromptOptions { cwd: "/p", added: [("last", "L"), ("rules", "R"), ("tools", "")] }
+    let sections = build_prompt_sections(Resources {}, options)
+    assert [section.name.clone() for section in sections] == ["preamble", "tools", "rules", "cwd", "last"]
+    assert sections[1].text.contains("(none)") && sections[2].text == "<rules>\nR\n</rules>" && sections[4].text == "<last>\nL\n</last>"
 }

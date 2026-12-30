@@ -1,0 +1,122 @@
+namespace pi_agent_search
+
+priv const FIND_DEPTH_MAX: u64 = 4_096
+
+pub struct Stopped {}
+
+priv struct FindFrame {
+    priv entries: Vec<std.sys.DirEntry>
+    priv unreadable_names: Vec<Vec<u8>>
+    priv at: u64 = 0
+    priv shown_len: u64
+    priv real_len: u64
+    priv mark: RuleMark
+}
+
+/// A depth-first walk below one folder that yields one match at a time. The names of a folder come in byte order,
+/// each folder before what it holds, and links are not followed.
+pub struct FindWalk {
+    priv glob: Option<FindGlob>
+    priv is_full_path: bool
+    priv ignores: FindIgnores
+    priv shown: std.bytes.Bytes
+    priv real: std.bytes.Bytes
+    priv frames: Vec<FindFrame> = []
+}
+
+priv fn folder_buffer(path: str) -> std.bytes.Bytes {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_str(path)
+    if !path.ends_with("/") {
+        buffer.push_byte('/')
+    }
+    buffer
+}
+
+pub fn FindWalk.start(root: str, move glob: Option<FindGlob>, is_full_path: bool, folders: SearchFolders, stop: std.sync.Atomic<bool>) -> FindWalk needs { std.sys.Fs } fails { Stopped } {
+    let real_root = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => root.clone() }
+    let found = FindWalk {
+        glob,
+        is_full_path,
+        ignores: FindIgnores.above(real_root, !is_inside_repository(root), folders),
+        shown: folder_buffer(root),
+        real: folder_buffer(real_root),
+    }
+    found.open_folder(stop)?
+    found
+}
+
+/// Opens the folder that `shown` and `real` name. One that cannot be read counts as empty, as fd takes it.
+priv fn FindWalk.open_folder(mut found: FindWalk, stop: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { Stopped } {
+    let path = std.text.from_utf8_lossy(found.real.view_of())
+    let folder = if path.len() > 1 { path[..path.len() - 1].clone() } else { path }
+    let listing = std.sys.Fs.list_lossless(folder) catch {
+        std.sys.IoError { .. } => std.os.DirListing { entries: [], invalid: [] }
+    }
+    let std.os.DirListing { entries, invalid } = move listing
+    let names = RuleNames {}
+    for entry in entries {
+        names.note(entry.name)
+    }
+    entries.sort_unstable_by({ (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering =>
+        if is_stopped(stop) { fail Stopped {} }
+        std.text.cmp(a.name, b.name)
+    })?
+    let mark = found.ignores.enter(folder, names)
+    found.frames.push(FindFrame { entries, unreadable_names: invalid, shown_len: found.shown.len(), real_len: found.real.len(), mark })
+}
+
+/// The path of the next match below the search path as given, a folder's with a slash at its end.
+pub fn FindWalk.next(mut found: FindWalk, stop: std.sync.Atomic<bool>) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Stopped } {
+    while found.frames.len() > 0 {
+        if is_stopped(stop) {
+            fail Stopped {}
+        }
+        let top = found.frames.len() - 1
+        found.shown.truncate(found.frames[top].shown_len)
+        found.real.truncate(found.frames[top].real_len)
+        let at = found.frames[top].at
+        found.frames[top].at += 1
+        let count = found.frames[top].entries.len()
+        if at >= count + found.frames[top].unreadable_names.len() {
+            found.ignores.leave(found.frames[top].mark)
+            found.frames.truncate(top)
+            continue
+        }
+        let name_start = found.shown.len()
+        let kind = std.sys.FileKind.Other
+        let is_named = at < count
+        if is_named {
+            found.shown.push_str(found.frames[top].entries[at].name)
+            found.real.push_str(found.frames[top].entries[at].name)
+            kind = found.frames[top].entries[at].kind
+        } else {
+            found.shown.push_bytes(found.frames[top].unreadable_names[at - count].view_of())
+            found.real.push_bytes(found.frames[top].unreadable_names[at - count].view_of())
+            kind = try { std.sys.Fs.stat_os(std.path.OsPath.from_bytes(found.real.view_of()))?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.Other }
+        }
+        let is_folder = kind is .Dir
+        if found.ignores.hides(found.real.view_of(), found.shown.view_of(), is_folder) {
+            continue
+        }
+        let is_match = match found.glob {
+            .Some(glob) => glob.matches(found.shown.view_of()[if found.is_full_path { 0 } else { name_start }..]),
+            .None => true,
+        }
+        let result: Option<std.bytes.Bytes> = if is_match { Option.Some(found.shown.clone()) } else { Option.None }
+        if is_folder {
+            if is_named && found.frames.len() < FIND_DEPTH_MAX {
+                found.shown.push_byte('/')
+                found.real.push_byte('/')
+                found.open_folder(stop)?
+            }
+            if result is .Some(path) {
+                path.push_byte('/')
+                return Option.Some(path)
+            }
+        } else if result.is_some() {
+            return result
+        }
+    }
+    Option.None
+}

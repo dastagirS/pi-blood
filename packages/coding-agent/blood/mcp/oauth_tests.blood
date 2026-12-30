@@ -1,0 +1,397 @@
+namespace pi_agent_mcp
+
+priv const TOOL: str = "mcp__issues__whoami"
+
+priv fn tell(mut mock: MockHttp, command: str) fails { std.sys.IoError } { mock.children[0].write_all("$command\n")? }
+
+priv fn mock_log(mut mock: MockHttp) -> std.json.Value needs { std.sys.Process } fails { std.sys.IoError } {
+    tell(mut mock, "{\"log\":true}")?
+    let line = std.bytes.Bytes.new()
+    for _step in 0..256 {
+        let count = mock.children[0].read_stdout_within(mut line, TEST_LIMIT_NS)?
+        if count == 0 || std.bytes.find_byte(line, 0, line.len(), '\n') < line.len() { break }
+    }
+    std.json.Value.parse_bytes(line) ?? std.json.Value.Null
+}
+
+priv fn seen(log: std.json.Value, name: str) -> u64 { (member_of(log, name) ?? std.json.Value.Null).len() }
+
+priv fn seen_at(log: std.json.Value, name: str, index: u64) -> std.json.Value {
+    let list = member_of(log, name) ?? std.json.Value.Null
+    let found: Option<view std.json.Value> = list.at_view(index)
+    match found { .Some(value) => value.to_owned(), .None => std.json.Value.Null }
+}
+
+priv fn oauth_manager(mock: MockHttp, folder: str, extra: str) -> McpManager needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manager = manager_for(http_config("issues", mock.port, "/mcp", extra))?
+    manager.use_credentials(folder)
+    manager
+}
+
+priv fn await_result(mut manager: McpManager) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let deadline = std.sys.Clock.now() + TEST_LIMIT_NS
+    for _round in 0..TEST_POLLS_MAX {
+        if manager.take_sign_in_result("issues") is .Some(result) {
+            return match result {
+                McpSignInResult.SignedIn => "signed in",
+                McpSignInResult.SignedOut { was_stored } => if was_stored { "signed out" } else { "nothing stored" },
+                McpSignInResult.Cancelled => "cancelled",
+                McpSignInResult.Failed { message } => message.clone(),
+            }
+        }
+        if std.sys.Clock.now() > deadline { break }
+        manager.pump(TEST_WAIT_MS)
+    }
+    "test timed out"
+}
+
+priv fn await_browser(mut manager: McpManager) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let deadline = std.sys.Clock.now() + TEST_LIMIT_NS
+    for _round in 0..TEST_POLLS_MAX {
+        if manager.sign_in_step("issues") is .Browser { url } { return url.clone() }
+        if manager.sign_in_step("issues") is .Idle || std.sys.Clock.now() > deadline { break }
+        manager.pump(TEST_WAIT_MS)
+    }
+    ""
+}
+
+/// Signs in with a browser whose answer is changed by `changes`, a JSON object of query parameters.
+priv fn sign_in(mut manager: McpManager, mut mock: MockHttp, changes: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { std.sys.IoError } {
+    if manager.start_sign_in("issues") is .Err(message) { return message.clone() }
+    let url = await_browser(mut manager)
+    if !url.is_empty() { tell(mut mock, "{\"open\":${json_quote(url)},\"with\":$changes}")? }
+    let result = await_result(mut manager)
+    settle(mut manager)
+    result
+}
+
+priv fn sign_out(mut manager: McpManager) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    if manager.start_sign_out("issues") is .Err(message) { return message.clone() }
+    await_result(mut manager)
+}
+
+priv fn stored(folder: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(folder, CREDENTIALS_FILE)) ?? "" }
+
+priv fn shown(mut manager: McpManager) -> str {
+    let texts = manager.take_notices()
+    for status in manager.statuses() { texts.push(status.error.clone()) }
+    std.text.join(texts, "\n")
+}
+
+priv fn holds_secret(text: str) -> bool { text.contains("access-") || text.contains("refresh-") || text.contains("code-") }
+
+test "oauth sign-in registers, uses PKCE, stores tokens privately and connects" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{\"scope\":\"issues:read\"}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        assert first_status(manager).state is .NeedsAuth
+        assert first_status(manager).error == "MCP server \"issues\" requires sign-in. Run /mcp to sign in."
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        assert first_status(manager).state is .Connected && first_status(manager).tools == ["whoami"]
+        let log = mock_log(mut mock)?
+        let asked = seen_at(log, "authorizations", 0)
+        let exchange = seen_at(log, "tokenRequests", 0)
+        assert text_of(asked, "code_challenge_method") == "S256" && text_of(asked, "scope") == "issues:read"
+        assert pi_agent_login.pkce_challenge(text_of(exchange, "code_verifier")) == text_of(asked, "code_challenge")
+        assert text_of(asked, "state").len() == 64
+        assert text_of(asked, "resource") == "http://127.0.0.1:${mock.port}/mcp" && text_of(exchange, "resource") == text_of(asked, "resource")
+        assert text_of(asked, "redirect_uri").starts_with("http://127.0.0.1:") && text_of(exchange, "redirect_uri") == text_of(asked, "redirect_uri")
+        assert text_of(seen_at(log, "registrations", 0), "client_name") == "pi"
+        let state = std.json.Value.parse(stored(folder.path()))?
+        let own = member_of(state, "mcp__issues|http://127.0.0.1:${mock.port}/mcp") ?? std.json.Value.Null
+        assert stored_token(own, "access_token") == "access-1" && stored_token(own, "refresh_token") == "refresh-1" && stored_token(own, "scope") == "issues:read"
+        assert number_of(own, "tokensExpireAt").is_some()
+        assert std.sys.Fs.stat(std.path.join(folder.path(), CREDENTIALS_FILE))?.mode.to_u32() & 0o777 == 0o600
+        assert !holds_secret(shown(mut manager))
+    }
+}
+
+test "oauth refuses a wrong state, issuer, path and a refusal without leaking" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        for (options, changes, expected) in [
+            ("{}", "{\"iss\":\"https://attacker.example\"}", "OAuth issuer mismatch"),
+            ("{\"promisesIssuer\":true}", "{\"iss\":null}", "received none"),
+            ("{\"documents\":true}", "{\"path\":\"/callback\"}", "arrived on another redirect URI"),
+            ("{}", "{\"code\":null,\"error\":\"access_denied\"}", "access_denied"),
+            ("{\"issuer\":\"https://attacker.example\"}", "{}", "OAuth issuer mismatch"),
+            ("{\"resource\":\"https://attacker.example/mcp\"}", "{}", "does not match MCP server"),
+            ("{\"methods\":[\"plain\"]}", "{}", "does not support PKCE S256"),
+            ("{\"tokenEndpoint\":\"http://attacker.example/token\"}", "{}", "Refusing to send OAuth credentials to non-HTTPS endpoint"),
+            ("{\"redirectToken\":true}", "{}", "Refusing to follow a redirect"),
+            ("{\"echoToken\":true}", "{}", "bad [hidden] [hidden]"),
+        ] {
+            let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+            defer { std.r#test.TempDir.close(move folder) ?? () }
+            let mock = start_mock("mock-oauth.mjs", options)?
+            defer stop_mock_http(move mock)
+            let manager = oauth_manager(mock, folder.path(), "")?
+            defer McpManager.shutdown(move manager)
+            let result = sign_in(mut manager, mut mock, changes)?
+            let log = mock_log(mut mock)?
+            let text = "$result\n${shown(mut manager)}"
+            assert result.contains(expected)
+            assert !holds_secret(text) && !stored(folder.path()).contains("access-")
+            assert seen(log, "foreign") == 0
+        }
+    }
+}
+
+test "oauth ignores an answer with another state and goes on waiting" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert manager.start_sign_in("issues") is .Ok(_)
+        let url = await_browser(mut manager)
+        tell(mut mock, "{\"open\":${json_quote(url)},\"with\":{\"state\":\"wrong\"}}")?
+        for _round in 0..60 { manager.pump(TEST_WAIT_MS) }
+        assert manager.sign_in_step("issues") is .Browser { .. }
+        let log = mock_log(mut mock)?
+        assert number_of(seen_at(log, "opened", 0), "status") == .Some(400.0) && seen(log, "tokenRequests") == 0
+        manager.submit_redirect("issues", text_of(seen_at(log, "opened", 0), "address"))
+        assert await_result(mut manager) == "The redirect URL belongs to a different sign-in"
+        assert seen(mock_log(mut mock)?, "tokenRequests") == 0
+    }
+}
+
+test "oauth takes a pasted address only for its own redirect address" {
+    let own = "http://127.0.0.1:7/callback"
+    for (input, expected) in [
+        ("http://127.0.0.1:7/callback?code=c&state=s", ""),
+        ("http://127.0.0.1:8/callback?code=c&state=s", "does not match"),
+        ("https://attacker.example/callback?code=c&state=s", "does not match"),
+        ("http://127.0.0.1:7/other?code=c&state=s", "does not match"),
+        ("http://127.0.0.1:7/callback?code=c&state=x", "different sign-in"),
+        ("http://127.0.0.1:7/callback?state=s", "does not contain"),
+        ("code", "Expected the full redirect URL"),
+    ] {
+        let message = try {
+            assert read_pasted_redirect(input, own, "s")?.code == "c"
+            ""
+        } catch { OAuthProblem { message, .. } => message }
+        assert message.contains(expected) && message.is_empty() == expected.is_empty()
+    }
+}
+
+test "oauth sends no token to a server on plain http that is not this machine" {
+    provide { std.sys.Host, http.LiteralLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let url = "http://mcp.example.com/mcp"
+        let manager = manager_for("\"issues\":{\"url\":\"$url\"}")?
+        defer McpManager.shutdown(move manager)
+        manager.use_credentials(folder.path())
+        store_change(oauth_store(folder.path(), "issues", url), token_changes(std.json.Value.parse("{\"access_token\":\"access-1\",\"token_type\":\"Bearer\"}")?), "")?
+        assert !connection_sends_tokens(manager.connections[0])
+        assert manager.start_sign_in("issues") is .Ok(_)
+        assert await_result(mut manager).contains("Refusing to send OAuth credentials to non-HTTPS endpoint")
+    }
+}
+
+test "oauth never follows a redirect of the server with its token" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{\"redirectMcp\":true}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        assert first_status(manager).state is .Failed && first_status(manager).error.contains("status 307")
+        assert seen(mock_log(mut mock)?, "foreign") == 0
+    }
+}
+
+test "oauth renews after a 401 without a reconnect and closes with the new token" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        for round in 2..4 {
+            tell(mut mock, "{\"expire\":true}")?
+            assert run(mut manager, TOOL, "{}").text == "you"
+            assert stored(folder.path()).contains("access-$round") && first_status(manager).state is .Connected
+        }
+        let servers = open_servers(mut manager)
+        assert servers.sessions[0].bearer == "access-3"
+        assert manager.set_enabled("issues", false)
+        for _round in 0..60 { manager.pump(TEST_WAIT_MS) }
+        let log = mock_log(mut mock)?
+        assert seen(log, "authorizations") == 1 && seen_at(log, "deletes", 0).as_str() == .Some("access-3")
+    }
+}
+
+test "oauth renews before the token ends" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{\"expiresIn\":10}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        assert run(mut manager, TOOL, "{}").text == "you"
+        let log = mock_log(mut mock)?
+        assert seen(log, "tokenRequests") > 1
+        for index in 0..seen(log, "bearers") { assert seen_at(log, "bearers", index).as_str() != .Some("") }
+    }
+}
+
+test "oauth lets two apps share one renewal of a rotating token" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{\"refreshDelay\":150}")?
+        defer stop_mock_http(move mock)
+        let first = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move first)
+        assert sign_in(mut first, mut mock, "{}")? == "signed in"
+        let second = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move second)
+        second.connect_all()
+        settle(mut second)
+        tell(mut mock, "{\"expire\":true}")?
+        let .Ok(first_id) = first.start_call(TOOL, "{}") else { assert false; return }
+        let .Ok(second_id) = second.start_call(TOOL, "{}") else { assert false; return }
+        for _round in 0..400 {
+            first.pump(1)
+            second.pump(1)
+        }
+        assert finish(mut first, first_id).text == "you" && finish(mut second, second_id).text == "you"
+        assert seen(mock_log(mut mock)?, "tokenRequests") == 2
+        assert std.sys.Fs.list(folder.path())?.len() == 1
+    }
+}
+
+test "oauth stores a renewal that was under way when the app ends or the sign-in is cancelled" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{\"refreshDelay\":200}")?
+        defer stop_mock_http(move mock)
+        for round in 1..4 {
+            let manager = oauth_manager(mock, folder.path(), "")?
+            errdefer McpManager.shutdown(move manager)
+            if round == 1 { assert sign_in(mut manager, mut mock, "{}")? == "signed in" }
+            tell(mut mock, "{\"expire\":true}")?
+            if round == 2 { assert manager.start_sign_in("issues") is .Ok(_) } else { manager.connect_all() }
+            if round == 1 { assert manager.start_call(TOOL, "{}") is .Ok(_) }
+            for _step in 0..TEST_POLLS_MAX {
+                let is_spending = if round == 2 { flow_is_spending(manager.connections[0].sign_ins[0]) } else { manager.connections[0].renewals.len_linear() > 0 && flow_is_spending(manager.connections[0].renewals[0]) }
+                if is_spending { break }
+                manager.pump(1)
+            }
+            manager.pump(20)
+            if round == 2 { manager.cancel_sign_in("issues") }
+            McpManager.shutdown(move manager)
+            assert stored(folder.path()).contains("refresh-${round + 1}")
+        }
+    }
+}
+
+test "oauth asks for more scope on top of the granted one" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{\"scope\":\"issues:read\"}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        manager.connect_all()
+        settle(mut manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        tell(mut mock, "{\"needsScope\":true}")?
+        assert run(mut manager, TOOL, "{}").text.contains("requires sign-in") && first_status(manager).state is .NeedsAuth
+        tell(mut mock, "{\"needsScope\":false}")?
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        assert run(mut manager, TOOL, "{}").text == "you"
+        assert text_of(seen_at(mock_log(mut mock)?, "authorizations", 1), "scope") == "issues:read issues:write"
+    }
+}
+
+test "oauth sign-out removes the tokens and a later sign-in elsewhere is noticed" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        assert sign_out(mut manager) == "signed out"
+        assert first_status(manager).state is .NeedsAuth && stored(folder.path()).trim() == "{}"
+        assert sign_out(mut manager) == "nothing stored"
+        manager.reconnect_signed_in()
+        assert first_status(manager).state is .NeedsAuth
+        let other = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move other)
+        assert sign_in(mut other, mut mock, "{}")? == "signed in"
+        manager.reconnect_signed_in()
+        settle(mut manager)
+        assert first_status(manager).state is .Connected
+    }
+}
+
+test "oauth uses pi's client document and a configured client with its secret" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{\"documents\":true,\"promisesIssuer\":true}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        assert sign_out(mut manager) == "signed out"
+        let configured = oauth_manager(mock, folder.path(), ",\"oauth\":{\"clientId\":\"mine\",\"clientSecret\":\"!printf hush\"}")?
+        defer McpManager.shutdown(move configured)
+        assert sign_in(mut configured, mut mock, "{}")? == "signed in"
+        let log = mock_log(mut mock)?
+        assert text_of(seen_at(log, "authorizations", 0), "client_id") == "https://pi.dev/oauth/client.json"
+        assert text_of(seen_at(log, "authorizations", 1), "client_id") == "mine" && seen(log, "registrations") == 0
+        assert seen_at(log, "tokenHeaders", 1).as_str() == .Some("Basic ${std.enc.base64_str("mine:hush", std.enc.Base64.Standard)}")
+        assert !stored(folder.path()).contains("hush")
+    }
+}
+
+test "oauth store keeps servers with one address apart and takes over older entries" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let url = "https://mcp.example.com/mcp"
+        let path = std.path.join(folder.path(), CREDENTIALS_FILE)
+        std.sys.write_text(path, "{\"$url\":{\"serverUrl\":\"$url\",\"tokens\":{\"access_token\":\"old\"},\"future\":1},\"other\":{\"kept\":true}}")?
+        let work = oauth_store(folder.path(), "my-work", url)
+        assert stored_token(store_peek(work)?, "access_token") == "old" && !stored(folder.path()).contains("mcp__")
+        assert stored_token(store_load(oauth_store(folder.path(), "my_work", url))?, "access_token") == "old"
+        assert stored(folder.path()).contains("mcp__my_work|$url") && stored(folder.path()).contains("\"future\": 1") && stored(folder.path()).contains("\"kept\": true")
+        let personal = oauth_store(folder.path(), "personal", url)
+        assert stored_token(store_load(personal)?, "access_token") == ""
+        assert store_remove(work, 1)? && !store_remove(work, 1)?
+        store_change(work, [("tokens", .Some(std.json.Value.parse("{\"access_token\":\"late\"}")?))], "spent")?
+        assert !stored(folder.path()).contains("late")
+    }
+}
+
+test "oauth refuses a token that would add a header" {
+    provide { std.sys.Net.Live, http.TlsNone } {
+        let link = http_link_open("https://mcp.example.com/mcp", [], "")?
+        defer http_link_release(move link)
+        assert http_link_send(mut link, ExchangePurpose.Notification, b"{}")
+        link.bearer = "access-1\r\nX-Injected: yes"
+        let head = try { request_head(link, link.exchanges[0])? } catch { _ => "refused" }
+        assert head == "refused"
+    }
+}

@@ -1,0 +1,119 @@
+namespace pi_coding_agent
+
+priv const MOCK_LINE_READS_MAX: u64 = 64
+priv const SIGN_IN_ROUNDS_MAX: u64 = 4_000
+
+bundle McpSignInHost = {
+    std.sys.SystemFs,
+    std.sys.SystemProcess,
+    std.sys.Env.Test,
+    std.sys.Stdio.Capture,
+    std.sys.Clock.Live,
+    std.sys.Poll.Live,
+    std.sys.Tty.Live,
+    std.sys.Net.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    http.LiteralLookup,
+    http.TlsNone,
+    tui_native.NativePlatform.Unavailable
+}
+
+priv struct OAuthMock {
+    children: Vec<std.sys.IoChild>
+    port: u64
+}
+
+priv fn start_oauth_mock() -> OAuthMock needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("node")
+    std.sys.arg(mut command, std.path.resolve("$MCP_MOCK_FOLDER/mock-oauth.mjs")?)
+    std.sys.arg(mut command, "{}")
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let line = std.bytes.Bytes.new()
+    for _step in 0..MOCK_LINE_READS_MAX {
+        let count = child.read_stdout_within(mut line, MCP_TEST_LIMIT_NS) ?? 0
+        if count == 0 || std.bytes.find_byte(line, 0, line.len(), '\n') < line.len() { break }
+    }
+    let children: Vec<std.sys.IoChild> = Vec.new_linear()
+    children.push_linear(move child)
+    let port = try { std.json.Cursor.new(std.text.from_utf8_lossy(line)).field("port")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
+    OAuthMock { children, port }
+}
+
+priv fn stop_oauth_mock(move mock: OAuthMock) needs { std.sys.Process } {
+    let OAuthMock { children, .. } = move mock
+    Vec.drain_with(move children) { move child => std.sys.IoChild.abort(move child) }
+}
+
+/// Polls until the browser would open, and answers the address instead of opening it.
+priv fn await_sign_in_page(mut app: CodingApp) -> str needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    for _round in 0..SIGN_IN_ROUNDS_MAX {
+        app.poll_mcp(pi_tui.runtime_now_ms())
+        if app.ui.screen.take_pending_open_url() is .Some(url) { return url.clone() }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    ""
+}
+
+priv fn await_sign_change(mut app: CodingApp) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    for _round in 0..SIGN_IN_ROUNDS_MAX {
+        app.poll_mcp(pi_tui.runtime_now_ms())
+        if app.mcp_feature.sign_in.server.is_empty() { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn oauth_sign_in(root: str, search_path: str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { std.sys.IoError, McpProblem } {
+    std.sys.Env.Test.set("PATH", search_path)
+    let mock = start_oauth_mock()?
+    defer stop_oauth_mock(move mock)
+    let app = mcp_app(root, search_path, "\"issues\":{\"url\":\"http://127.0.0.1:${mock.port}/mcp\"}")?
+    defer app.stop_mcp()
+    app.ui.screen.terminal.configure_write_log("$root/write.log")
+    app.start_mcp(1)
+    settle_mcp(mut app)
+    require(state_of(app, "issues") == "needs sign-in", "the server asks for a sign-in, not: ${state_of(app, "issues")}")?
+    app.handle_command("mcp", "", pi_tui.runtime_now_ms())
+    pick(mut app, ["\r", "\r"])
+    let first = await_sign_in_page(mut app)
+    require(first.starts_with("http://127.0.0.1:${mock.port}/authorize?"), "the menu opens the sign-in page")?
+    draw_mcp(mut app)
+    require(shown_text().contains("Sign in to issues") && shown_text().contains("Approve access in your browser"), "the sign-in screen is drawn")?
+    pick(mut app, ["\u{1b}"])
+    require(app.ui.overlay_kind is .None && app.mcp_feature.sign_in.server.is_empty(), "escape cancels the sign-in")?
+    require(app.ui.screen.terminal.write_log_path == "$root/write.log", "the write log goes on after a cancelled sign-in")?
+    app.handle_command("mcp", "login issues", pi_tui.runtime_now_ms())
+    let second = await_sign_in_page(mut app)
+    require(!second.is_empty() && second != first, "/mcp login starts a new sign-in")?
+    mock.children[0].write_all("{\"open\":${std.json.encode(second)}}\n")?
+    require(await_sign_change(mut app) && state_of(app, "issues") == "connected · 1 tools", "the browser's answer signs in and connects")?
+    require(app.ui.overlay_kind is .None && has_mcp_spec(app, "mcp__issues__whoami"), "the screen closes and the tool is offered")?
+    draw_mcp(mut app)
+    require(shown_text().contains("Signed in to MCP server \"issues\" (1 tools)."), "the end is reported")?
+    require((std.sys.Fs.read_text("$root/agent/mcp-auth.json") ?? "").contains("access-1"), "the tokens are stored")?
+    app.handle_command("mcp", "logout", pi_tui.runtime_now_ms())
+    require(await_sign_change(mut app) && state_of(app, "issues") == "needs sign-in", "/mcp logout signs out")?
+    require((std.sys.Fs.read_text("$root/agent/mcp-auth.json") ?? "").trim() == "{}", "the tokens are removed")?
+    draw_mcp(mut app)
+    let _ = app.flush_write_log()
+    let texts = "${shown_text()}${std.sys.Fs.read_text("$root/write.log") ?? ""}"
+    for secret in ["access-1", "refresh-1", "code-1"] { require(!texts.contains(secret), "no secret is drawn or logged")? }
+}
+
+test "mcp sign-in from the app opens the page, cancels, signs in and signs out" {
+    let search_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpSignInHost } {
+        let folder = std.r#test.TempDir.with_prefix("pi-mcp-sign")?
+        let problem = try {
+            oauth_sign_in(folder.path().clone(), search_path)?
+            ""
+        } catch {
+            std.sys.IoError { kind, path } => "${kind.message()}: $path",
+            McpProblem { message } => message,
+        }
+        std.r#test.TempDir.close(move folder)?
+        assert problem == ""
+    }
+}

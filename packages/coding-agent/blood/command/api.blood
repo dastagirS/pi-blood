@@ -15,11 +15,14 @@ pub struct CommandRequest {
     pub timeout_ms: Option<u64> = .None
     pub output_bytes_max: u64 = DEFAULT_OUTPUT_BYTES_MAX
     pub shell_path: str = ""
+    /// The variables of the command as `NAME=value`. Without a list it gets those this app sees.
+    pub environment: Option<Vec<str>> = .None
+    /// Whether `poll` also hands out the output as it came.
+    pub keeps_raw: bool = false
 }
 
 @derive(Eq)
 pub enum CommandStartError {
-    EmptyCommand
     CommandContainsNul
     InvalidTimeout { timeout_ms: u64 }
     InvalidOutputLimit { output_bytes_max: u64 }
@@ -41,13 +44,22 @@ pub enum CommandState {
 
 pub struct CommandPoll {
     pub text: str = ""
+    pub raw: Vec<u8> = Vec.new<u8>()
     pub state: CommandState = .Running
+}
+
+/// The end of a shell whose children kept its output open until the time limit.
+@derive(Copy, Eq)
+pub struct EarlyExit {
+    pub code: u8
+    pub after_ms: u64
 }
 
 pub struct CommandOutcome {
     pub state: CommandState = .Running
     pub output: CommandOutput = CommandOutput {}
     pub duration_ms: u64 = 0
+    pub early_exit: Option<EarlyExit> = .None
 }
 
 pub linear struct RunningCommand {
@@ -55,9 +67,12 @@ pub linear struct RunningCommand {
     priv state: CommandState
     priv output: OutputTail
     priv unread_text: str
+    priv unread_raw: std.bytes.Bytes
+    priv keeps_raw: bool
     priv chunk: std.bytes.Bytes
     priv output_open: bool
     priv exit: Option<std.sys.Exit>
+    priv exited_ns: u64
     priv started_ns: u64
     priv deadline_ns: Option<u64>
     priv active_ns: u64
@@ -72,9 +87,21 @@ priv enum ReadStep {
     Failed { kind: std.sys.IoKind }
 }
 
+/// The variables this app sees as `NAME=value`, also those that its own options changed, after `patch`.
+pub fn child_environment(patch: std.sys.EnvPatch = std.sys.EnvPatch.new()) -> Vec<str> needs { std.sys.Env } {
+    let lines: Vec<str> = []
+    for entry in std.sys.Env.snapshot().apply(patch).entries_bytes() {
+        let line = std.bytes.Bytes.new()
+        line.push_bytes(entry.key)
+        line.push_byte('=')
+        line.push_bytes(entry.value)
+        if std.bytes.is_valid_utf8(line) { lines.push(line.into_str_lossy()) }
+    }
+    lines
+}
+
 pub fn CommandStartError.message(error: CommandStartError) -> str {
     match error {
-        .EmptyCommand => "command must not be empty",
         .CommandContainsNul => "command must not contain a NUL byte",
         .InvalidTimeout { timeout_ms } => "timeout must be between 1 and $TIMEOUT_MS_LIMIT ms, got $timeout_ms",
         .InvalidOutputLimit { output_bytes_max } => "output limit must be between 1 and $OUTPUT_BYTES_LIMIT bytes, got $output_bytes_max",
@@ -85,7 +112,6 @@ pub fn CommandStartError.message(error: CommandStartError) -> str {
 }
 
 pub fn RunningCommand.start(request: CommandRequest) -> RunningCommand needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { CommandStartError } {
-    if request.command.trim().len() == 0 { fail CommandStartError.EmptyCommand }
     if request.command.contains("\0") { fail CommandStartError.CommandContainsNul }
     if request.timeout_ms is .Some(timeout_ms) && (timeout_ms == 0 || timeout_ms > TIMEOUT_MS_LIMIT) {
         fail CommandStartError.InvalidTimeout { timeout_ms }
@@ -101,6 +127,7 @@ pub fn RunningCommand.start(request: CommandRequest) -> RunningCommand needs { s
     }
     let shell = shell_command(request.command, request.shell_path)?
     std.sys.in_dir(mut shell, request.cwd)
+    shell.env = .Some(request.environment.clone() ?? child_environment())
     let options = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Capture,
@@ -122,9 +149,12 @@ pub fn RunningCommand.start(request: CommandRequest) -> RunningCommand needs { s
         state: .Running,
         output: output_tail_new(request.output_bytes_max),
         unread_text: "",
+        unread_raw: std.bytes.Bytes.new(),
+        keeps_raw: request.keeps_raw,
         chunk: std.bytes.Bytes.new(),
         output_open: true,
         exit: .None,
+        exited_ns: started_ns,
         started_ns,
         deadline_ns,
         active_ns: started_ns,
@@ -145,7 +175,8 @@ pub fn RunningCommand.poll(mut running: RunningCommand, wait_ms: u64) -> Command
         },
         .None => {},
     }
-    CommandPoll { text: std.mem.replace(mut running.unread_text, ""), state: running.state }
+    let raw = std.bytes.Bytes.into_vec(std.mem.replace(mut running.unread_raw, std.bytes.Bytes.new()))
+    CommandPoll { text: std.mem.replace(mut running.unread_text, ""), raw, state: running.state }
 }
 
 pub fn RunningCommand.cancel(mut running: RunningCommand) needs { std.sys.Process, std.sys.Clock } {
@@ -166,6 +197,7 @@ pub fn RunningCommand.finish(move running: RunningCommand) -> CommandOutcome nee
         state: ended.state,
         output: output_snapshot(ended.output),
         duration_ms: (ended.ended_ns - ended.started_ns) / NANOSECONDS_PER_MILLISECOND,
+        early_exit: if ended.exit is .Some(exit) { .Some(EarlyExit { code: exit_code(exit), after_ms: (ended.exited_ns - ended.started_ns) / NANOSECONDS_PER_MILLISECOND }) } else { .None },
     }
     let RunningCommand { child, .. } = move ended
     match move child {
@@ -193,6 +225,15 @@ priv fn state_of_exit(exit: std.sys.Exit) -> CommandState {
         .Code { code } => .Exited { code },
         .Signal { number } => .Signaled { number },
         .Unknown => .EndedWithoutStatus,
+    }
+}
+
+/// The code of an ended shell. An end by a signal counts as 128 and its number, as shells do.
+priv fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => SIGNAL_EXIT_BASE.to_u8() + number,
+        .Unknown => 1,
     }
 }
 
@@ -238,6 +279,7 @@ priv fn read_step(mut running: RunningCommand, mut child: std.sys.IoChild, wait_
         return .Closed
     }
     running.unread_text.push(output_append(mut running.output, running.chunk.view_of()))
+    if running.keeps_raw { running.unread_raw.push_bytes(running.chunk.view_of()) }
     running.active_ns = std.sys.Clock.now()
     .Received
 }
@@ -251,6 +293,7 @@ priv fn drain_ready(mut running: RunningCommand, mut child: std.sys.IoChild) nee
 priv fn note_exit(mut running: RunningCommand, exit: Option<std.sys.Exit>) needs { std.sys.Clock } {
     if exit is .Some(_) && running.exit is .None {
         running.exit = exit
+        running.exited_ns = std.sys.Clock.now()
         running.active_ns = std.sys.Clock.now()
     }
 }

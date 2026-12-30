@@ -2,18 +2,15 @@ import { createServer } from "node:http";
 
 const markdown = "# Title\n\nHello **bold**, *italic* and `code` with a [link](https://example.com).\n\n- one\n- two\n  - nested\n\n1. first\n2. second\n\n> quoted text\n\n```js\nconst answer = 42;\n```\n\n| Name | Value |\n| --- | --- |\n| a | 1 |\n";
 
-function toolCall(tools, wanted) {
-	const names = new Set(tools.map((tool) => tool.function.name));
-	const shell = names.has("bash") ? "bash" : "run_command";
-	const list = names.has("ls") ? "ls" : "list";
+function toolCall(wanted) {
 	switch (wanted) {
 		case "read": return ["read", { path: "notes.txt" }];
-		case "shell": return [shell, { command: "printf 'a\\nb\\nc\\n'" }];
-		case "long": return [shell, { command: "seq 1 40" }];
-		case "fail": return [shell, { command: "echo broken; exit 3" }];
-		case "list": return [list, { path: "." }];
+		case "shell": return ["bash", { command: "printf 'a\\nb\\nc\\n'" }];
+		case "long": return ["bash", { command: "seq 1 40" }];
+		case "fail": return ["bash", { command: "echo broken; exit 3" }];
+		case "list": return ["ls", { path: "." }];
 		case "write": return ["write", { path: "new.txt", content: "first\nsecond\n" }];
-		case "edit": return ["edit", shell === "bash" ? { path: "notes.txt", edits: [{ oldText: "beta", newText: "BETA" }] } : { path: "notes.txt", old_text: "beta", new_text: "BETA" }];
+		case "edit": return ["edit", { path: "notes.txt", edits: [{ oldText: "beta", newText: "BETA" }] }];
 		default: throw new Error(`unknown tool scenario ${wanted}`);
 	}
 }
@@ -23,7 +20,7 @@ export async function startMockModel() {
 		let body = "";
 		request.on("data", (data) => { body += data; });
 		request.on("end", () => {
-			const { messages, tools = [] } = JSON.parse(body);
+			const { messages } = JSON.parse(body);
 			const last = messages.at(-1);
 			const text = typeof last.content === "string" ? last.content : (last.content ?? []).map((part) => part.text ?? "").join("");
 			if (last.role === "user" && text.includes("fail please")) {
@@ -39,7 +36,7 @@ export async function startMockModel() {
 			};
 			const wanted = last.role === "user" ? /tool:(\w+)/.exec(text)?.[1] : undefined;
 			if (wanted) {
-				const [name, args] = toolCall(tools, wanted);
+				const [name, args] = toolCall(wanted);
 				send({ role: "assistant", content: "Using a tool." });
 				send({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name, arguments: JSON.stringify(args) } }] });
 				finish("tool_calls");

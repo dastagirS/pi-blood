@@ -1,0 +1,134 @@
+namespace pi_agent_login
+
+priv const OTHER_LOGINS: str = "\"openai\": {\"type\": \"api_key\", \"key\": \"k\", \"future\": [1, {\"a\": null}]}, \"radius\": {\"type\": \"oauth\", \"access\": \"ra\", \"refresh\": \"rr\", \"expires\": 5, \"scope\": \"s\"}"
+
+priv fn put_logins(provider: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/agent")?
+    std.sys.write_text(MEMORY_AUTH_PATH, "{${OTHER_LOGINS}, \"${provider}\": {\"type\": \"oauth\", \"access\": \"old-access\", \"refresh\": \"${TEST_REFRESH}\", \"expires\": 1}}")?
+}
+
+priv fn others_are_kept() -> bool needs { std.sys.Fs } {
+    let openai = stored_credential(MEMORY_AUTH_PATH, "openai")
+    let radius = stored_credential(MEMORY_AUTH_PATH, "radius")
+    pi_provider.Credential.key_value(openai) == "k" && pi_provider.Credential.extra_raw(openai, "future").is_some()
+        && pi_provider.Credential.refresh_value(radius) == "rr" && pi_provider.Credential.extra_string(radius, "scope") == Option.Some("s")
+}
+
+test "an answer that is cut off, no JSON or incomplete keeps the old login and is not asked for again" {
+    provide { LoginTestHost } {
+        let cut = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"access_token\":\"${TEST_ACCESS}\",\"refresh_"
+        for provider in ["kimi-coding", "xai", "anthropic"] {
+            for reply in [cut.clone(), mock_ok("<html>"), mock_ok(""), mock_ok("[]"), mock_ok("{\"access_token\":\"${TEST_ACCESS}\",\"refresh_token\":7,\"expires_in\":3600}"), mock_ok("{\"refresh_token\":\"rotated\",\"expires_in\":3600}")] {
+                put_logins(provider)?
+                let before = std.sys.Fs.read_text(MEMORY_AUTH_PATH)?
+                let server = open_mock([reply.clone()])?
+                defer close_mock(move server)
+                let flow = begin_renewal(test_options(provider, "", MEMORY_AUTH_PATH), server.origin)?
+                defer flow.abandon()
+                drive(mut flow, mut server, 1)
+                assert flow.phase == LoginPhase.Failed && !has_secret(flow.error.message)
+                assert server.requests.len() == 1
+                assert std.sys.Fs.read_text(MEMORY_AUTH_PATH)? == before
+                assert !std.sys.Fs.exists(MEMORY_LOCK_PATH)?
+            }
+        }
+    }
+}
+
+test "a renewal without a new refresh token keeps the old one, and other logins stay" {
+    provide { LoginTestHost } {
+        for (provider, body, refresh) in [
+            ("xai", "{\"access_token\":\"${TEST_ACCESS}\"}", TEST_REFRESH),
+            ("xai", "{\"access_token\":\"${TEST_ACCESS}\",\"refresh_token\":\"rotated\"}", "rotated"),
+            ("kimi-coding", "{\"access_token\":\"${TEST_ACCESS}\",\"refresh_token\":\"rotated\",\"expires_in\":3600}", "rotated"),
+            ("meta", "{\"api_key\":\"${TEST_ACCESS}\"}", TEST_REFRESH),
+        ] {
+            put_logins(provider)?
+            let server = open_mock([mock_ok(body)])?
+            defer close_mock(move server)
+            let flow = begin_renewal(test_options(provider, "", MEMORY_AUTH_PATH), server.origin)?
+            defer flow.abandon()
+            drive(mut flow, mut server, 1)
+            let stored = stored_credential(MEMORY_AUTH_PATH, provider)
+            assert flow.phase == LoginPhase.Succeeded && pi_provider.Credential.access_value(stored) == TEST_ACCESS
+            assert pi_provider.Credential.refresh_value(stored) == refresh && others_are_kept()
+        }
+    }
+}
+
+test "a renewal whose lock was taken over before the request waits for the new owner" {
+    provide { LoginTestHost } {
+        put_logins("xai")?
+        let server = open_mock([mock_ok(token_body(TEST_ACCESS))])?
+        defer close_mock(move server)
+        let flow = begin_renewal(test_options("xai", "", MEMORY_AUTH_PATH), server.origin)?
+        defer flow.abandon()
+        let _ = flow.poll()
+        assert flow.queued.is_some()
+        std.sys.Fs.remove(MEMORY_LOCK_PATH)?
+        std.sys.Fs.make_dir_all(MEMORY_LOCK_PATH)?
+        let now = std.sys.FileTime.At { value: std.sys.Clock.wall() }
+        std.sys.Fs.set_times(MEMORY_LOCK_PATH, now, now)?
+        for _ in 0..20 {
+            let _ = flow.poll()
+            pump_mock(mut server)
+        }
+        assert server.requests.is_empty() && !flow.is_spending_token()
+        std.sys.write_text(MEMORY_AUTH_PATH, "{\"xai\":{\"type\":\"oauth\",\"access\":\"theirs\",\"refresh\":\"theirs\",\"expires\":${NEVER_EXPIRES_MS}}}")?
+        std.sys.Fs.remove(MEMORY_LOCK_PATH)?
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Succeeded && server.requests.is_empty()
+        assert pi_provider.Credential.access_value(stored_credential(MEMORY_AUTH_PATH, "xai")) == "theirs"
+    }
+}
+
+test "a renewal can be stopped only while its token is not on the way" {
+    provide { LoginTestHost } {
+        put_logins("kimi-coding")?
+        let server = open_mock([mock_reply("503 Service Unavailable", "", "{}"), mock_ok(token_body(TEST_ACCESS))])?
+        defer close_mock(move server)
+        let flow = begin_renewal(test_options("kimi-coding", "", MEMORY_AUTH_PATH), server.origin)?
+        defer flow.abandon()
+        assert !flow.is_spending_token()
+        let _ = flow.poll()
+        assert !flow.is_spending_token()
+        let _ = flow.poll()
+        assert flow.is_spending_token()
+        drive(mut flow, mut server, 1)
+        assert flow.phase == LoginPhase.Working && !flow.is_spending_token()
+        flow.not_before_ns = 0
+        drive(mut flow, mut server, 2)
+        assert flow.phase == LoginPhase.Succeeded && !flow.is_spending_token()
+    }
+}
+
+priv shareable service WriteFault { fn is_due() -> bool }
+
+priv layer WriteFault.Once(): WriteFault {
+    let left: std.sync.Mutex<u64> = std.sync.Mutex.new(1u64)
+    fn is_due() -> bool { left.with { mut count => std.mem.replace<u64>(mut count, 0) == 1 } }
+}
+
+priv layer HalfWriteFs: std.sys.Fs needs { std.sys.Fs, WriteFault } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if WriteFault.is_due() {
+            std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])?
+            fail std.sys.io(std.sys.IoKind.Invalid, "")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "a login that cannot be written whole leaves the old file" {
+    provide { LoginTestHost } {
+        put_logins("xai")?
+        let before = std.sys.Fs.read_text(MEMORY_AUTH_PATH)?
+        provide { WriteFault.Once } {
+            provide { HalfWriteFs } {
+                assert save_credential(MEMORY_AUTH_PATH, pi_provider.Credential.oauth("xai", "new-access", "new-refresh", NEVER_EXPIRES_MS, "")).is_err()
+            }
+        }
+        assert std.sys.Fs.read_text(MEMORY_AUTH_PATH)? == before
+    }
+}

@@ -1,0 +1,272 @@
+namespace pi_agent_mcp
+
+priv const CLIENT_NAME: str = "pi"
+priv const DOCUMENTS_URL: str = "https://pi.dev/oauth"
+priv const DEFAULT_REDIRECT_URL: str = "http://127.0.0.1/callback"
+priv const CALLBACK_ID_BYTES: u64 = 9
+priv const TOKEN_FIELDS: [str; 6] = ["access_token", "token_type", "expires_in", "scope", "refresh_token", "id_token"]
+priv const WHOLE_NUMBER_MAX: f64 = 9_007_199_254_740_991.0
+priv const MILLIS_IN_SECOND: f64 = 1_000.0
+
+priv struct ClientDocument {
+    url: str
+    redirect_url: str
+}
+
+priv struct FormField {
+    name: str
+    value: str
+}
+
+/// Whether credentials may be sent to an address: over https, or to this machine.
+priv fn is_secure_url(url: std.url.Url) -> bool { url.scheme == "https" || is_loopback_host(url.host) }
+
+priv fn secure_endpoint(text: str) -> std.url.Url fails { OAuthProblem } {
+    let .Some(url) = parsed_url(text) else { fail oauth_problem("Invalid OAuth endpoint") }
+    if !is_secure_url(url) { fail oauth_problem("Refusing to send OAuth credentials to non-HTTPS endpoint ${url.href()}") }
+    url
+}
+
+priv fn endpoint_at(base: str, path: str) -> str fails { OAuthProblem } {
+    std.url.resolve(base, path).href() catch { std.Malformed { .. } => fail oauth_problem("Invalid authorization server URL") }
+}
+
+priv fn required_url(object: std.json.Value, name: str, label: str) fails { OAuthProblem } {
+    if parsed_url(text_of(object, name)).is_none() { fail oauth_problem("Invalid $label") }
+}
+
+/// Leaves out a member that is null or empty, which servers send for a value they do not have.
+priv fn without_blank(object: std.json.Value, name: str) -> std.json.Value {
+    let value = member_of(object, name) ?? return object.clone()
+    if value.is_null() || value.as_str() == .Some("") { with_member(object, name, .None) } else { object.clone() }
+}
+
+priv fn parse_object(body: std.bytes.Bytes, label: str) -> std.json.Value fails { OAuthProblem } {
+    let value = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail oauth_problem("Invalid $label") }
+    if !value.is_object() { fail oauth_problem("Invalid $label") }
+    value
+}
+
+priv fn parse_resource_metadata(body: std.bytes.Bytes) -> std.json.Value fails { OAuthProblem } {
+    let value = parse_object(body, "OAuth protected resource metadata")?
+    required_url(value, "resource", "OAuth protected resource metadata resource")?
+    for server in texts_of(value, "authorization_servers")? ?? [] {
+        if parsed_url(server).is_none() { fail oauth_problem("Invalid authorization server URL") }
+    }
+    let _ = texts_of(value, "scopes_supported")?
+    for name in ["authorization_servers", "scopes_supported"] { value = without_blank(value, name) }
+    value
+}
+
+priv fn parse_server_metadata(body: std.bytes.Bytes) -> std.json.Value fails { OAuthProblem } {
+    let value = parse_object(body, "authorization server metadata")?
+    if texts_of(value, "response_types_supported")?.is_none() { fail oauth_problem("Invalid response_types_supported") }
+    required_url(value, "issuer", "authorization server issuer")?
+    required_url(value, "authorization_endpoint", "authorization endpoint")?
+    required_url(value, "token_endpoint", "token endpoint")?
+    value = without_blank(value, "registration_endpoint")
+    if member_of(value, "registration_endpoint").is_some() { required_url(value, "registration_endpoint", "registration endpoint")? }
+    for name in ["scopes_supported", "grant_types_supported", "token_endpoint_auth_methods_supported", "code_challenge_methods_supported"] {
+        let _ = texts_of(value, name)?
+        value = without_blank(value, name)
+    }
+    value
+}
+
+priv fn without_final_slash(text: str) -> str { if text.ends_with("/") { text[0..text.len() - 1].clone() } else { text.clone() } }
+
+priv fn json_text_or_none(text: Option<str>) -> str { if text is .Some(value) { json_quote(clean_text(value)) } else { "none" } }
+
+priv fn issuer_mismatch(expected: Option<str>, received: Option<str>) -> OAuthProblem {
+    oauth_problem("OAuth issuer mismatch: expected ${json_text_or_none(expected)}, received ${json_text_or_none(received)}")
+}
+
+priv fn well_known_path(path: str) -> str { without_final_slash(path) }
+
+/// Where an authorization server may publish its metadata, in the order to try.
+priv fn metadata_addresses(server_url: str) -> Vec<str> fails { OAuthProblem } {
+    let .Some(url) = parsed_url(server_url) else { fail oauth_problem("Invalid authorization server URL") }
+    let path = well_known_path(url.path)
+    let origin = url.origin()
+    let addresses = ["$origin/.well-known/oauth-authorization-server$path", "$origin/.well-known/openid-configuration$path"]
+    if !path.is_empty() { addresses.push("$origin$path/.well-known/openid-configuration") }
+    addresses
+}
+
+/// The `resource` parameter. Metadata that describes another server is refused.
+priv fn select_resource(server_url: str, metadata: Option<std.json.Value>) -> str fails { OAuthProblem } {
+    let .Some(found) = metadata else { return "" }
+    let resource = text_of(found, "resource")
+    let .Some(requested) = parsed_url(server_url) else { fail oauth_problem("Invalid MCP server URL") }
+    let .Some(configured) = parsed_url(resource) else { fail oauth_problem("Invalid OAuth protected resource metadata resource") }
+    if requested.origin() != configured.origin() || !"${without_final_slash(requested.path)}/".starts_with("${without_final_slash(configured.path)}/") {
+        fail oauth_problem("Protected resource $resource does not match MCP server ${without_fragment(server_url)}")
+    }
+    resource
+}
+
+priv fn without_fragment(url: str) -> str {
+    let href = if parsed_url(url) is .Some(found) { found.href() } else { url.clone() }
+    let end = href.find("#") ?? href.len()
+    href[0..end].clone()
+}
+
+/// Identifies a server's address in callback paths, computed as Codex does.
+priv fn callback_id(server_url: str) -> str {
+    let digest = std.crypto.sha256(without_fragment(server_url))
+    std.enc.base64_str(digest[0..CALLBACK_ID_BYTES], std.enc.Base64.UrlNoPad)
+}
+
+priv fn server_callback_path(path: str, server_url: str) -> str { "${without_final_slash(path)}/${callback_id(server_url)}" }
+
+priv fn offers_document(settings: McpOAuthConfig, redirect_url: str) -> bool {
+    match settings.registration {
+        .MetadataDocument => true,
+        .Dynamic => false,
+        .Auto => settings.client_id.is_empty() && settings.client_name.is_empty() && is_document_callback(redirect_url),
+    }
+}
+
+/// pi's published client document, when the settings and the authorization server allow it.
+priv fn client_document(settings: McpOAuthConfig, server_url: str, redirect_url: str, metadata: Option<std.json.Value>) -> Option<ClientDocument> fails { OAuthProblem } {
+    if !offers_document(settings, redirect_url) { return .None }
+    if !is_document_callback(redirect_url) {
+        fail oauth_problem("oauth.clientRegistration \"cimd\" needs Client ID Metadata Documents that list the redirect URI $redirect_url")
+    }
+    if metadata is .Some(found) && is_true(found, "client_id_metadata_document_supported") && (texts_of(found, "token_endpoint_auth_methods_supported")? ?? []).contains("none") {
+        if is_true(found, "authorization_response_iss_parameter_supported") {
+            return .Some(ClientDocument { url: "$DOCUMENTS_URL/client.json", redirect_url: redirect_url.clone() })
+        }
+        let .Some(redirect) = parsed_url(redirect_url) else { fail oauth_problem("Invalid redirect URI") }
+        return .Some(ClientDocument {
+            url: "$DOCUMENTS_URL/${callback_id(server_url)}/client.json",
+            redirect_url: "${redirect.origin()}${server_callback_path(redirect.path, server_url)}",
+        })
+    }
+    if settings.registration is .MetadataDocument {
+        fail oauth_problem("The authorization server does not support Client ID Metadata Documents for public clients; remove oauth.clientRegistration \"cimd\"")
+    }
+    .None
+}
+
+priv fn configured_client(settings: McpOAuthConfig) -> Option<std.json.Value> {
+    if settings.client_id.is_empty() { return .None }
+    let client = std.json.object()
+    client.push("client_id", text_value(settings.client_id))
+    if !settings.client_secret.is_empty() { client.push("client_secret", text_value(settings.client_secret)) }
+    .Some(client.finish())
+}
+
+priv fn text_list(texts: Vec<str>) -> std.json.Value {
+    let quoted = [json_quote(text) for text in texts]
+    std.json.Value.parse("[${std.text.join(quoted, ",")}]") ?? std.json.Value.Null
+}
+
+priv fn registered_redirects(client: Option<std.json.Value>) -> Vec<str> {
+    try { texts_of(client ?? return [], "redirect_uris")? ?? [] } catch { OAuthProblem { .. } => [] }
+}
+
+/// The body of a client registration. A loopback redirect address belongs to a native application.
+priv fn registration_body(settings: McpOAuthConfig, redirect_url: str, scope: str) -> str {
+    let body = std.json.object()
+    body.push("client_name", text_value(if settings.client_name.is_empty() { CLIENT_NAME } else { settings.client_name }))
+    body.push("redirect_uris", text_list([redirect_url.clone()]))
+    body.push("grant_types", text_list(["authorization_code", "refresh_token"]))
+    body.push("response_types", text_list(["code"]))
+    body.push("token_endpoint_auth_method", text_value(if settings.client_secret.is_empty() { "none" } else { "client_secret_post" }))
+    body.push("application_type", text_value("native"))
+    if !scope.is_empty() { body.push("scope", text_value(scope)) }
+    body.finish().encode()
+}
+
+priv fn parse_client_information(body: std.bytes.Bytes) -> std.json.Value fails { OAuthProblem } {
+    let client = without_blank(parse_object(body, "OAuth client registration response")?, "client_secret")
+    if text_of(client, "client_id").is_empty() { fail oauth_problem("Invalid client_id") }
+    if texts_of(client, "redirect_uris")?.is_none() { client = with_member(client, "redirect_uris", .Some(text_list([]))) }
+    client
+}
+
+priv fn client_auth_method(client: std.json.Value, supported: Vec<str>) -> str {
+    let hinted = text_of(client, "token_endpoint_auth_method")
+    let is_known = hinted == "client_secret_basic" || hinted == "client_secret_post" || hinted == "none"
+    if is_known && (supported.is_empty() || supported.contains(hinted)) { return hinted }
+    let has_secret = !text_of(client, "client_secret").is_empty()
+    if supported.is_empty() { return if has_secret { "client_secret_basic" } else { "none" } }
+    if has_secret {
+        for method in ["client_secret_basic", "client_secret_post"] {
+            if supported.contains(method) { return method.clone() }
+        }
+    }
+    if supported.contains("none") || !has_secret { "none" } else { "client_secret_post" }
+}
+
+priv fn form_text(fields: Vec<FormField>) -> str {
+    let text = ""
+    for field in fields {
+        if !text.is_empty() { text.push("&") }
+        std.url.encode_form(mut text, field.name)
+        text.push("=")
+        std.url.encode_form(mut text, field.value)
+    }
+    text
+}
+
+priv fn seconds_of(value: std.json.Value) -> Option<f64> {
+    if value.as_f64() is .Some(number) { return .Some(number) }
+    let text = value.as_str() ?? return .None
+    try { .Some(std.num.parse_f64(text.trim())?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The tokens to store from a token response. Scope and refresh token are kept from before when it names none.
+priv fn parse_tokens(body: std.json.Value, scope: str, refresh_token: str) -> std.json.Value fails { OAuthProblem } {
+    let tokens = std.json.object()
+    let is_renewal = !refresh_token.is_empty()
+    if is_renewal {
+        let renewed = text_of(body, "refresh_token")
+        tokens.push("refresh_token", text_value(if renewed.is_empty() { refresh_token } else { renewed }))
+    }
+    for name in TOKEN_FIELDS {
+        let value = member_of(body, name) ?? std.json.Value.Null
+        let is_blank = value.is_null() || value.as_str() == .Some("")
+        if is_blank && (name == "access_token" || name == "token_type") { fail oauth_problem("Invalid $name") }
+        if is_blank || (is_renewal && name == "refresh_token" && value.is_str()) { continue }
+        if name == "expires_in" {
+            let .Some(seconds) = seconds_of(value) else { fail oauth_problem("Invalid expires_in") }
+            let is_whole = std.f64.abs(seconds) <= WHOLE_NUMBER_MAX && std.f64.trunc(seconds) == seconds
+            tokens.push(name, if is_whole { std.json.Value.from_i64(seconds.to_i64()) } else { std.json.Value.from_f64(seconds) })
+        } else {
+            if !value.is_str() { fail oauth_problem("Invalid $name") }
+            tokens.push(name, value)
+        }
+    }
+    if text_of(body, "scope").is_empty() && !scope.is_empty() { tokens.push("scope", text_value(scope)) }
+    tokens.finish()
+}
+
+priv fn wall_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / NANOS_PER_MILLI.to_i64()).to_f64() }
+
+/// The changes that store new tokens together with the time they expire.
+priv fn token_changes(tokens: std.json.Value) -> Vec<(str, Option<std.json.Value>)> needs { std.sys.Clock } {
+    let expires: Option<std.json.Value> = if number_of(tokens, "expires_in") is .Some(seconds) {
+        .Some(std.json.Value.from_i64((wall_ms() + seconds * MILLIS_IN_SECOND).to_i64()))
+    } else {
+        .None
+    }
+    [("tokens", .Some(tokens.clone())), ("tokensExpireAt", expires)]
+}
+
+/// The address that asks the user for access. Parameters of the endpoint itself are kept.
+priv fn authorization_address(endpoint: str, fields: Vec<FormField>) -> str fails { OAuthProblem } {
+    let .Some(url) = parsed_url(endpoint) else { fail oauth_problem("Invalid authorization endpoint") }
+    let all: Vec<FormField> = []
+    let query = url.query ?? ""
+    let at: u64 = 0
+    while at < query.len() {
+        let param = std.url.next_param(query, mut at) catch { std.NotFound { .. } => break, std.Malformed { .. } => fail oauth_problem("Invalid authorization endpoint") }
+        let is_ours = false
+        for field in fields { is_ours = is_ours || field.name == param.key }
+        if !is_ours { all.push(FormField { name: param.key, value: param.value }) }
+    }
+    all.append_cloned(fields)
+    "${url.origin()}${url.path}?${form_text(all)}"
+}

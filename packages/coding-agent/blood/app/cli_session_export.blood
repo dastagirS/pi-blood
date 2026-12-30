@@ -1,0 +1,93 @@
+namespace pi_coding_agent
+
+priv const EXPORT_ENTRIES_NAME: str = "entries.jsonl"
+priv const CURRENT_FORMAT: u64 = 3
+
+/// `pi --export <file> [output]`. The page goes to the current folder when no output is given.
+pub fn run_export_command(cli: view pi_agent_cli.CliArgs, source: str) -> u8 needs { pi_agent_assets.AssetFiles, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    let requested = if cli.messages.is_empty() { "" } else { cli.messages[0].clone() }
+    let folder: str = match make_export_folder() {
+        Result.Ok(path) => path.clone(),
+        Result.Err(reason) => return refuse("Error: $reason"),
+    }
+    let exported = export_saved_session(cli, source, requested, folder)
+    std.sys.Fs.remove_tree(folder) catch { std.sys.IoError { kind, .. } => cli_note("Warning: Could not remove the temporary folder $folder: ${kind.message()}", .Warning) }
+    match exported {
+        Result.Ok(path) => cli_print("Exported to: $path\n"),
+        Result.Err(reason) => refuse(reason),
+    }
+}
+
+priv fn export_saved_session(cli: view pi_agent_cli.CliArgs, source: str, requested: str, folder: str) -> Result<str, str> needs { pi_agent_assets.AssetFiles, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    let workspace = resolved_path(".")
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = pi_coding_core.resolve_user_path(source, workspace, home)
+    if folder_is_missing(path) { return Result.Err("Error: File not found: $path") }
+    let entries = std.path.join(folder, EXPORT_ENTRIES_NAME)
+    let written: Result<str, str> = try { Result.Ok(write_page_entries(path, entries, workspace)?) } catch {
+        error => Result.Err(open_problem(path, error, "Session file is not a valid pi session")),
+    }
+    let leaf_id = written?
+    let target = if requested.is_empty() { "pi-session-${page_base_name(path)}.html" } else { requested.clone() }
+    if target == "~" || target.starts_with("~/") || target.starts_with("file://") { target = pi_coding_core.resolve_user_path(target, workspace, home) }
+    let session_folder = pi_coding_core.choose_session_folder(pi_coding_core.SessionFolderChoice {
+        agent_dir: pi_provider.auth_dir(),
+        workspace_root: workspace.clone(),
+        home_dir: home.clone(),
+        environment: named_session_folder(cli, pi_coding_core.load_app_config("."), workspace, home),
+    })
+    let store = pi_coding_core.SessionStore { directory: session_folder.directory.clone(), root: session_folder.root.clone() }
+    write_saved_page(store, path, entries, leaf_id, target)?
+    Result.Ok(target)
+}
+
+/// Writes the entries of a session file to `entries` as pi reads them and returns the id of the last one. The file itself stays as it is.
+priv fn write_page_entries(path: str, entries: str, workspace: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { pi_coding_core.SessionError } {
+    let folder = std.path.parent(entries) ?? "."
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail pi_coding_core.SessionError.Io { kind, path: path.clone() } }
+    if stat.kind is std.sys.FileKind.File && stat.len == 0 {
+        let _ = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail pi_coding_core.SessionError.Io { kind, path: path.clone() } }
+        let created_ms = unix_ms()
+        let id: str = match new_log_id(created_ms) {
+            Result.Ok(id) => id.clone(),
+            Result.Err(_) => "session-$created_ms",
+        }
+        std.sys.write_text(entries, "") catch { std.sys.IoError { kind, .. } => fail pi_coding_core.SessionError.Io { kind, path: entries.clone() } }
+        pi_coding_core.start_empty_session_file(entries, id, workspace, created_ms)?
+        return ""
+    }
+    let current = path.clone()
+    if pi_coding_core.read_pi_header(path)?.version < CURRENT_FORMAT {
+        current = pi_coding_core.import_session_file(path, std.path.join(folder, "old"))?
+        let _ = pi_coding_core.migrate_session_file(current)?
+    }
+    let found = pi_coding_core.read_session_file(current, pi_provider.ModelSpec {})?
+    let report = pi_coding_core.SessionStore.new("").write_log_jsonl(found.log.place(found.session), found.session, entries, .AllEntries, unix_ms())?
+    report.leaf_id
+}
+
+priv fn page_base_name(path: str) -> str {
+    let name = std.path.file_name(path) catch { std.NotFound { .. } => path.clone() }
+    std.text.strip_suffix(name, ".jsonl") catch { std.NotFound { .. } => name }
+}
+
+priv fn write_saved_page(store: view pi_coding_core.SessionStore, source: str, entries: str, leaf_id: str, target: str) -> Result<(), str> needs { pi_agent_assets.AssetFiles, std.sys.Fs, std.sys.Env } {
+    let folder = std.path.parent(target) ?? "."
+    if folder_is_missing(folder) { return Result.Err("Error: ENOENT: no such file or directory, open '$target'") }
+    let is_folder = try { std.sys.Fs.stat(target)?.kind is std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+    if is_folder { return Result.Err("Error: EISDIR: illegal operation on a directory, open '$target'") }
+    let free: str = store.export_target(source, target) catch {
+        pi_coding_core.SessionError.NotFound => return Result.Err("Error: ENOENT: no such file or directory, open '$target'"),
+        error => return Result.Err("Error: ${session_export_error(target, error)}"),
+    }
+    let appearance: pi_agent_resources.ThemeAppearance = if terminal_is_light() { .Light } else { .Dark }
+    let terminal = tui_colors.TerminalColors {}
+    let colors = pi_agent_export.page_colors(pi_agent_resources.fixed_theme(pi_agent_resources.system_theme(terminal, appearance), terminal, appearance))
+    try {
+        pi_agent_export.write_page(page_parts(pi_agent_assets.load_assets()), colors, pi_agent_export.PageSession { jsonl_path: entries.clone(), leaf_id: leaf_id.clone() }, free)?
+        Result.Ok(())
+    } catch {
+        pi_agent_export.PageError.Io { reason, .. } if reason == std.sys.IoKind.Denied.message() => Result.Err(file_problem(target, std.sys.IoKind.Denied)),
+        error => Result.Err("Error: ${error.message()}"),
+    }
+}

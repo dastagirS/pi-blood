@@ -1,0 +1,243 @@
+namespace pi_agent_packages
+
+priv const VERSION_BYTES_MAX: u64 = 256
+priv const VERSION_PARTS: u64 = 3
+priv const LOWEST_LABEL: str = "0"
+
+/// A version of an npm package. Build metadata does not take part in comparisons.
+@derive(Eq)
+priv struct NpmVersion {
+    numbers: [u64; 3] = [0; 3]
+    prerelease: Vec<str> = Vec.new<str>()
+}
+
+@derive(Copy, Eq)
+priv enum BoundKind { AtLeast, Above, AtMost, Below, Exactly }
+
+priv struct VersionBound {
+    kind: BoundKind
+    version: NpmVersion
+}
+
+/// Alternatives of bounds that must all hold.
+priv struct VersionRange {
+    alternatives: Vec<Vec<VersionBound>> = Vec.new<Vec<VersionBound>>()
+}
+
+/// A version with parts left out, such as `1.x`.
+priv struct PartialVersion {
+    count: u64 = 0
+    version: NpmVersion = NpmVersion {}
+}
+
+priv fn is_all_digits(text: str) -> bool {
+    for index in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(index)) { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn is_number(text: str) -> bool {
+    is_all_digits(text) && (text.len() == 1 || text.byte(0) != '0')
+}
+
+priv fn read_labels(text: str, allows_leading_zero: bool) -> Option<Vec<str>> {
+    let labels = text.split(".")
+    for label in labels {
+        if label.is_empty() { return Option.None }
+        if !allows_leading_zero && is_all_digits(label) && !is_number(label) { return Option.None }
+        for index in 0..label.len() {
+            let byte = label.byte(index)
+            let is_letter = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            if !(is_letter || std.text.is_ascii_digit(byte) || byte == '-') { return Option.None }
+        }
+    }
+    Option.Some(labels)
+}
+
+priv fn read_partial(text: str) -> Option<PartialVersion> {
+    let rest = text.trim()
+    if rest.len() > VERSION_BYTES_MAX { return Option.None }
+    while rest.starts_with("v") || rest.starts_with("=") { rest = rest[1..].trim() }
+    let found = PartialVersion {}
+    let plus = rest.find("+") ?? rest.len()
+    if plus < rest.len() {
+        if read_labels(rest[plus + 1..].clone(), true).is_none() { return Option.None }
+        rest = rest[0..plus].clone()
+    }
+    let dash = rest.find("-") ?? rest.len()
+    if dash < rest.len() {
+        found.version.prerelease = read_labels(rest[dash + 1..].clone(), false)?
+        rest = rest[0..dash].clone()
+    }
+    if rest.is_empty() { return if dash == 0 && !found.version.prerelease.is_empty() { Option.None } else { Option.Some(found) } }
+    let parts = rest.split(".")
+    if parts.len() > VERSION_PARTS { return Option.None }
+    let is_open = false
+    for index in 0..parts.len() {
+        if parts[index] == "x" || parts[index] == "X" || parts[index] == "*" {
+            is_open = true
+            continue
+        }
+        if !is_number(parts[index]) { return Option.None }
+        if is_open { continue }
+        found.version.numbers[index] = std.num.parse_u64(parts[index]) catch { std.Malformed { .. } | std.Overflow { .. } => return Option.None }
+        found.count = index + 1
+    }
+    if found.count < VERSION_PARTS { found.version.prerelease.clear() }
+    Option.Some(found)
+}
+
+priv fn read_version(text: str) -> Option<NpmVersion> {
+    let found = read_partial(text)?
+    if found.count == VERSION_PARTS { Option.Some(found.version.clone()) } else { Option.None }
+}
+
+priv fn compare_label(left: str, right: str) -> Ordering {
+    let left_is_number = is_all_digits(left)
+    let right_is_number = is_all_digits(right)
+    if left_is_number && right_is_number && left.len() != right.len() { return if left.len() < right.len() { .Less } else { .Greater } }
+    if left_is_number != right_is_number { return if left_is_number { .Less } else { .Greater } }
+    std.text.cmp(left, right)
+}
+
+priv fn compare_versions(left: view NpmVersion, right: view NpmVersion) -> Ordering {
+    for index in 0..VERSION_PARTS {
+        if left.numbers[index] < right.numbers[index] { return .Less }
+        if left.numbers[index] > right.numbers[index] { return .Greater }
+    }
+    let left_count = left.prerelease.len()
+    let right_count = right.prerelease.len()
+    if left_count == 0 || right_count == 0 {
+        if left_count == right_count { return .Equal }
+        return if left_count == 0 { .Greater } else { .Less }
+    }
+    for index in 0..std.num.min<u64>(left_count, right_count) {
+        let order = compare_label(left.prerelease[index], right.prerelease[index])
+        if !(order is .Equal) { return order }
+    }
+    if left_count == right_count { return .Equal }
+    if left_count < right_count { .Less } else { .Greater }
+}
+
+priv fn next_version(version: view NpmVersion, part: u64) -> NpmVersion {
+    let next = NpmVersion { prerelease: [LOWEST_LABEL.clone()] }
+    for index in 0..part { next.numbers[index] = version.numbers[index] }
+    next.numbers[part] = version.numbers[part].saturating_add(1)
+    next
+}
+
+priv fn span_bounds(from: view NpmVersion, part: u64) -> Vec<VersionBound> {
+    [VersionBound { kind: .AtLeast, version: from.to_owned() }, VersionBound { kind: .Below, version: next_version(from, part) }]
+}
+
+priv fn caret_part(partial: view PartialVersion) -> u64 {
+    for index in 0..partial.count {
+        if partial.version.numbers[index] > 0 { return index }
+    }
+    partial.count - 1
+}
+
+priv fn read_comparator(operator: str, text: str) -> Option<Vec<VersionBound>> {
+    let partial = read_partial(text)?
+    let version = partial.version.clone()
+    if partial.count == 0 {
+        let accepts_none = operator == "<" || operator == ">"
+        return Option.Some(if accepts_none { [VersionBound { kind: .Below, version: NpmVersion { prerelease: [LOWEST_LABEL.clone()] } }] } else { [] })
+    }
+    let last = partial.count - 1
+    let is_whole = partial.count == VERSION_PARTS
+    Option.Some(match operator {
+        "^" => span_bounds(version, caret_part(partial)),
+        "~" => span_bounds(version, std.num.min<u64>(last, 1)),
+        ">=" => [VersionBound { kind: .AtLeast, version }],
+        "<" => {
+            if !is_whole { version.prerelease = [LOWEST_LABEL.clone()] }
+            [VersionBound { kind: .Below, version }]
+        },
+        ">" => {
+            if is_whole { return Option.Some([VersionBound { kind: .Above, version }]) }
+            let next = next_version(version, last)
+            next.prerelease.clear()
+            [VersionBound { kind: .AtLeast, version: next }]
+        },
+        "<=" => [if is_whole { VersionBound { kind: .AtMost, version } } else { VersionBound { kind: .Below, version: next_version(version, last) } }],
+        _ => if is_whole { [VersionBound { kind: .Exactly, version }] } else { span_bounds(version, last) },
+    })
+}
+
+priv fn read_operator(text: str) -> str {
+    for operator in [">=", "<=", "~>", "^", "~", ">", "<", "="] {
+        if text.starts_with(operator) { return operator.clone() }
+    }
+    ""
+}
+
+priv fn read_alternative(text: str) -> Option<Vec<VersionBound>> {
+    let words = std.text.split_whitespace(text)
+    let bounds = Vec.new<VersionBound>()
+    if words.len() == VERSION_PARTS && words[1] == "-" {
+        bounds.append_move(read_comparator(">=", words[0])?)
+        bounds.append_move(read_comparator("<=", words[2])?)
+        return Option.Some(bounds)
+    }
+    let pending = ""
+    for word in words {
+        let operator = read_operator(word)
+        let rest = word[operator.len()..].clone()
+        if !operator.is_empty() && !pending.is_empty() { return Option.None }
+        if rest.is_empty() {
+            pending = operator
+            continue
+        }
+        let used = if operator.is_empty() { pending } else { operator }
+        bounds.append_move(read_comparator(if used == "~>" { "~" } else { used }, rest)?)
+        pending = ""
+    }
+    if pending.is_empty() { Option.Some(bounds) } else { Option.None }
+}
+
+/// Reads an npm version range. Tags such as `latest` are none.
+priv fn read_range(text: str) -> Option<VersionRange> {
+    let range = VersionRange {}
+    for part in text.split("||") { range.alternatives.push(read_alternative(part)?) }
+    Option.Some(range)
+}
+
+priv fn bound_holds(bound: view VersionBound, version: view NpmVersion) -> bool {
+    let order = compare_versions(version, bound.version)
+    match bound.kind {
+        .AtLeast => !(order is .Less),
+        .Above => order is .Greater,
+        .AtMost => !(order is .Greater),
+        .Below => order is .Less,
+        .Exactly => order is .Equal,
+    }
+}
+
+priv fn range_accepts(range: view VersionRange, version: view NpmVersion) -> bool {
+    for bounds in range.alternatives {
+        let holds = true
+        let is_named = version.prerelease.is_empty()
+        for bound in bounds {
+            holds = holds && bound_holds(bound, version)
+            is_named = is_named || (!bound.version.prerelease.is_empty() && bound.version.numbers == version.numbers)
+        }
+        if holds && is_named { return true }
+    }
+    false
+}
+
+/// The highest of the versions, or the highest that the range accepts.
+priv fn best_version(versions: Vec<str>, range: Option<VersionRange>) -> Option<str> {
+    let best: Option<str> = Option.None
+    let best_read = NpmVersion {}
+    for text in versions {
+        let .Some(version) = read_version(text) else { continue }
+        if range is .Some(wanted) && !range_accepts(wanted, version) { continue }
+        if best.is_some() && !(compare_versions(version, best_read) is .Greater) { continue }
+        best = Option.Some(text.clone())
+        best_read = version.clone()
+    }
+    best
+}

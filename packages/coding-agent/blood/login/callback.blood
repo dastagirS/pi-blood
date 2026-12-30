@@ -6,10 +6,11 @@ priv const CALLBACK_READ_BYTES: u64 = 4_096
 priv const CALLBACK_PEER_TIMEOUT_NS: u64 = 10_000_000_000
 priv const CALLBACK_BACKLOG: i32 = 8
 
-priv struct CallbackPeer {
-    fd: std.os.Fd,
-    received: std.bytes.Bytes,
-    opened_ns: u64,
+/// One browser connection to a local callback address.
+pub struct CallbackPeer {
+    pub fd: std.os.Fd,
+    pub received: std.bytes.Bytes,
+    pub opened_ns: u64,
 }
 
 priv struct CallbackRule {
@@ -37,7 +38,7 @@ priv enum PeerRead {
     Gone,
 }
 
-priv fn close_peer(move peer: CallbackPeer) needs { std.sys.Net } {
+pub fn close_peer(move peer: CallbackPeer) needs { std.sys.Net } {
     let CallbackPeer { fd, received, .. } = move peer
     received.zeroize()
     std.sys.Net.close_quiet(move fd)
@@ -73,20 +74,24 @@ priv fn listen_loopback(mut io: FlowIo, port: u16) -> Option<u16> needs { std.sy
 }
 
 priv fn accept_peers(mut io: FlowIo) needs { std.sys.Net, std.sys.Clock } {
+    if io.listener is .Some(listener) {
+        accept_callback_peers(listener, mut io.peers)
+    }
+}
+
+/// Takes the browser connections that wait at a listening socket, up to the limit of open ones.
+pub fn accept_callback_peers(listener: std.os.Fd, mut peers: Vec<CallbackPeer>) needs { std.sys.Net, std.sys.Clock } {
     for _ in 0..CALLBACK_PEERS_MAX {
-        if io.peers.len_linear() >= CALLBACK_PEERS_MAX {
+        if peers.len_linear() >= CALLBACK_PEERS_MAX {
             return
         }
-        let accepted: Option<std.os.Fd> = match io.listener {
-            Option.Some(listener) => try {
-                Option.Some(std.sys.Net.accept_nonblocking(listener)?)
-            } catch {
-                std.sys.IoError { .. } => Option.None,
-            },
-            Option.None => Option.None,
+        let accepted: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
         }
         match move accepted {
-            Option.Some(fd) => io.peers.push_linear(CallbackPeer {
+            Option.Some(fd) => peers.push_linear(CallbackPeer {
                 fd,
                 received: std.bytes.Bytes.new(),
                 opened_ns: std.sys.Clock.now(),
@@ -125,7 +130,7 @@ priv fn callback_page(status_line: str, title: str, message: str) -> std.bytes.B
     page
 }
 
-priv fn answer_peer(fd: std.os.Fd, page: std.bytes.Bytes) needs { std.sys.Net } {
+pub fn answer_peer(fd: std.os.Fd, page: std.bytes.Bytes) needs { std.sys.Net } {
     try {
         let _ = std.sys.Net.send_from(fd, page, 0)?
         std.sys.Net.shutdown_write(fd)?
@@ -176,19 +181,14 @@ priv fn answer_callback(peer: CallbackPeer, end: u64, rule: CallbackRule) -> Cal
     CallbackResult.Granted(grant)
 }
 
-priv fn pump_callback(mut io: FlowIo, rule: CallbackRule) -> CallbackResult needs { std.sys.Net, std.sys.Clock } {
-    accept_peers(mut io)
+/// Reads the open browser connections, lets `answer` reply to every whole request and closes what is done or stale.
+pub fn serve_callback_peers(mut peers: Vec<CallbackPeer>, answer: (CallbackPeer, u64) -> () from { answer }) needs { std.sys.Net, std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
-    let peers = std.mem.replace<Vec<CallbackPeer>>(mut io.peers, Vec.new_linear<CallbackPeer>())
-    let result = CallbackResult.Waiting
-    Vec.drain_with<CallbackPeer>(move peers, { move peer =>
+    let waiting = std.mem.replace<Vec<CallbackPeer>>(mut peers, Vec.new_linear<CallbackPeer>())
+    Vec.drain_with<CallbackPeer>(move waiting, { move peer =>
         match read_peer(mut peer) {
             PeerRead.Ready { end } => {
-                if result is .Waiting {
-                    result = answer_callback(peer, end, rule)
-                } else {
-                    answer_peer(peer.fd, failure_page("409 Conflict", "This sign-in has already been handled."))
-                }
+                answer(peer, end)
                 close_peer(move peer)
             },
             PeerRead.Gone => close_peer(move peer),
@@ -196,11 +196,29 @@ priv fn pump_callback(mut io: FlowIo, rule: CallbackRule) -> CallbackResult need
                 if now_ns - peer.opened_ns > CALLBACK_PEER_TIMEOUT_NS {
                     close_peer(move peer)
                 } else {
-                    io.peers.push_linear(move peer)
+                    peers.push_linear(move peer)
                 }
             },
         }
     })
+}
+
+/// Closes every browser connection.
+pub fn close_callback_peers(mut peers: Vec<CallbackPeer>) needs { std.sys.Net } {
+    let open = std.mem.replace<Vec<CallbackPeer>>(mut peers, Vec.new_linear<CallbackPeer>())
+    Vec.drain_with<CallbackPeer>(move open, { move peer => close_peer(move peer) })
+}
+
+priv fn pump_callback(mut io: FlowIo, rule: CallbackRule) -> CallbackResult needs { std.sys.Net, std.sys.Clock } {
+    accept_peers(mut io)
+    let result = CallbackResult.Waiting
+    serve_callback_peers(mut io.peers) { peer, end =>
+        if result is .Waiting {
+            result = answer_callback(peer, end, rule)
+        } else {
+            answer_peer(peer.fd, failure_page("409 Conflict", "This sign-in has already been handled."))
+        }
+    }
     if !(result is .Waiting) {
         close_callback(mut io)
     }
@@ -209,6 +227,5 @@ priv fn pump_callback(mut io: FlowIo, rule: CallbackRule) -> CallbackResult need
 
 priv fn close_callback(mut io: FlowIo) needs { std.sys.Net } {
     close_fd_slot(mut io.listener)
-    let peers = std.mem.replace<Vec<CallbackPeer>>(mut io.peers, Vec.new_linear<CallbackPeer>())
-    Vec.drain_with<CallbackPeer>(move peers, { move peer => close_peer(move peer) })
+    close_callback_peers(mut io.peers)
 }

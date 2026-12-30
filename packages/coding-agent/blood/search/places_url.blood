@@ -1,0 +1,148 @@
+namespace pi_agent_search
+
+priv const FILE_URL_PREFIX: str = "file://"
+priv const LAST_CONTROL_OR_SPACE: u8 = 0x20
+priv const LAST_PRINTABLE: u8 = 0x7E
+priv const FORBIDDEN_HOST_CHARACTERS: str = " #/:<>?@[\\]^|%"
+
+priv struct FileUrl {
+    priv host: str = ""
+    priv names: Vec<str> = []
+    priv suffix: str = ""
+}
+
+priv fn is_drive(name: str, separators: str) -> bool {
+    name.len() == 2 && std.text.is_ascii_alpha(name.byte(0)) && separators.contains(name[1..2])
+}
+
+priv fn push_escaped(mut target: str, text: str, escaped: str) {
+    let bytes: [u8] = text
+    for index in 0..bytes.len {
+        let byte = bytes[index]
+        if byte <= LAST_CONTROL_OR_SPACE || byte > LAST_PRINTABLE || std.bytes.find_byte(escaped, 0, escaped.len(), byte) < escaped.len() {
+            target.push("%")
+            std.text.push_byte(mut target, std.enc.hex_digit_upper((byte >> 4).to_u64()))
+            std.text.push_byte(mut target, std.enc.hex_digit_upper((byte & 15).to_u64()))
+        } else {
+            std.text.push_byte(mut target, byte)
+        }
+    }
+}
+
+priv fn url_host(text: str) -> str fails { PlaceError } {
+    if text.len() == 0 {
+        return ""
+    }
+    if text.starts_with("[") && text.ends_with("]") {
+        return text.clone()
+    }
+    let invalid = PlaceError { message: "Invalid URL" }
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded, text)
+    let options = std.url.IdnaOptions { verify_dns_length: false, check_hyphens: false }
+    let host = std.url.domain_to_ascii_with(decoded, options) catch { std.Malformed { .. } => fail invalid }
+    let bytes: [u8] = host
+    for index in 0..bytes.len {
+        if bytes[index] < LAST_CONTROL_OR_SPACE || bytes[index] > LAST_PRINTABLE || FORBIDDEN_HOST_CHARACTERS.contains(host[index..index + 1]) {
+            fail invalid
+        }
+    }
+    if host.len() == 0 {
+        fail invalid
+    }
+    if host == "localhost" { "" } else { host }
+}
+
+priv fn parse_file_url(input: str) -> FileUrl fails { PlaceError } {
+    let end = input.len()
+    while end > 0 && input.byte(end - 1) <= LAST_CONTROL_OR_SPACE {
+        end -= 1
+    }
+    let rest = input[FILE_URL_PREFIX.len()..std.num.max(end, FILE_URL_PREFIX.len())].clone().replace("\t", "").replace("\n", "").replace("\r", "")
+    let url = FileUrl {}
+    let fragment = rest.find("#") ?? rest.len()
+    let query = rest[..fragment].find("?") ?? fragment
+    if query < fragment {
+        url.suffix.push("?")
+        push_escaped(mut url.suffix, rest[query + 1..fragment], "\"<>'")
+    }
+    if fragment < rest.len() {
+        url.suffix.push("#")
+        push_escaped(mut url.suffix, rest[fragment + 1..], "\"<>`")
+    }
+    let path = rest[..query].clone().replace("\\", "/")
+    let host_end = path.find("/") ?? path.len()
+    if is_drive(path[..host_end], ":|") {
+        path = "/${path}"
+    } else {
+        let written_host = path[..host_end].clone()
+        url.host = url_host(written_host)?
+        path = path[host_end..].clone()
+    }
+    let segments = std.text.split(if path.len() > 0 { path[1..].clone() } else { "" }, "/")
+    for index in 0..segments.len() {
+        let is_last = index + 1 == segments.len()
+        let segment = segments[index].clone()
+        let dots = std.text.ascii_lower_str(segment).replace("%2e", ".")
+        if dots == ".." {
+            let keeps_drive = url.names.len() == 1 && is_drive(url.names[0], ":")
+            if url.names.len() > 0 && !keeps_drive {
+                url.names.truncate(url.names.len() - 1)
+            }
+        } else if dots != "." {
+            if url.names.len() == 0 && is_drive(segment, "|") {
+                segment = "${segment[0..1]}:"
+            }
+            url.names.push(segment)
+            continue
+        }
+        if is_last {
+            url.names.push("")
+        }
+    }
+    url
+}
+
+priv fn decoded_name(name: str) -> str fails { std.Malformed } {
+    let text = ""
+    std.enc.push_percent_decode(mut text, name)?
+    text
+}
+
+priv fn file_url_path(input: str) -> str fails { PlaceError } {
+    let url = parse_file_url(input)?
+    if url.host.len() > 0 {
+        let system = if std.os.windows() { "win32" } else if std.os.linux() { "linux" } else { "darwin" }
+        fail PlaceError { message: "File URL host must be \"localhost\" or empty on ${system}" }
+    }
+    let encoded = std.text.join(url.names, "/")
+    if std.text.ascii_lower_str(encoded).contains("%2f") {
+        fail PlaceError { message: "File URL path must not include encoded / characters" }
+    }
+    let path = decoded_name(encoded) catch { std.Malformed { .. } => fail PlaceError { message: "URI malformed" } }
+    "/${path}"
+}
+
+/// The changed spellings of a file URL: the forms of its decoded names, each written back as a URL.
+priv fn file_url_forms(input: str) -> Vec<str> {
+    let url = parse_file_url(input) catch { PlaceError { .. } => return [] }
+    let names = Vec.new<Vec<str>>()
+    for name in url.names {
+        names.push(path_forms(decoded_name(name) catch { std.Malformed { .. } => return [] }))
+    }
+    let changed = Vec.new<str>()
+    for form in 1..PATH_FORM_COUNT {
+        let is_changed = false
+        let href = "${FILE_URL_PREFIX}${url.host}"
+        for name in names {
+            is_changed = is_changed || name[form] != name[0]
+            href.push("/")
+            push_escaped(mut href, name[form], "\"#$$%&+,/;<=>?@[\\]^`{|}")
+        }
+        href.push(url.suffix)
+        if is_changed && !changed.contains(href) {
+            changed.push(href)
+        }
+    }
+    changed
+}

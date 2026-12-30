@@ -1,0 +1,333 @@
+namespace pi_coding_agent
+
+priv const BEARER_VALIDITY_MS_DEFAULT: u64 = 1_800_000
+priv const MILLIS_IN_MINUTE: u64 = 60_000
+priv const MILLIS_IN_HOUR: u64 = 3_600_000
+priv const PRINT_LIMIT_NS: u64 = 15_000_000_000
+priv const EXIT_NOT_READY: u8 = 1
+priv const EXIT_INVALID: u8 = 2
+priv const AUTH_HELP: str = r##"Usage:
+  pi auth login <provider> [--api-key] [--no-browser]
+  pi auth logout <provider>
+  pi auth print-api-key [--provider <provider>] [--model <model>]
+  pi auth print-bearer-token [--provider <provider>] [--model <model>] [--min-expiry <duration>]
+  pi auth check [--provider <provider>] [--model <model>] [--json] [--credentials] [--no-refresh]
+
+Log in to and out of model providers, print their credentials for external clients, or check that they are ready.
+Credentials are stored in ~/.pi/agent/auth.json.
+
+Commands:
+  login <provider>        Sign in with an account in the browser, or save an API key, then exit
+  logout <provider>       Remove the stored credentials; environment variables and models.json stay
+  print-api-key           Print the resolved API key
+  print-bearer-token      Print a resolved OAuth bearer token (refreshes if expired)
+  check                   Print ready, not_ready, or invalid; exit with 0, 1, or 2
+
+Options for print-api-key, print-bearer-token, and check (at least one is required):
+  --provider <provider>   Resolve credentials for a provider
+  --model <model>         Resolve credentials from a model
+
+Options for login:
+  --api-key               Save an API key instead of signing in with an account
+  --no-browser            Do not open a browser; use another sign-in method, e.g. device code
+
+Other options:
+  --min-expiry <duration> Minimum remaining token lifetime for print-bearer-token, e.g. 30m or 1h
+  --json                  Print the check result as JSON
+  --credentials           Emit the credential from check, or include it in JSON output
+  --no-refresh            Do not refresh expired OAuth credentials during check
+"##
+
+@derive(Copy, Eq)
+priv enum AuthKind { Check, ApiKey, BearerToken }
+
+priv struct AuthCommand {
+    kind: AuthKind
+    provider: str = ""
+    model: str = ""
+    is_json: bool = false
+    has_credentials: bool = false
+    no_refresh: bool = false
+    min_validity_ms: u64 = BEARER_VALIDITY_MS_DEFAULT
+}
+
+/// What `pi auth` says when it ends with an error. `hint` follows in a dim line and replaces the word Error.
+priv struct AuthProblem {
+    message: str
+    hint: str = ""
+}
+
+/// The user ended the command, which then only has an exit code.
+priv struct AuthStop { code: u8 }
+
+priv fn auth_problem(message: str) -> AuthProblem { AuthProblem { message: message.clone() } }
+
+/// `pi auth <command>`.
+pub fn run_auth_command(args: Vec<str>) -> u8 needs { pi_agent_assets.AssetFiles, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if args.len() < 2 || args[1] == "help" || args.contains("--help") || args.contains("-h") { return cli_print(AUTH_HELP) }
+    let rest = [arg.clone() for arg in args.slice(2, args.len()) if arg != "--offline"]
+    if args[1] == "login" { return run_auth_login(rest) }
+    if args[1] == "logout" { return run_auth_logout(rest) }
+    let failure_code: u8 = if args[1] == "check" { EXIT_INVALID } else { 1 }
+    try {
+        let command = parse_auth_command(args)?
+        if command.kind is .Check { return check_auth(command)? }
+        cli_print("${printed_credential(command)?}\n")
+    } catch {
+        AuthProblem { message, hint } => {
+            cli_note(if hint.is_empty() { "Error: $message" } else { message }, .Error)
+            if hint.is_empty() { return if is_early_auth_problem(message) { 1 } else { failure_code } }
+            cli_note(hint, .Dim)
+            1
+        },
+        AuthStop { code } => code,
+    }
+}
+
+/// Whether a problem was found before the options were read, which always ends with code 1.
+priv fn is_early_auth_problem(message: str) -> bool { message.starts_with("--min-expiry ") || message.contains(" is only supported by ") }
+
+priv fn auth_kind_name(kind: AuthKind) -> str {
+    match kind { .Check => "auth check", .ApiKey => "auth print-api-key", .BearerToken => "auth print-bearer-token" }
+}
+
+priv fn auth_kind_usage(kind: AuthKind) -> str {
+    match kind {
+        .Check => "pi auth check --provider <provider> [--json] [--credentials] [--no-refresh]",
+        .ApiKey => "pi auth print-api-key --provider <provider> [--model <model>]",
+        .BearerToken => "pi auth print-bearer-token --provider <provider> [--model <model>] [--min-expiry <duration>]",
+    }
+}
+
+/// Reads a duration such as 30m. As in pi, a unit in capital letters counts as hours.
+priv fn duration_ms(text: str) -> Option<u64> {
+    let digits: u64 = 0
+    while digits < text.len() && text.byte(digits) >= '0' && text.byte(digits) <= '9' { digits += 1 }
+    let unit = text[digits..].clone()
+    let known: Vec<str> = ["ms", "s", "m", "h"]
+    if digits == 0 || !known.contains(std.text.ascii_lower_str(unit)) { return Option.None }
+    let amount = std.num.parse_u64(text[0..digits]) ?? std.u64.MAX
+    let factor: u64 = match unit { "ms" => 1, "s" => 1_000, "m" => MILLIS_IN_MINUTE, _ => MILLIS_IN_HOUR }
+    Option.Some(amount.saturating_mul(factor))
+}
+
+priv fn parse_auth_command(args: Vec<str>) -> AuthCommand fails { AuthProblem } {
+    let kind = match args[1] {
+        "check" => AuthKind.Check,
+        "print-api-key" => AuthKind.ApiKey,
+        "print-bearer-token" => AuthKind.BearerToken,
+        _ => fail auth_problem("Unknown auth command \"${args[1]}\". Use \"pi auth login\", \"pi auth logout\", \"pi auth print-api-key\", \"pi auth print-bearer-token\", or \"pi auth check\"."),
+    }
+    let command = AuthCommand { kind }
+    let others: Vec<str> = []
+    let index: u64 = 2
+    while index < args.len() {
+        let arg = args[index].clone()
+        index += 1
+        match arg {
+            "--min-expiry" => {
+                if !(kind is .BearerToken) { fail auth_problem("--min-expiry is only supported by print-bearer-token") }
+                let value = if index < args.len() { args[index].clone() } else { "" }
+                index += 1
+                command.min_validity_ms = duration_ms(value) ?? fail auth_problem("--min-expiry must use a duration such as 30m or 1h")
+            },
+            "--json" | "--credentials" | "--no-refresh" => {
+                if !(kind is .Check) { fail auth_problem("$arg is only supported by auth check") }
+                command.is_json = command.is_json || arg == "--json"
+                command.has_credentials = command.has_credentials || arg == "--credentials"
+                command.no_refresh = command.no_refresh || arg == "--no-refresh"
+            },
+            _ => others.push(arg),
+        }
+    }
+    let cli = pi_agent_cli.parse_args(others)
+    if !cli.unknown_flags.is_empty() {
+        fail AuthProblem { message: "Unknown option --${cli.unknown_flags[0].name} for \"${auth_kind_name(kind)}\".", hint: "Use \"pi --help\" or \"${auth_kind_usage(kind)}\"." }
+    }
+    if !cli.diagnostics.is_empty() { fail auth_problem(std.text.join([problem.message.clone() for problem in cli.diagnostics], "\n")) }
+    if cli.api_key.is_some() || !cli.messages.is_empty() || !cli.file_args.is_empty() { fail auth_problem("Auth commands only accept --provider and --model") }
+    command.provider = (cli.provider ?? "").trim()
+    command.model = (cli.model ?? "").trim()
+    if command.provider.is_empty() && command.model.is_empty() {
+        fail auth_problem("${if kind is .Check { "Auth checks require" } else { "Credential printing requires" }} --provider <provider> or --model <model>")
+    }
+    command
+}
+
+priv struct AuthState {
+    status: str
+    provider: str
+    reason: str = ""
+    auth_type: str = ""
+    credential: str = ""
+}
+
+priv fn not_ready(provider: str, reason: str) -> AuthState { AuthState { status: "not_ready", provider: provider.clone(), reason: reason.clone() } }
+
+/// Renews a login while Ctrl+C is held back until a token that was sent is stored. Answers whether the login can be used.
+priv fn renew_for_command(provider: str, extra_validity_ms: u64, limit_ns: u64) -> bool needs { std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } fails { AuthStop } {
+    let signals: Vec<std.sys.SignalWatcher> = Vec.new_linear()
+    match move (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])) {
+        Result.Ok(watcher) => signals.push_linear(move watcher),
+        Result.Err(_) => (),
+    }
+    let end = renew_stored_sign_in(provider, extra_validity_ms, limit_ns, signals)
+    discard_watchers(move signals)
+    match end {
+        .Valid => true,
+        .Failed { .. } => false,
+        .Stopped { code } => fail AuthStop { code },
+    }
+}
+
+priv fn check_auth(command: AuthCommand) -> u8 needs { std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } fails { AuthStop } {
+    let asked = if command.provider.is_empty() { command.model.clone() } else { command.provider.clone() }
+    let state = checked_auth(command)? ?? AuthState { status: "invalid", provider: asked, reason: "invalid_state" }
+    let text = if !command.is_json {
+        if state.credential.is_empty() { state.status.clone() } else { state.credential.clone() }
+    } else {
+        let fields: Vec<NamedText> = []
+        for (name, value) in [("status", state.status.clone()), ("provider", state.provider.clone()), ("reason", state.reason.clone()), ("authType", state.auth_type.clone()), ("credentials", state.credential.clone())] {
+            if !value.is_empty() { fields.push(NamedText { name: name.clone(), value: std.json.encode(value) }) }
+        }
+        named_object_text(fields)
+    }
+    let code = cli_print("$text\n")
+    match state.status { "ready" => code, "not_ready" => EXIT_NOT_READY, _ => EXIT_INVALID }
+}
+
+/// The state of a login, or nothing when it cannot be read or renewed.
+priv fn checked_auth(command: AuthCommand) -> Option<AuthState> needs { std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } fails { AuthStop } {
+    let provider = command.provider.clone()
+    if !command.model.is_empty() {
+        let request = pi_provider.CliModelRequest { provider, model: command.model.clone() }
+        let model = pi_provider.resolve_cli_model(request, pi_provider.all_models(), []).model ?? return Option.None
+        provider = model.provider.clone()
+    }
+    if pi_provider.has_models_file_error() { return Option.Some(AuthState { status: "invalid", provider, reason: "invalid_state" }) }
+    if !is_known_provider(provider) { return Option.Some(not_ready(provider, "provider_not_found")) }
+    let found = pi_provider.provider_login_kind(provider, command.no_refresh).ok() ?? return Option.None
+    let kind = found ?? return Option.Some(not_ready(provider, "credentials_not_configured"))
+    let is_oauth = kind is .OAuth
+    if is_oauth && !command.no_refresh && !renew_for_command(provider, 0, CLI_RENEWAL_LIMIT_NS)? { return Option.None }
+    let state = AuthState { status: "ready", provider: provider.clone(), auth_type: if is_oauth { "oauth" } else { "api_key" } }
+    if !command.has_credentials { return Option.Some(state) }
+    if is_oauth {
+        let stored = pi_provider.load_auth_credential(provider).ok() ?? return Option.None
+        state.credential = if stored is .Some(credential) { pi_provider.Credential.access_value(credential) } else { "" }
+    } else {
+        state.credential = (pi_provider.resolve_provider_secret(provider).ok() ?? return Option.None) ?? ""
+    }
+    Option.Some(if state.credential.is_empty() { not_ready(provider, "credential_not_available") } else { state })
+}
+
+priv fn is_known_provider(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for provider in pi_provider.known_providers() {
+        if provider.id == id { return true }
+    }
+    false
+}
+
+/// The providers that a print command may take the credential from.
+priv fn printed_providers(command: AuthCommand, record: pi_provider.AuthRecord) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { AuthProblem } {
+    if !command.provider.is_empty() {
+        if !is_known_provider(command.provider) { fail auth_problem("Unknown provider \"${command.provider}\". Use --list-models to see available providers.") }
+        if !command.model.is_empty() {
+            let request = pi_provider.CliModelRequest { provider: command.provider.clone(), model: command.model.clone() }
+            let found = pi_provider.resolve_cli_model(request, pi_provider.all_models(), [])
+            if found.model.is_none() { fail auth_problem(found.error) }
+        }
+        return [command.provider.clone()]
+    }
+    let models = pi_provider.all_models()
+    let providers: Vec<str> = []
+    for provider in pi_provider.known_providers() {
+        if pi_provider.AuthRecord.get(record, provider.id).is_none() && !pi_provider.provider_has_credentials(provider.id) { continue }
+        let reference = pi_provider.ModelReference { text: command.model.clone(), provider: provider.id.clone() }
+        if pi_provider.match_model_reference(reference, models, Option.None) is .Some(found) && found.indexes.len() == 1 { providers.push(provider.id.clone()) }
+    }
+    if providers.is_empty() { fail auth_problem("Model \"${command.model}\" not found. Use --list-models to see available models.") }
+    providers
+}
+
+priv fn printed_credential(command: AuthCommand) -> str needs { std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } fails { AuthProblem, AuthStop } {
+    let unresolved = auth_problem("Failed to resolve credential")
+    let record = pi_provider.load_auth().ok() ?? fail unresolved
+    let wants_bearer = command.kind is .BearerToken
+    let providers = printed_providers(command, record)?
+    let extra_validity_ms = command.min_validity_ms.saturating_sub(pi_provider.OAUTH_REFRESH_SKEW_MS)
+    let owners: Vec<str> = []
+    let credential = ""
+    for provider in providers {
+        if is_stored_oauth(record, provider) != wants_bearer { continue }
+        if wants_bearer {
+            if !renew_for_command(provider, extra_validity_ms, PRINT_LIMIT_NS)? || pi_agent_login.needs_refresh_within(provider, extra_validity_ms) != Result.Ok(false) { fail unresolved }
+        }
+        let found = pi_provider.resolve_provider_secret(provider).ok() ?? fail unresolved
+        if found is .Some(value) {
+            owners.push(provider.clone())
+            credential = value.clone()
+        }
+    }
+    if owners.len() == 1 { return credential }
+    if owners.len() > 1 { fail auth_problem("Multiple configured providers matched (${std.text.join(owners, ", ")}). Specify --provider.") }
+    let is_oauth = is_stored_oauth(record, providers[0])
+    if !command.provider.is_empty() && !wants_bearer && is_oauth { fail auth_problem("Provider \"${providers[0]}\" is configured with OAuth, not an API key") }
+    if !command.provider.is_empty() && wants_bearer && !is_oauth { fail auth_problem("Provider \"${providers[0]}\" is not configured with an OAuth bearer token") }
+    fail auth_problem("No usable ${if wants_bearer { "OAuth bearer token" } else { "API key" }} is configured")
+}
+
+priv fn is_stored_oauth(record: pi_provider.AuthRecord, provider: str) -> bool {
+    pi_provider.AuthRecord.get(record, provider) is .Some(credential) && pi_provider.Credential.is_oauth(credential)
+}
+
+/// The first provider whose id or name is `wanted`, without regard to case.
+pub fn matching_provider(wanted: str) -> Option<pi_provider.KnownProvider> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = std.text.lower(wanted.trim())
+    if trimmed.is_empty() { return Option.None }
+    for provider in pi_provider.known_providers() {
+        if std.text.lower(provider.id) == trimmed || std.text.lower(provider.name) == trimmed { return Option.Some(pi_provider.KnownProvider { id: provider.id.clone(), name: provider.name.clone() }) }
+    }
+    Option.None
+}
+
+priv fn auth_file_problem(error: pi_provider.AuthError) -> str needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(pi_provider.auth_path()) ?? ""
+    if pi_provider.json_syntax_problem(text) is .Some(problem) { return problem }
+    match error {
+        .Busy => "another pi is using auth.json",
+        .Io { message } | .Malformed { message } => message.clone(),
+        .InvalidCredential { provider } => "the entry of $provider is not valid",
+    }
+}
+
+priv fn run_auth_logout(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if args.len() != 1 || args[0].starts_with("-") {
+        cli_note("Usage: pi auth logout <provider>", .Plain)
+        return 1
+    }
+    let record = match pi_provider.load_auth() {
+        .Ok(found) => found,
+        .Err(error) => {
+            cli_note("Could not read stored credentials: ${auth_file_problem(error)}", .Plain)
+            return 1
+        },
+    }
+    let stored = pi_provider.AuthRecord.providers(record)
+    stored.append_cloned(record.invalid_providers)
+    let known = matching_provider(args[0])
+    let id = if known is .Some(provider) { provider.id.clone() } else { args[0].clone() }
+    if known.is_none() && !stored.contains(id) {
+        stored.sort_by { left, right => std.text.cmp(left, right) }
+        cli_note("Unknown provider \"${tui_utils.replace_control_characters(args[0])}\".", .Plain)
+        cli_note("Stored credentials: ${if stored.is_empty() { "none" } else { std.text.join(stored, ", ") }}", .Plain)
+        return 1
+    }
+    let name = if known is .Some(provider) { provider.name.clone() } else { id.clone() }
+    if !stored.contains(id) { return cli_print("No stored credentials for $name. Environment variables and models.json config are unchanged.\n") }
+    if pi_provider.delete_auth_credential(id) is .Err(error) {
+        cli_note("Logout failed: ${auth_file_problem(error)}", .Plain)
+        return 1
+    }
+    cli_print(if is_stored_oauth(record, id) { "Logged out of $name.\n" } else { "Removed stored API key for $name. Environment variables and models.json config are unchanged.\n" })
+}

@@ -8,7 +8,6 @@ priv const NODE_NOTICE_BYTES_MAX: u64 = 4_096
 priv const NODE_LOST: str = "The extensions are no longer tracked. Type /reload to start them again."
 priv const NODE_UNSAVED: str = "The session is not saved, so its entries cannot be read"
 priv const NODE_YES: str = "yes"
-priv const NODE_OFF_OPTIONS: [str; 2] = ["--no-extensions", "-ne"]
 
 pub struct NodeExtensionsFeature {
     pub handle: u64 = 0
@@ -26,6 +25,8 @@ pub struct NodeExtensionsFeature {
     pub tool_choices: Map<str, bool> = Map.new<str, bool>()
     pub watched: Map<u64, str> = Map.new<u64, str>()
     pub run_text: str = ""
+    /// The sections that extensions gave the prompt of this run.
+    pub run_sections: Vec<(str, str)> = Vec.new<(str, str)>()
     pub run_prompt: Option<str> = Option.None
     pub request_text: str = ""
     pub turn_index: u64 = 0
@@ -113,6 +114,9 @@ pub fn CodingApp.node_places(app: view CodingApp) -> pi_node_extensions.Extensio
         user_packages: settings.scope_json(.Global, "packages"),
         project_packages: settings.scope_json(.Project, "packages"),
         built_in: [provider.id.clone() for provider in app.config.provider.external if !app.serves_node_model(provider.id)],
+        named: app.named_extensions(),
+        only_named: app.cli.no_extensions,
+        global_npm: app.packages_feature.global_npm.clone(),
         native_suffix: pi_node_extensions.native_suffix(),
     }
 }
@@ -126,6 +130,7 @@ priv fn CodingApp.node_state(app: view CodingApp) -> str {
     state.field_str("sessionDir", app.store.directory)
     state.field_u64("createdAt", app.session.created_at_ms)
     state.field_bool("idle", !app.busy)
+    state.field_str("mode", match app.sink.mode { .Interactive => "tui", .Print => "print", .Json => "json", .Rpc => "rpc" })
     state.field_bool("pending", app.has_queued())
     state.field_bool("trusted", app.resources_feature.project_trusted)
     state.field_str("thinkingLevel", pi_provider.ThinkingLevel.name(app.current_thinking_level()))
@@ -154,18 +159,10 @@ priv fn CodingApp.node_state(app: view CodingApp) -> str {
     state.finish()
 }
 
-pub fn node_extensions_are_off() -> bool needs { std.sys.Env } {
-    let options = std.os.args()
-    for name in NODE_OFF_OPTIONS {
-        if options.contains(name) { return true }
-    }
-    false
-}
-
 pub fn CodingApp.start_node_extensions(mut app: CodingApp, reason: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     app.node_extensions_feature.is_trusted = app.resources_feature.project_trusted
     app.node_extensions_feature.place = app.node_place()
-    if node_extensions_are_off() { return }
+    if app.node_extensions_feature.handle != 0 { return }
     let places = app.node_places()
     let found = pi_node_extensions.find_extensions(places)
     for problem in found.problems { app.report_node_problem(problem) }
@@ -176,6 +173,8 @@ pub fn CodingApp.start_node_extensions(mut app: CodingApp, reason: str) needs { 
         agent_dir: places.agent_dir.clone(),
         workspace: places.workspace.clone(),
         state_json: pi_node_extensions.with_ui_state(app.node_state(), app.node_extensions_feature.ui_json),
+        options_json: app.extension_options_json(),
+        environment: Option.Some(pi_agent_command.child_environment()),
     }
     match move std.hot.try_box_new<pi_node_extensions.NodeExtensions>(pi_node_extensions.NodeExtensions.new(settings, found.files, reason)) {
         Result.Ok(handle) => {
@@ -309,7 +308,7 @@ pub fn CodingApp.node_source(app: view CodingApp, extension: u64) -> str {
     if file is .Some(found) { home_relative(found.path, app.chrome_feature.home) } else { "" }
 }
 
-priv fn CodingApp.answer_node_ask(mut app: CodingApp, ask: u64, answer: Result<str, str>) {
+pub fn CodingApp.answer_node_ask(mut app: CodingApp, ask: u64, answer: Result<str, str>) {
     let _ = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, bool>(app.node_extensions_feature.handle) { mut manager => manager.answer(ask, answer) }
 }
 
@@ -345,6 +344,7 @@ pub fn CodingApp.report_node_errors(mut app: CodingApp, event: str, result_json:
 
 priv fn CodingApp.accept_node_tell(mut app: CodingApp, extension: u64, name: str, params: std.json.Value) needs { std.sys.Clock } {
     let now_ms = pi_tui.runtime_now_ms()
+    if app.has_sink() && app.accept_tell_without_screen(extension, name, params) { return }
     match name {
         "notify" => {
             let text = node_notice(param_text(params, "message"))
@@ -393,7 +393,7 @@ priv fn CodingApp.accept_node_ask(mut app: CodingApp, ask: u64, extension: u64, 
             app.node_extensions_feature.idle_asks.push(ask)
             return
         },
-        "editorText" => Result.Ok(json_string(app.ui.editor_text())),
+        "editorText" => Result.Ok(if app.has_sink() { "\"\"" } else { json_string(app.ui.editor_text()) }),
         "systemPrompt" => Result.Ok(json_string(app.effective_system_prompt())),
         "contextUsage" => Result.Ok(app.node_context_usage()),
         "appendEntry" => app.append_node_entry(params),
@@ -427,7 +427,7 @@ pub fn CodingApp.node_entry_id(app: view CodingApp, id: u64) -> str {
     if app.session_feature.source is .Some(source) { source.written_id(id) } else { pi_coding_core.session_id_hex(id) }
 }
 
-priv fn CodingApp.node_log_place(app: view CodingApp) -> Option<pi_coding_core.LogPlace> {
+pub fn CodingApp.node_log_place(app: view CodingApp) -> Option<pi_coding_core.LogPlace> {
     let held = std.hot.try_with_box<pi_coding_core.SessionLog, pi_coding_core.LogPlace>(app.session_feature.log) { log => log.file_place() }
     if held.is_some() { return held }
     if app.session_feature.source is .Some(source) { Option.Some(source.file_place()) } else { Option.None }
@@ -461,6 +461,10 @@ priv fn CodingApp.node_messages(mut app: CodingApp, params: std.json.Value) -> R
 }
 
 pub fn CodingApp.show_node_dialog(mut app: CodingApp) needs { std.sys.Clock } {
+    if app.has_sink() {
+        app.pass_on_dialogs()
+        return
+    }
     if !(app.ui.overlay_kind is .None) || app.node_extensions_feature.dialogs.is_empty() { return }
     app.node_extensions_feature.dialogs[0].is_shown = true
     let dialog = app.node_extensions_feature.dialogs[0].clone()

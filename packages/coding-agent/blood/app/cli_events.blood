@@ -1,0 +1,194 @@
+namespace pi_coding_agent
+
+/// What was reported of the run so far.
+priv struct RunReport {
+    is_open: bool = false
+    is_turn_open: bool = false
+    messages: Vec<str> = Vec.new<str>()
+    turn_message: str = ""
+    turn_results: Vec<str> = Vec.new<str>()
+}
+
+priv fn CodingApp.last_message_json(mut app: CodingApp) -> str needs { std.sys.Fs } { app.message_json_at(app.session.messages.len() - 1) }
+
+priv fn CodingApp.message_json_at(mut app: CodingApp, index: u64) -> str needs { std.sys.Fs } {
+    let message = app.session.messages[index].clone()
+    app.message_json(message)
+}
+
+/// A message as clients get it.
+pub fn CodingApp.message_json(mut app: CodingApp, message: pi_coding_core.ConversationMessage) -> str needs { std.sys.Fs } {
+    message.to_json(app.message_images(message))
+}
+
+/// Reports that a run and a turn have begun, unless they have already. A turn with a finished reply is closed first.
+pub fn CodingApp.open_turn_report(mut app: CodingApp) {
+    if !app.reports_events() { return }
+    app.close_turn_report()
+    if !app.sink.run.is_open {
+        app.sink.run = RunReport { is_open: true }
+        app.write_record("{\"type\":\"agent_start\"}")
+    }
+    if !app.sink.run.is_turn_open {
+        app.sink.run.is_turn_open = true
+        app.write_record("{\"type\":\"turn_start\"}")
+    }
+}
+
+/// Reports a change of the prompt or the tools.
+pub fn CodingApp.report_system(mut app: CodingApp, json: str) {
+    if !app.reports_events() { return }
+    app.open_turn_report()
+    app.write_record("{\"type\":\"message_start\",\"message\":$json}")
+    app.write_record("{\"type\":\"message_end\",\"message\":$json}")
+    app.sink.run.messages.push(json.clone())
+}
+
+/// Reports a message, which is complete.
+pub fn CodingApp.report_message(mut app: CodingApp, index: u64) needs { std.sys.Fs } {
+    if !app.reports_events() { return }
+    let json = app.message_json_at(index)
+    app.write_record("{\"type\":\"message_start\",\"message\":$json}")
+    app.write_record("{\"type\":\"message_end\",\"message\":$json}")
+    if app.sink.run.is_open { app.sink.run.messages.push(json) }
+}
+
+pub fn CodingApp.report_prompt(mut app: CodingApp, index: u64) needs { std.sys.Fs } {
+    if !app.reports_events() { return }
+    app.open_turn_report()
+    app.report_message(index)
+}
+
+/// Prepares for the pieces of the next reply.
+pub fn CodingApp.begin_reply_report(mut app: CodingApp) needs { std.sys.Clock } {
+    app.sink.sent_at_ms = unix_ms()
+    app.sink.sent_ms = pi_tui.runtime_now_ms()
+    if !app.reports_events() { return }
+    app.open_turn_report()
+    let config: view pi_provider.ProviderConfig = app.config.provider
+    app.sink.reply = ReplyReport {
+        api: config.api,
+        message: pi_coding_core.ConversationMessage {
+            role: .Assistant,
+            reply: pi_provider.ReplyDetails { api: pi_provider.provider_api_name(config.api), provider: config.model.provider.clone(), model: config.model.id.clone() },
+            at_ms: app.sink.sent_at_ms,
+        },
+    }
+}
+
+/// What is known of a reply that failed or was stopped, with the model it was asked of.
+pub fn CodingApp.sent_reply(app: view CodingApp, known: view pi_provider.ReplyDetails) -> pi_provider.ReplyDetails {
+    let config: view pi_provider.ProviderConfig = app.config.provider
+    let reply = known.to_owned()
+    if reply.api.is_empty() {
+        reply.api = pi_provider.provider_api_name(config.api)
+        reply.provider = config.model.provider.clone()
+        reply.model = config.model.id.clone()
+        reply.thinking_level = pi_provider.ThinkingLevel.name(app.current_thinking_level())
+    }
+    reply
+}
+
+pub fn CodingApp.report_piece(mut app: CodingApp, event: view pi_provider.ProviderEvent) {
+    if !app.reports_events() { return }
+    let records = reply_piece_records(mut app.sink.reply, event)
+    for record in records { app.write_record(record) }
+}
+
+/// Reports the end of the reply that was just added to the session.
+pub fn CodingApp.finish_reply_report(mut app: CodingApp, status: pi_provider.ProviderStatus) needs { std.sys.Fs } {
+    if !app.reports_events() { return }
+    let records = reply_end_records(mut app.sink.reply, status)
+    for record in records { app.write_record(record) }
+    let json = app.last_message_json()
+    if !app.sink.reply.is_announced { app.write_record("{\"type\":\"message_start\",\"message\":$json}") }
+    app.write_record("{\"type\":\"message_end\",\"message\":$json}")
+    app.sink.run.turn_message = json.clone()
+    app.sink.run.messages.push(json)
+    let attempts = if status is .Ok { app.sink.passed_retries } else { app.retry_attempt }
+    if !(status is .Failed) && attempts > 0 {
+        app.write_record("{\"type\":\"auto_retry_end\",\"success\":true,\"attempt\":$attempts}")
+    }
+    app.sink.passed_retries = 0
+}
+
+priv fn call_fields(call: view pi_provider.ProviderToolCall) -> str {
+    "\"toolCallId\":${json_string(call.id)},\"toolName\":${json_string(call.name)}"
+}
+
+pub fn CodingApp.report_tool_start(mut app: CodingApp, call: view pi_provider.ProviderToolCall) {
+    if !app.reports_events() { return }
+    app.write_record("{\"type\":\"tool_execution_start\",${call_fields(call)},\"args\":${json_object_text(call.arguments_json)}}")
+}
+
+pub fn CodingApp.report_tool_progress(mut app: CodingApp, call: view pi_provider.ProviderToolCall, progress: view pi_agent_tools.ToolProgress) {
+    if !app.reports_events() { return }
+    let result = if progress.details_json.is_empty() { "{\"content\":[]}" } else { "{\"content\":[{\"type\":\"text\",\"text\":${json_string(progress.output)}}],\"details\":${progress.details_json}}" }
+    app.write_record("{\"type\":\"tool_execution_update\",${call_fields(call)},\"args\":${json_object_text(call.arguments_json)},\"partialResult\":$result}")
+}
+
+/// Reports the result that was just added to the session.
+pub fn CodingApp.report_tool_end(mut app: CodingApp) needs { std.sys.Fs } {
+    if !app.reports_events() { return }
+    let json = app.last_message_json()
+    let message = std.json.Value.parse(json) catch { std.json.Bad { .. } => return }
+    let parts = Vec.new<str>()
+    for name in ["content", "details"] {
+        if message.get_view(name) is .Some(value) { parts.push("${json_string(name)}:${value.encode()}") }
+    }
+    let duration = if message.get_view("durationMs") is .Some(value) { ",\"durationMs\":${value.encode()}" } else { "" }
+    app.write_record("{\"type\":\"tool_execution_end\",\"toolCallId\":${json_string(param_text(message, "toolCallId"))},\"toolName\":${json_string(param_text(message, "toolName"))},\"result\":{${std.text.join(parts, ",")}},\"isError\":${param_flag(message, "isError")}$duration}")
+    app.sink.run.turn_results.push(json)
+}
+
+pub fn CodingApp.close_turn_report(mut app: CodingApp) {
+    if !app.sink.run.is_turn_open || app.sink.run.turn_message.is_empty() { return }
+    let finished = app.sink.run.turn_results.clone()
+    for json in finished {
+        app.write_record("{\"type\":\"message_start\",\"message\":$json}")
+        app.write_record("{\"type\":\"message_end\",\"message\":$json}")
+        app.sink.run.messages.push(json.clone())
+    }
+    let results = std.text.join(finished, ",")
+    app.write_record("{\"type\":\"turn_end\",\"message\":${app.sink.run.turn_message},\"toolResults\":[$results]}")
+    app.sink.run.is_turn_open = false
+    app.sink.run.turn_message = ""
+    app.sink.run.turn_results.clear()
+}
+
+/// Closes a run of the agent. A retry opens the next one.
+pub fn CodingApp.close_run_report(mut app: CodingApp, will_retry: bool) {
+    if !app.sink.run.is_open { return }
+    app.close_turn_report()
+    let messages = std.text.join(app.sink.run.messages, ",")
+    app.write_record("{\"type\":\"agent_end\",\"messages\":[$messages],\"willRetry\":$will_retry}")
+    app.sink.run = RunReport {}
+}
+
+pub fn CodingApp.report_settled(mut app: CodingApp, was_aborted: bool) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    if !app.reports_events() { return }
+    app.close_run_report(false)
+    app.write_record("{\"type\":\"agent_settled\",\"aborted\":$was_aborted}")
+    app.write_sink()
+}
+
+pub fn CodingApp.report_retry(mut app: CodingApp, options: RetryOptions, attempt: u64, reason: str) {
+    if !app.reports_events() { return }
+    app.close_run_report(true)
+    let delay_ms = pi_provider.backoff_ms(options.base_delay_ms, options.delay_max_ms, attempt)
+    app.write_record("{\"type\":\"auto_retry_start\",\"attempt\":$attempt,\"maxAttempts\":${options.retries_max},\"delayMs\":$delay_ms,\"errorMessage\":${json_string(reason)}}")
+}
+
+/// Reports the entry that was just added to the session file.
+pub fn CodingApp.report_newest_entry(mut app: CodingApp) needs { std.sys.Fs } {
+    if !app.reports_events() { return }
+    if app.session_entries() is .Ok(found) && !found.0.is_empty() {
+        app.write_record("{\"type\":\"entry_appended\",\"entry\":${found.0[found.0.len() - 1]}}")
+    }
+}
+
+pub fn CodingApp.report_retry_failure(mut app: CodingApp, reason: str) {
+    if !app.reports_events() { return }
+    app.close_run_report(false)
+    app.write_record("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":${app.retry_attempt},\"finalError\":${json_string(reason)}}")
+}

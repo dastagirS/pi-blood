@@ -1,0 +1,146 @@
+namespace pi_coding_agent
+
+priv const EVENTS_TEST_KEY: str = "sk-only-in-memory"
+
+priv fn sink_app(mode: AppMode) -> CodingApp needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } {
+    let app = login_app(LOGIN_TEST_ROOT)
+    app.sink.mode = mode
+    app
+}
+
+priv fn queued_output(mut app: CodingApp) -> str {
+    let text = std.text.from_utf8_lossy(app.sink.waiting.view_of())
+    app.sink.waiting.clear()
+    text
+}
+
+priv fn kinds_of(output: str) -> Vec<str> {
+    let kinds = Vec.new<str>()
+    for line in std.text.split(output, "\n") {
+        if line.is_empty() { continue }
+        let record = std.json.Value.parse(line) ?? std.json.Value.Null
+        let event = if record.get_view("assistantMessageEvent") is .Some(part) { param_text(part, "type") } else { "" }
+        kinds.push(if event.is_empty() { param_text(record, "type") } else { event })
+    }
+    kinds
+}
+
+priv fn piece_kinds(api: pi_provider.ProviderApi, pieces: Vec<pi_provider.ProviderEvent>, status: pi_provider.ProviderStatus) -> Vec<str> {
+    let reply = ReplyReport { api }
+    let records = Vec.new<str>()
+    for piece in pieces { records.append_move(reply_piece_records(mut reply, piece)) }
+    records.append_move(reply_end_records(mut reply, status))
+    kinds_of(std.text.join(records, "\n"))
+}
+
+priv fn thought_and_answer() -> Vec<pi_provider.ProviderEvent> {
+    [
+        pi_provider.ProviderEvent.ThinkingDelta { text: "why" },
+        pi_provider.ProviderEvent.TextDelta { text: "so" },
+        pi_provider.ProviderEvent.ToolCallDelta { index: 0, id: "c1", name: "bash", arguments_delta: "{}" },
+    ]
+}
+
+test "blocks end where pi ends them, also when a reply stops early" {
+    let start = ["message_start", "thinking_start", "thinking_delta"]
+    let open = start.to_vec()
+    open.append_move(["text_start", "text_delta", "toolcall_start", "toolcall_delta"])
+    let all = open.clone()
+    all.append_move(["thinking_end", "text_end", "toolcall_end"])
+    assert piece_kinds(.OpenAiCompletions, thought_and_answer(), .Ok) == all
+    assert piece_kinds(.OpenAiCompletions, thought_and_answer(), .Aborted) == all
+    assert piece_kinds(.OpenAiCompletions, thought_and_answer(), .Failed) == open
+    let in_turn = start.to_vec()
+    in_turn.append_move(["thinking_end", "text_start", "text_delta", "text_end", "toolcall_start", "toolcall_delta"])
+    assert piece_kinds(.AnthropicMessages, thought_and_answer(), .Aborted) == in_turn
+    in_turn.push("toolcall_end")
+    assert piece_kinds(.AnthropicMessages, thought_and_answer(), .Ok) == in_turn
+}
+
+test "without a screen a tool that needs approval is refused at once" {
+    provide { LoginFeatureHost } {
+        for mode in [AppMode.Print, AppMode.Json, AppMode.Rpc] {
+            let app = sink_app(mode)
+            assert !app.request_tool_approval(pi_agent_tools.ApprovalRequest { call_id: "c1", tool_name: "write" }, 5)
+            assert app.ui.overlay_kind is .None && app.pending_approval.is_none()
+        }
+    }
+}
+
+test "questions of extensions are never answered with yes" {
+    provide { LoginFeatureHost } {
+        let app = sink_app(.Rpc)
+        app.node_extensions_feature.dialogs.push(NodeDialog { ask: 7, kind: "confirm", params: std.json.Value.parse("{\"title\":\"Sure?\"}")?, source: "x" })
+        app.pass_on_dialogs()
+        app.pass_on_dialogs()
+        assert queued_output(mut app) == "{\"type\":\"extension_ui_request\",\"id\":\"dialog-7\",\"method\":\"confirm\",\"title\":\"Sure?\"}\n"
+        app.accept_ui_response(std.json.Value.parse("{\"id\":\"dialog-8\",\"confirmed\":true}")?)
+        assert app.node_extensions_feature.dialogs.len() == 1
+        app.accept_ui_response(std.json.Value.parse("{\"id\":\"dialog-7\"}")?)
+        assert app.node_extensions_feature.dialogs.is_empty()
+    }
+}
+
+test "what a screen would show never reaches the output" {
+    provide { LoginFeatureHost } {
+        let app = sink_app(.Json)
+        app.ui.add_error_message("a \u{1b}[31mproblem")
+        let _ = app.ui.screen.render_now(true, 5)
+        assert app.flush_output()
+        assert app.ui.screen.terminal.take_output().is_empty() && queued_output(mut app).is_empty()
+        app.record_user_prompt("escape \u{1b}[2J", 6)
+        let output = queued_output(mut app)
+        assert kinds_of(output) == ["agent_start", "turn_start", "message_start", "message_end", "message_start", "message_end"] && !output.contains("\u{1b}")
+    }
+}
+
+test "the key of --api-key is in no event and no answer" {
+    provide { LoginFeatureHost } {
+        for mode in [AppMode.Json, AppMode.Rpc] {
+            let app = sink_app(mode)
+            app.config.provider.provider_id = "openai"
+            app.config.provider.api_key = EVENTS_TEST_KEY
+            app.config.provider.runtime_key = pi_provider.RuntimeKey { provider: "openai", key: EVENTS_TEST_KEY }
+            app.record_user_prompt("hi", 5)
+            app.begin_reply_report()
+            let _ = app.record_reply(pi_provider.ProviderStreamResult { status: .Failed, stop_reason: .Error, error_message: "401: no", reply: app.sent_reply(pi_provider.ReplyDetails {}) }, 6)
+            app.finish_reply_report(.Failed)
+            app.report_settled(false)
+            for kind in ["get_state", "get_messages", "get_available_models", "get_entries", "get_tree", "get_session_stats", "cycle_model", "get_commands"] {
+                app.accept_rpc_command(RpcCommand { id: "\"r1\"", kind: kind.clone() })
+            }
+            let output = queued_output(mut app)
+            assert output.contains("\"command\":\"get_state\"") && !output.contains(EVENTS_TEST_KEY)
+        }
+    }
+}
+
+test "a line counts once it is complete, and one that is too long is dropped" {
+    let input = RpcInput {}
+    input.feed(b"{\"a\":1}\r\n{\"b\":\"x\xe2\x80")
+    assert [record is .Line { text } && text == "{\"a\":1}" for record in input.take_records()] == [true]
+    input.feed(b"\xa8y\"}\nlast")
+    assert [record is .Line { text } && text == "{\"b\":\"x\u{2028}y\"}" for record in input.take_records()] == [true]
+    assert input.take_records().is_empty()
+    input.is_ended = true
+    assert [record is .Line { text } && text == "last" for record in input.take_records()] == [true]
+    let long = RpcInput {}
+    long.feed(std.bytes.of_str(std.text.repeat("x", RPC_LINE_BYTES_MAX + 1)))
+    assert [record is .TooLong for record in long.take_records()] == [true]
+    long.feed(b"still the same line\nnext\n")
+    assert [record is .Line { text } && text == "next" for record in long.take_records()] == [true]
+}
+
+test "the tree keeps the order, the labels and entries without a parent" {
+    let lines: Vec<str> = [
+        "{\"type\":\"message\",\"id\":\"a\",\"parentId\":null,\"timestamp\":\"1\"}",
+        "{\"type\":\"message\",\"id\":\"c\",\"parentId\":\"a\",\"timestamp\":\"3\"}",
+        "{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"a\",\"timestamp\":\"2\"}",
+        "{\"type\":\"label\",\"id\":\"l\",\"parentId\":\"b\",\"timestamp\":\"4\",\"targetId\":\"a\",\"label\":\"here\"}",
+        "{\"type\":\"message\",\"id\":\"o\",\"parentId\":\"gone\",\"timestamp\":\"5\"}",
+    ]
+    let first = "{\"entry\":${lines[2]},\"children\":[{\"entry\":${lines[3]},\"children\":[]}]}"
+    let second = "{\"entry\":${lines[1]},\"children\":[]}"
+    let root = "{\"entry\":${lines[0]},\"children\":[$first,$second],\"label\":\"here\",\"labelTimestamp\":\"4\"}"
+    assert entry_tree_json(lines) == "[$root,{\"entry\":${lines[4]},\"children\":[]}]"
+}

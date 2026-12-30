@@ -1,0 +1,401 @@
+namespace pi_agent_packages
+
+priv const FAKE_NPM: str = "coding-agent/blood/packages/test/fake-npm.sh"
+priv const TEAM_PACK: str = "git:git@host.example:team/pack"
+
+bundle PackageHost = {
+    std.sys.SystemFs,
+    std.sys.SystemProcess,
+    std.sys.Env.Test,
+    std.sys.Clock.Live,
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn test_base() -> str needs { std.sys.Env } { provide { std.sys.SystemEnv } { std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp" } }
+
+/// A manager in a folder of its own, with a fake npm. Git may only read local folders.
+priv fn test_manager(root: str) -> PackageManager needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let search_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for (name, value) in [
+        ("PATH", search_path),
+        ("HOME", "$root/home"),
+        ("FAKE_NPM_DIR", root.clone()),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_ALLOW_PROTOCOL", "file"),
+        ("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.com"),
+        ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "url.file://$root/repos/.insteadOf"),
+        ("GIT_CONFIG_VALUE_0", "git@host.example:"),
+    ] { std.sys.Env.Test.set(name, value) }
+    put("$root/version", "1.0.0")?
+    put("$root/log", "")?
+    for folder in ["agent", "work", "home"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+    PackageManager {
+        places: PackagePlaces { agent_dir: "$root/agent", workspace: "$root/work", home: "$root/home", is_trusted: true },
+        npm_command: ["/bin/sh", std.path.resolve(FAKE_NPM)?, "--"],
+        output: .Caller,
+    }
+}
+
+priv fn git_in(folder: str, line: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { PackageError } {
+    ask_git(line.split(" "), folder, { _ => true })?
+}
+
+priv fn commit_pack(root: str, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, PackageError } {
+    let repo = "$root/repos/team/pack"
+    put("$repo/extensions/main.ts", text)?
+    if !exists("$repo/.git") { let _ = git_in(repo, "init -q -b main")? }
+    let _ = git_in(repo, "add -A")?
+    let _ = git_in(repo, "commit -q -m change")?
+}
+
+/// All files below a folder with their content.
+priv fn snapshot(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending: Vec<str> = [folder.clone()]
+    let lines = Vec.new<str>()
+    let at: u64 = 0
+    while at < pending.len() {
+        let current = pending[at].clone()
+        at += 1
+        for entry in std.sys.Fs.list(current)? {
+            let path = std.path.join(current, entry.name)
+            if entry.kind is .Dir { pending.push(path) } else { lines.push("$path ${std.hash.crc32c(std.sys.Fs.read(path)?)}") }
+        }
+    }
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+priv fn message_of(outcome: Result<(), PackageError>) -> str {
+    match outcome { .Ok(_) => "", .Err(problem) => problem.message.clone() }
+}
+
+test "npm packages are installed, updated and removed with arguments of their own" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        manager.npm_command = ["/bin/sh", std.path.resolve(FAKE_NPM)?]
+        manager.install("npm:@me/pack", false, { _ => true })?
+        let prefix = "--prefix $root/agent/npm"
+        assert std.sys.Fs.read_text("$root/log")? == "install @me/pack $prefix --legacy-peer-deps --no-audit --no-fund\n"
+        assert std.sys.Fs.read_text("$root/agent/npm/package.json")? == NPM_PROJECT
+        assert std.sys.Fs.read_text("$root/agent/npm/.gitignore")? == DEFAULT_IGNORE
+        manager.places.user.packages = "[\"npm:@me/pack\"]"
+        assert manager.list()[0].path == "$root/agent/npm/node_modules/@me/pack"
+        put("$root/version", "1.2.0")?
+        let steps = Vec.new<PackageStep>()
+        manager.update("", { step =>
+            steps.push(step.clone())
+            true
+        })?
+        assert steps.contains(PackageStep.Updated { message: "npm:@me/pack 1.0.0 -> 1.2.0" })
+        put("$root/log", "")?
+        manager.update("", { _ => true })?
+        assert std.sys.Fs.read_text("$root/log")? == "view @me/pack version --json\n"
+        manager.remove("npm:@me/pack", false, { _ => true })?
+        assert manager.list()[0].path == ""
+    }
+}
+
+test "a failed or stopped npm install changes nothing" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        manager.npm_command = ["/bin/sh", std.path.resolve(FAKE_NPM)?]
+        manager.install("npm:pack", false, { _ => true })?
+        let before = snapshot("$root/agent")?
+        put("$root/version", "2.0.0")?
+        put("$root/fail", "")?
+        let failed = message_of(try manager.install("npm:pack@2.0.0", false, { _ => true }))
+        assert failed.contains("failed with code 3") && snapshot("$root/agent")? == before
+        std.sys.Fs.remove("$root/fail")?
+        put("$root/slow", "")?
+        let has_changed = false
+        let stopped = try manager.install("npm:pack@2.0.0", false, { step =>
+            has_changed = has_changed || installed_version("$root/agent/npm/node_modules/pack") == Option.Some("2.0.0")
+            !has_changed
+        })
+        assert stopped is .Err(problem) && problem.is_stopped
+        assert has_changed && snapshot("$root/agent")? == before
+    }
+}
+
+test "git packages follow their branch and a pinned ref stays" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        commit_pack(root, "one")?
+        let _ = git_in("$root/repos/team/pack", "tag v1")?
+        manager.install(TEAM_PACK, false, { _ => true })?
+        let main = "$root/agent/git/host.example/team/pack/extensions/main.ts"
+        assert std.sys.Fs.read_text(main)? == "one"
+        commit_pack(root, "two")?
+        manager.places.user.packages = "[\"$TEAM_PACK\"]"
+        let updated = ""
+        manager.update(TEAM_PACK, { step =>
+            if step is .Updated { message } { updated = message.clone() }
+            true
+        })?
+        assert std.sys.Fs.read_text(main)? == "two" && updated.starts_with("$TEAM_PACK ") && updated.contains(" -> ")
+        manager.install("$TEAM_PACK@v1", false, { _ => true })?
+        assert std.sys.Fs.read_text(main)? == "one"
+        manager.remove(TEAM_PACK, false, { _ => true })?
+        assert [entry.name.clone() for entry in std.sys.Fs.list("$root/agent/git")?] == [".gitignore"]
+    }
+}
+
+test "a failed git update puts the checkout back and a failed clone leaves nothing" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        manager.npm_command = ["/bin/sh", std.path.resolve(FAKE_NPM)?]
+        commit_pack(root, "one")?
+        manager.install(TEAM_PACK, false, { _ => true })?
+        let checkout = "$root/agent/git/host.example/team/pack"
+        let head = git_in(checkout, "rev-parse HEAD")?
+        put("$root/repos/team/pack/package.json", "{\"dependencies\":{\"x\":\"1\"}}")?
+        commit_pack(root, "two")?
+        put("$root/fail", "")?
+        assert message_of(try manager.install(TEAM_PACK, false, { _ => true })).contains("failed with code 3")
+        assert git_in(checkout, "rev-parse HEAD")? == head && git_in(checkout, "status --porcelain")? == ""
+        assert std.sys.Fs.read_text("$checkout/extensions/main.ts")? == "one"
+        assert [entry.name.clone() for entry in std.sys.Fs.list("$root/agent/git/host.example/team")?] == ["pack"]
+        assert message_of(try manager.install(TEAM_PACK, true, { _ => true })).contains("failed with code 3")
+        assert !exists("$root/work/.pi/git/host.example")
+    }
+}
+
+test "dangerous sources never reach npm or git" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        manager.npm_command = ["/bin/sh", std.path.resolve(FAKE_NPM)?]
+        for source in ["npm:--global", "npm:-g", "npm:../../x", "$TEAM_PACK@--upload-pack=x", "git:git@-oProxyCommand=x:a/b"] {
+            assert message_of(try manager.install(source, false, { _ => true })).starts_with("Refusing to install")
+        }
+        assert std.sys.Fs.read_text("$root/log")? == "" && std.sys.Fs.list("$root/agent")?.is_empty()
+    }
+}
+
+test "removing never leaves pi's folders" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        manager.npm_command = ["/bin/sh", std.path.resolve(FAKE_NPM)?]
+        put("$root/outside/pack/keep.txt", "keep")?
+        put("$root/work/local/keep.txt", "keep")?
+        std.sys.Fs.make_dir_all("$root/agent/git/host.example")?
+        std.sys.Fs.symlink("$root/outside", "$root/agent/git/host.example/team")?
+        assert message_of(try manager.remove(TEAM_PACK, false, { _ => true })).starts_with("Refusing to use path outside")
+        std.sys.Fs.make_dir_all("$root/agent/npm")?
+        std.sys.Fs.symlink("$root/outside", "$root/agent/npm/node_modules")?
+        assert message_of(try manager.remove("npm:pack", false, { _ => true })).starts_with("Refusing to use path outside")
+        std.sys.Fs.make_dir_all("$root/work/.pi/git/host.example/team")?
+        std.sys.Fs.symlink("$root/outside/pack", "$root/work/.pi/git/host.example/team/pack")?
+        manager.remove(TEAM_PACK, true, { _ => true })?
+        assert !exists("$root/work/.pi/git/host.example")
+        manager.remove("./local", false, { _ => true })?
+        assert exists("$root/outside/pack/keep.txt") && exists("$root/work/local/keep.txt")
+        manager.places.is_trusted = false
+        assert message_of(try manager.remove(TEAM_PACK, true, { _ => true })).starts_with("Project is not trusted")
+    }
+}
+
+test "missing packages are installed only when online and only for a trusted project" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        manager.npm_command = ["/bin/sh", std.path.resolve(FAKE_NPM)?]
+        manager.places.user.packages = "[\"npm:one\",\"npm:--global\"]"
+        manager.places.project.packages = "[\"npm:two\"]"
+        manager.places.is_trusted = false
+        manager.is_offline = true
+        assert manager.install_missing({ _ => true }).is_empty() && std.sys.Fs.read_text("$root/log")? == ""
+        manager.is_offline = false
+        let failures = manager.install_missing({ _ => true })
+        assert failures.len() == 1 && failures[0].source == "npm:--global"
+        assert exists("$root/agent/npm/node_modules/one") && !exists("$root/work/.pi")
+        manager.places.is_trusted = true
+        let _ = manager.install_missing({ _ => true })
+        assert exists("$root/work/.pi/npm/node_modules/two")
+    }
+}
+
+test "the settings keep filters and other forms of the same source" {
+    let places = PackagePlaces { agent_dir: "/h/agent", workspace: "/w", home: "/h", is_trusted: true }
+    places.user.packages = "[\"npm:a@1\",{\"source\":\"git:git@host.example:t/p@v1\",\"skills\":[],\"other\":7}]"
+    assert places.with_source("npm:a@1", false).is_none()
+    assert places.with_source("ssh://git@host.example/t/p@v2", false) == Option.Some("[\"npm:a@1\",{\"source\":\"ssh://git@host.example/t/p@v2\",\"skills\":[],\"other\":7}]")
+    assert places.with_source("./x/", false) == Option.Some("[\"npm:a@1\",{\"source\":\"git:git@host.example:t/p@v1\",\"skills\":[],\"other\":7},\"../../w/x\"]")
+    assert places.without_source("npm:a", false) == Option.Some("[{\"source\":\"git:git@host.example:t/p@v1\",\"skills\":[],\"other\":7}]")
+    assert places.without_source("npm:b", false).is_none()
+}
+
+test "a checkout without its own repository never makes git change the repository around it" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        commit_pack(root, "one")?
+        let _ = git_in("", "clone -q $root/repos/team/pack $root/project")?
+        manager.places.workspace = "$root/project"
+        put("$root/project/extensions/main.ts", "my work")?
+        put("$root/project/new.txt", "my new file")?
+        put("$root/project/.pi/git/host.example/team/pack/left.txt", "")?
+        commit_pack(root, "two")?
+        let head = git_in("$root/project", "rev-parse HEAD")?
+        let refused = message_of(try manager.install(TEAM_PACK, true, { _ => true }))
+        assert std.sys.Fs.read_text("$root/project/extensions/main.ts")? == "my work" && exists("$root/project/new.txt")
+        assert git_in("$root/project", "rev-parse HEAD")? == head && refused.contains("is not a git checkout")
+    }
+}
+
+test "git variables of the caller do not lead git to another repository" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        commit_pack(root, "one")?
+        manager.install(TEAM_PACK, false, { _ => true })?
+        let _ = git_in("", "clone -q $root/repos/team/pack $root/mine")?
+        put("$root/mine/extensions/main.ts", "my work")?
+        put("$root/mine/new.txt", "my new file")?
+        commit_pack(root, "two")?
+        std.sys.Env.Test.set("GIT_DIR", "$root/mine/.git")
+        std.sys.Env.Test.set("GIT_WORK_TREE", "$root/mine")
+        manager.install(TEAM_PACK, false, { _ => true })?
+        assert std.sys.Fs.read_text("$root/mine/extensions/main.ts")? == "my work" && exists("$root/mine/new.txt")
+        assert std.sys.Fs.read_text("$root/agent/git/host.example/team/pack/extensions/main.ts")? == "two"
+    }
+}
+
+test "copies behind a link are neither put back nor deleted" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        manager.npm_command = ["/bin/sh", std.path.resolve(FAKE_NPM)?]
+        manager.places.user.packages = "[\"$TEAM_PACK\"]"
+        for name in ["pack", ".pack.pi-backup", ".pack.pi-backup.partial", "npm", ".npm.pi-backup"] { put("$root/outside/$name/keep.txt", name)? }
+        let before = snapshot("$root/outside")?
+        std.sys.Fs.make_dir_all("$root/agent/git/host.example")?
+        std.sys.Fs.symlink("$root/outside", "$root/agent/git/host.example/team")?
+        std.sys.Fs.symlink("$root/outside/npm", "$root/agent/npm")?
+        let recovered = try manager.recover()
+        assert snapshot("$root/outside")? == before && recovered.is_ok()
+        for source in [TEAM_PACK, "npm:pack"] {
+            assert message_of(try manager.install(source, false, { _ => true })).starts_with("Refusing to use path outside")
+            assert message_of(try manager.remove(source, false, { _ => true })).starts_with("Refusing to use path outside")
+        }
+        assert snapshot("$root/outside")? == before
+    }
+}
+
+test "a source that names a whole group of packages is refused and removes none" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        commit_pack(root, "one")?
+        manager.install(TEAM_PACK, false, { _ => true })?
+        for source in ["git:git@host.example:team/", "git:git@host.example:team/.", "git:git@host.example:./.", "git:git@.:host.example/team"] {
+            assert message_of(try manager.install(source, false, { _ => true })).starts_with("Refusing to install")
+            let _ = try manager.remove(source, false, { _ => true })
+            assert exists("$root/agent/git/host.example/team/pack/extensions/main.ts")
+        }
+    }
+}
+
+test "an install that was cut off is cleared or put back by the next one" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        manager.npm_command = ["/bin/sh", std.path.resolve(FAKE_NPM)?]
+        commit_pack(root, "one")?
+        let team = "$root/agent/git/host.example/team"
+        put("$team/pack/.git/HEAD", "half")?
+        put("$team/.pack.pi-clone", "")?
+        manager.install(TEAM_PACK, false, { _ => true })?
+        assert std.sys.Fs.read_text("$team/pack/extensions/main.ts")? == "one" && std.sys.Fs.list(team)?.len() == 1
+        manager.install("npm:pack", false, { _ => true })?
+        let before = snapshot("$root/agent/npm")?
+        std.sys.Fs.rename("$root/agent/npm", "$root/agent/.npm.pi-backup")?
+        put("$root/agent/npm/node_modules/pack/half", "")?
+        manager.recover()?
+        assert snapshot("$root/agent/npm")? == before && !exists("$root/agent/.npm.pi-backup")
+    }
+}
+
+test "a change in another process is left alone and a lost lock deletes nothing" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        manager.npm_command = ["/bin/sh", std.path.resolve(FAKE_NPM)?]
+        manager.install("npm:pack", false, { _ => true })?
+        put("$root/agent/.npm.pi-backup/keep.txt", "")?
+        std.sys.Fs.make_dir_all("$root/agent/npm.lock")?
+        manager.recover()?
+        assert exists("$root/agent/.npm.pi-backup/keep.txt") && installed_version("$root/agent/npm/node_modules/pack") == Option.Some("1.0.0")
+        assert message_of(try manager.install("npm:pack", false, { _ => true })).starts_with("Another pi is changing")
+        std.sys.Fs.remove_tree("$root/agent/.npm.pi-backup")?
+        std.sys.Fs.remove("$root/agent/npm.lock")?
+        put("$root/slow", "")?
+        let has_lost = false
+        let lost = message_of(try manager.install("npm:pack@2.0.0", false, { _ =>
+            if !has_lost && exists("$root/agent/.npm.pi-backup") {
+                std.sys.Fs.remove("$root/agent/npm.lock") ?? ()
+                std.sys.Fs.make_dir_all("$root/agent/npm.lock") ?? ()
+                has_lost = true
+            }
+            true
+        }))
+        assert has_lost && lost.contains("Another pi took over")
+        assert exists("$root/agent/npm.lock") && exists("$root/agent/npm/node_modules/pack") && exists("$root/agent/.npm.pi-backup")
+    }
+}
+
+test "an npm folder that is a link inside pi's folder is put back too" {
+    provide { PackageHost } {
+        let folder = std.r#test.TempDir.new_in(test_base(), "packages")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let manager = test_manager(root)?
+        manager.npm_command = ["/bin/sh", std.path.resolve(FAKE_NPM)?]
+        std.sys.Fs.make_dir_all("$root/agent/modules")?
+        std.sys.Fs.symlink("$root/agent/modules", "$root/agent/npm")?
+        manager.install("npm:pack", false, { _ => true })?
+        let before = snapshot("$root/agent/modules")?
+        std.sys.Fs.rename("$root/agent/modules", "$root/agent/.modules.pi-backup")?
+        put("$root/agent/modules/half", "")?
+        manager.recover()?
+        assert snapshot("$root/agent/modules")? == before && !exists("$root/agent/.modules.pi-backup")
+        assert std.sys.Fs.stat("$root/agent/npm")?.kind is .Symlink
+    }
+}

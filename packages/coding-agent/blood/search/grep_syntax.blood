@@ -1,0 +1,473 @@
+namespace pi_agent_search
+
+/// ripgrep shows a pattern inside this group, and closes it with one more parenthesis.
+priv const SHOWN_GROUP: str = "(?:"
+priv const REPEAT_COUNT_MAX: u64 = 4_294_967_295
+priv const SCALAR_MAX: u64 = 0x10_ffff
+priv const SURROGATE_FIRST: u64 = 0xd800
+priv const SURROGATE_LAST: u64 = 0xdfff
+priv const PLAIN_INDENT: u64 = 4
+priv const DIVIDER_LENGTH: u64 = 79
+priv const POSIX_NAMES: [str; 14] = ["alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word", "xdigit"]
+priv const FLAG_LETTERS: str = "imsUuRx"
+priv const REPEAT_NOTHING: str = "repetition operator missing expression"
+priv const COUNT_UNCLOSED: str = "unclosed counted repetition"
+priv const PCRE_HINT: str = "\n\nConsider enabling PCRE2 with the --pcre2 flag, which can handle backreferences\nand look-around."
+
+/// What is wrong with a pattern, and the byte ranges ripgrep underlines, counted in the shown pattern.
+priv struct SyntaxProblem {
+    message: str
+    spans: Vec<(u64, u64)>
+}
+
+@derive(Copy, Eq)
+priv enum AtomKind { Scalar, Set, Assertion }
+
+@derive(Copy)
+priv struct Atom {
+    kind: AtomKind
+    scalar: u32 = 0
+    start: u64
+    end: u64
+}
+
+priv struct OpenGroup {
+    start: u64
+    skipped_space: bool
+}
+
+/// Reads a pattern in the order of ripgrep's parser, only to find the mistake that ripgrep would name.
+priv struct SyntaxScan {
+    text: str
+    at: u64 = 0
+    skips_space: bool = false
+    has_operand: bool = false
+    groups: Vec<OpenGroup> = []
+    names: Map<str, (u64, u64)> = Map.new<str, (u64, u64)>()
+    /// Colons after a bracket that start no known class name.
+    plain_colons: Vec<u64> = []
+    /// A property that Rust's engine does not know. Only counts when nothing else is wrong.
+    unknown_property: Option<SyntaxProblem> = Option.None
+}
+
+/// The pattern with the class names Rust does not know written as plain members, or ripgrep's message.
+pub fn checked_syntax(pattern: str) -> str fails { PatternError } {
+    let scan = SyntaxScan { text: "$SHOWN_GROUP$pattern)" }
+    try {
+        scan.read()?
+        if scan.unknown_property is .Some(problem) { fail problem.clone() }
+    } catch { SyntaxProblem { message, spans } => fail PatternError { message: shown_problem(scan.text, message, spans) } }
+    let out = ""
+    let copied: u64 = 0
+    for place in scan.plain_colons {
+        let end = place - SHOWN_GROUP.len()
+        out.push(pattern[copied..end])
+        out.push("\\")
+        copied = end
+    }
+    out.push(pattern[copied..])
+    out
+}
+
+/// ripgrep's message for a range of `pattern` itself.
+priv fn pattern_problem(pattern: str, message: str, from: u64, to: u64) -> str {
+    shown_problem("$SHOWN_GROUP$pattern)", message, [(from + SHOWN_GROUP.len(), to + SHOWN_GROUP.len())])
+}
+
+priv fn shown_problem(text: str, message: str, spans: Vec<(u64, u64)>) -> str {
+    let lines = std.text.split(text, "\n")
+    let is_long = lines.len() > 1
+    let width = "${lines.len()}".len()
+    let out = "rg: regex parse error:\n"
+    let divider = "${std.text.repeat("~", DIVIDER_LENGTH)}\n"
+    if is_long { out.push(divider) }
+    let line_start: u64 = 0
+    for index in 0..lines.len() {
+        let line = lines[index].clone()
+        let number = "${index + 1}"
+        out.push(if is_long { "${std.text.repeat(" ", width - number.len())}$number: $line\n" } else { "${std.text.repeat(" ", PLAIN_INDENT)}$line\n" })
+        let marks = ""
+        let column: u64 = 0
+        for (from, to) in spans {
+            if from < line_start || to > line_start + line.len() { continue }
+            let start = char_count(text[line_start..from])
+            marks.push(std.text.repeat(" ", start.saturating_sub(column)))
+            let length = std.num.max(char_count(text[from..to]), 1)
+            marks.push(std.text.repeat("^", length))
+            column = start + length
+        }
+        if !marks.is_empty() { out.push("${std.text.repeat(" ", if is_long { width + 2 } else { PLAIN_INDENT })}$marks\n") }
+        line_start += line.len() + 1
+    }
+    if is_long {
+        out.push(divider)
+        for (from, to) in spans {
+            if text[from..to].contains("\n") { out.push("on line ${line_of(text, from)} (column ${column_of(text, from)}) through line ${line_of(text, to)} (column ${column_of(text, to) - 1})\n") }
+        }
+    }
+    "${out}error: $message"
+}
+
+priv fn line_of(text: str, at: u64) -> u64 { std.bytes.count_byte(std.bytes.of_str(text[0..at]), '\n') + 1 }
+
+priv fn column_of(text: str, at: u64) -> u64 {
+    let start = if std.bytes.rfind_byte(std.bytes.of_str(text[0..at]), '\n') is .Some(newline) { newline + 1 } else { 0 }
+    char_count(text[start..at]) + 1
+}
+
+priv fn problem(message: str, from: u64, to: u64) -> SyntaxProblem { SyntaxProblem { message: message.clone(), spans: [(from, to)] } }
+
+priv fn SyntaxScan.is_done(scan: view SyntaxScan) -> bool { scan.at >= scan.text.len() }
+
+priv fn SyntaxScan.char(scan: view SyntaxScan) -> u32 { if scan.is_done() { 0 } else { scan.text.scalar_at(scan.at) } }
+
+/// The end of the character at the cursor.
+priv fn SyntaxScan.after(scan: view SyntaxScan) -> u64 { if scan.is_done() { scan.at } else { scan.at + std.text.scalar_len(scan.text.byte(scan.at)) } }
+
+priv fn SyntaxScan.here(scan: view SyntaxScan, message: str) -> SyntaxProblem { problem(message, scan.at, scan.after()) }
+
+priv fn SyntaxScan.bump(mut scan: SyntaxScan) { scan.at = scan.after() }
+
+priv fn SyntaxScan.bump_spaced(mut scan: SyntaxScan) {
+    scan.bump()
+    scan.skip_space()
+}
+
+priv fn SyntaxScan.bump_if(mut scan: SyntaxScan, prefix: str) -> bool {
+    let has_prefix = scan.text[scan.at..].starts_with(prefix)
+    if has_prefix { scan.at += prefix.len() }
+    has_prefix
+}
+
+/// Skips white space and comments where the flag `x` is on.
+priv fn SyntaxScan.skip_space(mut scan: SyntaxScan) { if scan.skips_space { scan.at = scan.space_end(scan.at) } }
+
+priv fn SyntaxScan.space_end(scan: view SyntaxScan, from: u64) -> u64 {
+    let at = from
+    let in_comment = false
+    while at < scan.text.len() {
+        let char = scan.text.scalar_at(at)
+        if in_comment {
+            in_comment = char != '\n'
+        } else if char == '#' {
+            in_comment = true
+        } else if !std.text.is_whitespace(std.text.Char(char)) {
+            break
+        }
+        at += std.text.scalar_len(scan.text.byte(at))
+    }
+    at
+}
+
+priv fn SyntaxScan.next_is(scan: view SyntaxScan, wanted: u8) -> bool {
+    let next = scan.after()
+    if scan.skips_space { next = scan.space_end(next) }
+    next < scan.text.len() && scan.text.byte(next) == wanted
+}
+
+priv fn SyntaxScan.read(mut scan: SyntaxScan) fails { SyntaxProblem } {
+    scan.skip_space()
+    while !scan.is_done() {
+        let start = scan.at
+        match scan.char() {
+            '(' => scan.open_group()?,
+            ')' => {
+                if scan.groups.is_empty() { fail scan.here("unopened group") }
+                scan.skips_space = scan.groups[scan.groups.len() - 1].skipped_space
+                scan.groups.truncate(scan.groups.len() - 1)
+                scan.has_operand = true
+                scan.bump()
+            },
+            '|' => {
+                scan.has_operand = false
+                scan.bump()
+            },
+            '[' => {
+                scan.read_class()?
+                scan.has_operand = true
+            },
+            '?' | '*' | '+' => {
+                if !scan.has_operand { fail problem(REPEAT_NOTHING, start, start) }
+                scan.bump()
+                let _ = scan.bump_if("?")
+            },
+            '{' => scan.read_count()?,
+            '\\' => {
+                let _ = scan.read_escape()?
+                scan.has_operand = true
+            },
+            _ => {
+                scan.has_operand = true
+                scan.bump()
+            },
+        }
+        scan.skip_space()
+    }
+    if !scan.groups.is_empty() {
+        let start = scan.groups[scan.groups.len() - 1].start
+        fail problem("unclosed group", start, start + 1)
+    }
+}
+
+priv fn SyntaxScan.open_group(mut scan: SyntaxScan) fails { SyntaxProblem } {
+    let start = scan.at
+    let skipped_space = scan.skips_space
+    scan.bump_spaced()
+    for prefix in ["?=", "?!", "?<=", "?<!"] {
+        if scan.bump_if(prefix) { fail problem("look-around, including look-ahead and look-behind, is not supported$PCRE_HINT", start, scan.at) }
+    }
+    let inner = scan.at
+    if scan.bump_if("?P<") || scan.bump_if("?<") {
+        scan.read_name()?
+    } else if scan.bump_if("?") {
+        let sets_space = scan.read_flags()?
+        let is_group = scan.char() == ':'
+        if !is_group && scan.at == inner + 1 { fail problem(REPEAT_NOTHING, inner, inner) }
+        scan.bump()
+        if sets_space is .Some(on) { scan.skips_space = on }
+        scan.has_operand = false
+        if !is_group { return }
+    }
+    scan.groups.push(OpenGroup { start, skipped_space })
+    scan.has_operand = false
+}
+
+priv fn SyntaxScan.read_name(mut scan: SyntaxScan) fails { SyntaxProblem } {
+    let start = scan.at
+    while scan.char() != '>' {
+        let char = scan.char()
+        let letter = std.text.Char(char)
+        let is_name = char == '_' || std.text.is_alphabetic(letter) || (scan.at > start && (char == '.' || char == '[' || char == ']' || std.text.is_alphanumeric(letter)))
+        if !is_name { fail scan.here("invalid capture group character") }
+        scan.bump()
+    }
+    let name = scan.text[start..scan.at].clone()
+    if name.is_empty() { fail problem("empty capture group name", start, start) }
+    if scan.names.lookup(name) is .Some(first) { fail SyntaxProblem { message: "duplicate capture group name", spans: [first, (start, scan.at)] } }
+    scan.names.insert(name, (start, scan.at))
+    scan.bump()
+}
+
+/// Reads flags up to `:` or `)`. Returns whether they switch the skipping of white space.
+priv fn SyntaxScan.read_flags(mut scan: SyntaxScan) -> Option<bool> fails { SyntaxProblem } {
+    let seen: Vec<(u32, u64)> = []
+    let is_negated = false
+    let sets_space: Option<bool> = Option.None
+    while scan.char() != ':' && scan.char() != ')' {
+        let char = scan.char()
+        let is_known = char == '-' || std.text.contains(FLAG_LETTERS, scan.text[scan.at..scan.after()])
+        if !is_known { fail scan.here("unrecognized flag") }
+        for (other, place) in seen {
+            if other == char { fail SyntaxProblem { message: if char == '-' { "flag negation operator repeated" } else { "duplicate flag" }, spans: [(place, place + 1), (scan.at, scan.at + 1)] } }
+        }
+        if char == 'x' { sets_space = Option.Some(!is_negated) }
+        is_negated = is_negated || char == '-'
+        seen.push((char, scan.at))
+        scan.bump()
+    }
+    if seen.is_empty() { return sets_space }
+    let last = seen[seen.len() - 1]
+    if last.0 == '-' { fail problem("dangling flag negation operator", last.1, last.1 + 1) }
+    sets_space
+}
+
+priv fn SyntaxScan.read_count(mut scan: SyntaxScan) fails { SyntaxProblem } {
+    let start = scan.at
+    if !scan.has_operand { fail problem(REPEAT_NOTHING, start, start) }
+    scan.bump_spaced()
+    let least = scan.read_number()
+    let most = Result<u64, SyntaxProblem>.Ok(REPEAT_COUNT_MAX)
+    if scan.char() == ',' {
+        scan.bump_spaced()
+        if scan.char() != '}' {
+            if least is .Err(empty) { fail empty.clone() }
+            most = scan.read_number()
+        }
+    } else {
+        most = least.clone()
+    }
+    if least is .Err(empty) { fail empty.clone() }
+    if most is .Err(empty) { fail empty.clone() }
+    if scan.char() != '}' { fail problem(COUNT_UNCLOSED, start, scan.at) }
+    scan.bump_spaced()
+    let _ = scan.bump_if("?")
+    if least is .Ok(low) && most is .Ok(high) && low > high { fail problem("invalid repetition count range, the start must be <= the end", start, scan.at) }
+}
+
+priv fn SyntaxScan.read_number(mut scan: SyntaxScan) -> Result<u64, SyntaxProblem> {
+    while !scan.is_done() && std.text.is_whitespace(std.text.Char(scan.char())) { scan.bump() }
+    let start = scan.at
+    let value: u64 = 0
+    while scan.char() >= '0' && scan.char() <= '9' {
+        value = std.num.min(value * 10 + (scan.char() - '0').to_u64(), REPEAT_COUNT_MAX + 1)
+        scan.bump_spaced()
+    }
+    let end = scan.at
+    while !scan.is_done() && std.text.is_whitespace(std.text.Char(scan.char())) { scan.bump_spaced() }
+    if start == end { return Result.Err(problem("repetition quantifier expects a valid decimal", start, end)) }
+    if value > REPEAT_COUNT_MAX { Result.Err(problem("decimal literal invalid", start, end)) } else { Result.Ok(value) }
+}
+
+/// Reads a bracketed class with the classes inside it.
+priv fn SyntaxScan.read_class(mut scan: SyntaxScan) fails { SyntaxProblem } {
+    let open: Vec<(u64, u64)> = [scan.open_class()]
+    while !open.is_empty() {
+        scan.skip_space()
+        let (start, head_end) = open[open.len() - 1]
+        if scan.is_done() { fail problem("unclosed character class", start, head_end) }
+        let char = scan.char()
+        if char == '[' {
+            if !scan.skip_class_name() { open.push(scan.open_class()) }
+        } else if char == ']' {
+            open.truncate(open.len() - 1)
+            scan.bump()
+        } else if !scan.bump_if("&&") && !scan.bump_if("--") && !scan.bump_if("~~") {
+            let first = scan.read_member()?
+            scan.skip_space()
+            if scan.is_done() { fail problem("unclosed character class", start, head_end) }
+            if scan.char() != '-' || scan.next_is(']') || scan.next_is('-') {
+                if first.kind == AtomKind.Assertion { fail problem("invalid escape sequence found in character class", first.start, first.end) }
+                continue
+            }
+            scan.bump_spaced()
+            if scan.is_done() { fail problem("unclosed character class", start, head_end) }
+            let last = scan.read_member()?
+            for bound in [first, last] {
+                if bound.kind != AtomKind.Scalar { fail problem("invalid range boundary, must be a literal", bound.start, bound.end) }
+            }
+            if first.scalar > last.scalar { fail problem("invalid character class range, the start must be <= the end", first.start, last.end) }
+        }
+    }
+}
+
+/// Reads the bracket with what may only stand at its start. Returns the range ripgrep underlines when it stays open.
+priv fn SyntaxScan.open_class(mut scan: SyntaxScan) -> (u64, u64) {
+    let start = scan.at
+    scan.bump_spaced()
+    if scan.char() == '^' { scan.bump_spaced() }
+    let first = scan.at
+    while scan.char() == '-' { scan.bump_spaced() }
+    if scan.at == first && scan.char() == ']' { scan.bump_spaced() }
+    (start, scan.at)
+}
+
+/// Skips a name such as `[:alpha:]`. Any other text between such colons is a class of its letters.
+priv fn SyntaxScan.skip_class_name(mut scan: SyntaxScan) -> bool {
+    if !scan.text[scan.at..].starts_with("[:") { return false }
+    let rest = scan.text[scan.at..].clone()
+    let name_start: u64 = if rest.starts_with("[:^") { 3 } else { 2 }
+    let end = name_start + (rest[name_start..].find(":") ?? return false)
+    if !rest[end..].starts_with(":]") { return false }
+    for name in POSIX_NAMES {
+        if rest[name_start..end] == name {
+            scan.at += end + 2
+            return true
+        }
+    }
+    scan.plain_colons.push(scan.at + 1)
+    false
+}
+
+priv fn SyntaxScan.read_member(mut scan: SyntaxScan) -> Atom fails { SyntaxProblem } {
+    if scan.char() == '\\' { return scan.read_escape()? }
+    let atom = Atom { kind: AtomKind.Scalar, scalar: scan.char(), start: scan.at, end: scan.after() }
+    scan.bump()
+    atom
+}
+
+priv fn SyntaxScan.read_escape(mut scan: SyntaxScan) -> Atom fails { SyntaxProblem } {
+    let start = scan.at
+    scan.bump()
+    let char = scan.char()
+    if char >= '0' && char <= '9' { fail problem("backreferences are not supported$PCRE_HINT", start, scan.after()) }
+    if char == 'x' || char == 'u' || char == 'U' {
+        let scalar = scan.read_hex(if char == 'x' { 2 } else if char == 'u' { 4 } else { 8 })?
+        return Atom { kind: AtomKind.Scalar, scalar, start, end: scan.at }
+    }
+    if char == 'p' || char == 'P' {
+        scan.read_property(start)?
+        return Atom { kind: AtomKind.Set, start, end: scan.at }
+    }
+    scan.bump()
+    let atom = Atom { kind: AtomKind.Scalar, scalar: char, start, end: scan.at }
+    match char {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => atom.kind = AtomKind.Set,
+        'A' | 'z' | 'B' | '<' | '>' => atom.kind = AtomKind.Assertion,
+        'b' => {
+            if scan.char() == '{' { scan.read_boundary()? }
+            atom.kind = AtomKind.Assertion
+            atom.end = scan.at
+        },
+        'a' => atom.scalar = 7,
+        't' => atom.scalar = 9,
+        'n' => atom.scalar = 10,
+        'v' => atom.scalar = 11,
+        'f' => atom.scalar = 12,
+        'r' => atom.scalar = 13,
+        _ => {
+            let is_letter = (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z')
+            if is_letter || char > 127 { fail problem("unrecognized escape sequence", start, scan.at) }
+        },
+    }
+    atom
+}
+
+/// Reads the braces of `\b{start}`. Braces with anything but a word are left for a count.
+priv fn SyntaxScan.read_boundary(mut scan: SyntaxScan) fails { SyntaxProblem } {
+    let start = scan.at
+    scan.bump_spaced()
+    let word_start = scan.at
+    let word = ""
+    while (scan.char() >= 'a' && scan.char() <= 'z') || (scan.char() >= 'A' && scan.char() <= 'Z') || scan.char() == '-' {
+        word.push(scan.text[scan.at..scan.after()])
+        scan.bump_spaced()
+    }
+    if word.is_empty() {
+        scan.at = start
+        return
+    }
+    if scan.char() != '}' { fail problem("special word boundary assertion is either unclosed or contains an invalid character", start, scan.at) }
+    let end = scan.at
+    scan.bump()
+    if word != "start" && word != "end" && word != "start-half" && word != "end-half" {
+        fail problem("unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half", word_start, end)
+    }
+}
+
+priv fn SyntaxScan.read_hex(mut scan: SyntaxScan, digits: u64) -> u32 fails { SyntaxProblem } {
+    scan.bump_spaced()
+    let brace = scan.at
+    let has_brace = scan.char() == '{'
+    if has_brace { scan.bump_spaced() }
+    let start = if has_brace { brace + 1 } else { brace }
+    let value: u64 = 0
+    let count: u64 = 0
+    while if has_brace { scan.char() != '}' } else { count < digits } {
+        if scan.is_done() { fail problem("incomplete escape sequence, reached end of pattern prematurely", brace, scan.at) }
+        let nibble = std.enc.hex_nibble(scan.text.byte(scan.at))
+        let .Some(digit) = nibble else { fail scan.here("invalid hexadecimal digit") }
+        value = std.num.min(value * 16 + digit.to_u64(), SCALAR_MAX + 1)
+        count += 1
+        scan.bump_spaced()
+    }
+    let end = scan.at
+    if has_brace { scan.bump_spaced() }
+    if count == 0 { fail problem("hexadecimal literal empty", brace, scan.at) }
+    if value > SCALAR_MAX || (value >= SURROGATE_FIRST && value <= SURROGATE_LAST) { fail problem("hexadecimal literal is not a Unicode scalar value", start, end) }
+    value.to_u32()
+}
+
+priv fn SyntaxScan.read_property(mut scan: SyntaxScan, start: u64) fails { SyntaxProblem } {
+    scan.bump_spaced()
+    if scan.char() == '\\' { fail scan.here("invalid Unicode character class") }
+    if scan.char() != '{' {
+        scan.bump_spaced()
+        return
+    }
+    scan.bump_spaced()
+    let is_negated = scan.char() == '^'
+    while !scan.is_done() && scan.char() != '}' { scan.bump_spaced() }
+    if scan.is_done() { fail problem("incomplete escape sequence, reached end of pattern prematurely", scan.at, scan.at) }
+    scan.bump()
+    if is_negated && scan.unknown_property.is_none() { scan.unknown_property = Option.Some(problem("Unicode property not found", start, scan.at)) }
+}

@@ -1,0 +1,213 @@
+namespace pi_coding_agent
+
+priv const RPC_ENTRIES_BYTES_MAX: u64 = 268_435_456
+priv const PERCENT: f64 = 100.0
+
+pub fn model_json(model: view pi_provider.ModelSpec, base_url: str) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    for (name, value) in [("id", model.id.clone()), ("name", if model.name.is_empty() { model.id.clone() } else { model.name.clone() }), ("provider", model.provider.clone()), ("baseUrl", if model.base_url.is_empty() { base_url.clone() } else { model.base_url.clone() })] { out.field_str(name, value) }
+    out.key("input")
+    out.begin_array()
+    out.value("text")
+    if model.supports_images { out.value("image") }
+    out.end_array()
+    out.key("cost")
+    out.begin_object()
+    for (name, value) in [("input", model.input_cost_per_million), ("output", model.output_cost_per_million), ("cacheRead", model.cache_read_cost_per_million), ("cacheWrite", model.cache_write_cost_per_million)] {
+        out.key(name)
+        push_number(mut out, value)
+    }
+    out.end_object()
+    out.field_str("api", pi_provider.provider_api_name(model.api))
+    out.field_bool("reasoning", model.supports_reasoning)
+    out.field_u64("contextWindow", model.context_window)
+    out.field_u64("maxTokens", model.max_output_tokens)
+    out.end_object()
+    out.finish()
+}
+
+/// Writes a whole number without a fraction, as JavaScript does.
+priv fn push_number(mut out: std.json.Writer, value: f64) {
+    if value >= 0.0 && value < 9_007_199_254_740_992.0 && value.to_u64().to_f64() == value { out.u64(value.to_u64()) } else { out.f64(value) }
+}
+
+pub fn CodingApp.current_model_json(app: view CodingApp) -> str { model_json(app.config.provider.model, app.config.provider.base_url) }
+
+/// The messages the model works with: what is left after a compaction, without repeated attempts.
+pub fn CodingApp.context_messages_json(mut app: CodingApp) -> Vec<str> needs { std.sys.Fs } {
+    let found = Vec.new<str>()
+    let first = pi_coding_core.first_kept_index(app.session.messages, app.session.compactions)
+    if first.is_some() {
+        if app.session.compactions[app.session.compactions.len() - 1].system is .Some(entry) { found.push(entry.to_json()) }
+        found.push(app.session.compactions[app.session.compactions.len() - 1].to_json(app.session.updated_at_ms))
+    }
+    let systems = app.context_systems()
+    let next: u64 = 0
+    for index in first ?? 0..=app.session.messages.len() {
+        while next < systems.len() && systems[next].message_count <= index {
+            found.push(systems[next].to_json())
+            next += 1
+        }
+        if index == app.session.messages.len() || app.session.messages[index].is_omitted { continue }
+        app.session.load_message(index)
+        let message = app.session.messages[index].clone()
+        found.push(app.message_json(message))
+    }
+    found
+}
+
+/// The changes of the prompt and the tools since the last compaction.
+priv fn CodingApp.context_systems(app: view CodingApp) -> Vec<pi_coding_core.SystemEntry> {
+    [entry.clone() for entry in app.session.systems if entry.compaction_count == app.session.compactions.len()]
+}
+
+priv fn CodingApp.context_message_count(app: view CodingApp) -> u64 {
+    let first = pi_coding_core.first_kept_index(app.session.messages, app.session.compactions)
+    let count = app.context_systems().len()
+    if first.is_some() { count += if app.session.compactions[app.session.compactions.len() - 1].system.is_some() { 2 } else { 1 } }
+    for index in first ?? 0..app.session.messages.len() {
+        if !app.session.messages[index].is_omitted { count += 1 }
+    }
+    count
+}
+
+priv fn CodingApp.session_path(app: view CodingApp) -> str {
+    if app.session_start.in_memory { return "" }
+    if app.session_feature.new_log is .Some(start) { start.path.clone() } else { app.session.text_path.clone() }
+}
+
+pub fn CodingApp.state_json(app: view CodingApp) -> str {
+    let path = app.session_path()
+    let file = if path.is_empty() { "" } else { ",\"sessionFile\":${json_string(path)}" }
+    let name = if app.session.name.is_empty() { "" } else { ",\"sessionName\":${json_string(app.session.name)}" }
+    let is_compacting = app.is_compacting()
+    "{\"model\":${app.current_model_json()},\"thinkingLevel\":${json_string(pi_provider.ThinkingLevel.name(app.current_thinking_level()))},\"isStreaming\":${app.busy && !is_compacting},\"isCompacting\":$is_compacting,\"steeringMode\":${json_string(app.setting_text("steeringMode") ?? "one-at-a-time")},\"followUpMode\":${json_string(app.setting_text("followUpMode") ?? "one-at-a-time")}$file,\"sessionId\":${json_string(app.session.id)}$name,\"autoCompactionEnabled\":${app.setting_flag("compaction.enabled")},\"messageCount\":${app.context_message_count()},\"pendingMessageCount\":${app.queued_count()}}"
+}
+
+pub fn CodingApp.stats_json(mut app: CodingApp) -> Result<str, str> needs { std.sys.Fs } {
+    app.persist_session()
+    let stats: pi_coding_core.SessionStats = if app.is_new_log() { app.session.stats() } else {
+        pi_coding_core.read_log_stats(app.session.text_path) catch { error => return Result.Err(error.message()) }
+    }
+    let used = stats.totals
+    let path = app.session_path()
+    let file = if path.is_empty() { "" } else { "\"sessionFile\":${json_string(path)}," }
+    let cost = std.json.Writer.new()
+    push_number(mut cost, used.cost_usd)
+    let total = used.input_tokens + used.output_tokens + used.cache_read_tokens + used.cache_write_tokens
+    Result.Ok("{$file\"sessionId\":${json_string(app.session.id)},\"userMessages\":${stats.user_messages},\"assistantMessages\":${stats.assistant_messages},\"toolCalls\":${stats.tool_calls},\"toolResults\":${stats.tool_results},\"totalMessages\":${stats.total_messages},\"tokens\":{\"input\":${used.input_tokens},\"output\":${used.output_tokens},\"cacheRead\":${used.cache_read_tokens},\"cacheWrite\":${used.cache_write_tokens},\"total\":$total},\"cost\":${cost.finish()}${app.context_usage_field()}}")
+}
+
+priv fn CodingApp.context_usage_field(app: view CodingApp) -> str {
+    let window = app.config.provider.model.context_window
+    if window == 0 { return "" }
+    let .Some(tokens) = app.context_use() else { return ",\"contextUsage\":{\"tokens\":null,\"contextWindow\":$window,\"percent\":null}" }
+    let percent = std.json.Writer.new()
+    push_number(mut percent, tokens.to_f64() / window.to_f64() * PERCENT)
+    ",\"contextUsage\":{\"tokens\":$tokens,\"contextWindow\":$window,\"percent\":${percent.finish()}}"
+}
+
+/// The entries of the open session and the id of the current one. A session without a file has only its messages.
+pub fn CodingApp.session_entries(mut app: CodingApp) -> Result<(Vec<str>, str), str> needs { std.sys.Fs } {
+    app.persist_session()
+    if app.session_save_failed { return Result.Err(app.unsaved_reason()) }
+    if app.node_log_place() is .Some(place) {
+        let lines = place.entry_lines(RPC_ENTRIES_BYTES_MAX) catch { error => return Result.Err(error.message()) }
+        let leaf = if place.current_leaf() == 0 { "" } else { app.node_entry_id(place.current_leaf()) }
+        return Result.Ok((lines, leaf))
+    }
+    let lines = Vec.new<str>()
+    let parent: u64 = 0
+    let next: u64 = 0
+    for index in 0..=app.session.messages.len() {
+        while next < app.session.systems.len() && app.session.systems[next].message_count <= index {
+            let entry: view pi_coding_core.SystemEntry = app.session.systems[next]
+            lines.push(pi_coding_core.message_entry_json(entry.id, parent, entry.at_ms, entry.to_json()))
+            parent = entry.id
+            next += 1
+        }
+        if index == app.session.messages.len() { continue }
+        let message = app.session.messages[index].clone()
+        lines.push(pi_coding_core.message_entry_json(message.id, parent, message.at_ms, app.message_json(message)))
+        parent = message.id
+    }
+    Result.Ok((lines, if parent == 0 { "" } else { app.node_entry_id(parent) }))
+}
+
+priv fn leaf_json(leaf: str) -> str { if leaf.is_empty() { "null" } else { json_string(leaf) } }
+
+pub fn CodingApp.entries_json(mut app: CodingApp, since: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    let (lines, leaf) = app.session_entries()?
+    let start: u64 = 0
+    if since is .Some(id) {
+        let place = lines.find_index({ line => entry_id_of(line) == id }) ?? lines.len()
+        if place == lines.len() { return Result.Err("Entry not found: $id") }
+        start = place + 1
+    }
+    Result.Ok("{\"entries\":[${std.text.join(lines.slice(start, lines.len()), ",")}],\"leafId\":${leaf_json(leaf)}}")
+}
+
+priv fn entry_id_of(line: str) -> str { std.json.Cursor.new(std.bytes.of_str(line)).str_or("id", "") ?? "" }
+
+pub fn CodingApp.tree_json(mut app: CodingApp) -> Result<str, str> needs { std.sys.Fs } {
+    let (lines, leaf) = app.session_entries()?
+    Result.Ok("{\"tree\":${entry_tree_json(lines)},\"leafId\":${leaf_json(leaf)}}")
+}
+
+/// The user messages of all branches.
+pub fn CodingApp.fork_messages_json(mut app: CodingApp) -> Result<str, str> needs { std.sys.Fs } {
+    let (lines, _) = app.session_entries()?
+    let found = Vec.new<str>()
+    for line in lines {
+        let entry = std.json.Value.parse(line) ?? std.json.Value.Null
+        let .Some(message) = entry.get_view("message") else { continue }
+        if param_text(message, "role") != "user" { continue }
+        let .Some(content) = message.get_view("content") else { continue }
+        let text = content.as_str() ?? ""
+        for index in 0..content.len() {
+            if content.at_view(index) is .Some(part) && param_text(part, "type") == "text" { text.push(param_text(part, "text")) }
+        }
+        if !text.is_empty() { found.push("{\"entryId\":${json_string(param_text(entry, "id"))},\"text\":${json_string(text)}}") }
+    }
+    Result.Ok("{\"messages\":[${std.text.join(found, ",")}]}")
+}
+
+/// The text of the newest reply that ended normally or says something.
+pub fn CodingApp.last_reply_json(mut app: CodingApp) -> str needs { std.sys.Fs } {
+    let index = app.session.messages.len()
+    while index > 0 {
+        index -= 1
+        if !(app.session.messages[index].role is .Assistant) || app.session.messages[index].is_omitted { continue }
+        app.session.load_message(index)
+        let text = app.session.messages[index].content.text().trim()
+        let is_stopped = app.session.messages[index].stop_reason is .Stop && app.session.messages[index].tool_calls.is_empty()
+        if !text.is_empty() { return "{\"text\":${json_string(text)}}" }
+        if is_stopped { return "{}" }
+    }
+    "{}"
+}
+
+priv fn source_json(path: str, scope: str, is_package: bool, base: str) -> str {
+    let folder = if base.is_empty() { "" } else { ",\"baseDir\":${json_string(base)}" }
+    "{\"path\":${json_string(path)},\"source\":\"auto\",\"scope\":\"$scope\",\"origin\":\"${if is_package { "package" } else { "top-level" }}\"$folder}"
+}
+
+priv fn CodingApp.resource_json(app: view CodingApp, name: str, description: str, source: str, path: str, origin: pi_agent_resources.ResourceOrigin) -> str needs { std.sys.Env, std.sys.Fs } {
+    let (scope, base) = match origin {
+        .User => ("user", pi_provider.auth_dir()),
+        .Project => ("project", std.path.join(resolved_path(app.config.workspace_root), ".pi")),
+        .Explicit => ("temporary", ""),
+    }
+    "{\"name\":${json_string(name)},\"description\":${json_string(description)},\"source\":\"$source\",\"sourceInfo\":${source_json(path, scope, false, base)}}"
+}
+
+pub fn CodingApp.commands_json(app: view CodingApp) -> str needs { std.sys.Env, std.sys.Fs } {
+    let found = Vec.new<str>()
+    for command in app.node_extensions_feature.commands {
+        found.push(app.resource_json(command.invocation, command.description, "extension", app.node_source(command.extension), command.origin))
+    }
+    for template in app.resources_feature.loaded.prompt_templates { found.push(app.resource_json(template.name, template.description, "prompt", template.path, template.origin)) }
+    for skill in app.resources_feature.loaded.skills { found.push(app.resource_json("skill:${skill.name}", skill.description, "skill", skill.path, skill.origin)) }
+    "{\"commands\":[${std.text.join(found, ",")}]}"
+}

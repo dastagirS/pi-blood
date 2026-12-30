@@ -1,0 +1,182 @@
+namespace pi_agent_mcp
+
+priv const CREDENTIALS_FILE: str = "mcp-auth.json"
+priv const CREDENTIALS_MODE: u32 = 0o600
+priv const CREDENTIALS_BYTES_MAX: u64 = 4_194_304
+priv const STORE_STALE_MS: u64 = 10_000
+priv const STORE_WAIT_ATTEMPTS: u64 = 50
+priv const STORE_READS_MAX: u64 = 2
+priv const REFRESH_LOCK_HASH_BYTES: u64 = 8
+
+/// Where the sign-in of one server is stored: by name and URL, and under the URL alone in files of older versions.
+priv struct OAuthStore {
+    folder: str
+    key: str
+    legacy_key: str
+}
+
+priv fn oauth_store(folder: str, name: str, url: str) -> OAuthStore {
+    let legacy_key = if parsed_url(url) is .Some(found) { found.href() } else { url.clone() }
+    OAuthStore { folder: folder.clone(), key: "${mcp_namespace(name)}|$legacy_key", legacy_key }
+}
+
+priv fn store_path(store: OAuthStore) -> str { std.path.join(store.folder, CREDENTIALS_FILE) }
+
+/// Held while tokens are renewed, by every pi that shares the folder.
+priv fn refresh_lock_path(store: OAuthStore) -> str {
+    let hash = ""
+    std.enc.push_hex(mut hash, std.crypto.sha256(store.key), REFRESH_LOCK_HASH_BYTES)
+    std.path.join(store.folder, "mcp-auth-refresh-$hash.lock")
+}
+
+priv fn store_busy() -> OAuthProblem { OAuthProblem { message: "Another pi is using $CREDENTIALS_FILE", is_busy: true } }
+
+priv fn store_problem(error: pi_provider.AuthError) -> OAuthProblem {
+    match error {
+        .Busy => store_busy(),
+        .Io { message } => oauth_problem("$CREDENTIALS_FILE: $message"),
+        .Malformed { message } => oauth_problem("$CREDENTIALS_FILE: $message"),
+        .InvalidCredential { .. } => oauth_problem("$CREDENTIALS_FILE is not valid"),
+    }
+}
+
+priv fn parse_states(text: str) -> std.json.Value fails { OAuthProblem } {
+    if text.trim().is_empty() { return std.json.object().finish() }
+    let states = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail oauth_problem("$CREDENTIALS_FILE is not valid JSON") }
+    if states.is_object() { states } else { std.json.object().finish() }
+}
+
+priv fn is_store_locked(store: OAuthStore) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let target = std.sys.Fs.resolve(store_path(store)) catch { std.sys.IoError { .. } => store_path(store) }
+    try {
+        let age_ns = std.sys.Clock.wall().ns - std.sys.Fs.stat("$target.lock")?.modified.ns
+        age_ns <= (STORE_STALE_MS * NANOS_PER_MILLI).to_i64()
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Reads the file without waiting. A damaged text that another pi is still writing is reported as busy.
+priv fn settled_states(store: OAuthStore) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { OAuthProblem } {
+    let problem = store_busy()
+    for _ in 0..STORE_READS_MAX {
+        let is_locked = is_store_locked(store)
+        let bytes = std.sys.Fs.read_regular_bounded(store_path(store), CREDENTIALS_BYTES_MAX) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { return std.json.object().finish() }
+                fail oauth_problem("$CREDENTIALS_FILE: ${kind.message()}")
+            },
+        }
+        let parsed: Result<std.json.Value, OAuthProblem> = try {
+            .Ok(parse_states(bytes.to_str() catch { std.Malformed { .. } => fail oauth_problem("$CREDENTIALS_FILE is not valid UTF-8") })?)
+        } catch { found => .Err(found) }
+        match parsed {
+            .Ok(states) => { return states.clone() },
+            .Err(found) => {
+                if is_locked { fail store_busy() }
+                problem = found.clone()
+            },
+        }
+    }
+    fail problem
+}
+
+/// The stored sign-in, without taking over state stored by URL alone.
+priv fn store_peek(store: OAuthStore) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { OAuthProblem } {
+    own_state(store, stored_state(store, settled_states(store)?))
+}
+
+priv fn stored_state(store: OAuthStore, states: std.json.Value) -> Option<std.json.Value> {
+    let own = member_of(states, store.key)
+    if own.is_some() { own } else { member_of(states, store.legacy_key) }
+}
+
+/// Stored state for another URL is ignored, so that credentials never reach another server.
+priv fn own_state(store: OAuthStore, state: Option<std.json.Value>) -> std.json.Value {
+    if state is .Some(found) && text_of(found, "serverUrl") == store.legacy_key { return found.clone() }
+    let empty = std.json.object()
+    empty.push("serverUrl", text_value(store.legacy_key))
+    empty.finish()
+}
+
+priv fn acquire_store(store: OAuthStore, attempts: u64) -> pi_provider.FileLock needs { std.sys.Fs, std.sys.Clock } fails { OAuthProblem } {
+    match move pi_provider.lock_credential_file(store_path(store), CREDENTIALS_MODE, STORE_STALE_MS, attempts) {
+        .Ok(lock) => lock,
+        .Err(error) => fail store_problem(error),
+    }
+}
+
+priv fn locked_states(store: OAuthStore, lock: view pi_provider.FileLock) -> std.json.Value needs { std.sys.Fs } fails { OAuthProblem } {
+    match pi_provider.read_locked_json(store_path(store), lock, CREDENTIALS_BYTES_MAX) {
+        .Ok(text) => parse_states(text ?? "")?,
+        .Err(error) => fail store_problem(error),
+    }
+}
+
+priv fn write_states(store: OAuthStore, states: std.json.Value) needs { std.sys.Fs } fails { OAuthProblem } {
+    let text = std.json.format_pretty(states.encode()) catch { std.json.Bad { .. } => fail oauth_problem("$CREDENTIALS_FILE could not be written") }
+    pi_provider.write_in_place(store_path(store), "$text\n", CREDENTIALS_MODE) catch {
+        std.sys.IoError { kind, .. } => fail oauth_problem("$CREDENTIALS_FILE: ${kind.message()}"),
+    }
+}
+
+/// The stored sign-in. The first server to load state stored by URL alone takes it over, unless the file is busy.
+priv fn store_load(store: OAuthStore) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { OAuthProblem } {
+    let states = settled_states(store)?
+    if member_of(states, store.key).is_none() && member_of(states, store.legacy_key).is_some() {
+        let _ = store_change(store, [], "") catch {
+            problem => {
+                if !problem.is_busy { fail problem.clone() }
+                std.json.Value.Null
+            },
+        }
+    }
+    own_state(store, stored_state(store, states))
+}
+
+/// Sets and removes members of the stored sign-in. With `spent_refresh`, only while that refresh token is still stored,
+/// so that a renewal does not bring back a sign-in that was removed or replaced. Answers what is stored afterwards.
+/// It never waits: a file that another pi holds is reported as busy.
+priv fn store_change(store: OAuthStore, changes: Vec<(str, Option<std.json.Value>)>, spent_refresh: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { OAuthProblem } {
+    let lock = acquire_store(store, 1)?
+    let outcome: Result<std.json.Value, OAuthProblem> = try {
+        let states = locked_states(store, lock)?
+        let own = member_of(states, store.key)
+        let state = own_state(store, stored_state(store, states))
+        let is_current = spent_refresh.is_empty() || stored_token(state, "refresh_token") == spent_refresh
+        let has_work = is_current && (!changes.is_empty() || own.is_none())
+        if has_work {
+            for (name, value) in changes { state = with_member(state, name, value) }
+            if own.is_none() { states = with_member(states, store.legacy_key, .None) }
+            write_states(store, with_member(states, store.key, .Some(state.clone())))?
+        }
+        .Ok(state)
+    } catch {
+        problem => .Err(problem),
+    }
+    pi_provider.FileLock.release(move lock)
+    match outcome {
+        .Ok(state) => state.clone(),
+        .Err(problem) => fail problem.clone(),
+    }
+}
+
+priv fn store_remove(store: OAuthStore, attempts: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { OAuthProblem } {
+    let lock = acquire_store(store, attempts)?
+    let outcome: Result<bool, OAuthProblem> = try {
+        let states = locked_states(store, lock)?
+        let stored = if member_of(states, store.key).is_some() { store.key.clone() } else { store.legacy_key.clone() }
+        let is_stored = member_of(states, stored).is_some()
+        if is_stored { write_states(store, with_member(states, stored, .None))? }
+        .Ok(is_stored)
+    } catch {
+        problem => .Err(problem),
+    }
+    pi_provider.FileLock.release(move lock)
+    match outcome {
+        .Ok(is_stored) => is_stored,
+        .Err(problem) => fail problem.clone(),
+    }
+}
+
+priv fn stored_token(state: std.json.Value, name: str) -> str {
+    text_of(member_of(state, "tokens") ?? return "", name)
+}

@@ -40,6 +40,7 @@ pub struct FileLog {
 
 priv enum FileBody {
     Message(ConversationMessage),
+    System(SystemEntry),
     Compaction(SessionCompaction),
     Edit { target: u64, message: Option<ConversationMessage> },
     Other,
@@ -392,6 +393,15 @@ priv fn FileReader.message(mut r: FileReader, line: [u8], offset: u64, source: s
         message.content = r.texts.hold(message.content)
         return FileBody.Message(message)
     }
+    if role == "system" {
+        let texts: Vec<str> = []
+        for index in 0..r.places.len() {
+            if r.places[index].key is .Text { texts.push(r.decoded_at(line, offset, r.places[index])?) }
+        }
+        let entry = pi_read_system(source, std.text.join(texts, "\n"))?
+        if entry.at_ms == 0 { entry.at_ms = at_ms }
+        return FileBody.System(entry)
+    }
     let prompt = ""
     let own_ms: u64 = 0
     if role == "assistant" {
@@ -419,6 +429,8 @@ priv fn FileReader.message(mut r: FileReader, line: [u8], offset: u64, source: s
         if message.is_prompt() { own_ms = pi_number(source, "timestamp").to_u64() }
         r.state.active_at_ms = std.num.max(r.state.active_at_ms, if own_ms > 0 { own_ms } else { at_ms })
     }
+    if own_ms == 0 { own_ms = pi_number(source, "timestamp").to_u64() }
+    message.at_ms = if own_ms > 0 { own_ms } else { at_ms }
     FileBody.Message(message)
 }
 
@@ -434,6 +446,8 @@ priv fn FileReader.take_assistant(mut r: FileReader, mut message: ConversationMe
         else if std.bytes.eq(key, b"responseId") { message.reply.response_id = field_text(field.value) }
         else if std.bytes.eq(key, b"thinkingLevel") { message.reply.thinking_level = field_text(field.value) }
         else if std.bytes.eq(key, b"providerThinkingLevel") { message.reply.provider_thinking_level = field_text(field.value) }
+        else if std.bytes.eq(key, b"rawStopReason") { message.reply.raw_stop_reason = field_text(field.value) }
+        else if std.bytes.eq(key, b"durationMs") { message.duration_ms = field_count(field.value) }
         else if std.bytes.eq(key, b"errorMessage") { message.error = tui_utils.HeldText.Owned(field_text(field.value)) }
         else if std.bytes.eq(key, b"timestamp") { own_ms = field_number(field.value).to_u64() }
         else if std.bytes.eq(key, b"usage") {
@@ -467,7 +481,17 @@ priv fn FileReader.take_usage(mut r: FileReader, source: std.json.Cursor) -> pi_
         else if std.bytes.eq(key, b"output") { own.output_tokens = field_number(field.value).to_u64() }
         else if std.bytes.eq(key, b"cacheRead") { own.cache_read_tokens = field_number(field.value).to_u64() }
         else if std.bytes.eq(key, b"cacheWrite") { own.cache_write_tokens = field_number(field.value).to_u64() }
-        else if std.bytes.eq(key, b"cost") && pi_is_kind(field.value, .Object) { own.cost_usd = pi_number(field.value, "total") }
+        else if std.bytes.eq(key, b"cost") && pi_is_kind(field.value, .Object) {
+            own.cost_usd = pi_number(field.value, "total")
+            own.cost_parts = pi_provider.CostParts {
+                input: pi_number(field.value, "input"),
+                output: pi_number(field.value, "output"),
+                cache_read: pi_number(field.value, "cacheRead"),
+                cache_write: pi_number(field.value, "cacheWrite"),
+            }
+            own.is_total_from_provider = field.value.opt_bool("totalFromProvider") catch { std.json.Bad { .. } => Option<bool>.None }
+        }
+        else if std.bytes.eq(key, b"reasoning") { own.reasoning_tokens = field_count(field.value) }
     }
     r.state.usage.input_tokens += own.input_tokens
     r.state.usage.output_tokens += own.output_tokens
@@ -480,13 +504,18 @@ priv fn FileReader.take_usage(mut r: FileReader, source: std.json.Cursor) -> pi_
 /// Takes the fields of a tool result beside its content in one pass.
 priv fn FileReader.take_tool_result(mut r: FileReader, mut message: ConversationMessage, source: std.json.Cursor) fails { std.json.Bad } {
     let diff = ""
+    let details_json = ""
     let fields = source
     while fields.next_field()? is .Some(field) {
         let key = field.key_raw
         if std.bytes.eq(key, b"toolCallId") { message.tool_call_id = field_text(field.value) }
         else if std.bytes.eq(key, b"toolName") { message.tool_name = field_text(field.value) }
+        else if std.bytes.eq(key, b"durationMs") { message.duration_ms = field_count(field.value) }
         else if std.bytes.eq(key, b"isError") { if !pi_is_kind(field.value, .Null) { message.is_error = field.value.as_bool()? } }
-        else if std.bytes.eq(key, b"details") { if pi_is_kind(field.value, .Object) { diff = pi_text(field.value, "diff") } }
+        else if std.bytes.eq(key, b"details") { if pi_is_kind(field.value, .Object) {
+            diff = pi_text(field.value, "diff")
+            if pi_agent_tools.is_built_in_tool(message.tool_name) { details_json = std.text.from_utf8_lossy(field.value.raw()?) }
+        } }
         else if std.bytes.eq(key, b"usage") { if pi_is_kind(field.value, .Object) { let _ = r.take_usage(field.value)? } }
     }
     message.tool_result = .Some(std.Box.new(pi_agent_tools.ToolResult {
@@ -494,6 +523,7 @@ priv fn FileReader.take_tool_result(mut r: FileReader, mut message: Conversation
         name: message.tool_name.clone(),
         title: message.tool_name.clone(),
         diff,
+        details_json,
         is_error: message.is_error,
     }))
     message.tool_output = message.content.clone()
@@ -502,6 +532,10 @@ priv fn FileReader.take_tool_result(mut r: FileReader, mut message: Conversation
 
 priv fn field_text(value: std.json.Cursor) -> str {
     if pi_is_kind(value, .Str) { value.as_str() catch { std.json.Bad { .. } => "" } } else { "" }
+}
+
+priv fn field_count(value: std.json.Cursor) -> Option<u64> {
+    if pi_is_kind(value, .Number) { Option.Some(field_number(value).to_u64()) } else { Option.None }
 }
 
 priv fn field_number(value: std.json.Cursor) -> f64 {
@@ -536,7 +570,8 @@ priv fn FileReader.body(mut r: FileReader, line: [u8], offset: u64, kind: str, c
         "compaction" => {
             if c.opt_field("usage")? is .Some(usage) { let _ = PiImport.add_usage(mut r.state, usage) }
             let kept = pi_text(c, "firstKeptEntryId")
-            FileBody.Compaction(SessionCompaction { summary: c.field("summary")?.as_str()?, first_kept_id: pi_node_id(if kept.len() > 0 { kept } else { id }), tokens_before: pi_number(c, "tokensBefore").to_u64() })
+            let system: Option<SystemEntry> = if c.opt_field("systemMessage")? is .Some(source) { Option.Some(pi_read_system(source, pi_text(source, "content"))?) } else { Option.None }
+            FileBody.Compaction(SessionCompaction { system, summary: c.field("summary")?.as_str()?, first_kept_id: pi_node_id(if kept.len() > 0 { kept } else { id }), tokens_before: pi_number(c, "tokensBefore").to_u64() })
         },
         "branch_summary" => {
             if c.opt_field("usage")? is .Some(usage) { let _ = PiImport.add_usage(mut r.state, usage) }
@@ -780,6 +815,13 @@ pub fn read_session_file_at(source_path: str, model: view pi_provider.ModelSpec,
                 message.id = id
                 if edits.lookup(id) is .Some(edit) && entries[edit].body is .Edit { message: value, .. } { apply_file_edit(mut message, value) }
                 session.messages.push(message)
+            },
+            .System(found) => {
+                let entry = found
+                entry.id = id
+                entry.message_count = session.messages.len()
+                entry.compaction_count = session.compactions.len()
+                session.systems.push(entry)
             },
             .Compaction(found) => {
                 let compaction = found

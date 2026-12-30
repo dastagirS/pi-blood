@@ -104,7 +104,7 @@ try {
 	await has("PARTIAL");
 	result = await escape();
 	check("Escape stops a half shown reply", result.stopped, `${result.ms} ms`);
-	await say('tool:run_command {"command":"sleep 30"}');
+	await say('tool:bash {"command":"sleep 30"}');
 	await has("Allow");
 	screen.send("y");
 	await pause(700);
@@ -149,7 +149,7 @@ try {
 		["a closed terminal", () => screen.child.kill("SIGKILL")],
 	]) {
 		run = await open(name === "SIGTERM" ? "signal" : "closed");
-		await say('tool:run_command {"command":"sleep 30"}');
+		await say('tool:bash {"command":"sleep 30"}');
 		await has("Allow");
 		const own = run.log("start").map((entry) => entry.pid);
 		const alive = own.filter(isRunning).length;

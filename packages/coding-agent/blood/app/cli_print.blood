@@ -1,0 +1,115 @@
+namespace pi_coding_agent
+
+priv const TRUNCATED_NOTE: str = "Response was truncated: the model reached its output token limit."
+
+/// `pi -p` and `pi --mode json`: answers the prompts and ends.
+pub fn run_print_mode(mut app: CodingApp, is_json: bool) -> u8 needs { pi_agent_assets.AssetFiles, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let code = if app.start_without_screen(if is_json { .Json } else { .Print }) { app.answer_prompts(is_json) } else { 1 }
+    app.stop_without_screen()
+    if app.exit_requested { app.exit_code } else { code }
+}
+
+priv fn CodingApp.answer_prompts(mut app: CodingApp, is_json: bool) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if is_json { app.write_record(app.session_header_json()) }
+    let first = std.mem.replace(mut app.cli_feature.first, FirstMessage {})
+    if first.text.is_some() && !app.send_without_screen(first) { return 1 }
+    for prompt in app.cli_feature.messages.clone() {
+        if app.exit_requested { return app.exit_code }
+        if !app.send_without_screen(FirstMessage { text: Option.Some(prompt.clone()) }) { return 1 }
+    }
+    if is_json || app.exit_requested { 0 } else { app.write_last_answer() }
+}
+
+priv fn CodingApp.session_header_json(app: view CodingApp) -> str {
+    "{\"type\":\"session\",\"version\":3,\"id\":${json_string(app.session.id)},\"timestamp\":${json_string(pi_agent_export.iso_time(app.session.created_at_ms))},\"cwd\":${json_string(app.session.workspace_root)}}"
+}
+
+/// Writes the newest answer as text. Returns the exit code.
+priv fn CodingApp.write_last_answer(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    if app.session.messages.is_empty() { return 0 }
+    let message = app.session.messages[app.session.messages.len() - 1].clone()
+    if !(message.role is .Assistant) { return 0 }
+    if message.stop_reason is .Error | .Aborted {
+        let error = message.error.text()
+        cli_note(if error.is_empty() { "Request ${if message.stop_reason is .Error { "error" } else { "aborted" }}" } else { error }, .Plain)
+        return 1
+    }
+    let text = message.content.text()
+    let at: u64 = 0
+    for block in message.reply.blocks {
+        if block.kind is .Text && at + block.length <= text.len() {
+            app.write_record(text[at..at + block.length].clone())
+            at += block.length
+        }
+    }
+    if at == 0 && !text.is_empty() { app.write_record(text) }
+    if message.stop_reason is .Length {
+        cli_note(TRUNCATED_NOTE, .Plain)
+        return 1
+    }
+    0
+}
+
+/// Starts the features of an app without a screen. Returns false after saying why it cannot run.
+pub fn CodingApp.start_without_screen(mut app: CodingApp, mode: AppMode) -> bool needs { pi_agent_assets.AssetFiles, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    std.sys.Process.ignore_sigpipe()
+    app.sink.mode = mode
+    let now_ms = pi_tui.runtime_now_ms()
+    app.start_features(now_ms)
+    if app.lacks_model() {
+        cli_note(no_models_message(), .Error)
+        return false
+    }
+    app.note_problems()
+    let _ = app.wait_for_node_extensions()
+    let _ = app.wait_for_servers()
+    true
+}
+
+/// Writes the errors and warnings that a screen would show to standard error.
+pub fn CodingApp.note_problems(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Env } {
+    for notice in app.ui.take_notices() {
+        cli_note("${if notice.is_error { "Error" } else { "Warning" }}: ${notice.text}", if notice.is_error { .Error } else { .Warning })
+    }
+}
+
+/// Ends the app: saves the session, stops child processes and servers, and writes what is left.
+pub fn CodingApp.stop_without_screen(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    app.stop_shell()
+    app.persist_session()
+    app.stop_features()
+    app.note_problems()
+    app.write_sink()
+}
+
+/// Sends a prompt and waits until everything it started has ended. Returns false after saying why nothing was sent.
+priv fn CodingApp.send_without_screen(mut app: CodingApp, message: view FirstMessage) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if app.send_cli_message(message, pi_tui.runtime_now_ms()) is .Err(reason) {
+        cli_note(reason, .Plain)
+        return false
+    }
+    while !app.exit_requested && app.has_running_command() {
+        let _ = app.busy_tick(KEY_WAIT_MS)
+        app.poll_features(pi_tui.runtime_now_ms())
+    }
+    app.note_problems()
+    true
+}
+
+priv fn CodingApp.has_running_command(app: view CodingApp) -> bool {
+    for id in app.node_extensions_feature.watched.keys_view() {
+        if (app.node_extensions_feature.watched.lookup(id) ?? "").starts_with("/") { return true }
+    }
+    false
+}
+
+/// The text a prompt stands for once its skill or template is filled in.
+pub fn CodingApp.expanded_prompt(app: view CodingApp, text: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !text.starts_with("/") { return Result.Ok(text.clone()) }
+    let .Some(command) = pi_coding_core.parse_slash_command(text) else { return Result.Ok(text.clone()) }
+    match app.expand_command(command.name, command.argument) {
+        .NotCommand => Result.Ok(text.clone()),
+        .Failed { diagnostic } => Result.Err("${diagnostic.message} (${diagnostic.path})"),
+        .Expanded { text: expanded } => Result.Ok(expanded.clone()),
+    }
+}

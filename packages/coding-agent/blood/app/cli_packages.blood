@@ -1,0 +1,300 @@
+namespace pi_coding_agent
+
+priv const OWN_UPDATE_ERROR: str = "Error: pi cannot update itself. This pi is built from source: get the new source and build it again. No other pi on this computer was touched."
+priv const OWN_UPDATE_NOTE: str = "pi itself was not updated: this pi is built from source."
+priv const MODELS_NOTE: str = "Model catalogs are part of this pi. There is nothing to refresh; a newer build brings newer catalogs."
+
+/// The settings, the trust and the packages that a command works with.
+priv struct PackageSetup {
+    settings: pi_agent_settings.Settings
+    manager: pi_agent_packages.PackageManager
+}
+
+/// Colours text for standard output, only in a terminal.
+priv fn cli_colored(text: str, code: str) -> str needs { std.sys.Stdio, std.sys.Env } {
+    if std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR").is_none() { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() }
+}
+
+priv fn cli_dim(text: str) -> str needs { std.sys.Stdio, std.sys.Env } { cli_colored(text, "2") }
+
+priv fn cli_green(text: str) -> str needs { std.sys.Stdio, std.sys.Env } { cli_colored(text, "32") }
+
+priv fn cli_yellow(text: str) -> str needs { std.sys.Stdio, std.sys.Env } { cli_colored(text, "33") }
+
+pub fn is_offline() -> bool needs { std.sys.Env } { is_yes(std.sys.Env.var(OFFLINE_VARIABLE) ?? "") }
+
+/// `pi install`, `remove`, `uninstall`, `update`, `list` and `config`.
+pub fn run_package_command(args: Vec<str>) -> u8 needs { pi_agent_assets.AssetFiles, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let opened = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])
+    match move opened {
+        .Ok(watcher) => {
+            let rest = args.slice(1, args.len())
+            let code = match args[0] {
+                "config" => run_config(rest, watcher),
+                "install" => run_package_action(pi_agent_packages.parse_package_command(.Install, rest), watcher),
+                "update" => run_package_action(pi_agent_packages.parse_package_command(.Update, rest), watcher),
+                "list" => run_package_action(pi_agent_packages.parse_package_command(.List, rest), watcher),
+                _ => run_package_action(pi_agent_packages.parse_package_command(.Remove, rest), watcher),
+            }
+            std.sys.Signals.close(move watcher) catch { std.sys.IoError { .. } => return 1 }
+            code
+        },
+        .Err(problem) => {
+            cli_note("Error: could not watch for signals: ${problem.kind.message()}", .Error)
+            1
+        },
+    }
+}
+
+/// Reads settings and trust. `asks` allows the question whether to trust the project.
+priv fn package_setup(override_decision: Option<bool>, uses_saved_trust: bool, watcher: view std.sys.SignalWatcher) -> Result<PackageSetup, str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Signals, tui_native.NativePlatform } {
+    let workspace = std.path.resolve(".") catch { std.sys.IoError { kind, .. } => return Result.Err("The current folder cannot be read: ${kind.message()}") }
+    let agent_dir = pi_provider.auth_dir()
+    if !std.path.is_abs(agent_dir) { agent_dir = std.path.normalize(std.path.join(workspace, agent_dir)) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let settings = pi_agent_settings.Settings.new()
+    settings.read(agent_dir)
+    let trust = try {
+        if override_decision.is_none() && uses_saved_trust {
+            let saved = pi_agent_resources.read_trust_decision(agent_dir, workspace)?
+            if saved is .Some(entry) && entry.trusted { pi_agent_resources.ProjectTrust.Trusted } else { pi_agent_resources.ProjectTrust.Untrusted }
+        } else {
+            let default_trust: pi_agent_resources.DefaultProjectTrust = match settings.value_json("defaultProjectTrust") ?? "" { "\"always\"" => .Always, "\"never\"" => .Never, _ => .Ask }
+            pi_agent_resources.resolve_project_trust(pi_agent_resources.ProjectTrustRequest { cwd: workspace.clone(), agent_dir: agent_dir.clone(), home_dir: home.clone(), override_decision, default_trust })?
+        }
+    } catch { problem => return Result.Err("${problem.message} (${problem.path})") }
+    let is_trusted = trust == .Trusted
+    if trust == .NeedsPrompt && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && ask_cli_trust(settings, workspace, watcher) is .Some(answer) {
+        is_trusted = answer.trusted
+        if !answer.updates.is_empty() {
+            let saved = try pi_agent_resources.save_trust_decisions(agent_dir, answer.updates)
+            if saved is .Err(problem) { return Result.Err("${problem.message} (${problem.path})") }
+        }
+    }
+    settings.read_project(workspace, is_trusted)
+    let manager = pi_agent_packages.PackageManager {
+        places: pi_agent_packages.PackagePlaces {
+            agent_dir,
+            workspace,
+            home,
+            is_trusted,
+            user: pi_agent_packages.read_scope(settings, .Global),
+            project: pi_agent_packages.read_scope(settings, .Project),
+            native_suffix: pi_node_extensions.native_suffix(),
+        },
+        npm_command: pi_agent_packages.read_npm_command(settings),
+        is_offline: is_offline(),
+    }
+    Result.Ok(PackageSetup { settings, manager })
+}
+
+priv fn note_settings_problems(setup: view PackageSetup, context: str) needs { std.sys.Stdio, std.sys.Env } {
+    let project_file = std.path.join(setup.manager.places.scope_dir(true), pi_agent_settings.SETTINGS_FILE_NAME)
+    for problem in setup.settings.problems {
+        cli_note("Warning ($context, ${if problem.path == project_file { "project" } else { "global" }} settings): ${problem.message}", .Warning)
+    }
+}
+
+priv fn show_problem(problem: view pi_agent_packages.CommandProblem) needs { std.sys.Stdio, std.sys.Env } {
+    cli_note(problem.message, .Error)
+    cli_note(problem.hint, .Dim)
+}
+
+/// Shows a step of the package manager. Returns false when a signal asks to stop.
+priv fn show_step(step: view pi_agent_packages.PackageStep, watcher: view std.sys.SignalWatcher, mut stop_code: u8, mut updated: Vec<str>, mut warning_count: u64) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Signals } {
+    match step {
+        .Start { message } => { let _ = cli_print("${cli_dim(message)}\n") },
+        .Warning { message } => {
+            warning_count += 1
+            let _ = cli_print("${cli_yellow(message)}\n")
+        },
+        .Updated { message } => updated.push(message.clone()),
+        .Output { .. } | .Tick => (),
+    }
+    if stop_code == 0 && (std.sys.Signals.try_recv(watcher) ?? Option.None) is .Some(signal) { stop_code = SIGNAL_CODE_BASE + std.sys.Signal.number(signal).to_u8() }
+    stop_code == 0
+}
+
+priv fn run_package_action(command: view pi_agent_packages.PackageCommand, watcher: view std.sys.SignalWatcher) -> u8 needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, tui_native.NativePlatform } {
+    if command.wants_help { return cli_print("${cli_colored("Usage:", "1")}${pi_agent_packages.PackageAction.help(command.action)}") }
+    if command.problem is .Some(problem) {
+        show_problem(problem)
+        return 1
+    }
+    let is_update = command.action == .Update
+    if is_update && command.target == .Models { return cli_print("$MODELS_NOTE\n") }
+    if is_update && command.target == .Own {
+        cli_note(OWN_UPDATE_ERROR, .Error)
+        return 1
+    }
+    let made = package_setup(command.trusts_project, is_update, watcher)
+    let setup = match move made {
+        .Ok(found) => move found,
+        .Err(reason) => {
+            cli_note("Error: $reason", .Error)
+            return 1
+        },
+    }
+    if command.is_local && !setup.manager.places.is_trusted {
+        cli_note("Project is not trusted. Use --approve to modify local package config.", .Error)
+        return 1
+    }
+    note_settings_problems(setup, "package command")
+    let stop_code: u8 = 0
+    let updated = Vec.new<str>()
+    let warning_count: u64 = 0
+    let done: Result<u8, pi_agent_packages.PackageError> = try {
+        setup.manager.recover()?
+        match command.action {
+            .List => {
+                setup.manager.find_global_npm()
+                Result.Ok(cli_print(package_list_text(setup.manager)))
+            },
+            .Update => {
+                setup.manager.update(command.source, { step => show_step(step, watcher, mut stop_code, mut updated, mut warning_count) })?
+                Result.Ok(cli_print(update_text(command, setup.manager.is_offline, updated, warning_count)))
+            },
+            _ => {
+                let has_damaged_file = damaged_file(setup, command.is_local)
+                if has_damaged_file is .Some(path) { fail pi_agent_packages.PackageError { message: "$path is damaged, so nothing was changed. Repair it first" } }
+                if command.action == .Install {
+                    setup.manager.install(command.source, command.is_local, { step => show_step(step, watcher, mut stop_code, mut updated, mut warning_count) })?
+                } else {
+                    setup.manager.remove(command.source, command.is_local, { step => show_step(step, watcher, mut stop_code, mut updated, mut warning_count) })?
+                }
+                Result.Ok(save_source(mut setup, command))
+            },
+        }
+    } catch { problem => Result.Err(problem) }
+    match done {
+        .Ok(code) => code,
+        .Err(problem) => {
+            cli_note("Error: ${problem.message}", .Error)
+            if stop_code != 0 { stop_code } else { 1 }
+        },
+    }
+}
+
+/// The settings file of a scope, when it could not be read.
+priv fn damaged_file(setup: view PackageSetup, is_project: bool) -> Option<str> {
+    let path = std.path.join(setup.manager.places.scope_dir(is_project), pi_agent_settings.SETTINGS_FILE_NAME)
+    for problem in setup.settings.problems {
+        if problem.path == path { return Option.Some(path) }
+    }
+    Option.None
+}
+
+/// Writes what an install or a removal changes in the settings and says what was done.
+priv fn save_source(mut setup: PackageSetup, command: view pi_agent_packages.PackageCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let is_install = command.action == .Install
+    let places: view pi_agent_packages.PackagePlaces = setup.manager.places
+    let value = if is_install { places.with_source(command.source, command.is_local) } else { places.without_source(command.source, command.is_local) }
+    if value.is_none() && !is_install {
+        cli_note("No matching package found for ${command.source}", .Error)
+        return 1
+    }
+    if value.is_some() {
+        let saved = if command.is_local { setup.settings.save_project(places.workspace, "packages", value) } else { setup.settings.save(places.agent_dir, "packages", value) }
+        if saved is .Err(reason) {
+            cli_note("Error: $reason", .Error)
+            return 1
+        }
+    }
+    cli_print("${cli_green("${if is_install { "Installed" } else { "Removed" }} ${command.source}")}\n")
+}
+
+priv fn update_text(command: view pi_agent_packages.PackageCommand, skipped: bool, updated: Vec<str>, warning_count: u64) -> str needs { std.sys.Stdio, std.sys.Env } {
+    let has_source = !command.source.is_empty()
+    let text = ""
+    if skipped {
+        text = cli_yellow("Skipped package updates (offline mode)")
+    } else if updated.is_empty() && warning_count > 0 {
+        text = cli_yellow(if has_source { "${command.source} was not updated, see the warnings above" } else { "No packages were updated, see the warnings above" })
+    } else if updated.is_empty() {
+        text = cli_green(if has_source { "${command.source} is already up to date" } else { "Packages are already up to date" })
+    } else {
+        text = cli_green("Updated ${updated.len()} package${if updated.len() == 1 { "" } else { "s" }}:")
+        for message in updated { text.push("\n  $message") }
+    }
+    if command.target == .All { text.push("\n${cli_dim(OWN_UPDATE_NOTE)}") }
+    "$text\n"
+}
+
+priv fn package_list_text(manager: view pi_agent_packages.PackageManager) -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let packages = manager.list()
+    if packages.is_empty() { return "${cli_dim("No packages installed.")}\n" }
+    let text = ""
+    for is_project in [false, true] {
+        let has_title = false
+        for package in packages {
+            if package.entry.is_project != is_project { continue }
+            if !has_title {
+                if !text.is_empty() { text.push("\n") }
+                text.push("${cli_colored(if is_project { "Project packages:" } else { "User packages:" }, "1")}\n")
+                has_title = true
+            }
+            text.push("  ${package.entry.source}${if package.entry.is_filtered { " (filtered)" } else { "" }}\n")
+            if !package.path.is_empty() { text.push("${cli_dim("    ${package.path}")}\n") }
+        }
+    }
+    text
+}
+
+priv fn install_warning(failure: view pi_agent_packages.PackageFailure) -> str {
+    "Extension package \"${failure.source}\": failed to install (${failure.message}). Run \"pi remove ${failure.source}${if failure.is_project { " --local" } else { "" }}\" to remove it from settings.json."
+}
+
+priv fn run_config(args: Vec<str>, watcher: view std.sys.SignalWatcher) -> u8 needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, tui_native.NativePlatform } {
+    if args.contains("-h") || args.contains("--help") { return cli_print("${cli_colored("Usage:", "1")}${pi_agent_packages.CONFIG_HELP}") }
+    let is_local = false
+    let trusts_project: Option<bool> = Option.None
+    for argument in args {
+        match argument {
+            "-l" | "--local" => { is_local = true },
+            "-a" | "--approve" => { trusts_project = Option.Some(true) },
+            "-na" | "--no-approve" => { trusts_project = Option.Some(false) },
+            _ => {
+                let is_option = argument.starts_with("-")
+                show_problem(pi_agent_packages.CommandProblem {
+                    message: if is_option { "Unknown option $argument for \"config\"." } else { "Unexpected argument $argument." },
+                    hint: if is_option { "Use \"pi --help\" or \"${pi_agent_packages.CONFIG_USAGE}\"." } else { "Usage: ${pi_agent_packages.CONFIG_USAGE}" },
+                })
+                return 1
+            },
+        }
+    }
+    let made = package_setup(trusts_project, false, watcher)
+    let setup = match move made {
+        .Ok(found) => move found,
+        .Err(reason) => {
+            cli_note("Error: $reason", .Error)
+            return 1
+        },
+    }
+    if is_local && !setup.manager.places.is_trusted {
+        cli_note("Project is not trusted. Use --approve to modify local resource config.", .Error)
+        return 1
+    }
+    note_settings_problems(setup, "config command")
+    let recovered = try setup.manager.recover()
+    if recovered is .Err(problem) { cli_note("Warning: ${problem.message}", .Warning) }
+    setup.manager.find_global_npm()
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        cli_note("Error: pi config needs a terminal", .Error)
+        return 1
+    }
+    let stop_code: u8 = 0
+    let updated = Vec.new<str>()
+    let warning_count: u64 = 0
+    let failures = setup.manager.install_missing({ step => if step is .Start { .. } { stop_code == 0 } else { show_step(step, watcher, mut stop_code, mut updated, mut warning_count) } })
+    if stop_code != 0 { return stop_code }
+    for failure in failures { cli_note("Warning: ${install_warning(failure)}", .Warning) }
+    let kinds: Vec<pi_agent_packages.ResourceType> = [.Extensions, .Skills, .Prompts, .Themes]
+    let project = setup.manager.places.resolve(kinds, true)
+    let user_places = setup.manager.places.clone()
+    user_places.is_trusted = false
+    let list = pi_agent_packages.ConfigList.new(setup.manager.places, user_places.resolve(kinds, true), project, is_local)
+    if run_config_screen(mut setup.settings, mut list, watcher) { return 0 }
+    cli_note("Error: pi config needs a terminal", .Error)
+    1
+}

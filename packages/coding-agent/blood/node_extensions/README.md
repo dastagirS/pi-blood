@@ -83,12 +83,11 @@ To the extension:
 | Events `session_start`, `session_shutdown`, `session_tree`, `session_compact`, `agent_start`, `agent_end`, `turn_start`, `tool_call`, `tool_result` | works |
 | `sendMessage`, `sendUserMessage` | differs: delivered when the agent is idle, never into a running turn |
 | `context`, `context_with_system` | differs: handlers can add text to the system prompt, but do not see or change the conversation |
-| `before_agent_start` | differs: `systemPromptOptions` starts empty; added sections, messages and a whole `systemPrompt` work |
+| `before_agent_start` | differs: `systemPromptOptions` starts empty; sections, also in place of pi's own, messages and a whole `systemPrompt` work |
 | `turn_end` | differs: `toolResults` is empty, and returned entries are ignored |
-| `tool_result` | differs: `details` and `structuredContent` are not passed on |
-| Tool names in events | `run_command` and `list` are called `bash` and `ls`, as in pi |
+| `tool_result` | differs: `structuredContent` is not passed on |
 | `exposure` | differs: `codemode` and `deferred` tools are offered to the model directly, `hidden` ones are not |
-| `registerFlag`, `getFlag` | differs: only the default value, the app has no such options |
+| `registerFlag`, `getFlag` | works, also in `--help` |
 | `getArgumentCompletions`, `promptSnippet` | ignored |
 | `ctx.modelRegistry`, `compact`, `executeTool`, `newSession`, `fork`, `navigateTree`, `switchSession` | missing: throws a clear error |
 | All other events, `registerShortcut`, `setModel`, `setThinkingLevel`, `setSessionName`, `setLabel`, `registerMcpServer` | missing: counted in one line at the start, named there after Ctrl+O |

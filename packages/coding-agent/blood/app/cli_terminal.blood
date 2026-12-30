@@ -1,0 +1,95 @@
+namespace pi_coding_agent
+
+priv const LINE_READ_BYTES: u64 = 4_096
+priv const LINE_BYTES_MAX: u64 = 65_536
+priv const LINE_POLL_MS: i32 = 20
+priv const CONTROL_C: u8 = 3
+priv const CONTROL_D: u8 = 4
+priv const BACKSPACE: u8 = 8
+priv const DELETE: u8 = 127
+priv const ESCAPE_BYTE: u8 = 27
+priv const PROMPT_FD_OUT: i32 = 1
+
+/// One line that is typed in the terminal. The terminal is in raw mode until `close`, so that long pasted text fits.
+pub struct TerminalLine {
+    priv raw: pi_tui.ProcessRawState = pi_tui.ProcessRawState {}
+    priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv output_fd: i32 = PROMPT_FD_OUT
+    priv is_secret: bool = false
+}
+
+@derive(Eq)
+pub enum TerminalLineStep {
+    Waiting,
+    Entered { text: str },
+    Interrupted,
+}
+
+priv fn prompt_write(fd: i32, text: str) needs { std.sys.Stdio } {
+    if fd == PROMPT_FD_OUT {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text) catch { std.sys.IoError { .. } => false }
+    } else {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(text) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+/// Shows a question on `output_fd`. A secret is not echoed. Answers false when standard input is no terminal.
+pub fn TerminalLine.open(mut line: TerminalLine, question: str, output_fd: i32, is_secret: bool) -> bool needs { std.sys.Stdio, std.sys.Tty } {
+    line.output_fd = output_fd
+    line.is_secret = is_secret
+    prompt_write(output_fd, question)
+    line.raw.enter()
+}
+
+pub fn TerminalLine.is_open(line: TerminalLine) -> bool { line.raw.active }
+
+pub fn TerminalLine.close(mut line: TerminalLine) needs { std.sys.Tty } {
+    line.raw.exit()
+    line.typed.zeroize()
+}
+
+/// Ends a question that needs no answer any more, so that the next text starts on a new line.
+pub fn TerminalLine.leave(mut line: TerminalLine) needs { std.sys.Stdio, std.sys.Tty } {
+    if !line.is_open() { return }
+    line.close()
+    prompt_write(line.output_fd, "\n")
+}
+
+/// Waits a moment for keys.
+pub fn TerminalLine.poll(mut line: TerminalLine) -> TerminalLineStep needs { std.sys.Stdio, std.sys.Poll } {
+    if !(runtime_poll_readable(STDIN_FD, LINE_POLL_MS) ?? true) { return .Waiting }
+    let chunk = std.bytes.Bytes.new()
+    let count = std.sys.Stdio.read_in_max(mut chunk, LINE_READ_BYTES) catch { std.sys.IoError { .. } => 0 }
+    if count == 0 { return .Interrupted }
+    let step = take_typed(mut line, chunk)
+    chunk.zeroize()
+    step
+}
+
+priv fn take_typed(mut line: TerminalLine, chunk: std.bytes.Bytes) -> TerminalLineStep needs { std.sys.Stdio } {
+    if chunk.byte(0) == ESCAPE_BYTE { return .Waiting }
+    let shown = std.bytes.Bytes.new()
+    let step = TerminalLineStep.Waiting
+    for index in 0..chunk.len() {
+        let byte = chunk.byte(index)
+        if byte == '\r' || byte == '\n' {
+            step = .Entered { text: std.text.from_utf8_lossy(line.typed) }
+        } else if byte == CONTROL_C || (byte == CONTROL_D && line.typed.is_empty()) {
+            step = .Interrupted
+        } else if byte == DELETE || byte == BACKSPACE {
+            let text = std.text.from_utf8_lossy(line.typed)
+            if text.is_empty() { continue }
+            let kept = text.floor_char_boundary(text.len() - 1)
+            line.typed.clear()
+            line.typed.push_str(text[0..kept])
+            shown.push_str("\u{8} \u{8}")
+        } else if byte >= ' ' && line.typed.len() < LINE_BYTES_MAX {
+            line.typed.push_byte(byte)
+            shown.push_byte(byte)
+        }
+        if !(step is .Waiting) { break }
+    }
+    if !line.is_secret { prompt_write(line.output_fd, std.text.from_utf8_lossy(shown)) }
+    if !(step is .Waiting) { prompt_write(line.output_fd, "\r\n") }
+    step
+}

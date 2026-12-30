@@ -1,0 +1,106 @@
+namespace pi_coding_agent
+
+priv const DOCS_ADDRESS: str = "https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs"
+
+/// What the options of the command line decided before the screen opens.
+pub struct CliFeature {
+    /// Everything wrong with settings and options, in pi's order. Written to standard error outside of the full screen.
+    pub problems: Vec<pi_agent_cli.CliDiagnostic> = Vec.new<pi_agent_cli.CliDiagnostic>()
+    /// The problems that no other part of the app shows on the screen.
+    priv notices: Vec<str> = Vec.new<str>()
+    pub first: FirstMessage = FirstMessage {}
+    /// The prompts after the first one.
+    pub messages: Vec<str> = Vec.new<str>()
+    priv model: Option<pi_provider.ModelSpec> = Option.None
+    priv thinking_level: Option<pi_provider.ThinkingLevel> = Option.None
+    priv is_waiting: bool = false
+    pub tools: ToolChoice = ToolChoice {}
+}
+
+priv fn login_help() -> str { "Use /login to log into a provider via OAuth or API key. See:\n  $DOCS_ADDRESS/providers.md\n  $DOCS_ADDRESS/models.md" }
+
+pub fn no_models_message() -> str { "No models available. ${login_help()}" }
+
+pub fn CodingApp.add_cli_problem(mut app: CodingApp, is_error: bool, message: str, is_shown_elsewhere: bool = false) {
+    let problem = pi_agent_cli.CliDiagnostic { is_error, message: message.clone() }
+    if app.cli_feature.problems.contains(problem) { return }
+    app.cli_feature.problems.push(problem)
+    if !is_shown_elsewhere { app.cli_feature.notices.push(message.clone()) }
+}
+
+/// Whether no provider can be used. The app then has only its offline demo model.
+pub fn CodingApp.lacks_model(app: view CodingApp) -> bool needs { std.sys.Env } {
+    app.config.provider.provider_id == "faux" && app.setting_text("defaultProvider") != Option.Some("faux") && !is_model_from_environment() && app.cli_feature.model.is_none()
+}
+
+pub fn is_model_from_environment() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("PI_CODING_PROVIDER").is_some() || std.sys.Env.var_non_empty("PI_CODING_MODEL").is_some()
+}
+
+/// Why nothing can be sent to the model in use, if it cannot, in pi's words.
+pub fn CodingApp.missing_key_message(app: view CodingApp) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let config: view pi_provider.ProviderConfig = app.config.provider
+    if app.lacks_model() { return Option.Some("No API key found for the selected model.\n\n${login_help()}") }
+    if has_configured_login(config.provider_id, config.external, config.runtime_key) || !config.effective_api_key().is_empty() { return Option.None }
+    Option.Some("No API key found for ${config.provider_id}.\n\n${login_help()}")
+}
+
+/// The patterns that limit the models for this run: `--models`, else the setting.
+pub fn CodingApp.start_model_patterns(app: view CodingApp) -> Vec<str> { app.cli.models.clone() ?? app.enabled_model_patterns() }
+
+/// Finds the models that the options name. Call it once settings and extensions are loaded.
+pub fn CodingApp.resolve_model_options(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let patterns = app.start_model_patterns()
+    let external = app.config.provider.external.clone()
+    let scope = if patterns.is_empty() { pi_provider.ModelScope {} } else { pi_provider.resolve_model_scope(patterns, pi_provider.available_models(external)) }
+    for warning in scope.warnings { app.add_cli_problem(false, warning.message, true) }
+    let provider = app.cli.provider.clone() ?? ""
+    let model = app.cli.model.clone() ?? ""
+    let asked_level = pi_provider.ThinkingLevel.from_name(app.cli.thinking ?? "")
+    if !provider.is_empty() && model.is_empty() {
+        app.add_cli_problem(true, "--provider requires --model (for example: --provider $provider --model <pattern>)")
+    }
+    let chosen: Option<pi_provider.ModelSpec> = Option.None
+    if !model.is_empty() {
+        let models = pi_provider.all_models(external)
+        let names = Set.new<str>()
+        for known in models { let _ = names.insert(known.provider.clone()) }
+        let usable: Vec<str> = []
+        for name in names.items_view() {
+            if pi_provider.provider_has_credentials(name, external) { usable.push(name.clone()) }
+        }
+        let request = pi_provider.CliModelRequest { provider, model: model.clone(), thinking_level: asked_level, has_inline_key: !(app.cli.api_key ?? "").is_empty() }
+        let found = pi_provider.resolve_cli_model(request, models, usable)
+        if !found.warning.is_empty() { app.add_cli_problem(false, found.warning) }
+        if !found.error.is_empty() { app.add_cli_problem(true, found.error) }
+        chosen = found.model.clone()
+        app.cli_feature.thinking_level = found.thinking_level
+    } else if app.session.messages.is_empty() && starting_model(scope.models, app.saved_model_key()) is .Some(first) {
+        chosen = Option.Some(first.model.clone())
+        app.cli_feature.thinking_level = first.thinking_level
+    }
+    if asked_level.is_some() { app.cli_feature.thinking_level = asked_level }
+    if app.cli.api_key is .Some(key) && !key.is_empty() {
+        if chosen is .Some(target) {
+            app.config.provider.runtime_key = pi_provider.RuntimeKey { provider: target.provider.clone(), key: key.clone() }
+        } else {
+            app.add_cli_problem(true, "--api-key requires a model to be specified via --model, --provider/--model, or --models")
+        }
+        app.cli.api_key = Option.None
+    }
+    if !model.is_empty() { app.cli_feature.model = chosen }
+}
+
+/// Warns that no provider can be used, for a start that ends or goes on without the screen.
+pub fn CodingApp.check_available_models(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if app.lacks_model() && pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key).is_empty() { app.add_cli_problem(false, no_models_message()) }
+}
+
+/// Puts the model and thinking level of the options in place of what the settings or the opened session chose.
+pub fn CodingApp.use_model_options(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if app.cli_feature.model.clone() is .Some(model) {
+        app.switch_model(model, app.cli_feature.thinking_level, now_ms)
+    } else if app.cli.thinking.is_some() && app.cli_feature.thinking_level is .Some(level) {
+        app.set_thinking_level(level)
+    }
+}

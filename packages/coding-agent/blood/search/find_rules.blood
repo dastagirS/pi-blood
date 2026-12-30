@@ -1,0 +1,233 @@
+namespace pi_agent_search
+
+priv const BYTE_ORDER_MARK_TEXT: str = "\u{feff}"
+priv const RULE_BYTES_MAX: u64 = 1_024
+priv const RULE_VARIANTS_MAX: u64 = 256
+priv const RULE_STEPS_MAX: u64 = 4_096
+
+priv struct RulePiece {
+    priv text: str
+    priv spans_folders: bool = false
+}
+
+/// The rules of an ignore file in a form that the walk package and fd read alike: white space at the end of a line is
+/// dropped, a line fd refuses is left out, braces become one line for each alternative, classes are escaped and one
+/// that matches a `/` gives a second line with it. A lone `!` brings everything back, as in fd. A line past the limits
+/// stays as it is.
+priv fn plain_rules(text: str) -> str {
+    let plain = ""
+    let steps = RULE_STEPS_MAX
+    let start = if text.starts_with(BYTE_ORDER_MARK_TEXT) { BYTE_ORDER_MARK_TEXT.len() } else { 0 }
+    let lines = std.text.split(text[start..].clone(), "\n")
+    for index in 0..lines.len() {
+        let is_ended = index + 1 < lines.len()
+        let raw = if is_ended && lines[index].ends_with("\r") { lines[index][..lines[index].len() - 1].clone() } else { lines[index].clone() }
+        let line = if raw.ends_with("\\ ") { raw.clone() } else { without_space_at_end(raw) }
+        if line.len() == 0 || line.starts_with("#") {
+            continue
+        }
+        if line == "!" {
+            plain.push("!*\n")
+            continue
+        }
+        let is_plain = !line.ends_with("\\/") && !line.contains("[") && !line.contains("{") && !line.contains("}")
+        if is_plain || line.len() > RULE_BYTES_MAX {
+            plain.push(line)
+            plain.push("\n")
+        } else {
+            push_plain_rule(mut plain, line, mut steps)
+        }
+    }
+    plain
+}
+
+priv fn without_space_at_end(line: str) -> str {
+    let end: u64 = 0
+    let at: u64 = 0
+    for scalar in line.chars() {
+        at += std.text.scalar_len(line.byte(at))
+        if !std.text.is_whitespace(scalar) {
+            end = at
+        }
+    }
+    line[..end].clone()
+}
+
+priv fn push_plain_rule(mut plain: str, line: str, mut steps: u64) {
+    let is_negated = line.starts_with("!")
+    let body = line[if is_negated { 1 } else { 0 }..].clone()
+    let is_folder_only = body.len() > 1 && body.ends_with("/")
+    if is_folder_only {
+        body = body[..body.len() - 1].clone()
+        if body.ends_with("\\") {
+            body = if body.len() == 1 { "*" } else { body[..body.len() - 1].clone() }
+        }
+    }
+    let is_anchored = body.contains("/")
+    if body.starts_with("/") {
+        body = body[1..].clone()
+    }
+    let pieces = rule_pieces(body) catch { GlobError { .. } => return }
+    let .Some(variants) = rule_variants(move pieces, mut steps) else {
+        plain.push(line)
+        plain.push("\n")
+        return
+    }
+    for variant in variants {
+        if variant.len() == 0 || variant.starts_with("/") || variant.ends_with("/") || variant.contains("//") {
+            continue
+        }
+        plain.push(if is_negated { "!" } else { "" })
+        plain.push(if is_anchored { "/" } else if variant.contains("/") { "**/" } else if variant.starts_with("!") || variant.starts_with("#") { "\\" } else { "" })
+        plain.push(variant)
+        plain.push(if is_folder_only { "/\n" } else { "\n" })
+    }
+}
+
+/// `glob` cut into characters, with every escaped character and every class as one piece. An unclosed `[` is a plain
+/// character in an ignore file, and `**` is a piece of its own only where it spans folders.
+priv fn rule_pieces(glob: str) -> Vec<RulePiece> fails { GlobError } {
+    let checked = ""
+    let chars = glob_chars(glob)
+    let pieces = Vec.new<RulePiece>()
+    let at: u64 = 0
+    while at < chars.len() {
+        let start = at
+        if chars[at] == "\\" && at + 1 < chars.len() {
+            pieces.push(RulePiece { text: "\\${chars[at + 1]}" })
+            at += 2
+        } else if chars[at] == "[" {
+            let class = GlobClass.read(chars, at + 1) catch {
+                GlobError { reason } => {
+                    if reason != UNCLOSED_CLASS {
+                        fail GlobError { reason }
+                    }
+                    pieces.push(RulePiece { text: "\\[" })
+                    checked.push("\\[")
+                    at += 1
+                    continue
+                }
+            }
+            let text = if class.is_negated { "[!" } else { "[" }
+            for range in class.ranges {
+                push_escaped_char(mut text, range.0)
+                if range.0 != range.1 {
+                    text.push("-")
+                    push_escaped_char(mut text, range.1)
+                }
+            }
+            text.push("]")
+            pieces.push(RulePiece { text, spans_folders: class.matches_separator() })
+            at = class.end
+        } else if chars[at] == "*" && at + 1 < chars.len() && chars[at + 1] == "*" {
+            let before = if at == 0 { "" } else { chars[at - 1].clone() }
+            let after = if at + 2 == chars.len() { "" } else { chars[at + 2].clone() }
+            let ends_alternative = before == "/" && (after == "," || after == "}")
+            let is_first = before == "" || before == "/" || before == "{" || before == ","
+            if (is_first && (after == "" || after == "/")) || ends_alternative {
+                pieces.push(RulePiece { text: "**" })
+            }
+            if ends_alternative {
+                pieces.push(RulePiece { text: "/" })
+            }
+            if pieces.len() == 0 || pieces[pieces.len() - 1].text != "**" {
+                pieces.push(RulePiece { text: "*" })
+            }
+            at += 2
+        } else {
+            pieces.push(RulePiece { text: chars[at].clone() })
+            at += 1
+        }
+        checked.push(std.text.join(chars.slice(start, at), ""))
+    }
+    let _ = glob_regex(checked)?
+    pieces
+}
+
+priv fn push_escaped_char(mut text: str, char: str) {
+    if std.bytes.is_ascii(char) && !std.text.is_ascii_alnum(char.byte(0)) {
+        text.push("\\")
+    }
+    text.push(char)
+}
+
+/// Every way to read the braces in `pieces` and the classes that match a `/`, `None` past the limits. An empty
+/// alternative counts only when all are empty.
+priv fn rule_variants(move pieces: Vec<RulePiece>, mut steps: u64) -> Option<Vec<str>> {
+    let variants = Vec.new<str>()
+    let pending: Vec<Vec<RulePiece>> = [pieces]
+    while pending.len() > 0 {
+        if steps == 0 || variants.len() + pending.len() > RULE_VARIANTS_MAX {
+            return Option.None
+        }
+        steps -= 1
+        let current = pending.pop() catch { NotFound {} => break }
+        let open = current.find_index({ piece => piece.text == "{" }) ?? current.len()
+        if open == current.len() {
+            let texts = class_variants(current, RULE_VARIANTS_MAX - variants.len() - pending.len(), mut steps)?
+            for text in texts {
+                variants.push(text.clone())
+            }
+            continue
+        }
+        let depth: u64 = 0
+        let close = open
+        let cuts: Vec<u64> = [open]
+        for index in open..current.len() {
+            if current[index].text == "{" {
+                depth += 1
+            } else if current[index].text == "}" {
+                depth -= 1
+                if depth == 0 {
+                    close = index
+                    break
+                }
+            } else if current[index].text == "," && depth == 1 {
+                cuts.push(index)
+            }
+        }
+        cuts.push(close)
+        let is_empty = close - open == cuts.len() - 1
+        for index in 1..cuts.len() {
+            if cuts[index] - cuts[index - 1] == 1 && !(is_empty && index == 1) {
+                continue
+            }
+            let variant = current.slice(0, open)
+            for piece in current.slice(cuts[index - 1] + 1, cuts[index]) {
+                variant.push(piece.clone())
+            }
+            for piece in current.slice(close + 1, current.len()) {
+                variant.push(piece.clone())
+            }
+            pending.push(variant)
+        }
+    }
+    Option.Some(variants)
+}
+
+/// The texts of `pieces` without braces: each class that matches a `/` is read as `/` and as the class.
+priv fn class_variants(pieces: Vec<RulePiece>, count_max: u64, mut steps: u64) -> Option<Vec<str>> {
+    let texts: Vec<str> = [""]
+    let follows_star = false
+    for piece in pieces {
+        let is_star = piece.text == "*"
+        if is_star && follows_star {
+            continue
+        }
+        follows_star = is_star
+        let count = texts.len()
+        if piece.spans_folders {
+            if count * 2 > count_max || steps < count {
+                return Option.None
+            }
+            steps -= count
+            for index in 0..count {
+                texts.push("${texts[index]}${piece.text}")
+            }
+        }
+        for index in 0..count {
+            texts[index].push(if piece.spans_folders { "/" } else { piece.text })
+        }
+    }
+    Option.Some(texts)
+}

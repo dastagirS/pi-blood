@@ -25,6 +25,8 @@ pub struct LoginOptions {
     pub device_id: str = "",
     pub google_client_id: str = "",
     pub google_client_secret: str = "",
+    /// How much longer than usual a renewed token must last.
+    pub extra_validity_ms: u64 = 0,
 }
 
 @derive(Copy, Eq)
@@ -78,6 +80,7 @@ pub struct LoginFlow {
     priv retries: u64 = 0,
     priv retry_until_ns: u64 = 0,
     priv refreshing: bool = false,
+    priv extra_validity_ms: u64 = 0,
     priv in_background: bool = false,
     priv renewed: Option<pi_provider.Credential> = Option.None,
     priv device_id: str = "",
@@ -143,6 +146,7 @@ priv fn new_flow(options: LoginOptions, account: Account, method: LoginMethodKin
         stage,
         origin,
         device_id: options.device_id.trim(),
+        extra_validity_ms: options.extra_validity_ms,
         client_id: options.google_client_id.clone(),
         client_secret: options.google_client_secret.clone(),
         mock_origin: mock_origin.clone(),
@@ -170,7 +174,7 @@ priv fn start_login_against(options: LoginOptions, mock_origin: str) -> Result<L
     let enterprise = options.enterprise_domain.trim()
     if account == Account.Copilot && !enterprise.is_empty() {
         let .Some(host) = url_host(enterprise) else {
-            return Result.Err(login_error(LoginErrorKind.InvalidInput, "The GitHub Enterprise URL or domain is not valid"))
+            return Result.Err(login_error(LoginErrorKind.InvalidInput, "Invalid GitHub Enterprise URL/domain"))
         }
         domain = host
     }
@@ -274,6 +278,11 @@ pub fn LoginFlow.is_finished(flow: LoginFlow) -> bool {
     flow.stage == Stage.Finished
 }
 
+/// Whether a refresh token was sent and its answer is not stored yet. Stopping now can lose the sign-in.
+pub fn LoginFlow.is_spending_token(flow: LoginFlow) -> bool {
+    flow.refreshing && flow.queued.is_none() && flow.stage != Stage.RefreshLock && flow.stage != Stage.Finished
+}
+
 pub fn LoginFlow.poll(mut flow: LoginFlow) -> LoginPhase
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } {
     if flow.stage == Stage.Finished {
@@ -334,7 +343,7 @@ pub fn LoginFlow.submit_code(mut flow: LoginFlow, input: str) -> Option<LoginErr
             return Option.None
         },
         CallbackResult.Rejected { error } => return Option.Some(error.clone()),
-        CallbackResult.Waiting => return Option.Some(login_error(LoginErrorKind.InvalidInput, "Paste the code or the full address from the browser")),
+        CallbackResult.Waiting => return Option.Some(login_error(LoginErrorKind.InvalidInput, CODE_MISSING)),
     }
     begin_exchange(mut flow, grant)
     settle(mut flow)
@@ -342,13 +351,7 @@ pub fn LoginFlow.submit_code(mut flow: LoginFlow, input: str) -> Option<LoginErr
 }
 
 priv fn denied_error(account: Account, code: str) -> LoginError {
-    let known = public_oauth_error(code)
-    let label = account_label(account)
-    if known.is_empty() {
-        login_error(LoginErrorKind.Denied, "${label} did not authorize this sign-in")
-    } else {
-        login_error(LoginErrorKind.Denied, "${label} did not authorize this sign-in: ${known}")
-    }
+    login_error(LoginErrorKind.Denied, with_code("${authorization_name(account)} authorization failed", code))
 }
 
 priv fn step(mut flow: LoginFlow, mut io: FlowIo)
@@ -380,7 +383,8 @@ priv fn step(mut flow: LoginFlow, mut io: FlowIo)
         if now_ns < flow.not_before_ns {
             return
         }
-        if spends_refresh_token(flow) && io.lock.is_none() {
+        if spends_refresh_token(flow) && !holds_auth_lock(io) {
+            release_lock(mut io)
             step_refresh_lock(mut flow, mut io)
             if io.lock.is_none() || flow.stage == Stage.Finished {
                 return
@@ -391,7 +395,7 @@ priv fn step(mut flow: LoginFlow, mut io: FlowIo)
     }
     match pump_http(mut io) {
         HttpProgress.Pending => (),
-        HttpProgress.Failed { error } => handle_network_failure(mut flow, error),
+        HttpProgress.Failed { error } => handle_network_failure(mut flow, error, io.reply.status),
         HttpProgress.Replied { reply } => {
             handle_reply(mut flow, mut io, reply)
             if flow.stage == Stage.Store {
@@ -413,7 +417,7 @@ priv fn send_queued(mut flow: LoginFlow, mut io: FlowIo)
             let failure = send_http(mut io, spec)
             std.text.zeroize(mut spec.body)
             if failure is .Some(error) {
-                handle_network_failure(mut flow, error)
+                handle_network_failure(mut flow, error, 0)
             }
         },
         Option.None => (),
@@ -433,22 +437,24 @@ priv fn mocked_url(url: str, mock_origin: str) -> str {
 priv fn deadline_error(flow: LoginFlow) -> LoginError {
     match flow.stage {
         Stage.DevicePoll => if flow.slowed {
-            login_error(LoginErrorKind.Expired, "The device code expired after the server asked to slow down. If this keeps happening, check that this machine's clock is right")
+            login_error(LoginErrorKind.Expired, DEVICE_TIMED_OUT_SLOWED)
         } else {
-            login_error(LoginErrorKind.Expired, "The device code expired. Start the login again")
+            login_error(LoginErrorKind.Expired, DEVICE_TIMED_OUT)
         },
-        Stage.Browser => login_error(LoginErrorKind.TimedOut, "The sign-in was not completed in time"),
+        Stage.Browser => login_error(LoginErrorKind.TimedOut, "${authorization_name(flow.account)} sign-in timed out"),
         Stage.RefreshLock | Stage.Store => login_error(LoginErrorKind.TimedOut, "Another pi is still using the credential file"),
         _ => login_error(LoginErrorKind.TimedOut, "The sign-in server did not answer in time"),
     }
 }
 
-priv fn handle_network_failure(mut flow: LoginFlow, error: LoginError) needs { std.sys.Clock, std.sys.Fs } {
+/// `status` is that of an answer that broke off, or 0 without one. After a success the refresh token may be spent, so it is not sent again.
+priv fn handle_network_failure(mut flow: LoginFlow, error: LoginError, status: u16) needs { std.sys.Clock, std.sys.Fs } {
     if flow.stage == Stage.CopilotPolicy {
         next_copilot_policy(mut flow, false)
         return
     }
-    if flow.refreshing && flow.account == Account.Kimi && retry_kimi(mut flow) {
+    let is_unanswered = status == 0 || status == 429 || status >= 500
+    if flow.refreshing && flow.account == Account.Kimi && is_unanswered && retry_kimi(mut flow) {
         return
     }
     fail_flow(mut flow, error)
@@ -472,7 +478,7 @@ priv fn handle_reply(mut flow: LoginFlow, mut io: FlowIo, reply: HttpReply)
             let endpoint: Option<str> = if is_success(reply.status) { radius_page(flow.origin, json_text_or_empty(reply.body, "authorizationEndpoint")) } else { Option.None }
             match endpoint {
                 Option.Some(url) => open_browser(mut flow, mut io, url),
-                Option.None => fail_flow(mut flow, rejected_error("Loading the Radius sign-in settings", reply.status, "")),
+                Option.None => fail_flow(mut flow, login_error(LoginErrorKind.Rejected, if is_success(reply.status) { "Invalid Radius OAuth config from ${flow.origin}" } else { "Could not load Radius OAuth config from ${flow.origin}: ${reply.status}" })),
             }
         },
         Stage.DeviceStart => handle_device_start(mut flow, reply),

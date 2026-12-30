@@ -1,0 +1,134 @@
+namespace pi_coding_agent
+
+priv const FIRST_FILE_BYTES_MAX: u64 = 536_870_912
+priv const PIPED_READS_MAX: u64 = 1_048_576
+priv const TEXT_MARK: str = "\u{feff}"
+priv const IMAGE_NOT_CONVERTED: str = "[Image omitted: could not be converted to a supported inline image format.]"
+priv const IMAGE_CONVERTED: str = "[Image converted from image/bmp to image/png.]"
+priv const IMAGE_NOT_RESIZED: str = "[Image omitted: could not be resized below the inline image size limit.]"
+
+pub struct FirstImage {
+    pub mime_type: str
+    pub bytes: Vec<u8>
+}
+
+/// What the app was started with: piped input, `@files` and the first prompt as one message.
+pub struct FirstMessage {
+    pub text: Option<str> = Option.None
+    pub images: Vec<FirstImage> = Vec.new<FirstImage>()
+}
+
+/// Reads standard input to its end. Nothing is returned when it is a terminal or holds only space.
+pub fn read_piped_input() -> Result<Option<str>, str> needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(0) { return Result.Ok(Option.None) }
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..PIPED_READS_MAX {
+        let count = std.sys.Stdio.read_in(mut bytes) catch {
+            std.sys.IoError { kind, .. } => return Result.Err("Could not read standard input: ${kind.message()}"),
+        }
+        if count == 0 {
+            let text = std.text.from_utf8_lossy(bytes.view_of()).trim()
+            return Result.Ok(if text.is_empty() { Option.None } else { Option.Some(text) })
+        }
+        if bytes.len() > FIRST_FILE_BYTES_MAX { return Result.Err("Standard input is larger than $FIRST_FILE_BYTES_MAX bytes") }
+    }
+    Result.Err("Standard input did not end")
+}
+
+/// Joins piped input, the files and the first prompt, which leaves `messages`. A file that cannot be read is an error.
+pub fn build_first_message(file_args: Vec<str>, mut messages: Vec<str>, piped: Option<str>) -> Result<FirstMessage, str> needs { std.sys.Fs, std.sys.Env } {
+    let first = FirstMessage {}
+    let parts: Vec<str> = []
+    if piped is .Some(text) { parts.push(text.clone()) }
+    for name in file_args { parts.push(add_first_file(name, mut first)?) }
+    if !messages.is_empty() {
+        parts.push(messages[0].clone())
+        messages = messages.slice(1, messages.len())
+    }
+    let text = std.text.join(parts, "")
+    let has_text = piped.is_some() || !text.is_empty() || parts.len() > file_args.len()
+    if has_text { first.text = Option.Some(text) }
+    Result.Ok(first)
+}
+
+priv fn add_first_file(name: str, mut first: FirstMessage) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let path = first_file_path(name)?
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return Result.Err("File not found: $path") }
+    if stat.kind is .Dir { return Result.Err("Could not read file $path: ${pi_agent_search.system_error_text(.IsDir, "read", path)}") }
+    if stat.len == 0 { return Result.Ok("") }
+    let bytes = std.sys.Fs.read_regular_bounded(path, FIRST_FILE_BYTES_MAX) catch {
+        std.sys.IoError { kind, .. } => return Result.Err("Could not read file $path: ${pi_agent_search.system_error_text(kind, "open", path)}"),
+    }
+    if pi_agent_tools.image_mime_type(bytes.view_of()) is .Some(mime_type) {
+        first.images.push(FirstImage { mime_type, bytes: std.bytes.Bytes.into_vec(move bytes) })
+        return Result.Ok("<file name=\"$path\"></file>\n")
+    }
+    if is_bitmap(bytes.view_of()) {
+        let .Some(png) = bitmap_as_png(bytes.view_of()) else { return Result.Ok("<file name=\"$path\">$IMAGE_NOT_CONVERTED</file>\n") }
+        first.images.push(FirstImage { mime_type: "image/png", bytes: png.clone() })
+        return Result.Ok("<file name=\"$path\">$IMAGE_CONVERTED</file>\n")
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    if text.starts_with(TEXT_MARK) { text = text[TEXT_MARK.len()..].clone() }
+    Result.Ok("<file name=\"$path\">\n$text\n</file>\n")
+}
+
+priv fn bitmap_as_png(bytes: [u8]) -> Option<Vec<u8>> {
+    let caps = image.Caps { max_pixels: FIT_PIXELS_MAX, max_chunks: IMAGE_HEADER_CHUNKS_MAX }
+    try { Option.Some(image.png_encode(image.decode(bytes, caps)?)?) } catch {
+        image.Error.Malformed => Option.None,
+        image.Error.Unsupported => Option.None,
+        image.Error.PixelLimit { .. } => Option.None,
+    }
+}
+
+priv fn is_bitmap(bytes: [u8]) -> bool {
+    if bytes.len < 30 || !std.bytes.starts_with(bytes, b"BM") { return false }
+    let size = std.bytes.load_u32_le(bytes, 2).to_u64()
+    let pixels = std.bytes.load_u32_le(bytes, 10).to_u64()
+    let header = std.bytes.load_u32_le(bytes, 14).to_u64()
+    if (size != 0 && (size < 26 || pixels >= size)) || pixels < 14 + header { return false }
+    let at: u64 = if header == 12 { 22 } else { 26 }
+    if header != 12 && (header < 40 || header > 124) { return false }
+    let depth = std.bytes.load_u16_le(bytes, at + 2).to_u64()
+    std.bytes.load_u16_le(bytes, at).to_u64() == 1 && (depth == 1 || depth == 4 || depth == 8 || depth == 16 || depth == 24 || depth == 32)
+}
+
+/// Where an `@file` is, also when its name is spelled otherwise on the disk.
+priv fn first_file_path(name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let candidates = pi_agent_search.read_candidates(name, resolved_path("."), std.sys.Env.var("HOME") ?? "") catch {
+        pi_agent_search.PlaceError { message } => return Result.Err(message),
+    }
+    let path = match pi_agent_search.find_existing(candidates) {
+        .Found { candidate, .. } => candidate.absolute_path.clone(),
+        .Failed { candidate, .. } => candidate.absolute_path.clone(),
+        .Unchecked { candidate } => candidate.absolute_path.clone(),
+        .Missing { candidate } => candidate.absolute_path.clone(),
+    }
+    Result.Ok(path)
+}
+
+/// Stores the images of a first message with the session, small enough for the model. Returns them and what to tell the model about them.
+pub fn CodingApp.keep_first_images(mut app: CodingApp, images: Vec<FirstImage>) -> (Vec<pi_coding_core.ImageRef>, Vec<str>) needs { std.sys.Fs } {
+    let kept = Vec.new<pi_coding_core.ImageRef>()
+    let hints: Vec<str> = []
+    for picture in images {
+        let size = pi_coding_core.image_size(picture.bytes.view_of())
+        let is_large = app.setting_flag("images.autoResize") && is_large_image(size, picture.bytes.len())
+        let fitted: Option<FittedImage> = if is_large { fitted_image(picture.bytes.view_of()) } else { Option.Some(FittedImage { mime_type: picture.mime_type.clone(), bytes: picture.bytes.clone() }) }
+        let .Some(sent) = fitted else {
+            hints.push(IMAGE_NOT_RESIZED.clone())
+            continue
+        }
+        if is_large {
+            let shown = pi_coding_core.image_size(sent.bytes.view_of())
+            let scale = size.width.to_f64() / std.num.max<u32>(shown.width, 1).to_f64()
+            hints.push("[Image: original ${size.width}x${size.height}, displayed at ${shown.width}x${shown.height}. Multiply coordinates by ${std.text.fmt_f64_fixed(scale, 2)} to map to original image.]")
+        }
+        match app.add_session_image(sent.mime_type, sent.bytes.view_of()) {
+            .Ok(stored) => kept.push(stored.clone()),
+            .Err(reason) => hints.push("[Image omitted: $reason]"),
+        }
+    }
+    (kept, hints)
+}

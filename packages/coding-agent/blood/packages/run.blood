@@ -1,0 +1,183 @@
+namespace pi_agent_packages
+
+pub const QUICK_LIMIT_MS: u64 = 10_000
+priv const WORK_LIMIT_MS: u64 = 3_600_000
+priv const TICK_NS: u64 = 20_000_000
+priv const CLOSE_GRACE_NS: u64 = 100_000_000
+priv const NANOS_PER_MILLI: u64 = 1_000_000
+priv const OUTPUT_BYTES_MAX: u64 = 16_777_216
+priv const OUTPUT_TAIL_BYTES: u64 = 8_000
+priv const READS_PER_TICK: u64 = 64
+priv const PROMPT_FAILURES: [str; 6] = [
+    "terminal prompts disabled", "could not read username", "could not read password",
+    "permission denied (publickey", "host key verification failed", "passphrase",
+]
+priv const REPOSITORY_VARIABLES: [str; 10] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_IMPLICIT_WORK_TREE",
+]
+priv const CREDENTIALS_HINT: str = "git cannot ask for a password or passphrase while pi runs. Set up a git credential helper or an ssh agent, or install the package once from the shell with `pi install <source>`."
+
+pub struct PackageError {
+    pub message: str
+    /// Whether the caller asked to stop.
+    pub is_stopped: bool = false
+}
+
+@derive(Eq)
+pub enum PackageStep {
+    Start { message: str },
+    Warning { message: str },
+    Updated { message: str },
+    /// Output of a program that must not write to the terminal itself.
+    Output { text: str },
+    /// Nothing new. Comes several times a second while a program runs.
+    Tick,
+}
+
+/// Where the output of npm and git goes: to the terminal, or to the caller with no way to ask questions.
+@derive(Copy, Eq)
+pub enum OutputTarget { Terminal, Caller }
+
+/// A program with its arguments. They are never joined to a line for a shell.
+priv struct Program {
+    name: str
+    arguments: Vec<str>
+    folder: str = ""
+}
+
+priv fn Program.line(program: view Program) -> str { "${program.name} ${std.text.join(program.arguments, " ")}" }
+
+priv fn failure(message: str) -> PackageError { PackageError { message: message.clone() } }
+
+/// The environment of npm and git. Git works on the repository in its own folder and never looks for one around it.
+priv fn child_environment(program: view Program, can_ask: bool) -> Vec<str> needs { std.sys.Env } {
+    let entries = Vec.new<str>()
+    let has_ssh_command = std.sys.Env.var("GIT_SSH_COMMAND").is_some()
+    for (name, value) in std.sys.Env.vars() {
+        let names_repository = false
+        for each in REPOSITORY_VARIABLES { names_repository = names_repository || each == name }
+        if names_repository { continue }
+        if can_ask || name != "GIT_TERMINAL_PROMPT" { entries.push("$name=$value") }
+    }
+    if program.name == "git" && !program.folder.is_empty() {
+        entries.push("GIT_DIR=${std.path.join(program.folder, GIT_DATA_NAME)}")
+        entries.push("GIT_WORK_TREE=${program.folder}")
+    }
+    if !can_ask {
+        entries.push("GIT_TERMINAL_PROMPT=0")
+        if !has_ssh_command { entries.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes") }
+    }
+    entries
+}
+
+priv fn start_program(program: view Program, captures: bool) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { PackageError } {
+    let command = std.sys.command(program.name)
+    for argument in program.arguments { std.sys.arg(mut command, argument) }
+    if !program.folder.is_empty() { std.sys.in_dir(mut command, program.folder) }
+    command.env = Option.Some(child_environment(program, !captures))
+    command.timeout_ns = 0
+    let stream = if captures { std.sys.Stream.Capture } else { std.sys.Stream.Inherit }
+    let options = std.sys.SpawnOptions { stdin: if captures { .Null } else { .Inherit }, stdout: stream.clone(), stderr: stream, own_group: false, reset_sigpipe: true }
+    std.sys.spawn_io(command, options) catch {
+        std.sys.IoError { kind, .. } => fail failure(if kind is .NotFound { "spawn ${program.name} ENOENT" } else { "spawn ${program.name}: ${kind.message()}" }),
+    }
+}
+
+/// Reads what has arrived. Returns whether there was something.
+priv fn read_arrived(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, from_stderr: bool) -> bool {
+    let before = out.len()
+    for _ in 0..READS_PER_TICK {
+        let count = if from_stderr { child.read_stderr_within(mut out, 0) ?? 0 } else { child.read_stdout_within(mut out, 0) ?? 0 }
+        if count == 0 || out.len() > OUTPUT_BYTES_MAX { break }
+    }
+    out.len() > before
+}
+
+priv fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: kept, error: _ } = move refused
+            std.sys.IoChild.abort(move kept)
+        },
+    }
+}
+
+/// Runs a program and returns what it wrote to standard output, when that is captured.
+/// It is ended when `limit_ms` is over or `on_step` returns false.
+priv fn run_program(program: view Program, captures: bool, forwards: bool, limit_ms: u64, on_step: PackageStep -> bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { PackageError } {
+    if !on_step(PackageStep.Tick) { fail PackageError { message: "${program.line()} was stopped", is_stopped: true } }
+    let child = start_program(program, captures)?
+    let started_ns = std.sys.Clock.now()
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let sent_stdout: u64 = 0
+    let sent_stderr: u64 = 0
+    let status: Option<std.sys.Exit> = Option.None
+    let quiet_since_ns: u64 = 0
+    let problem: Option<PackageError> = Option.None
+    for _ in 0..std.u64.MAX {
+        if status.is_none() {
+            let waited = try child.wait_within(TICK_NS)
+            status = match waited { .Ok(found) => found, .Err(_) => Option.Some(std.sys.Exit.Unknown) }
+            quiet_since_ns = std.sys.Clock.now()
+        }
+        if captures {
+            let has_stdout = read_arrived(mut child, mut stdout, false)
+            let has_stderr = read_arrived(mut child, mut stderr, true)
+            if has_stdout || has_stderr { quiet_since_ns = std.sys.Clock.now() }
+            if stdout.len() > OUTPUT_BYTES_MAX || stderr.len() > OUTPUT_BYTES_MAX {
+                problem = Option.Some(failure("${program.line()} wrote too much output"))
+                break
+            }
+            if forwards && (has_stdout || has_stderr) {
+                let text = std.text.from_utf8_lossy(stdout.view_range(sent_stdout, stdout.len()))
+                text.push(std.text.from_utf8_lossy(stderr.view_range(sent_stderr, stderr.len())))
+                sent_stdout = stdout.len()
+                sent_stderr = stderr.len()
+                let _ = on_step(PackageStep.Output { text })
+            }
+        }
+        if status.is_some() {
+            if !captures || std.sys.Clock.now() - quiet_since_ns >= CLOSE_GRACE_NS { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS.to_i64() })
+            continue
+        }
+        if (std.sys.Clock.now() - started_ns) / NANOS_PER_MILLI >= limit_ms {
+            problem = Option.Some(failure("${program.line()} timed out after ${limit_ms}ms"))
+            break
+        }
+        if !on_step(PackageStep.Tick) {
+            problem = Option.Some(PackageError { message: "${program.line()} was stopped", is_stopped: true })
+            break
+        }
+    }
+    if problem is .Some(found) {
+        std.sys.IoChild.abort(move child)
+        fail PackageError { message: found.message.clone(), is_stopped: found.is_stopped }
+    }
+    let_go(move child)
+    if status is .Some(exit) && exit is .Code { code: 0 } { return std.text.from_utf8_lossy(stdout.view_of()).trim() }
+    let code = if status is .Some(exit) && exit is .Code { code: number } { "$number" } else { "null" }
+    let output = std.text.from_utf8_lossy(stderr.view_of())
+    fail failure(failed_message(program, code, std.text.from_utf8_lossy(stdout.view_of()), output, forwards))
+}
+
+priv fn failed_message(program: view Program, code: str, stdout: str, stderr: str, forwards: bool) -> str {
+    let text = "${program.line()} failed with code $code"
+    if stdout.is_empty() && stderr.is_empty() { return text }
+    if forwards { return text }
+    let output = "$stdout$stderr"
+    let tail = output[output.floor_char_boundary(output.len().saturating_sub(OUTPUT_TAIL_BYTES))..].trim()
+    if tail.is_empty() { return text }
+    text.push(":\n$tail")
+    let lower = std.text.ascii_lower_str(tail)
+    for sign in PROMPT_FAILURES {
+        if program.name == "git" && lower.contains(sign) {
+            text.push("\n$CREDENTIALS_HINT")
+            break
+        }
+    }
+    text
+}

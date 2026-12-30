@@ -1,0 +1,289 @@
+namespace pi_coding_agent
+
+priv const AUTH_LOGIN_USAGE: str = "pi auth login <provider> [--api-key] [--no-browser]"
+priv const RADIUS_MCP_ADDRESS: str = "https://radius.pi.dev/mcp"
+priv const AWS_CHAIN_METHOD: str = "credential-chain"
+priv const LOGIN_CANCELLED: str = "Login cancelled"
+
+priv struct LoginRequest {
+    provider: str = ""
+    wants_key: bool = false
+    opens_browser: bool = true
+}
+
+/// Why a login ended without a credential.
+priv struct LoginStop {
+    message: str
+    is_cancelled: bool = false
+}
+
+priv fn login_cancelled() -> LoginStop { LoginStop { message: LOGIN_CANCELLED, is_cancelled: true } }
+
+priv fn parse_login_request(args: Vec<str>) -> Result<LoginRequest, str> {
+    let usage = "Usage: $AUTH_LOGIN_USAGE"
+    let request = LoginRequest {}
+    for arg in args {
+        if arg == "--api-key" {
+            request.wants_key = true
+        } else if arg == "--no-browser" {
+            request.opens_browser = false
+        } else if arg.starts_with("-") || !request.provider.is_empty() {
+            return Result.Err(usage)
+        } else {
+            request.provider = arg.clone()
+        }
+    }
+    if request.provider.is_empty() { return Result.Err(usage) }
+    if request.wants_key && !request.opens_browser { return Result.Err("--no-browser only applies to account sign-in; omit it with --api-key.") }
+    Result.Ok(request)
+}
+
+/// The ways to log in to a provider. One that only models.json names takes a key.
+priv fn provider_methods(id: str) -> Vec<pi_agent_login.LoginMethod> {
+    if pi_agent_login.login_provider(id) is .Some(provider) { return provider.methods.clone() }
+    [pi_agent_login.LoginMethod { id: "api-key", inputs: [pi_agent_login.LoginInput { id: pi_agent_login.KEY_INPUT_ID, label: "API key", secret: true }] }]
+}
+
+pub fn run_auth_login(args: Vec<str>) -> u8 needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let request = match parse_login_request(args) {
+        .Ok(found) => found,
+        .Err(message) => {
+            cli_note(message, .Plain)
+            return 1
+        },
+    }
+    let .Some(provider) = matching_provider(request.provider) else {
+        let ids = [known.id.clone() for known in pi_provider.known_providers()]
+        ids.sort_by { left, right => std.text.cmp(left, right) }
+        cli_note("Unknown provider \"${tui_utils.replace_control_characters(request.provider)}\".", .Plain)
+        cli_note("Providers: ${std.text.join(ids, ", ")}", .Plain)
+        return 1
+    }
+    if !std.sys.Stdio.is_tty(STDIN_FD) || !std.sys.Stdio.is_tty(PROMPT_FD_OUT) {
+        cli_note("\"$AUTH_LOGIN_USAGE\" requires an interactive terminal", .Plain)
+        return 1
+    }
+    let all = provider_methods(provider.id)
+    let accounts = [method.clone() for method in all if !(method.kind is .ApiKey)]
+    let keys = [method.clone() for method in all if method.kind is .ApiKey]
+    let is_account = !request.wants_key && !accounts.is_empty()
+    if !is_account && keys.is_empty() {
+        cli_note("${provider.name} has no API key login. Omit --api-key to sign in.", .Plain)
+        return 1
+    }
+    let signals = std.sys.Signals.open([std.sys.Signal.Int]) catch {
+        std.sys.IoError { kind, .. } => {
+            cli_note("Error: signals cannot be watched: ${kind.message()}", .Error)
+            return 1
+        },
+    }
+    let ended: Result<(), LoginStop> = try {
+        if is_account { sign_in_account(provider, accounts, request, signals)? } else { save_typed_key(provider, keys, signals)? }
+        Result.Ok(())
+    } catch { stop => Result.Err(stop) }
+    std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => () }
+    if ended is .Err(stop) {
+        cli_note(if stop.is_cancelled { "$LOGIN_CANCELLED." } else { "Failed to log in to ${provider.name}: ${stop.message}" }, .Plain)
+        return 1
+    }
+    let code = cli_print("${if is_account { "Logged in to" } else { "Saved API key for" }} ${provider.name}. Credentials saved to ${pi_provider.auth_path()}\n")
+    if provider.id == RADIUS_PROVIDER { note_radius_server(provider.name) }
+    code
+}
+
+priv fn note_radius_server(name: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let folder = pi_provider.auth_dir()
+    let path = std.path.join(folder, "mcp.json")
+    match pi_agent_mcp.use_provider_login(folder, RADIUS_MCP_ADDRESS, RADIUS_PROVIDER) {
+        .Ok(.Some(server)) => { let _ = cli_print("${if server.is_replaced { "Updated" } else { "Added" }} MCP server \"${server.name}\" in $path using the $name login.\n") },
+        .Ok(.None) => (),
+        .Err(message) => cli_note("Could not update $path: $message", .Plain),
+    }
+}
+
+priv fn is_interrupted(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try { std.sys.Signals.try_recv(signals)?.is_some() } catch { std.sys.IoError { .. } => false }
+}
+
+/// Asks one question and waits for the answer.
+priv fn ask_line(question: str, is_secret: bool, signals: std.sys.SignalWatcher) -> str needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { LoginStop } {
+    let line = TerminalLine {}
+    if !line.open(question, PROMPT_FD_OUT, is_secret) { fail LoginStop { message: "the terminal cannot be read" } }
+    let answer: Option<str> = Option.None
+    let is_stopped = false
+    while answer.is_none() && !is_stopped {
+        match line.poll() {
+            .Entered { text } => answer = Option.Some(text.clone()),
+            .Interrupted => is_stopped = true,
+            .Waiting => is_stopped = is_interrupted(signals),
+        }
+    }
+    line.close()
+    answer ?? fail login_cancelled()
+}
+
+priv fn ask_choice(title: str, methods: Vec<pi_agent_login.LoginMethod>, signals: std.sys.SignalWatcher) -> pi_agent_login.LoginMethod needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { LoginStop } {
+    let text = "$title\n"
+    for index in 0..methods.len() { text.push("  ${index + 1}. ${methods[index].label}\n") }
+    let _ = cli_print(text)
+    let chosen: Option<u64> = Option.None
+    while chosen.is_none() {
+        let answer = ask_line("Select 1-${methods.len()}: ", false, signals)?.trim()
+        let number = std.num.parse_u64(answer) ?? 0
+        if number >= 1 && number <= methods.len() { chosen = Option.Some(number - 1) } else { let _ = cli_print("Enter a number from 1 to ${methods.len()}.\n") }
+    }
+    methods[chosen ?? 0].clone()
+}
+
+/// The name of a provider's key in pi's questions, where it differs from the provider's name.
+priv fn key_label(provider: str, label: str) -> str {
+    match provider {
+        "azure" => "Azure OpenAI API key",
+        "cloudflare-ai-gateway" | "cloudflare-workers-ai" => "Cloudflare API key",
+        "github-copilot" => "GitHub Copilot token",
+        "google" => "Gemini API key",
+        "huggingface" => "Hugging Face token",
+        "kimi-coding" => "Kimi API key",
+        "meta" => "Meta Model API key",
+        "moonshotai-cn" => "Moonshot AI API key",
+        "opencode" | "opencode-go" => "OpenCode API key",
+        _ => label.clone(),
+    }
+}
+
+priv fn method_note(provider: str, method: str) -> str {
+    if provider == "amazon-bedrock" && method != "api-key" {
+        return "Amazon Bedrock supports AWS profiles, IAM credentials, and role-based credentials.\n  AWS credential provider chain: https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html\n"
+    }
+    if provider != "google-vertex" || method == "api-key" { return "" }
+    let text = if method == "adc" { "Run `gcloud auth application-default login`, then provide the project and location." } else { "Provide a service account credentials file, project, and location." }
+    "$text\n  Application Default Credentials: https://cloud.google.com/docs/authentication/provide-credentials-adc\n"
+}
+
+priv fn save_typed_key(provider: pi_provider.KnownProvider, methods: Vec<pi_agent_login.LoginMethod>, signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { LoginStop } {
+    let method = if methods.len() == 1 { methods[0].clone() } else { ask_choice("Select ${provider.name} authentication method:", methods, signals)? }
+    let note = method_note(provider.id, method.id)
+    if !note.is_empty() { let _ = cli_print(note) }
+    if method.id == AWS_CHAIN_METHOD { let _ = ask_line("Configure AWS credentials, then press Enter to continue: ", false, signals)? }
+    let values: Vec<pi_provider.AuthEnvEntry> = []
+    for input in method.inputs {
+        let label = if input.secret { key_label(provider.id, input.label) } else { input.label.replace("Service account", "service account") }
+        values.push(pi_provider.AuthEnvEntry { name: input.id.clone(), value: ask_line("Enter $label: ", input.secret, signals)? })
+    }
+    let is_built_in = pi_agent_login.login_provider(provider.id).is_some()
+    let saved: Result<(), str> = if is_built_in {
+        match pi_agent_login.save_api_key(provider.id, method.id, values) { .Ok(_) => Result.Ok(()), .Err(error) => Result.Err(error.message.clone()) }
+    } else if values[0].value.trim().is_empty() {
+        Result.Err("API key is required")
+    } else {
+        match pi_provider.set_auth_credential(pi_provider.Credential.api_key(provider.id, values[0].value)) { .Ok(_) => Result.Ok(()), .Err(error) => Result.Err(auth_file_problem(error)) }
+    }
+    for entry in mut values { std.text.zeroize(mut entry.value) }
+    if saved is .Err(message) { fail LoginStop { message: message.clone() } }
+}
+
+/// The sign-in method: the browser, or with `--no-browser` another one when there is one.
+priv fn account_method(provider: pi_provider.KnownProvider, methods: Vec<pi_agent_login.LoginMethod>, request: LoginRequest, signals: std.sys.SignalWatcher) -> pi_agent_login.LoginMethod needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { LoginStop } {
+    if methods.len() == 1 || request.opens_browser { return methods[0].clone() }
+    let title = if provider.id == RADIUS_PROVIDER { "Sign in to ${provider.name}:" } else { "Select ${provider.name} login method:" }
+    if methods.len() > 2 { return ask_choice(title, methods.slice(1, methods.len()), signals)? }
+    let _ = cli_print("$title ${methods[1].label}\n")
+    methods[1].clone()
+}
+
+priv fn sign_in_account(provider: pi_provider.KnownProvider, methods: Vec<pi_agent_login.LoginMethod>, request: LoginRequest, signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { LoginStop } {
+    let method = account_method(provider, methods, request, signals)?
+    let options = pi_agent_login.LoginOptions { provider: provider.id.clone(), method_id: method.id.clone() }
+    if !method.inputs.is_empty() { options.enterprise_domain = ask_line("${method.inputs[0].label} (company.ghe.com): ", false, signals)? }
+    if provider.id == LOGIN_DEVICE_ID_PROVIDER {
+        options.device_id = match pi_agent_login.device_id() {
+            .Ok(id) => id.clone(),
+            .Err(error) => fail LoginStop { message: error.message.clone() },
+        }
+    }
+    let flow = match pi_agent_login.start_login(options) {
+        .Ok(started) => started,
+        .Err(error) => fail LoginStop { message: error.message.clone() },
+    }
+    let hint = if request.opens_browser && methods.len() > 1 { other_methods_hint(provider.id, methods.slice(1, methods.len())) } else { "" }
+    let ended: Result<(), LoginStop> = try {
+        follow_account_sign_in(mut flow, method, request.opens_browser, hint, signals)?
+        Result.Ok(())
+    } catch { stop => Result.Err(stop) }
+    if !flow.is_finished() { flow.abandon() }
+    if ended is .Err(stop) { fail stop.clone() }
+}
+
+priv fn other_methods_hint(provider: str, others: Vec<pi_agent_login.LoginMethod>) -> str {
+    let rerun = "\"pi auth login $provider --no-browser\""
+    if others.len() == 1 { return "To use \"${others[0].label}\" instead, run $rerun\n" }
+    let labels = ["\"${method.label}\"" for method in others]
+    "Other sign-in methods: ${std.text.join(labels, ", ")}. Run $rerun to choose one.\n"
+}
+
+/// What pi writes while a sign-in goes on after the browser or the device was confirmed.
+priv fn progress_text(provider: str, message: str) -> str {
+    match message {
+        "Exchanging the authorization code" => match provider {
+            "openai-codex" => "",
+            "openrouter" => "Exchanging authorization code for an API key...\n",
+            _ => "Exchanging authorization code for tokens...\n",
+        },
+        "Enabling GitHub Copilot models" => "Enabling models...\n",
+        "Enabling Meta Model API access" => "Enabling Meta Model API access...\n",
+        _ => "",
+    }
+}
+
+priv fn follow_account_sign_in(mut flow: pi_agent_login.LoginFlow, method: pi_agent_login.LoginMethod, opens_browser: bool, hint: str, signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { LoginStop } {
+    let line = TerminalLine {}
+    defer line.close()
+    let is_shown = false
+    let last_message = ""
+    while !flow.is_finished() {
+        let phase = flow.poll()
+        let waits_for_page = phase is .WaitingForBrowser || phase is .WaitingForCode
+        if !waits_for_page { line.leave() }
+        if flow.message != last_message {
+            last_message = flow.message.clone()
+            let progress = progress_text(flow.provider, last_message)
+            if !progress.is_empty() { let _ = cli_print(progress) }
+        }
+        if !is_shown && phase is .WaitingForDevice {
+            is_shown = true
+            let _ = cli_print("Open ${flow.url} and enter code: ${flow.user_code}\n")
+            if opens_browser { let _ = pi_tui.open_host_url(flow.url) }
+            let _ = cli_print("Waiting for authentication...\n")
+        } else if !is_shown && waits_for_page {
+            is_shown = true
+            show_sign_in_page(flow, method, opens_browser, hint, mut line)
+        }
+        if line.is_open() {
+            match line.poll() {
+                .Waiting => (),
+                .Interrupted => fail login_cancelled(),
+                .Entered { text } => {
+                    line.close()
+                    if flow.submit_code(text) is .Some(error) { fail LoginStop { message: error.message.clone() } }
+                },
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(CLI_POLL_PAUSE_MS))
+        }
+        if is_interrupted(signals) { fail login_cancelled() }
+    }
+    if flow.phase is .Cancelled { fail login_cancelled() }
+    if !(flow.phase is .Succeeded) { fail LoginStop { message: flow.error.message.clone() } }
+}
+
+priv fn show_sign_in_page(flow: view pi_agent_login.LoginFlow, method: pi_agent_login.LoginMethod, opens_browser: bool, hint: str, mut line: TerminalLine) needs { std.sys.Stdio, std.sys.Tty, std.sys.Process } {
+    let is_copy_code = method.kind is .CopyCode
+    let redirect = try { std.url.query_param(std.url.parse(flow.url)?.query ?? "", "redirect_uri")? } catch { std.NotFound { .. } => "", std.Malformed { .. } => "" }
+    let (instructions, question) = sign_in_texts(flow.provider, is_copy_code)
+    if flow.provider == RADIUS_PROVIDER { let _ = cli_print("Listening for OAuth callback on $redirect\n") }
+    if flow.provider == "openrouter" { let _ = cli_print("Listening for OpenRouter OAuth callback on $redirect\n") }
+    let _ = cli_print("Open this URL to sign in:\n  ${flow.url}\n$instructions\n")
+    if opens_browser { let _ = pi_tui.open_host_url(flow.url) }
+    if !hint.is_empty() { let _ = cli_print(hint) }
+    let _ = line.open("$question (${if is_copy_code { "code#state" } else { redirect }}): ", PROMPT_FD_OUT, false)
+}

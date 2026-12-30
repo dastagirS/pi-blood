@@ -23,7 +23,7 @@ export async function startMock() {
 		let body = "";
 		request.on("data", (data) => { body += data; });
 		request.on("end", async () => {
-			const { messages, tools = [] } = JSON.parse(body);
+			const { messages } = JSON.parse(body);
 			const last = messages.at(-1);
 			const text = contentText(last);
 			requests.push({ role: last.role, text, whole: body });
@@ -34,8 +34,7 @@ export async function startMock() {
 			if (wanted) {
 				send({ role: "assistant", content: "Using a tool." });
 				if (wanted[1]) await sleep(slowToolMs);
-				const known = tools.map((tool) => tool.function.name);
-				const name = wanted[2] === "bash" && !known.includes("bash") ? "run_command" : wanted[2];
+				const name = wanted[2];
 				send({ tool_calls: [{ index: 0, id: `call_${requests.length}`, type: "function", function: { name, arguments: JSON.stringify(wanted[2] === "bash" ? { command: "echo command-ran" } : {}) } }] });
 				finish("tool_calls");
 				return;

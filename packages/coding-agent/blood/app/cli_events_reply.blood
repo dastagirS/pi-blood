@@ -1,0 +1,123 @@
+namespace pi_coding_agent
+
+priv struct ReplyPart {
+    kind: pi_provider.ReplyBlockKind
+    text: str = ""
+    call_index: u64 = 0
+    call: pi_provider.ProviderToolCall = pi_provider.ProviderToolCall { arguments_json: "" }
+    is_ended: bool = false
+}
+
+/// The reply that streams now.
+priv struct ReplyReport {
+    is_announced: bool = false
+    parts: Vec<ReplyPart> = Vec.new<ReplyPart>()
+    usage: pi_provider.TokenUsage = pi_provider.TokenUsage {}
+    message: pi_coding_core.ConversationMessage = pi_coding_core.ConversationMessage { role: .Assistant }
+    api: pi_provider.ProviderApi = .Faux
+}
+
+priv fn call_json(call: view pi_provider.ProviderToolCall) -> str {
+    "{\"type\":\"toolCall\",\"id\":${json_string(call.id)},\"name\":${json_string(call.name)},\"arguments\":${json_object_text(call.arguments_json)}}"
+}
+
+/// The arguments of a call as the model wrote them, or an empty object when they are none.
+priv fn json_object_text(text: str) -> str {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return "{}" }
+    if value.is_object() { value.encode() } else { "{}" }
+}
+
+/// Whether the text and thinking of a reply each stay one block that is ended with the reply, as in pi.
+priv fn keeps_blocks_open(api: pi_provider.ProviderApi) -> bool { api is .OpenAiCompletions }
+
+/// Whether tool calls are ended only with the reply, as in pi.
+priv fn keeps_calls_open(api: pi_provider.ProviderApi) -> bool { api is .OpenAiCompletions | .OpenAiResponses | .AzureOpenAiResponses | .OpenAiCodexResponses | .MistralConversations }
+
+priv fn ReplyReport.update(reply: view ReplyReport, event_json: str) -> str {
+    "{\"type\":\"message_update\",\"usage\":${pi_coding_core.usage_json(reply.usage)},\"assistantMessageEvent\":$event_json}"
+}
+
+priv fn ReplyReport.end_part(mut reply: ReplyReport, index: u64, mut records: Vec<str>) {
+    if reply.parts[index].is_ended { return }
+    reply.parts[index].is_ended = true
+    let part: view ReplyPart = reply.parts[index]
+    let event = match part.kind {
+        .Text => "{\"type\":\"text_end\",\"contentIndex\":$index,\"content\":${json_string(part.text)}}",
+        .Thinking => "{\"type\":\"thinking_end\",\"contentIndex\":$index,\"content\":${json_string(part.text)}}",
+        .ToolCall => "{\"type\":\"toolcall_end\",\"contentIndex\":$index,\"toolCall\":${call_json(part.call)}}",
+    }
+    records.push(reply.update(event))
+}
+
+/// Finds the block a piece belongs to. A new one ends the ones before it where the provider's stream does.
+priv fn ReplyReport.part_of(mut reply: ReplyReport, kind: pi_provider.ReplyBlockKind, call_index: u64) -> Option<u64> {
+    let index = reply.parts.len()
+    while index > 0 {
+        index -= 1
+        let is_same = reply.parts[index].kind == kind && reply.parts[index].call_index == call_index && !reply.parts[index].is_ended
+        if is_same { return Option.Some(index) }
+    }
+    Option.None
+}
+
+priv fn ReplyReport.open_part(mut reply: ReplyReport, move part: ReplyPart, mut records: Vec<str>) -> u64 {
+    if !keeps_blocks_open(reply.api) {
+        for index in 0..reply.parts.len() {
+            if !(reply.parts[index].kind is .ToolCall) || !keeps_calls_open(reply.api) { reply.end_part(index, mut records) }
+        }
+    }
+    let place = reply.parts.len()
+    let event = match part.kind {
+        .Text => "{\"type\":\"text_start\",\"contentIndex\":$place}",
+        .Thinking => "{\"type\":\"thinking_start\",\"contentIndex\":$place}",
+        .ToolCall => "{\"type\":\"toolcall_start\",\"contentIndex\":$place,\"id\":${json_string(part.call.id)},\"toolName\":${json_string(part.call.name)}}",
+    }
+    reply.parts.push(part)
+    records.push(reply.update(event))
+    place
+}
+
+priv fn ReplyReport.announce(mut reply: ReplyReport, mut records: Vec<str>) {
+    if reply.is_announced { return }
+    reply.is_announced = true
+    records.push("{\"type\":\"message_start\",\"message\":${reply.message.pending_json()}}")
+}
+
+/// The records of one piece of a reply.
+priv fn reply_piece_records(mut reply: ReplyReport, event: view pi_provider.ProviderEvent) -> Vec<str> {
+    let records = Vec.new<str>()
+    match event {
+        .TextDelta { text } => reply.add_text(.Text, text, mut records),
+        .ThinkingDelta { text } => reply.add_text(.Thinking, text, mut records),
+        .ToolCallDelta { index, id, name, arguments_delta } => {
+            reply.announce(mut records)
+            let place = reply.part_of(.ToolCall, index) ?? reply.open_part(ReplyPart {
+                kind: .ToolCall,
+                call_index: index,
+                call: pi_provider.ProviderToolCall { id: id.clone(), name: name.clone(), arguments_json: "" },
+            }, mut records)
+            reply.parts[place].call.arguments_json.push(arguments_delta)
+            records.push(reply.update("{\"type\":\"toolcall_delta\",\"contentIndex\":$place,\"delta\":${json_string(arguments_delta)}}"))
+        },
+        .Usage { usage } => reply.usage = usage,
+        .Done { .. } | .Error { .. } => (),
+    }
+    records
+}
+
+priv fn ReplyReport.add_text(mut reply: ReplyReport, kind: pi_provider.ReplyBlockKind, text: str, mut records: Vec<str>) {
+    if text.is_empty() { return }
+    reply.announce(mut records)
+    let place = reply.part_of(kind, 0) ?? reply.open_part(ReplyPart { kind }, mut records)
+    reply.parts[place].text.push(text)
+    let name = if kind is .Text { "text_delta" } else { "thinking_delta" }
+    records.push(reply.update("{\"type\":\"$name\",\"contentIndex\":$place,\"delta\":${json_string(text)}}"))
+}
+
+/// Ends the open blocks. After a failure pi leaves them open.
+priv fn reply_end_records(mut reply: ReplyReport, status: pi_provider.ProviderStatus) -> Vec<str> {
+    let records = Vec.new<str>()
+    if status is .Failed || (status is .Aborted && !keeps_blocks_open(reply.api)) { return records }
+    for index in 0..reply.parts.len() { reply.end_part(index, mut records) }
+    records
+}

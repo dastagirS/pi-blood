@@ -1,0 +1,225 @@
+namespace pi_agent_search
+
+pub const ABORTED: str = "Operation aborted"
+
+pub struct GrepRequest {
+    pub pattern: str = ""
+    pub path: str = ""
+    pub glob: str = ""
+    pub ignore_case: bool = false
+    pub literal: bool = false
+    pub context: u64 = 0
+    pub limit: u64 = GREP_LIMIT_DEFAULT
+}
+
+pub struct FindRequest {
+    pub pattern: str = ""
+    pub path: str = ""
+    pub limit: u64 = FIND_LIMIT_DEFAULT
+}
+
+pub enum SearchRequest {
+    Grep { request: GrepRequest },
+    Find { request: FindRequest },
+}
+
+/// Where a search takes place. The worker cannot read the environment, so the caller does.
+pub struct SearchFolders {
+    pub cwd: str = ""
+    pub home_dir: str = ""
+    pub config_dir: str = ""
+}
+
+pub fn SearchFolders.of(cwd: str) -> SearchFolders needs { std.sys.Env } {
+    SearchFolders {
+        cwd: cwd.clone(),
+        home_dir: std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "",
+        config_dir: std.sys.Env.var("XDG_CONFIG_HOME") ?? "",
+    }
+}
+
+/// What a search tool answers. `details_json` is pi's `details` object, empty when pi has none.
+pub struct SearchOutcome {
+    pub output: str = ""
+    pub is_error: bool = false
+    pub details_json: str = ""
+}
+
+pub fn search_error(message: str) -> SearchOutcome {
+    SearchOutcome { output: message.clone(), is_error: true }
+}
+
+/// Whether the search was cancelled. A search asks at least once per file, folder and block of a file.
+pub fn is_stopped(stop: std.sync.Atomic<bool>) -> bool {
+    stop.load(.Relaxed)
+}
+
+/// How many searches can be under way, counting cancelled ones whose last look at a line has not returned yet.
+pub const SEARCH_WORKERS: u64 = 2
+priv const NO_WORKER: str = "no worker could be started"
+
+priv struct SearchJob {
+    request: SearchRequest
+    folders: SearchFolders
+}
+
+priv linear struct SearchLane {
+    jobs: std.sync.Sink<SearchJob>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    done: std.sync.Shared<std.sync.Mutex<Vec<SearchOutcome>>>
+}
+
+@derive(Copy)
+priv struct SearchSeat {
+    lane: u64
+    is_busy: bool = false
+}
+
+/// The workers that search while the app goes on. A cancelled search is left to end on its own: one look at a line
+/// cannot be interrupted, so nobody waits for it.
+pub struct SearchWorkers { priv seats: Vec<SearchSeat> = [] }
+
+/// Stands in for the workers where there are none: every search fails.
+pub fn SearchWorkers.none() -> SearchWorkers { SearchWorkers {} }
+
+/// Runs `body` with the search workers. Ends the process with the code of `body` when a cancelled search still runs.
+@inline
+pub fn with_search_workers(body: (mut SearchWorkers) -> u8) -> u8 needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let first = std.sync.Channel.new<SearchJob>(1)
+    let second = std.sync.Channel.new<SearchJob>(1)
+    let first_stop = std.sync.Shared.new_atomic<bool>(false)
+    let second_stop = std.sync.Shared.new_atomic<bool>(false)
+    let first_done = std.sync.Shared.new_mutex<Vec<SearchOutcome>>([])
+    let second_done = std.sync.Shared.new_mutex<Vec<SearchOutcome>>([])
+    let workers = SearchWorkers {}
+    workers.add_lane(SearchLane { jobs: first.sink(), stop: first_stop.share(), done: first_done.share() })
+    workers.add_lane(SearchLane { jobs: second.sink(), stop: second_stop.share(), done: second_done.share() })
+    let code: u8 = 0
+    scope {
+        let one = fork { search_on_worker(first, first_stop.share(), first_done.share()) }
+        let two = fork { search_on_worker(second, second_stop.share(), second_done.share()) }
+        code = body(mut workers)
+        if workers.are_searching() { std.sys.Process.exit(code) }
+        workers.close()
+        std.sync.Channel.close(first)
+        std.sync.Channel.close(second)
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+    }
+    std.sync.Channel.release(move first)
+    std.sync.Channel.release(move second)
+    std.sync.Shared.release_atomic(move first_stop)
+    std.sync.Shared.release_atomic(move second_stop)
+    std.sync.Shared.release_mutex(move first_done)
+    std.sync.Shared.release_mutex(move second_done)
+    code
+}
+
+priv fn SearchWorkers.add_lane(mut workers: SearchWorkers, move lane: SearchLane) {
+    match move std.hot.try_box_new<SearchLane>(move lane) {
+        Result.Ok(handle) => workers.seats.push(SearchSeat { lane: handle }),
+        Result.Err(back) => release_lane(move back),
+    }
+}
+
+priv fn release_lane(move lane: SearchLane) {
+    let SearchLane { jobs, stop, done } = move lane
+    std.sync.Sink.release(move jobs)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move done)
+}
+
+priv fn SearchWorkers.close(mut workers: SearchWorkers) {
+    for seat in workers.seats {
+        match move std.hot.try_box_take<SearchLane>(seat.lane) {
+            Option.Some(lane) => release_lane(move lane),
+            Option.None => (),
+        }
+    }
+    workers.seats.clear()
+}
+
+/// Whether a worker has not ended its search yet. Frees the seats of those that have.
+pub fn SearchWorkers.are_searching(mut workers: SearchWorkers) -> bool {
+    let is_any_busy = false
+    for index in 0..workers.seats.len() {
+        if workers.seats[index].is_busy && take_outcome(workers.seats[index].lane).is_some() { workers.seats[index].is_busy = false }
+        is_any_busy = is_any_busy || workers.seats[index].is_busy
+    }
+    is_any_busy
+}
+
+/// Searches on a worker. `goes_on` is called over and over meanwhile: it has to wait a moment for a key each time, and
+/// cancels the search by returning false. A search that is over by then still counts as cancelled. While every worker
+/// still ends a cancelled search, a new one waits.
+pub fn SearchWorkers.run(mut workers: SearchWorkers, request: SearchRequest, folders: SearchFolders, goes_on: () -> bool) -> SearchOutcome {
+    if !goes_on() { return search_error(ABORTED) }
+    let program = match request { .Grep { .. } => "ripgrep", .Find { .. } => "fd" }
+    if workers.seats.is_empty() { return search_error("Failed to run $program: $NO_WORKER") }
+    let place = workers.free_seat()
+    while place.is_none() {
+        if !goes_on() { return search_error(ABORTED) }
+        place = workers.free_seat()
+    }
+    let .Some(place) = place else { return search_error(ABORTED) }
+    let lane = workers.seats[place].lane
+    if !send_search(lane, request, folders) { return search_error("Failed to run $program: $NO_WORKER") }
+    workers.seats[place].is_busy = true
+    while goes_on() {
+        if take_outcome(lane) is .Some(outcome) {
+            workers.seats[place].is_busy = false
+            return outcome.clone()
+        }
+    }
+    std.hot.try_with_box<SearchLane, ()>(lane) { held => std.sync.Shared.with(held.stop) { stop => stop.store(true, .Relaxed) } } ?? ()
+    let _ = workers.are_searching()
+    search_error(ABORTED)
+}
+
+priv fn SearchWorkers.free_seat(mut workers: SearchWorkers) -> Option<u64> {
+    let _ = workers.are_searching()
+    workers.seats.find_index({ seat => !seat.is_busy })
+}
+
+priv fn send_search(lane: u64, request: SearchRequest, folders: SearchFolders) -> bool {
+    std.hot.try_with_box<SearchLane, bool>(lane) { held =>
+        std.sync.Shared.with(held.stop) { stop => stop.store(false, .Relaxed) }
+        held.jobs.try_send(SearchJob { request: request.clone(), folders: folders.clone() }).is_ok()
+    } ?? false
+}
+
+priv fn take_outcome(lane: u64) -> Option<SearchOutcome> {
+    let outcomes = std.hot.try_with_box<SearchLane, Vec<SearchOutcome>>(lane) { held =>
+        std.sync.Shared.try_with_mutex(held.done) { mut items => std.mem.take(mut items) } ?? []
+    } ?? []
+    if outcomes.is_empty() { Option.None } else { Option.Some(outcomes[0].clone()) }
+}
+
+priv fn search_on_worker(
+    jobs: std.sync.Channel<SearchJob>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move done: std.sync.Shared<std.sync.Mutex<Vec<SearchOutcome>>>,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let is_open = true
+    while is_open {
+        let next: Option<SearchJob> = try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None }
+        match move next {
+            Option.Some(job) => {
+                let outcome = std.sync.Shared.with(stop) { flag => search(job, flag) }
+                std.sync.Shared.with_mutex(done) { mut items => items.push(outcome) }
+            },
+            Option.None => {
+                is_open = false
+            },
+        }
+    }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move done)
+}
+
+priv fn search(job: SearchJob, stop: std.sync.Atomic<bool>) -> SearchOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    match job.request {
+        .Grep { request } => run_grep(request, job.folders, stop),
+        .Find { request } => run_find(request, job.folders, stop),
+    }
+}

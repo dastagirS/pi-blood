@@ -1,0 +1,154 @@
+namespace pi_agent_mcp
+
+priv const PUMP_LIMIT_NS: u64 = 100_000_000
+priv const OTHER_TOKENS: str = "{\"access_token\":\"access-1\",\"refresh_token\":\"refresh-other\",\"token_type\":\"Bearer\"}"
+
+priv fn has_flow_lock(manager: McpManager) -> bool {
+    manager.connections[0].renewals.len_linear() > 0 && manager.connections[0].renewals[0].locks.len_linear() > 0
+}
+
+priv fn await_flow_lock(mut manager: McpManager) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    for _round in 0..TEST_POLLS_MAX {
+        if has_flow_lock(manager) { return true }
+        let _ = pump_once(mut manager)
+    }
+    false
+}
+
+priv fn longest_pump(mut manager: McpManager, rounds: u64) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let longest: u64 = 0
+    for _round in 0..rounds {
+        let begun_ns = std.sys.Clock.now()
+        manager.pump(0)
+        longest = std.num.max(longest, std.sys.Clock.now() - begun_ns)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    longest
+}
+
+test "oauth does not spend the refresh token after another process took the lock" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        tell(mut mock, "{\"expire\":true}")?
+        let .Ok(call_id) = manager.start_call(TOOL, "{}") else { assert false; return }
+        assert await_flow_lock(mut manager)
+        let store = connection_store(manager.connections[0])
+        let lock = refresh_lock_path(store)
+        std.sys.Fs.remove_tree(lock)?
+        std.sys.Fs.make_dir_all(lock)?
+        let _ = longest_pump(mut manager, 100)
+        assert seen(mock_log(mut mock)?, "tokenRequests") == 1
+        assert !has_flow_lock(manager) && std.sys.Fs.exists(lock)?
+        std.sys.Fs.remove_tree(lock)?
+        assert finish(mut manager, call_id).text == "you"
+        assert seen(mock_log(mut mock)?, "tokenRequests") == 2 && stored(folder.path()).contains("refresh-2")
+    }
+}
+
+test "oauth gives up a renewal whose lock is lost again and again" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let config = McpConfig {}
+        config.merge_text("{\"mcpServers\":{\"issues\":{\"url\":\"http://127.0.0.1:1/mcp\"}}}", "test.json", McpScope.User)
+        let store = oauth_store(folder.path(), "issues", "http://127.0.0.1:1/mcp")
+        let _ = store_change(store, [("tokens", .Some(std.json.Value.parse(OTHER_TOKENS)?))], "")?
+        let flow = renewal_flow(config.servers[0], store, OAuthChallenge {}, "access-1")
+        defer flow_release(move flow)
+        for _round in 0..100 {
+            let _ = flow_pump(mut flow, std.sys.Clock.now())
+            if flow.locks.len_linear() > 0 { std.sys.Fs.remove_tree(refresh_lock_path(store))? }
+            if flow_is_finished(flow) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert flow.outcome is .Some(FlowOutcome.Failed { message, .. }) && message == REFRESH_BUSY_MESSAGE
+    }
+}
+
+test "oauth never holds up the app while another pi uses the credential file" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        let path = std.path.join(folder.path(), CREDENTIALS_FILE)
+        let whole = stored(folder.path())
+        std.sys.Fs.make_dir_all("$path.lock")?
+        tell(mut mock, "{\"expire\":true}")?
+        let .Ok(call_id) = manager.start_call(TOOL, "{}") else { assert false; return }
+        assert longest_pump(mut manager, 60) < PUMP_LIMIT_NS
+        assert manager.poll(call_id, 0) is .Running { .. }
+        std.sys.write_text(path, whole[0..whole.len() / 2])?
+        let is_busy = try { let _ = store_peek(connection_store(manager.connections[0]))?; false } catch { problem => problem.is_busy }
+        assert is_busy
+        assert longest_pump(mut manager, 60) < PUMP_LIMIT_NS
+        std.sys.write_text(path, whole)?
+        std.sys.Fs.remove_tree("$path.lock")?
+        assert finish(mut manager, call_id).text == "you"
+        std.sys.Fs.make_dir_all("$path.lock")?
+        assert manager.start_sign_out("issues") is .Ok(_)
+        assert longest_pump(mut manager, 30) < PUMP_LIMIT_NS && manager.take_sign_in_result("issues").is_none()
+        std.sys.Fs.remove_tree("$path.lock")?
+        assert await_result(mut manager) == "signed out"
+    }
+}
+
+test "oauth hides the access token in every answer of a server" {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone } {
+        let folder = std.r#test.TempDir.with_prefix("pi-oauth")?
+        defer { std.r#test.TempDir.close(move folder) ?? () }
+        let mock = start_mock("mock-oauth.mjs", "{}")?
+        defer stop_mock_http(move mock)
+        let manager = oauth_manager(mock, folder.path(), "")?
+        defer McpManager.shutdown(move manager)
+        assert sign_in(mut manager, mut mock, "{}")? == "signed in"
+        for kind in ["status", "error", "failure", "result"] {
+            tell(mut mock, "{\"echo\":\"$kind\"}")?
+            let text = "${run(mut manager, TOOL, "{}").text}\n${shown(mut manager)}"
+            assert text.contains("token [hidden] was seen as Bearer%20[hidden]")
+            assert !holds_secret(text)
+        }
+    }
+}
+
+test "secrets are hidden as they are and percent-encoded" {
+    for text in ["a+b/c=", "a%2Bb%2Fc%3D", "a%2bb%2fc%3d"] { assert hide_secrets("<$text>", ["a+b/c="]) == "<[hidden]>" }
+    assert hide_secrets("x y-long", ["x y", "x y-long", ""]) == "[hidden]"
+    assert hide_secrets("x+y x%20y", ["x y"]) == "[hidden] [hidden]"
+    assert authorization_secret("X-A: 1\r\nauthorization: Bearer t1\r\n") == "t1" && authorization_secret("Authorization: raw\r\n") == "raw"
+    assert authorization_secret("X-A: 1\r\n") == ""
+}
+
+test "oauth opens only web addresses" {
+    for address in ["file:///x", "javascript:alert(1)", "vscode://x/y", "ftp://h/x"] {
+        let message = try { authorization_address(address, [])? } catch { OAuthProblem { message, .. } => message }
+        assert message == "Invalid authorization endpoint"
+    }
+}
+
+test "oauth survives any lifetime of a token" {
+    provide { std.sys.Clock.Live } {
+        for lifetime in ["1e300", "-1e300", "\"NaN\"", "\"inf\"", "9223372036854775807"] {
+            let body = std.json.Value.parse("{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":$lifetime}")?
+            let changes = try { token_changes(parse_tokens(body, "", "")?) } catch { OAuthProblem { .. } => [] }
+            assert changes.is_empty() || changes.len() == 2
+        }
+    }
+}
+
+test "oauth stores tokens in pi's order and notation" {
+    let first = std.json.Value.parse("{\"refresh_token\":\"r1\",\"expires_in\":\"3600\",\"token_type\":\"Bearer\",\"access_token\":\"a1\"}")?
+    let second = std.json.Value.parse("{\"access_token\":\"a2\",\"token_type\":\"Bearer\",\"expires_in\":1.5,\"refresh_token\":\"r2\"}")?
+    let texts = try { [parse_tokens(first, "", "")?.encode(), parse_tokens(second, "s", "r1")?.encode()] } catch { OAuthProblem { .. } => ["", ""] }
+    assert texts[0] == r#"{"access_token":"a1","token_type":"Bearer","expires_in":3600,"refresh_token":"r1"}"#
+    assert texts[1] == r#"{"refresh_token":"r2","access_token":"a2","token_type":"Bearer","expires_in":1.5,"scope":"s"}"#
+}

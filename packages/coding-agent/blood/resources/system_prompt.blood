@@ -1,35 +1,188 @@
 namespace pi_agent_resources
 
-pub fn build_system_prompt(
-    base_prompt: str,
-    resources: Resources,
-    skill_reader: Option<SkillReader>,
-    cwd: str,
-) -> str {
-    let prompt = if resources.system_prompt is .Some(custom) { custom.clone() } else { base_prompt.clone() }
-    if prompt.len() > 0 {
-        prompt.push("\n\n")
-    }
-    prompt.push(build_prompt_sections(resources, skill_reader, cwd))
-    prompt
+priv const PREAMBLE: str = "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code."
+
+/// A tool that the request offers.
+pub struct PromptTool {
+    pub name: str
+    pub snippet: str = ""
+    pub guidelines: Vec<str> = Vec.new<str>()
 }
 
-pub fn build_prompt_sections(resources: Resources, skill_reader: Option<SkillReader>, cwd: str) -> str {
-    let prompt = ""
-    if resources.append_system_prompt is .Some(addendum) {
-        push_section(mut prompt, "addendum", addendum)
+pub struct PromptModel {
+    pub id: str
+    pub name: str
+    pub provider: str
+}
+
+/// Where pi's own documentation lies.
+pub struct PromptDocs {
+    pub readme: str
+    pub docs: str
+    pub examples: str
+}
+
+pub struct PromptOptions {
+    pub tools: Vec<PromptTool> = Vec.new<PromptTool>()
+    pub docs: Option<PromptDocs> = Option.None
+    pub model: Option<PromptModel> = Option.None
+    pub cwd: str = ""
+    /// Contents that extensions gave to sections, by name. They replace a section of that name or come last.
+    pub added: Vec<(str, str)> = Vec.new<(str, str)>()
+}
+
+/// A part of the system prompt that can be replaced on its own. `text` holds its tags.
+@derive(Eq)
+pub struct PromptSection {
+    pub name: str
+    pub text: str
+}
+
+/// What pi says about a tool that comes with it. Nothing for any other tool.
+pub fn built_in_prompt_tool(name: str) -> PromptTool {
+    let (snippet, guidelines): (str, Vec<str>) = match name {
+        "read" => ("Read file contents", ["Use $name to examine files instead of cat or sed."]),
+        "bash" => ("Execute bash commands (ls, grep, find, etc.)", ["You can inspect PI_* environment variables for current model and session details."]),
+        "powershell" => ("Execute PowerShell commands", ["You can inspect PI_* environment variables for current model and session details."]),
+        "edit" => ("Make precise file edits with exact text replacement, including multiple disjoint edits in one call", [
+            "Use $name for targeted changes. Batch changes to one file in a single call.",
+            "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+        ]),
+        "write" => ("Create or overwrite files", ["Use $name only for new files or complete rewrites."]),
+        "grep" => ("Search file contents for patterns (respects .gitignore)", []),
+        "find" => ("Find files by glob pattern (respects .gitignore)", []),
+        "ls" => ("List directory contents", []),
+        _ => ("", []),
     }
-    if resources.context_files.len() > 0 {
-        push_section(mut prompt, "project_context", format_context_section(resources.context_files))
+    PromptTool { name: name.clone(), snippet, guidelines }
+}
+
+/// The folders of pi's documentation in `package_dir`, when all of them exist.
+pub fn find_prompt_docs(package_dir: str, home_dir: str) -> Option<PromptDocs> needs { std.sys.Fs } {
+    if package_dir.is_empty() { return Option.None }
+    let root = absolute_path(package_dir, canonical_path("."), home_dir)
+    let docs = PromptDocs { readme: std.path.join(root, "README.md"), docs: std.path.join(root, "docs"), examples: std.path.join(root, "examples") }
+    if path_kind(docs.readme) is .File && path_kind(docs.docs) is .Directory && path_kind(docs.examples) is .Directory { Option.Some(docs) } else { Option.None }
+}
+
+priv fn one_line(text: str) -> str {
+    let line = ""
+    let is_gap = false
+    for scalar in text.chars() {
+        if is_unicode_space(scalar) {
+            is_gap = !line.is_empty()
+            continue
+        }
+        if is_gap { line.push(" ") }
+        is_gap = false
+        std.text.push_char(mut line, scalar)
     }
-    if skill_reader is .Some(reader) {
-        let skills = format_skills_section(resources.skills, reader)
-        if skills.len() > 0 {
-            push_section(mut prompt, "skills", skills)
+    line
+}
+
+priv fn tool_named(tools: view Vec<PromptTool>, name: str) -> Option<str> {
+    for index in 0..tools.len() {
+        if tools[index].name == name { return Option.Some(tools[index].name.clone()) }
+    }
+    Option.None
+}
+
+priv fn format_tools(tools: view Vec<PromptTool>) -> str {
+    let lines: Vec<str> = []
+    for index in 0..tools.len() {
+        let snippet = one_line(tools[index].snippet)
+        if !snippet.is_empty() { lines.push("- ${tools[index].name}: $snippet") }
+    }
+    let list = if lines.is_empty() { "(none)" } else { std.text.join(lines, "\n") }
+    "$list\n\nAdditional tools may be available."
+}
+
+priv fn add_rule(mut rules: Vec<str>, text: str) {
+    let rule = trim_unicode(text)
+    if !rule.is_empty() && !rules.contains(rule) { rules.push(rule) }
+}
+
+priv fn format_rules(tools: view Vec<PromptTool>) -> str {
+    let rules: Vec<str> = []
+    let has_search = tool_named(tools, "grep").is_some() || tool_named(tools, "find").is_some() || tool_named(tools, "ls").is_some()
+    if !has_search {
+        let shell = tool_named(tools, "bash")
+        let power_shell = tool_named(tools, "powershell").is_some()
+        if shell is .Some(name) {
+            add_rule(mut rules, if power_shell { "Use $name or PowerShell for file operations like listing, searching, and finding files" } else { "Use $name for file operations like ls, rg, find" })
+        } else if power_shell {
+            add_rule(mut rules, "Use PowerShell for file operations like listing, searching, and finding files")
         }
     }
-    push_section(mut prompt, "cwd", cwd.replace("\\", "/"))
-    prompt
+    for index in 0..tools.len() {
+        for guideline in tools[index].guidelines { add_rule(mut rules, guideline) }
+    }
+    add_rule(mut rules, "Be concise in your responses")
+    add_rule(mut rules, "Show file paths clearly when working with files")
+    std.text.join(["- $rule" for rule in rules], "\n")
+}
+
+priv fn format_docs(docs: view PromptDocs) -> str {
+    "Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):
+- Main documentation: ${docs.readme}
+- Additional docs: ${docs.docs}
+- Examples: ${docs.examples} (extensions, custom tools, SDK)
+- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory
+- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)
+- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references."
+}
+
+priv fn format_model(model: view PromptModel) -> str {
+    let details = if model.name == model.id { "provider: ${model.provider}" } else { "id: ${model.id}, provider: ${model.provider}" }
+    "You are powered by the model ${model.name} ($details)."
+}
+
+priv fn push_section(mut sections: Vec<PromptSection>, name: str, content: str) {
+    sections.push(PromptSection { name: name.clone(), text: "<$name>\n$content\n</$name>" })
+}
+
+/// The parts of the system prompt in pi's order.
+pub fn build_prompt_sections(resources: view Resources, options: view PromptOptions) -> Vec<PromptSection> {
+    let custom = resources.system_prompt.clone() ?? ""
+    let sections: Vec<PromptSection> = [PromptSection { name: "preamble", text: if custom.is_empty() { PREAMBLE.clone() } else { custom.clone() } }]
+    if custom.is_empty() {
+        push_section(mut sections, "tools", format_tools(options.tools))
+        push_section(mut sections, "rules", format_rules(options.tools))
+        if options.docs is .Some(docs) { push_section(mut sections, "docs", format_docs(docs)) }
+    }
+    if resources.append_system_prompt is .Some(addendum) && !addendum.is_empty() { push_section(mut sections, "addendum", addendum) }
+    if !resources.context_files.is_empty() { push_section(mut sections, "project_context", format_context_section(resources.context_files)) }
+    let reader: Option<SkillReader> = if tool_named(options.tools, "read") is .Some(name) {
+        Option.Some(SkillReader.Read { name })
+    } else if tool_named(options.tools, "bash") is .Some(name) {
+        Option.Some(SkillReader.Bash { name })
+    } else {
+        Option.None
+    }
+    if reader is .Some(found) {
+        let skills = format_skills_section(resources.skills, found)
+        if !skills.is_empty() { push_section(mut sections, "skills", skills) }
+    }
+    if options.model is .Some(model) { push_section(mut sections, "model", format_model(model)) }
+    push_section(mut sections, "cwd", options.cwd.replace("\\", "/"))
+    for (name, content) in options.added {
+        if content.is_empty() { continue }
+        let place = sections.find_index({ section => section.name == name })
+        push_section(mut sections, name, content)
+        if place is .Some(index) {
+            if sections.try_pop() is .Some(section) { sections[index] = section }
+        }
+    }
+    sections
+}
+
+/// The whole system prompt.
+pub fn join_prompt_sections(sections: view Vec<PromptSection>) -> str {
+    let texts: Vec<str> = []
+    for index in 0..sections.len() {
+        if !sections[index].text.is_empty() { texts.push(sections[index].text.clone()) }
+    }
+    std.text.join(texts, "\n\n")
 }
 
 pub fn format_context_section(files: Vec<ContextFile>) -> str {
@@ -42,13 +195,4 @@ pub fn format_context_section(files: Vec<ContextFile>) -> str {
         section.push("\n</project_instructions>")
     }
     section
-}
-
-priv fn push_section(mut prompt: str, name: str, content: str) {
-    if prompt.len() > 0 {
-        prompt.push("\n\n")
-    }
-    prompt.push("<${name}>\n")
-    prompt.push(content)
-    prompt.push("\n</${name}>")
 }

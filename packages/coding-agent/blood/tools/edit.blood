@@ -1,0 +1,91 @@
+namespace pi_agent_tools
+
+priv const EDIT_BYTES_MAX: u64 = 1_073_741_824
+priv const BYTE_ORDER_MARK_TEXT: str = "\u{feff}"
+
+pub struct EditRequest {
+    pub path: str
+    pub edits: Vec<TextEdit>
+}
+
+/// A file after its edits.
+priv struct EditedText {
+    text: str
+    diff: EditDiff
+}
+
+priv fn edits_of(input: view std.json.Value) -> Vec<TextEdit> {
+    let .Some(edits) = input.get_view("edits") else { return [] }
+    [TextEdit { old_text: text_of(edit, "oldText"), new_text: text_of(edit, "newText") } for edit in list_items(edits)]
+}
+
+/// Applies edits to the text of a file, with every line end and the byte order mark kept.
+priv fn edited_text(raw: str, edits: Vec<TextEdit>, shown: str) -> EditedText fails { ToolFailure } {
+    let mark: str = if raw.starts_with(BYTE_ORDER_MARK_TEXT) { BYTE_ORDER_MARK_TEXT.clone() } else { "" }
+    let content = raw[mark.len()..].clone()
+    let plain = line_feeds_only(content)
+    let wanted = [TextEdit { old_text: line_feeds_only(edit.old_text), new_text: line_feeds_only(edit.new_text) } for edit in edits]
+    let replacements = match_edits(plain, wanted, shown)?
+    let changed = replaced_range(plain, replacements, 0, plain.len())
+    if changed == plain {
+        fail edit_failure(if edits.len() == 1 {
+            "No changes made to $shown. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+        } else {
+            "No changes made to $shown. The replacements produced identical content."
+        })
+    }
+    let diff = edit_diff(shown, plain, changed, replacements)
+    EditedText { text: "$mark${if content == plain { changed } else { replaced_original(content, replacements) }}", diff }
+}
+
+priv fn edit_access_failure(shown: str, kind: std.sys.IoKind) -> ToolFailure {
+    let text = pi_agent_search.system_error_text(kind, "access", shown)
+    edit_failure("Could not edit file: $shown. Error code: ${std.text.split(text, ":")[0]}.")
+}
+
+/// The diff that an edit would make, or why it would fail, without changing anything.
+pub fn preview_edit(request: EditRequest, workspace_root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let path = edit_target(request.path, tool_folders(workspace_root))
+    let bytes = std.sys.Fs.read_regular_bounded(path, EDIT_BYTES_MAX) catch {
+        std.sys.IoError { kind, .. } => return Result.Err(edit_access_failure(request.path, kind).message),
+    }
+    let edited = edited_text(std.bytes.Bytes.into_str_lossy(move bytes), request.edits, request.path) catch {
+        ToolFailure { message } => return Result.Err(message),
+    }
+    Result.Ok(edited.diff.diff.clone())
+}
+
+/// Replaces texts in a file as pi's `edit` does. Nothing is written when any edit fails.
+priv fn run_edit(request: EditRequest, folders: pi_agent_search.SearchFolders) -> ToolResult needs { std.sys.Fs } fails { ToolFailure } {
+    if request.edits.is_empty() { fail edit_failure("Edit tool input is invalid. edits must contain at least one replacement.") }
+    let candidates = tool_candidates(request.path, folders)?
+    check_place(candidates[0].absolute_path)?
+    let candidate = match pi_agent_search.find_existing(candidates) {
+        .Unchecked { candidate } => candidate.clone(),
+        .Found { candidate, .. } => candidate.clone(),
+        .Missing { candidate } => fail edit_access_failure(candidate.spelling, .NotFound),
+        .Failed { candidate, kind } => fail edit_access_failure(candidate.spelling, kind),
+    }
+    let shown = candidate.spelling.clone()
+    let path = candidate.absolute_path.clone()
+    match followed_kind(path) catch { std.sys.IoError { kind, .. } => fail edit_access_failure(shown, kind) } {
+        .Dir => fail system_failure(.IsDir, "read", path),
+        .Other => fail special_file_failure(path),
+        _ => {},
+    }
+    let fd = std.sys.Fs.open(path, .ReadWrite) catch { std.sys.IoError { kind, .. } => fail edit_access_failure(shown, kind) }
+    defer std.sys.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, EDIT_BYTES_MAX) catch { std.sys.IoError { kind, .. } => fail system_failure(kind, "read", path) }
+    let edited = edited_text(std.bytes.Bytes.into_str_lossy(move bytes), request.edits, shown)?
+    try {
+        std.sys.Fs.truncate(fd, 0)?
+        std.sys.Fs.write_all(fd, edited.text)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail system_failure(kind, "write", path),
+    }
+    ToolResult {
+        output: "Successfully replaced ${request.edits.len()} block(s) in $shown.",
+        diff: edited.diff.diff.clone(),
+        details_json: edit_details(edited.diff),
+    }
+}

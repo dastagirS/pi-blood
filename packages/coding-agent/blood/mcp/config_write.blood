@@ -1,0 +1,188 @@
+namespace pi_agent_mcp
+
+priv const CONFIG_FILE_MODE: u32 = 0o666
+priv const INDENT_DEFAULT: str = "  "
+priv const INDENT_BYTES_MAX: u64 = 10
+priv const PERMISSION_BITS: u32 = 0o777
+priv const TEMPORARY_NAME_BYTES: u64 = 8
+priv const SERVERS_FIELD: str = "mcpServers"
+
+priv struct ConfigWriteProblem { message: str }
+
+/// Checks one server entry as pi does when it reads or adds one. Answers what is wrong with it.
+pub fn mcp_server_problem(name: str, entry_json: str) -> Option<str> {
+    try {
+        let config = McpConfig {}
+        merge_server(mut config, name, json_document(entry_json)?, "", McpScope.User)?
+        .None
+    } catch {
+        BadEntry { message, is_whole } => .Some(if is_whole { message.clone() } else { "server \"$name\": $message" }),
+        std.json.Bad { .. } => .Some("server \"$name\" must be an object"),
+    }
+}
+
+/// Adds a server to an `mcp.json`, creating the file when it is missing. Answers whether an entry was replaced.
+pub fn add_mcp_server(path: str, name: str, entry_json: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let text = read_config_text(path)?
+        let root = parse_config_root(path, text)?
+        let servers = member_of(root, SERVERS_FIELD) ?? std.json.object().finish()
+        let replaced = member_of(servers, name).is_some()
+        let entry = std.json.Value.parse(entry_json) catch { std.json.Bad { .. } => fail ConfigWriteProblem { message: "the server entry is not valid" } }
+        write_config_root(path, text, with_member(root, SERVERS_FIELD, .Some(with_member(servers, name, .Some(entry)))))?
+        .Ok(replaced)
+    } catch {
+        ConfigWriteProblem { message } => .Err(message),
+    }
+}
+
+/// Removes a server from an `mcp.json`. Answers false when the file does not define it.
+pub fn remove_mcp_server(path: str, name: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let text = read_config_text(path)?
+        if text.is_none() { return .Ok(false) }
+        let root = parse_config_root(path, text)?
+        let servers = member_of(root, SERVERS_FIELD) ?? return .Ok(false)
+        if member_of(servers, name).is_none() { return .Ok(false) }
+        write_config_root(path, text, with_member(root, SERVERS_FIELD, .Some(with_member(servers, name, .None))))?
+        .Ok(true)
+    } catch {
+        ConfigWriteProblem { message } => .Err(message),
+    }
+}
+
+priv fn read_config_text(path: str) -> Option<str> needs { std.sys.Fs } fails { ConfigWriteProblem } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CONFIG_BYTES) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail ConfigWriteProblem { message: kind.message() }
+        },
+    }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail ConfigWriteProblem { message: "the file is not valid UTF-8" } }
+    .Some(if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text })
+}
+
+priv fn parse_config_root(path: str, text: Option<str>) -> std.json.Value fails { ConfigWriteProblem } {
+    let .Some(source) = text else { return std.json.object().finish() }
+    let root = std.json.Value.parse(source) catch {
+        error => fail ConfigWriteProblem { message: json_problem(error, source) },
+    }
+    let servers = member_of(root, SERVERS_FIELD)
+    let has_servers_shape = match servers { .Some(value) => value.is_object(), .None => true }
+    if !root.is_object() || !has_servers_shape {
+        fail ConfigWriteProblem { message: "$path: expected an object with an \"mcpServers\" object" }
+    }
+    root
+}
+
+priv fn line_indent(line: str) -> str {
+    let end: u64 = 0
+    while end < line.len() && (line.byte(end) == ' ' || line.byte(end) == '\t') { end += 1 }
+    if end == line.len() { "" } else { line[0..end].clone() }
+}
+
+priv fn config_indent(text: Option<str>) -> str {
+    for line in (text ?? "").lines() {
+        let indent = line_indent(line)
+        if !indent.is_empty() { return indent[0..std.num.min(indent.len(), INDENT_BYTES_MAX)].clone() }
+    }
+    INDENT_DEFAULT
+}
+
+priv fn indented_json(value: std.json.Value, indent: str) -> str fails { std.json.Bad } {
+    let out = ""
+    for line in std.json.format_pretty_with(value.encode(), std.json.PrettyOptions { indent: 1 })?.lines() {
+        let depth = line_indent(line).len()
+        out.push(std.text.repeat(indent, depth))
+        out.push(line[depth..])
+        out.push("\n")
+    }
+    out
+}
+
+priv fn write_config_root(path: str, text: Option<str>, root: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { ConfigWriteProblem } {
+    let encoded = indented_json(root, config_indent(text)) catch { std.json.Bad { .. } => fail ConfigWriteProblem { message: "the configuration could not be written" } }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        replace_file(path, encoded)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ConfigWriteProblem { message: kind.message() },
+        std.os.Errno { .. } => fail ConfigWriteProblem { message: "could not read random data from the system" },
+    }
+}
+
+/// Replaces a file in one step, so that a stop in between leaves the old text. A link to the file and its permissions stay.
+priv fn replace_file(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let target = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+    let mode = try { std.sys.Fs.stat(target)?.mode.to_u32() & PERMISSION_BITS } catch { std.sys.IoError { .. } => CONFIG_FILE_MODE }
+    let suffix = ""
+    std.enc.push_hex(mut suffix, std.sys.Random.bytes(TEMPORARY_NAME_BYTES)?, TEMPORARY_NAME_BYTES)
+    let temporary = "$target.$suffix.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), std.sys.OpenHow.CreateNew, mode)?
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        .Ok(())
+    } catch {
+        error => .Err(error),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let renamed: Result<(), std.sys.IoError> = if written is .Err(_) { written } else { try std.sys.Fs.rename(temporary, target) }
+    if renamed is .Err(error) {
+        std.sys.Fs.remove(temporary) ?? ()
+        fail error.clone()
+    }
+}
+
+pub struct McpProviderServer {
+    pub name: str
+    pub is_replaced: bool
+}
+
+/// Makes the global server at `url` use the login of `provider`, adding the server when it is missing.
+/// Answers nothing when a server already does.
+pub fn use_provider_login(agent_dir: str, url: str, provider: str) -> Result<Option<McpProviderServer>, str> needs { std.sys.Fs, std.sys.Random } {
+    let path = std.path.join(agent_dir, "mcp.json")
+    let servers = load_mcp_config(agent_dir, "", false).servers
+    let name = ""
+    for server in servers {
+        let McpEndpoint.Http { url: address, auth_provider, .. } = server.endpoint else { continue }
+        if without_final_slashes(address) != without_final_slashes(url) { continue }
+        if auth_provider == provider { return .Ok(.None) }
+        name = server.name.clone()
+        break
+    }
+    let is_known = !name.is_empty()
+    if !is_known { name = free_server_name(servers, provider) }
+    try {
+        let auth = with_member(std.json.object().finish(), "provider", .Some(text_value(provider)))
+        let entry = std.json.object()
+        entry.push("url", text_value(url))
+        let changed = entry.finish()
+        if is_known {
+            let root = parse_config_root(path, read_config_text(path)?)?
+            changed = member_of(member_of(root, SERVERS_FIELD) ?? std.json.Value.Null, name) ?? changed
+        }
+        let entry_json = with_member(with_member(changed, "auth", .Some(auth)), "oauth", .None).encode()
+        let is_replaced = add_mcp_server(path, name, entry_json)?
+        .Ok(.Some(McpProviderServer { name, is_replaced }))
+    } catch {
+        ConfigWriteProblem { message } => .Err(message),
+    }
+}
+
+priv fn without_final_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+priv fn free_server_name(servers: Vec<McpServerConfig>, wanted: str) -> str {
+    let taken = [mcp_namespace(server.name) for server in servers]
+    let name = wanted.clone()
+    for suffix in 1..servers.len() + 2 {
+        if !taken.contains(mcp_namespace(name)) { break }
+        name = if suffix == 1 { "$wanted-mcp" } else { "$wanted-mcp-$suffix" }
+    }
+    name
+}

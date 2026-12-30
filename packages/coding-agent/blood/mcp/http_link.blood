@@ -1,8 +1,10 @@
 namespace pi_agent_mcp
 
+priv const HTTP_USER_AGENT: str = "undici"
 priv const MAX_EXCHANGES: u64 = 64
 priv const MAX_HEAD_BYTES: u64 = 65_536
 priv const MAX_ERROR_BODY_BYTES: u64 = 8_192
+priv const MAX_FETCHED_BYTES: u64 = 1_048_576
 priv const MAX_ERROR_TEXT_BYTES: u64 = 500
 priv const MAX_INTERIM_REPLIES: u64 = 8
 priv const READ_CHUNK_BYTES: u64 = 65_536
@@ -15,10 +17,10 @@ priv const SESSION_CLOSE_NS: u64 = 1_000_000_000
 priv const TLS_HANDSHAKE_MS: u64 = 30_000
 
 @derive(Copy, Eq)
-priv enum ExchangePurpose { Request { id: u64 }, Notification, Initialized, Stream, CloseSession }
+priv enum ExchangePurpose { Request { id: u64 }, Notification, Initialized, Stream, CloseSession, Fetch { is_post: bool } }
 
 @derive(Copy, Eq)
-priv enum ExchangeStage { Waiting, Connecting, Handshaking, Sending, ReadingHead, ReadingJson, ReadingEvents, ReadingError, Finished }
+priv enum ExchangeStage { Waiting, Connecting, Handshaking, Sending, ReadingHead, ReadingJson, ReadingEvents, ReadingError, ReadingReply, Unauthorized, Finished }
 
 priv struct LinkFailure {
     message: str
@@ -34,6 +36,14 @@ priv enum LinkEvent {
     Ready,
     NotReady { failure: LinkFailure },
     Problem { text: str },
+    Fetched { reply: FetchReply },
+    FetchFailed { failure: LinkFailure },
+}
+
+priv struct FetchReply {
+    status: u64
+    location: str
+    body: std.bytes.Bytes
 }
 
 priv struct EventStream {
@@ -69,6 +79,10 @@ priv struct HttpExchange {
     start_at_ns: u64 = 0
     opened_at_ns: u64 = 0
     address_index: u64 = 0
+    token: str = ""
+    has_retried_token: bool = false
+    challenge: str = ""
+    location: str = ""
 }
 
 priv struct HttpLink {
@@ -76,6 +90,9 @@ priv struct HttpLink {
     url: http.Url
     header_lines: str
     bearer: str = ""
+    uses_tokens: bool = false
+    is_held: bool = false
+    awaits_renewal: bool = false
     addresses: Vec<str> = []
     session: str = ""
     protocol_version: str = ""
@@ -155,9 +172,14 @@ priv fn http_link_drop_request(mut link: HttpLink, id: u64) needs { std.sys.Net,
     }
 }
 
-priv fn request_head(link: HttpLink, exchange: HttpExchange) -> str fails { http.BadUrl } {
+priv fn request_head(link: HttpLink, exchange: HttpExchange) -> str fails { http.BadUrl, http.InvalidHeader } {
+    http.validate_header_value("Authorization", link.bearer)?
+    if exchange.purpose is .Fetch { is_post } {
+        return http.format_request_head(if is_post { http.Method.Post } else { http.Method.Get }, link.url, "*/*", link.header_lines, exchange.payload.len(), false)?
+    }
     let is_get = exchange.reopening || exchange.purpose is .Stream
     let headers = link.header_lines.clone()
+    if header_value(headers, "user-agent").is_empty() { headers.push("User-Agent: $HTTP_USER_AGENT\r\n") }
     if is_get {
         headers.push("Accept: text/event-stream\r\n")
         if !exchange.events.last_id.is_empty() { headers.push("Last-Event-ID: ${exchange.events.last_id}\r\n") }
@@ -175,8 +197,9 @@ priv fn request_head(link: HttpLink, exchange: HttpExchange) -> str fails { http
 
 priv fn exchange_prepare(link: HttpLink, mut exchange: HttpExchange, now_ns: u64) fails { LinkFailure } {
     let head = request_head(link, exchange) catch {
-        http.BadUrl { .. } => fail link_failure("invalid MCP server URL or headers"),
+        _ => fail link_failure("invalid MCP server URL or headers"),
     }
+    exchange.token = link.bearer.clone()
     exchange.outgoing.clear()
     exchange.outgoing.push_str(head)
     if !exchange.reopening { exchange.outgoing.push_bytes(exchange.payload) }
@@ -357,6 +380,11 @@ priv fn header_value(headers: str, name: str) -> str {
     ""
 }
 
+/// A 401, or a 403 whose challenge asks for more scope.
+priv fn needs_authorization(status: u64, challenge: str) -> bool {
+    status == 401 || (status == 403 && parse_challenge(challenge).error == INSUFFICIENT_SCOPE)
+}
+
 priv fn exchange_take_head(mut link: HttpLink, mut exchange: HttpExchange) -> bool fails { LinkFailure } {
     let end = std.bytes.find(exchange.incoming, 0, exchange.incoming.len(), b"\r\n\r\n")
     if end == exchange.incoming.len() {
@@ -378,10 +406,22 @@ priv fn exchange_take_head(mut link: HttpLink, mut exchange: HttpExchange) -> bo
     exchange.remaining = 0
     if head.framing is .Sized { len } { exchange.remaining = len }
     exchange.framing = head.framing
+    if exchange.purpose is .Fetch { .. } {
+        exchange.location = header_value(head.headers, "location")
+        exchange.stage = ExchangeStage.ReadingReply
+        return true
+    }
+    let challenge = header_value(head.headers, "www-authenticate")
+    if link.uses_tokens && !exchange.has_retried_token && !(exchange.purpose is .CloseSession) && needs_authorization(status, challenge) {
+        exchange.challenge = challenge
+        exchange.stage = ExchangeStage.Unauthorized
+        return true
+    }
     if status >= 300 {
         exchange.stage = ExchangeStage.ReadingError
         return true
     }
+    exchange.has_retried_token = false
     let session = header_value(head.headers, "mcp-session-id")
     if !session.is_empty() {
         http.validate_header_value("Mcp-Session-Id", session) catch {
@@ -524,7 +564,7 @@ priv fn status_failure(link: HttpLink, exchange: HttpExchange) -> LinkFailure {
     if status == 404 && !link.session.is_empty() {
         return LinkFailure { message: "MCP session expired", status, session_expired: true }
     }
-    let text = std.text.from_utf8_lossy(exchange.body).trim()
+    let text = hide_secrets(clean_text(std.text.from_utf8_lossy(exchange.body)), [exchange.token.clone(), link.bearer.clone(), authorization_secret(link.header_lines)]).trim()
     let kept = text.floor_char_boundary(std.num.min(text.len(), MAX_ERROR_TEXT_BYTES))
     let detail = if kept == 0 { "" } else { ": ${text[0..kept]}" }
     LinkFailure { message: "MCP HTTP request failed with status $status$detail", status, transient: is_transient_status(status) }
@@ -542,9 +582,9 @@ priv fn exchange_advance(mut link: HttpLink, mut exchange: HttpExchange, now_ns:
         fail network_failure("no response within ${HEAD_TIMEOUT_NS / NANOS_PER_MILLI}ms")
     }
     match exchange.stage {
-        ExchangeStage.Finished => false,
+        ExchangeStage.Finished | ExchangeStage.Unauthorized => false,
         ExchangeStage.Waiting => {
-            if now_ns < exchange.start_at_ns { return false }
+            if link.is_held || now_ns < exchange.start_at_ns { return false }
             exchange_connect(mut link, mut exchange, now_ns)?
             true
         },
@@ -575,6 +615,10 @@ priv fn exchange_receive(mut link: HttpLink, mut exchange: HttpExchange, mut out
         return progressed
     }
     if exchange.stage is .Finished { return true }
+    if exchange.stage is .Unauthorized {
+        exchange_disconnect(mut exchange)
+        return true
+    }
     if exchange.stage is .ReadingEvents {
         let buffered = std.mem.replace(mut exchange.events.lines.pending, std.bytes.Bytes.new())
         decode_body(mut exchange, mut buffered, std.u64.MAX)?
@@ -597,7 +641,14 @@ priv fn exchange_receive(mut link: HttpLink, mut exchange: HttpExchange, mut out
         return progressed
     }
     if decoded is .Err(error) { fail error.clone() }
+    if exchange.stage is .ReadingReply && exchange.body.len() > MAX_FETCHED_BYTES { fail link_failure("the response is too large") }
     if body_complete(exchange) || (ended && exchange.framing is .UntilClose) {
+        if exchange.stage is .ReadingReply {
+            let body = std.mem.replace(mut exchange.body, std.bytes.Bytes.new())
+            out.push(LinkEvent.Fetched { reply: FetchReply { status: exchange.status, location: exchange.location.clone(), body } })
+            exchange.stage = ExchangeStage.Finished
+            return true
+        }
         read_json_body(mut exchange, mut out)?
         return true
     }
@@ -605,7 +656,7 @@ priv fn exchange_receive(mut link: HttpLink, mut exchange: HttpExchange, mut out
     progressed
 }
 
-priv fn exchange_failed(mut link: HttpLink, mut exchange: HttpExchange, failure: LinkFailure, now_ns: u64, mut out: Vec<LinkEvent>) needs { std.sys.Net, http.Tls } {
+priv fn exchange_failed(mut exchange: HttpExchange, failure: LinkFailure, now_ns: u64, mut out: Vec<LinkEvent>) needs { std.sys.Net, http.Tls } {
     exchange_disconnect(mut exchange)
     let streaming = exchange.stage is .ReadingEvents || exchange.reopening || (exchange.purpose is .Stream && exchange.attempts > 0)
     let resumable = exchange.purpose is .Stream || (exchange.purpose is .Request { .. } && !exchange.events.last_id.is_empty())
@@ -624,6 +675,7 @@ priv fn exchange_failed(mut link: HttpLink, mut exchange: HttpExchange, failure:
         ExchangePurpose.Request { id } => out.push(LinkEvent.RequestFailed { id, failure: failure.clone() }),
         ExchangePurpose.Initialized => out.push(LinkEvent.NotReady { failure: failure.clone() }),
         ExchangePurpose.Stream => if exchange.status != 405 { out.push(LinkEvent.Problem { text: "server event stream: ${failure.message}" }) },
+        ExchangePurpose.Fetch { .. } => out.push(LinkEvent.FetchFailed { failure: failure.clone() }),
         ExchangePurpose.Notification | ExchangePurpose.CloseSession => {},
     }
 }
@@ -639,7 +691,7 @@ priv fn http_link_pump(mut link: HttpLink, now_ns: u64, mut out: Vec<LinkEvent>)
                 exchange_advance(mut link, mut exchange, now_ns, mut out)?
             } catch {
                 failure => {
-                    exchange_failed(mut link, mut exchange, failure, now_ns, mut out)
+                    exchange_failed(mut exchange, failure, now_ns, mut out)
                     true
                 },
             }
@@ -660,6 +712,7 @@ priv fn http_link_pump(mut link: HttpLink, now_ns: u64, mut out: Vec<LinkEvent>)
 priv fn http_link_close_step(mut link: HttpLink, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup } {
     if !link.closing {
         link.closing = true
+        link.is_held = false
         link.close_deadline_ns = now_ns + link.close_limit_ns
         let dropped = std.mem.replace(mut link.exchanges, Vec.new_linear())
         Vec.drain_with(move dropped) { move exchange => exchange_release(move exchange) }
@@ -674,4 +727,49 @@ priv fn http_link_close_step(mut link: HttpLink, now_ns: u64) -> bool needs { st
 priv fn http_link_release(move link: HttpLink) needs { std.sys.Net, http.Tls } {
     let HttpLink { exchanges, .. } = move link
     Vec.drain_with(move exchanges) { move exchange => exchange_release(move exchange) }
+}
+
+priv fn http_link_wants_token(link: HttpLink, now_ns: u64) -> bool {
+    for i in 0..link.exchanges.len_linear() {
+        if link.exchanges[i].stage is .Waiting && now_ns >= link.exchanges[i].start_at_ns { return true }
+    }
+    false
+}
+
+/// Whether any part of a request has left this machine.
+priv fn http_link_has_sent(link: HttpLink) -> bool {
+    if link.exchanges.len_linear() == 0 { return true }
+    for i in 0..link.exchanges.len_linear() {
+        let is_before = match link.exchanges[i].stage {
+            ExchangeStage.Waiting | ExchangeStage.Connecting | ExchangeStage.Handshaking | ExchangeStage.Sending => true,
+            _ => false,
+        }
+        if !is_before || link.exchanges[i].sent > 0 { return true }
+    }
+    false
+}
+
+priv fn first_unauthorized(link: HttpLink) -> Option<u64> {
+    for i in 0..link.exchanges.len_linear() {
+        if link.exchanges[i].stage is .Unauthorized { return .Some(i) }
+    }
+    .None
+}
+
+/// Sends the requests that the server rejected once more, with the bearer the link has now.
+priv fn http_link_retry_rejected(mut link: HttpLink) {
+    for i in 0..link.exchanges.len_linear() {
+        if !(link.exchanges[i].stage is .Unauthorized) { continue }
+        link.exchanges[i].has_retried_token = true
+        link.exchanges[i].stage = ExchangeStage.Waiting
+    }
+}
+
+/// Ends the requests that wait for a token.
+priv fn http_link_fail_held(mut link: HttpLink, failure: LinkFailure, now_ns: u64, mut out: Vec<LinkEvent>) needs { std.sys.Net, http.Tls } {
+    for i in 0..link.exchanges.len_linear() {
+        let is_held = link.exchanges[i].stage is .Waiting && now_ns >= link.exchanges[i].start_at_ns
+        if !is_held && !(link.exchanges[i].stage is .Unauthorized) { continue }
+        exchange_failed(mut link.exchanges[i], failure, now_ns, mut out)
+    }
 }

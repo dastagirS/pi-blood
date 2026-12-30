@@ -108,7 +108,28 @@ priv struct BedrockErrorReport {
 }
 
 /// Stream an Amazon Bedrock ConverseStream response using bearer-token or AWS SigV4 authentication.
+/// The request is sent once more without strict tools when Claude refuses them.
 pub fn bedrock_stream(
+    config: view ProviderConfig,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let sends_strict = has_preferred_strict(request, strict_support(config, .BedrockConverseStream))
+    let result = bedrock_send(config, request, cancel, on_event)
+    result.refused_strict = result.refused_strict && sends_strict
+    if result.refused_strict && !is_stopped(cancel) {
+        let plain = request.clone()
+        plain.avoids_strict = true
+        result = bedrock_send(config, plain, cancel, on_event)
+        result.refused_strict = true
+    }
+    if result.attempts > 0 { report_failure(result, on_event) }
+    result
+}
+
+/// Sends a request. A failure before the first attempt is reported here, any other by the caller.
+priv fn bedrock_send(
     config: view ProviderConfig,
     request: ProviderRequest,
     cancel: Option<std.tasks.CancelToken>,
@@ -147,7 +168,7 @@ pub fn bedrock_stream(
             return bedrock_failure_result(message, on_event)
         },
     }
-    let result: ProviderStreamResult = stream_attempts(base_request, ResendPolicy {}, cancel) {
+    stream_attempts(base_request, ResendPolicy {}, cancel) {
         bedrock_run_attempt(
             base_request,
             new_reply(config, request, ""),
@@ -157,8 +178,6 @@ pub fn bedrock_stream(
             on_event,
         )
     }
-    report_failure(result, on_event)
-    result
 }
 
 /// Alias for [[bedrock_stream]] named after the Amazon Bedrock ConverseStream API.
@@ -1002,13 +1021,13 @@ priv fn bedrock_write_messages(
     w.end_array()
 }
 
-priv fn bedrock_write_tools(mut w: std.json.Writer, request: view ProviderRequest) fails { std.json.Bad } {
+priv fn bedrock_write_tools(mut w: std.json.Writer, request: view ProviderRequest, support: Option<StrictRules>) fails { std.json.Bad } {
     w.key("toolConfig")
     w.begin_object()
     w.key("tools")
     w.begin_array()
     for tool in request.tools {
-        let parameters: str = bedrock_valid_json_object(tool.parameters_json)
+        let strict = strict_parameters(tool, support, request.avoids_strict)
         w.begin_object()
         w.key("toolSpec")
         w.begin_object()
@@ -1016,8 +1035,9 @@ priv fn bedrock_write_tools(mut w: std.json.Writer, request: view ProviderReques
         w.field_str("description", tool.description)
         w.key("inputSchema")
         w.begin_object()
-        w.field_raw("json", parameters)?
+        w.field_raw("json", strict ?? bedrock_valid_json_object(tool.parameters_json))?
         w.end_object()
+        if strict.is_some() { w.field_bool("strict", true) }
         w.end_object()
         w.end_object()
     }
@@ -1057,7 +1077,7 @@ priv fn bedrock_encode_request(
     bedrock_write_system(mut w, request)
     bedrock_write_messages(mut w, config, request, plan)?
     if request.tools.len() > 0u64 {
-        bedrock_write_tools(mut w, request)?
+        bedrock_write_tools(mut w, request, strict_support(config, .BedrockConverseStream))?
     }
     bedrock_write_inference(mut w, plan.max_tokens, request)
     bedrock_write_thinking(mut w, plan)
@@ -1345,6 +1365,7 @@ priv fn bedrock_handle_event(
         match cursor.opt_str("stopReason")? {
             Option.Some(reason) => match bedrock_map_stop_reason(reason) {
                 Option.Some(mapped) => {
+                    state.reply.raw_stop_reason = reason.clone()
                     state.stop_reason = mapped
                     state.has_stop_reason = true
                 },
@@ -1371,6 +1392,8 @@ priv fn bedrock_handle_event(
                         cache_read_tokens,
                         cache_write_tokens,
                         cost_usd: bedrock_cost_usd(input_tokens, output_tokens, input_cost_per_million, output_cost_per_million),
+                        cost_parts: cost_parts_of(input_tokens, output_tokens, 0, 0, input_cost_per_million, output_cost_per_million),
+                        is_total_from_provider: Option.Some(false),
                     }
                 },
                 std.json.Kind.Null => (),
@@ -2097,7 +2120,9 @@ priv fn bedrock_run_attempt(
                 let name: str = bedrock_known_exception_name(exception_type)
                 let message: str = bedrock_format_http_error(status_code, text, name)
                 let retryable: bool = is_retryable_error(message)
-                return bedrock_error_attempt(message, retryable, status_code)
+                let refused: ProviderAttempt = bedrock_error_attempt(message, retryable, status_code)
+                refused.result.refused_strict = name == "ValidationException" && refuses_strict_tools(bedrock_parse_error_message(text) ?? text)
+                return refused
             },
         }
     }

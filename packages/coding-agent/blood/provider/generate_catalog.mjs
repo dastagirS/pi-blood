@@ -26,6 +26,8 @@ const compatNames = [
 	"promptCacheKeyMode",
 	"supportsLongCacheRetention",
 	"supportsFinishReason",
+	"supportsStrictMode",
+	"supportsStrictTools",
 ];
 
 const providerProfiles = [

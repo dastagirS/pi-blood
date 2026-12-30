@@ -1,0 +1,123 @@
+namespace pi_coding_agent
+
+/// The package a loaded resource comes from.
+@derive(Eq)
+priv struct ResourcePackage {
+    source: str
+    folder: str
+}
+
+pub struct PackagesFeature {
+    priv sources: Map<str, ResourcePackage> = Map.new<str, ResourcePackage>()
+    pub global_npm: Map<str, str> = Map.new<str, str>()
+    priv warnings: Vec<str> = Vec.new<str>()
+}
+
+priv fn CodingApp.package_manager(app: view CodingApp) -> pi_agent_packages.PackageManager needs { std.sys.Fs, std.sys.Env } {
+    let settings: view pi_agent_settings.Settings = app.settings_feature.settings
+    pi_agent_packages.PackageManager {
+        places: pi_agent_packages.PackagePlaces {
+            agent_dir: pi_provider.auth_dir(),
+            workspace: resolved_path(app.config.workspace_root),
+            home: std.sys.Env.var("HOME") ?? "",
+            is_trusted: app.resources_feature.project_trusted,
+            user: pi_agent_packages.read_scope(settings, .Global),
+            project: pi_agent_packages.read_scope(settings, .Project),
+            global_npm: app.packages_feature.global_npm.clone(),
+        },
+        npm_command: pi_agent_packages.read_npm_command(settings),
+        output: .Caller,
+        is_offline: is_offline(),
+    }
+}
+
+/// Whether a package of the settings has to be installed. Looks for old global installs when one seems missing.
+priv fn CodingApp.lacks_packages(mut app: CodingApp, mut manager: pi_agent_packages.PackageManager) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !manager.has_missing() { return false }
+    manager.find_global_npm()
+    app.packages_feature.global_npm = manager.places.global_npm.clone()
+    manager.has_missing()
+}
+
+/// Installs missing packages before the screen opens and says so on standard error.
+pub fn CodingApp.install_packages_at_start(mut app: CodingApp, mode: AppMode) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Poll } {
+    let manager = app.package_manager()
+    let recovered = try manager.recover()
+    if recovered is .Err(problem) { app.packages_feature.warnings.push(problem.message.clone()) }
+    if !app.lacks_packages(mut manager) { return }
+    let failures = manager.install_missing({ step =>
+        if step is .Start { message } && mode == .Interactive { cli_note(message, .Dim) }
+        if step is .Output { text } && mode != .Interactive { std.sys.Stdio.write_err_bytes(text) catch { std.sys.IoError { .. } => () } }
+        app.check_signals()
+        !app.exit_requested
+    })
+    for failure in failures {
+        if mode == .Interactive { app.packages_feature.warnings.push(install_warning(failure)) } else { cli_note("Warning: ${install_warning(failure)}", .Warning) }
+    }
+}
+
+/// Installs missing packages while the screen is open. Escape stops it.
+pub fn CodingApp.install_packages_now(mut app: CodingApp) needs { std.sys.Tty, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let manager = app.package_manager()
+    if manager.is_offline || app.busy || !app.lacks_packages(mut manager) { return }
+    app.begin_busy("Installing packages", pi_tui.runtime_now_ms())
+    let failures = manager.install_missing({ step =>
+        if step is .Start { message } { app.set_activity(message, pi_tui.runtime_now_ms()) }
+        app.busy_tick(0)
+    })
+    app.end_busy(pi_tui.runtime_now_ms())
+    for failure in failures { app.packages_feature.warnings.push(install_warning(failure)) }
+    app.show_package_warnings()
+}
+
+pub fn CodingApp.show_package_warnings(mut app: CodingApp) {
+    for warning in std.mem.replace(mut app.packages_feature.warnings, Vec.new<str>()) { app.ui.add_warning_message(warning) }
+}
+
+/// The skills, prompts and themes of installed packages that are switched on.
+pub fn CodingApp.package_files(mut app: CodingApp) -> Vec<pi_agent_resources.PackageFile> needs { std.sys.Fs, std.sys.Env } {
+    let files = Vec.new<pi_agent_resources.PackageFile>()
+    app.packages_feature.sources = Map.new<str, ResourcePackage>()
+    for resource in app.package_manager().places.resolve([.Skills, .Prompts, .Themes], false).resources {
+        if !resource.is_enabled { continue }
+        files.push(pi_agent_resources.PackageFile {
+            path: resource.path.clone(),
+            kind: match resource.kind { .Prompts => .PromptTemplate, .Themes => .Theme, _ => .Skill },
+            origin: if resource.is_project { .Project } else { .User },
+        })
+        app.packages_feature.sources.insert(resource.path.clone(), ResourcePackage { source: resource.source.clone(), folder: resource.base_dir.clone() })
+    }
+    files
+}
+
+/// How pi names the package of a resource in a list of commands, such as `:npm:foo`, by path.
+pub fn CodingApp.package_tags(app: view CodingApp) -> Map<str, str> {
+    let tags = Map.new<str, str>()
+    for path in app.packages_feature.sources.keys_view() {
+        let source = if app.packages_feature.sources.lookup(path) is .Some(package) { package.source.trim() } else { "" }
+        match pi_agent_packages.parse_source(source) {
+            .Npm(_) => tags.insert(path.clone(), ":$source"),
+            .Git(git) => tags.insert(path.clone(), ":git:${git.host}/${git.path}${if git.reference.is_empty() { "" } else { "@${git.reference}" }}"),
+            .Local(_) => (),
+        }
+    }
+    tags
+}
+
+/// A resource in a list at the start. pi lists those of npm and git packages below their package.
+priv fn listed_file(path: str, label: str, origin: pi_agent_resources.ResourceOrigin, source: str, folder: str) -> ListedResource {
+    let is_listed_below = source.starts_with("npm:") || source.starts_with("git:")
+    ListedResource {
+        path: path.clone(),
+        label: if is_listed_below && label.is_empty() { std.path.relative(folder, path) } else { label.clone() },
+        origin,
+        package_source: if is_listed_below { source.clone() } else { "" },
+    }
+}
+
+pub fn CodingApp.listed_resource(app: view CodingApp, path: str, label: str, origin: pi_agent_resources.ResourceOrigin) -> ListedResource {
+    let package = app.packages_feature.sources.lookup(path) ?? ResourcePackage { source: "", folder: "" }
+    let listed = listed_file(path, label, origin, package.source, package.folder)
+    if listed.label.is_empty() { listed.label = home_relative(path, app.chrome_feature.home) }
+    listed
+}

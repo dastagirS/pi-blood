@@ -1,0 +1,158 @@
+namespace pi_agent_login
+
+priv const DEVICE_TIMED_OUT: str = "Device flow timed out"
+priv const DEVICE_TIMED_OUT_SLOWED: str = "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again."
+priv const CODE_MISSING: str = "Missing authorization code"
+
+/// `text` with the error code of the server behind it, if it is a known one. Other server text is left out, because it can hold secrets.
+priv fn with_code(text: str, code: str) -> str {
+    let known = public_oauth_error(code)
+    if known.is_empty() { text.clone() } else { "$text: $known" }
+}
+
+priv fn code_or_status(status: u16, code: str) -> str {
+    let known = public_oauth_error(code)
+    if known.is_empty() { "$status" } else { known }
+}
+
+/// Why a device login could not start, in pi's words.
+priv fn device_start_error(account: Account, status: u16, code: str) -> LoginError {
+    if account == Account.Codex && status == 404 {
+        return login_error(LoginErrorKind.Unsupported, "OpenAI Codex device code login is not enabled for this server. Use browser login or verify the server URL.")
+    }
+    let text = match account {
+        Account.Codex => "OpenAI Codex device code request failed with status $status",
+        Account.Kimi => "Kimi Code device authorization failed with status $status",
+        Account.Meta => with_code("Meta device authorization failed with status $status", code),
+        Account.Radius => "Radius OAuth device authorization failed: ${code_or_status(status, code)}",
+        Account.Xai => with_code("xAI OAuth device authorization failed (HTTP $status)", code),
+        _ => return rejected_error("Starting the ${account_label(account)} sign-in", status, code),
+    }
+    login_error(LoginErrorKind.Rejected, text)
+}
+
+/// What is wrong with a device code that the server sent, in pi's words.
+priv fn device_code_error(account: Account, body: str, status: u16) -> LoginError {
+    let has_page = !json_text_or_empty(body, "verification_uri").is_empty()
+    let lacks_field = json_text_or_empty(body, "device_code").is_empty() || json_text_or_empty(body, "user_code").is_empty() || json_number(body, "expires_in").is_none()
+    let text = match account {
+        Account.Codex => "Invalid OpenAI Codex device code response",
+        Account.Kimi => "Invalid Kimi Code device authorization response",
+        Account.Meta => "Invalid Meta device authorization response",
+        Account.Copilot => if has_page && !lacks_field { "Untrusted verification_uri in device code response" } else { "Invalid device code response fields" },
+        Account.Radius => if has_page && !lacks_field { "Untrusted verification_uri in Radius OAuth device authorization response" } else { "Radius OAuth device authorization response is missing required fields" },
+        Account.Xai => xai_body_problem(body, status, ["device_code", "user_code", "verification_uri"]) ?? (if lacks_field { "Invalid xAI OAuth response field: expires_in" } else { "Untrusted verification URI in xAI OAuth response" }),
+        _ => "${account_label(account)} sent an incomplete device code response",
+    }
+    login_error(LoginErrorKind.BadResponse, text)
+}
+
+priv fn is_json_text(body: str) -> bool {
+    try { let _ = std.json.Value.parse(body)?; true } catch { std.json.Bad { .. } => false }
+}
+
+/// The first text field that an answer of xAI lacks, or that it is no JSON at all.
+priv fn xai_body_problem(body: str, status: u16, fields: Vec<str>) -> Option<str> {
+    if !is_json_text(body) { return Option.Some("xAI OAuth returned invalid JSON (HTTP $status)") }
+    for field in fields {
+        if json_text_or_empty(body, field).is_empty() { return Option.Some("Invalid xAI OAuth response field: $field") }
+    }
+    Option.None
+}
+
+/// Why the server ended a device login, in pi's words.
+priv fn device_poll_error(account: Account, status: u16, code: str) -> LoginError {
+    let is_denied = code == "access_denied" || (account == Account.Xai && code == "authorization_denied")
+    let is_expired = code == "expired_token"
+    let kind = if is_denied { LoginErrorKind.Denied } else if is_expired { LoginErrorKind.Expired } else { LoginErrorKind.Rejected }
+    let text = match account {
+        Account.Codex => "OpenAI Codex device auth failed with status $status",
+        Account.Copilot => if code.is_empty() { "Invalid device token response" } else { with_code("Device flow failed", code) },
+        Account.Kimi => if status >= 500 {
+            "Kimi Code device token request failed with status $status"
+        } else if is_denied {
+            "Kimi Code login was denied."
+        } else if is_expired {
+            "Kimi Code device authorization expired. Please restart login."
+        } else {
+            with_code("Kimi Code device token request failed (status $status)", code)
+        },
+        Account.Meta => if is_denied {
+            "Meta login was denied."
+        } else if is_expired {
+            "Meta device authorization expired. Please restart login."
+        } else {
+            with_code("Meta device token request failed with status $status", code)
+        },
+        Account.Radius => if is_denied {
+            "Device authorization was denied."
+        } else if is_expired {
+            "Device authorization expired."
+        } else {
+            "Radius OAuth token request failed: ${code_or_status(status, code)}"
+        },
+        Account.Xai => if is_denied {
+            "xAI device authorization was denied"
+        } else if is_expired {
+            "xAI device code expired"
+        } else {
+            with_code("xAI OAuth device token polling failed (HTTP $status)", code)
+        },
+        _ => return rejected_error("The ${account_label(account)} sign-in", status, code),
+    }
+    login_error(kind, text)
+}
+
+/// Why the server gave no tokens for an authorization code, in pi's words.
+priv fn exchange_error(flow: LoginFlow, status: u16, code: str) -> LoginError {
+    let text = match flow.account {
+        Account.Anthropic => "Token exchange request failed. url=$ANTHROPIC_TOKEN_URL; redirect_uri=${flow.redirect_uri}; response_type=authorization_code; details=Error: HTTP request failed. status=$status; url=$ANTHROPIC_TOKEN_URL",
+        Account.Codex => with_code("OpenAI Codex token exchange failed ($status)", code),
+        Account.OpenAi => with_code("OpenAI OAuth token request failed ($status)", code),
+        Account.OpenRouter => with_code("OpenRouter OAuth key exchange failed (HTTP $status)", code),
+        Account.Radius => "Radius OAuth token request failed: ${code_or_status(status, code)}",
+        Account.GoogleUltra => "Google sign-in failed: $status ${public_oauth_error(code)}".trim(),
+        _ => return rejected_error("The ${account_label(flow.account)} sign-in", status, code),
+    }
+    login_error(LoginErrorKind.Rejected, text)
+}
+
+/// What is missing in the tokens of a new login, in pi's words.
+priv fn incomplete_login_error(account: Account, body: str) -> LoginError {
+    let is_json = is_json_text(body)
+    let text = match account {
+        Account.Anthropic => if is_json { return incomplete_error(account) } else { "Token exchange returned invalid JSON. url=$ANTHROPIC_TOKEN_URL" },
+        Account.Codex => "OpenAI Codex token exchange response missing fields",
+        Account.Kimi => "Kimi Code token poll response missing fields",
+        Account.OpenRouter => if is_json { "OpenRouter OAuth response carries no \"key\"" } else { "OpenRouter OAuth returned invalid JSON" },
+        Account.GoogleUltra => "Google sign-in failed: 200",
+        Account.Xai => xai_body_problem(body, 200, ["access_token", "refresh_token"]) ?? "Invalid xAI OAuth response field: expires_in",
+        Account.OpenAi => {
+            let field = "expires_in"
+            for name in ["scope", "refresh_token", "access_token"] {
+                if json_text_or_empty(body, name).trim().is_empty() { field = name.clone() }
+            }
+            "OpenAI OAuth token response has invalid $field"
+        },
+        _ => return incomplete_error(account),
+    }
+    login_error(LoginErrorKind.BadResponse, text)
+}
+
+/// The name of a provider in pi's texts about a refused browser sign-in.
+priv fn authorization_name(account: Account) -> str {
+    match account {
+        Account.Codex => "OpenAI",
+        _ => account_label(account),
+    }
+}
+
+/// What is wrong with pasted text when only the whole address of the browser is taken.
+priv fn paste_shape_error(account: Account, redirect_uri: str, is_address: bool) -> str {
+    if account != Account.OpenAi { return "Expected the full address from the browser's address bar" }
+    if is_address { "The pasted callback URL must start with $redirect_uri" } else { "Paste the full callback URL from the browser" }
+}
+
+priv fn paste_state_error(account: Account) -> str {
+    if account == Account.Anthropic || account == Account.OpenAi { "OAuth state mismatch" } else { "State mismatch" }
+}

@@ -1,0 +1,118 @@
+namespace pi_coding_core
+
+priv fn section(name: str, text: str) -> SectionChange { SectionChange { name: name.clone(), text: Option.Some(text.clone()) } }
+
+priv fn tool(name: str, description: str) -> DeclaredTool {
+    declared_tool(pi_provider.ProviderToolSpec { name: name.clone(), description: description.clone(), parameters_json: "{ \"type\": \"object\" }" })
+}
+
+priv fn save_new(session: view AgentSession, at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    let log = SessionLog.start("/s/a.jsonl", session, 5, "", at_ms)?
+    defer SessionLog.close(move log)
+    let _ = log.save(session, at_ms)?
+    assert log.save(session, at_ms + 1)? == 0
+}
+
+priv fn save_more(found: view FileLog, session: view AgentSession, at_ms: u64) needs { std.sys.Fs } fails { SessionError } {
+    let log = SessionLog.open(found)?
+    defer SessionLog.close(move log)
+    let _ = log.save(session, at_ms)?
+}
+
+priv fn changed(state: view SystemState, sections: Vec<SectionChange>, tools: Vec<DeclaredTool>, at_ms: u64) -> SystemEntry {
+    let entry = state.change_to(sections, tools) ?? SystemEntry {}
+    entry.at_ms = at_ms
+    entry
+}
+
+test "a system entry holds only what changed and replays to the same state" {
+    let state = SystemState {}
+    let first = changed(state, [section("preamble", "p"), section("cwd", "c")], [tool("read", "r"), tool("bash", "b")], 7)
+    assert first.to_json() == "{\"role\":\"system\",\"content\":\"\",\"sections\":{\"preamble\":\"p\",\"cwd\":\"c\"},\"timestamp\":7,\"toolsAdded\":[{\"name\":\"read\",\"description\":\"r\",\"parameters\":{\"type\":\"object\"}},{\"name\":\"bash\",\"description\":\"b\",\"parameters\":{\"type\":\"object\"}}]}"
+    state.apply(first)
+    assert state.change_to([section("cwd", "c"), section("preamble", "p")], [tool("bash", "b"), tool("read", "r")]).is_none()
+    let next = changed(state, [section("preamble", "p"), section("model", "m")], [tool("read", "new")], 9)
+    assert next.to_json() == "{\"role\":\"system\",\"content\":\"\",\"sections\":{\"model\":\"m\",\"cwd\":null},\"timestamp\":9,\"toolsAdded\":[{\"name\":\"read\",\"description\":\"new\",\"parameters\":{\"type\":\"object\"}}],\"toolsRemoved\":[{\"name\":\"read\"},{\"name\":\"bash\"}]}"
+    state.apply(next)
+    let whole = state.to_entry() ?? SystemEntry {}
+    assert whole.at_ms == 7 && whole.sections == [section("preamble", "p"), section("model", "m")] && whole.added == [tool("read", "new")]
+}
+
+test "nothing recorded is no state" {
+    assert SystemState {}.to_entry().is_none()
+    assert SystemState {}.change_to([], []).is_none()
+}
+
+test "changes of the prompt are saved once, read back and never sent" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let session = AgentSession.new("s1", "/w", pi_provider.ModelSpec { id: "m1", provider: "p1" }, 5)
+        let odd = tool("read", "tab\t, slash /, line \u{2028} and \u{7f}")
+        assert session.record_system_change([section("preamble", "p"), section("cwd", "c")], [odd.clone(), tool("bash", "b")], 7).is_some()
+        session.record_user_message("one", 8)
+        assert session.record_system_change([section("preamble", "p"), section("cwd", "c")], [odd.clone(), tool("bash", "b")], 9).is_none()
+        save_new(session, 9)?
+        let before = std.sys.Fs.read_text("/s/a.jsonl")?
+        assert before.split("\"role\":\"system\"").len() == 2 && before.split("\"role\":\"user\"")[0].contains("\"role\":\"system\"")
+
+        let found = read_session_file("/s/a.jsonl", pi_provider.ModelSpec {})?
+        let again = found.session
+        assert again.messages.len() == 1 && again.systems.len() == 1 && again.title == "one"
+        assert again.record_system_change([section("preamble", "p"), section("cwd", "c")], [odd.clone(), tool("bash", "b")], 11).is_none()
+        assert again.record_system_change([section("preamble", "new"), section("cwd", "c")], [odd.clone()], 12).is_some()
+        again.record_user_message("two", 13)
+        save_more(found.log, again, 13)?
+        let after = std.sys.Fs.read_text("/s/a.jsonl")?
+        assert after.starts_with(before)
+        assert after[before.len()..].contains("\"sections\":{\"preamble\":\"new\"},\"timestamp\":12,\"toolsRemoved\":[{\"name\":\"bash\"}]}")
+
+        let whole = read_session_file("/s/a.jsonl", pi_provider.ModelSpec {})?.session
+        let request = whole.build_request(pi_provider.ProviderConfig {}, [], "the prompt")?
+        assert request.system_prompt == "the prompt" && request.messages.len() == 2
+        for message in request.messages { assert message.role is .User }
+    }
+}
+
+test "a compaction holds the whole state and later changes start from it" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let session = AgentSession.new("s1", "/w", pi_provider.ModelSpec { id: "m1", provider: "p1" }, 5)
+        assert session.record_system_change([section("preamble", "p")], [tool("read", "r")], 7).is_some()
+        session.record_user_message("one", 8)
+        assert session.record_system_change([section("preamble", "q")], [tool("read", "r")], 9).is_some()
+        session.record_user_message("two", 10)
+        session.record_compaction("summary", session.messages[1].id, 100, 11)
+        assert session.record_system_change([section("preamble", "q")], [tool("read", "r")], 12).is_none()
+        assert session.record_system_change([section("preamble", "r")], [tool("read", "r")], 13).is_some()
+        session.record_user_message("three", 14)
+        save_new(session, 14)?
+        let found = read_session_file("/s/a.jsonl", pi_provider.ModelSpec {})?.session
+        assert found.systems.len() == 3 && found.compactions.len() == 1
+        let kept = found.compactions[0].system.clone() ?? SystemEntry {}
+        assert kept.sections == [section("preamble", "q")] && kept.added == [tool("read", "r")]
+        assert found.system_state().sections == [section("preamble", "r")]
+        assert found.record_system_change([section("preamble", "r")], [tool("read", "r")], 15).is_none()
+    }
+}
+
+test "a long system message hides neither the first prompt nor the count of a session" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        for size in [10u64, 70_000, 200_000] {
+            let session = AgentSession.new("s1", "/w", pi_provider.ModelSpec { id: "m1", provider: "p1" }, 5)
+            assert session.record_system_change([section("project_context", std.text.repeat("r", size))], [], 7).is_some()
+            session.record_user_message("the first prompt", 8)
+            for index in 0..40u64 { session.record_user_message("later $index ${std.text.repeat("x", 5_000)}", 8) }
+            save_new(session, 9)?
+            let files = list_session_files("/s")
+            assert files.len() == 1
+            let listing = read_session_listing(files[0]) ?? SessionListing {}
+            let scan = SessionScan.new(listing)
+            for _ in 0..100 { scan.step(1_000_000) }
+            assert "$size ${listing.first_message}" == "$size the first prompt"
+            assert scan.listing.first_message == "the first prompt" && scan.listing.message_count == 42
+            assert scan.raw_text.starts_with("the first prompt later 0")
+            std.sys.Fs.remove("/s/a.jsonl")?
+        }
+    }
+}

@@ -1,0 +1,370 @@
+namespace pi_coding_agent
+
+priv const CLI_FOLDER: str = "/agent/sessions/--ws--"
+priv const CLI_OTHER_FOLDER: str = "/agent/sessions/--elsewhere--"
+
+priv layer CliSessionHost = {
+    std.sys.MemFs,
+    std.sys.Env.Test,
+    std.sys.Clock.Live,
+    std.sys.Stdio.Capture,
+    std.sys.Tty.Live,
+    std.sys.Poll.Test,
+    std.sys.Process.Test,
+    std.sys.Signals.Test,
+    std.sys.Net.Live,
+    std.sys.Random.Fixed,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    std.sys.Dns.Memory,
+    http.DnsLookup,
+    http.tls.Live,
+    tui_native.NativePlatform.Unavailable,
+}
+
+priv fn prepare_cli_sessions() needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", "/home/me")
+    std.sys.Env.Test.set(pi_provider.BLOOD_AGENT_DIR_ENV, "/agent")
+    for folder in ["/ws", "/elsewhere", CLI_FOLDER, CLI_OTHER_FOLDER] { std.sys.Fs.make_dir_all(folder)? }
+    pi_test_file("$CLI_FOLDER/a_here-1.jsonl", "here-1", "/ws", "first here")?
+    pi_test_file("$CLI_FOLDER/b_here-2.jsonl", "here-2", "/ws", "second here")?
+    pi_test_file("$CLI_OTHER_FOLDER/c_there-1.jsonl", "there-1", "/elsewhere", "from there")?
+}
+
+priv fn cli_of(args: Vec<str>) -> pi_agent_cli.CliArgs {
+    pi_agent_cli.parse_args(args)
+}
+
+/// Starts the app as `launch` does, up to the point where the session is open.
+priv fn opened_cli_app(args: Vec<str>) -> Result<CodingApp, u8> needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let cli = cli_of(args)
+    let config = pi_coding_core.AppConfig.default("/ws")
+    let chosen = choose_start_session(cli, .Print, mut config)
+    if chosen is .Err(code) { return Result.Err(code) }
+    let .Ok(start) = move chosen else { return Result.Err(1) }
+    let app = CodingApp.new(pi_tui.Terminal.memory(160, 60), config, pi_tui.runtime_now_ms())
+    app.cli = cli
+    app.session_start = start
+    app.start_settings(pi_tui.runtime_now_ms())
+    app.start_session(pi_tui.runtime_now_ms())
+    Result.Ok(app)
+}
+
+priv fn cli_failure(args: Vec<str>) -> u8 needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    match move opened_cli_app(args) {
+        Result.Ok(app) => {
+            app.stop_session()
+            u8.MAX
+        },
+        Result.Err(code) => code,
+    }
+}
+
+priv fn set_file_time(path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.sys.FileTime.At { value: std.time.Timestamp { ns } }
+    std.sys.Fs.set_times(path, at, at)?
+}
+
+priv fn all_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folders: Vec<str> = [root.clone()]
+    let files = Vec.new<str>()
+    let next: u64 = 0
+    while next < folders.len() && next < 1_000 {
+        let folder = folders[next].clone()
+        next += 1
+        for entry in std.sys.Fs.list(folder)? {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind is std.sys.FileKind.Dir { folders.push(path) } else { files.push("$path ${std.hash.xxh64(std.sys.Fs.read(path)?, 0)}") }
+        }
+    }
+    files.sort()
+    files
+}
+
+test "options that choose a session refuse each other in pi's words" {
+    assert session_flags_problem(cli_of(["--fork", "x", "--session", "y", "-c", "-r", "--no-session"])) == Option.Some("--fork cannot be combined with --session, --continue, --resume, --no-session")
+    assert session_flags_problem(cli_of(["--session-id", "x", "--session", "y", "-c", "-r"])) == Option.Some("--session-id cannot be combined with --session, --continue, --resume")
+    assert session_flags_problem(cli_of(["--session-id", "x", "--fork", "y"])).is_none()
+    for id in ["a", "a-b_c.d", "0"] { assert session_flags_problem(cli_of(["--session-id", id.clone()])).is_none() }
+    for id in ["-a", "a-", "a b", "é", "a/b", "."] {
+        assert session_flags_problem(pi_agent_cli.CliArgs { session_id: Option.Some(id.clone()) }) == Option.Some(SESSION_ID_RULE.clone())
+    }
+}
+
+test "a session is found by path, id and the start of its id" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        for (wanted, id) in [("$CLI_FOLDER/a_here-1.jsonl", "here-1"), ("../agent/sessions/--ws--/a_here-1.jsonl", "here-1"), ("here-1", "here-1"), ("here", "here-2")] {
+            let .Ok(app) = move opened_cli_app(["--session", wanted.clone()]) else {
+                assert false
+                return
+            }
+            assert app.session.id == id && app.session.messages.len() == 1
+            app.stop_session()
+        }
+    }
+}
+
+test "continue opens the file that changed last and starts a new session without one" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        set_file_time("$CLI_FOLDER/a_here-1.jsonl", 9_000_000_000_000_000)?
+        set_file_time("$CLI_FOLDER/b_here-2.jsonl", 8_000_000_000_000_000)?
+        let .Ok(app) = move opened_cli_app(["-c"]) else {
+            assert false
+            return
+        }
+        assert app.session.id == "here-1"
+        app.stop_session()
+        let .Ok(fresh) = move opened_cli_app(["-c", "--session-dir", "/none"]) else {
+            assert false
+            return
+        }
+        assert fresh.is_new_log() && fresh.store.directory == "/none"
+        fresh.stop_session()
+    }
+}
+
+test "opening a saved session leaves every byte that was there" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        let path = "$CLI_FOLDER/a_here-1.jsonl"
+        let before = std.sys.Fs.read_text(path)?
+        let runs: Vec<Vec<str>> = [["--session", "here-1"], ["--session-id", "here-1"], ["--session", "here-1", "--name", "called so"]]
+        for args in runs {
+            let .Ok(app) = move opened_cli_app(args.clone()) else {
+                assert false
+                return
+            }
+            if args.len() == 2 { assert std.sys.Fs.read_text(path)? == before }
+            app.record_user_prompt("one more", pi_tui.runtime_now_ms())
+            app.stop_session()
+            let after = std.sys.Fs.read_text(path)?
+            assert after.starts_with(before) && after.len() > before.len()
+            before = after
+        }
+        assert before.contains("\"name\":\"called so\"")
+    }
+}
+
+test "fork copies a session of any project and refuses a taken id" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        let source = std.sys.Fs.read_text("$CLI_OTHER_FOLDER/c_there-1.jsonl")?
+        let .Ok(app) = move opened_cli_app(["--fork", "there", "--session-id", "copy-1"]) else {
+            assert false
+            return
+        }
+        assert app.session.id == "copy-1" && app.session.messages.len() == 1 && app.session.workspace_root == "/ws"
+        assert pi_coding_core.read_pi_header(app.session.text_path)?.parent_path == "$CLI_OTHER_FOLDER/c_there-1.jsonl"
+        app.stop_session()
+        assert std.sys.Fs.read_text("$CLI_OTHER_FOLDER/c_there-1.jsonl")? == source
+        assert cli_failure(["--fork", "there", "--session-id", "here-1"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Session already exists with id 'here-1'\n")
+        assert cli_failure(["--fork", "/no.jsonl"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Error: Cannot fork: source session file is empty or invalid: /no.jsonl\n")
+    }
+}
+
+test "a session of another project is copied only after a yes" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        let before = all_files("/agent")?
+        for answer in ["", "n\n", "\n"] {
+            std.sys.Stdio.Capture.feed_text(answer)
+            assert cli_failure(["--session", "there"]) == 0
+            assert all_files("/agent")? == before
+        }
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("Yes\nthe rest")
+        let .Ok(app) = move opened_cli_app(["--session", "there"]) else {
+            assert false
+            return
+        }
+        assert app.session.id != "there-1" && app.session.workspace_root == "/ws" && app.session.messages.len() == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Session found in different project: /elsewhere\nFork this session into current directory? [y/N] "
+        assert std.sys.Stdio.Capture.stdin_left() == 8
+        app.stop_session()
+    }
+}
+
+test "a session of another folder runs with the settings and trust of that folder" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        std.sys.Fs.make_dir_all("/elsewhere/.pi")?
+        std.sys.write_text("/elsewhere/.pi/settings.json", "{\"treeFilterMode\":\"all\"}")?
+        std.sys.write_text("/agent/trust.json", "{\"/elsewhere\":true}")?
+        let .Ok(app) = move opened_cli_app(["--session", "$CLI_OTHER_FOLDER/c_there-1.jsonl"]) else {
+            assert false
+            return
+        }
+        assert app.config.workspace_root == "/elsewhere" && app.store.directory == CLI_OTHER_FOLDER
+        assert app.resources_feature.project_trusted && app.setting_text("treeFilterMode") == Option.Some("all")
+        app.stop_session()
+    }
+}
+
+test "a session whose folder is gone ends the start with pi's words" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        std.sys.Fs.remove_tree("/elsewhere")?
+        let path = "$CLI_OTHER_FOLDER/c_there-1.jsonl"
+        assert cli_failure(["--session", path.clone()]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Stored session working directory does not exist: /elsewhere\nSession file: $path\nCurrent working directory: /ws\n"
+    }
+}
+
+test "wrong files and names are refused in pi's words" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        std.sys.write_text("/ws/junk.jsonl", "junk\n")?
+        std.sys.write_text("/ws/empty.jsonl", "")?
+        let refused: Vec<(Vec<str>, str)> = [
+            (["--session", "nope"], "No session found matching 'nope'\n"),
+            (["--session", "junk.jsonl"], "Error: Session file is not a valid pi session: /ws/junk.jsonl\n"),
+            (["--session", "./"], "Error: EISDIR: illegal operation on a directory, read\n"),
+            (["--session", "here-1", "--name", "  "], "Error: --name requires a non-empty value\n"),
+        ]
+        for (args, text) in refused {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert cli_failure(args.clone()) == 1
+            assert std.sys.Stdio.Capture.stderr_text()? == text
+        }
+        assert std.sys.Fs.read_text("/ws/junk.jsonl")? == "junk\n"
+        let .Ok(app) = move opened_cli_app(["--session", "empty.jsonl"]) else {
+            assert false
+            return
+        }
+        assert pi_coding_core.read_pi_header("/ws/empty.jsonl")?.id == app.session.id
+        app.stop_session()
+    }
+}
+
+test "a missing path and a new id become the session of the first message" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        let .Ok(app) = move opened_cli_app(["--session", "new/mine.jsonl", "--name", "my name"]) else {
+            assert false
+            return
+        }
+        assert !std.sys.Fs.exists("/ws/new")?
+        app.record_user_prompt("start", pi_tui.runtime_now_ms())
+        assert app.session.text_path == "/ws/new/mine.jsonl" && app.session.name == "my name"
+        app.stop_session()
+        let .Ok(named) = move opened_cli_app(["--session-id", "fresh-1"]) else {
+            assert false
+            return
+        }
+        assert named.session.id == "fresh-1" && named.is_new_log()
+        assert std.sys.Stdio.Capture.stderr_text()? == "Warning: No project session found with id 'fresh-1'; creating a new session with that id.\n"
+        named.stop_session()
+    }
+}
+
+test "without a session nothing is written, whatever is done in it" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        let before = all_files("/")?
+        let .Ok(app) = move opened_cli_app(["--no-session", "--session-id", "kept-1", "--name", "named"]) else {
+            assert false
+            return
+        }
+        assert app.session.id == "kept-1" && app.session.name == "named"
+        let added = app.add_session_image("image/png", std.bytes.of_str("image bytes"))
+        assert added.is_ok()
+        app.record_user_prompt("a question", pi_tui.runtime_now_ms())
+        if added is .Ok(picture) { assert app.read_session_image(picture.blob_id) == Result.Ok(std.bytes.of_str("image bytes").clone()) }
+        let shell = pi_coding_core.shell_message(pi_coding_core.ShellRun { command: "ls", exit_code: Option.Some(0), at_ms: unix_ms() }, "listed")
+        app.session.record_shell_message(shell, pi_tui.runtime_now_ms())
+        let _ = app.session.record_assistant_result(pi_provider.ProviderStreamResult { text: "an answer" }, pi_tui.runtime_now_ms())
+        app.persist_session()
+        assert app.add_session_custom_entry("test", "{}", 5).is_ok()
+        assert app.run_session_command("name", "other name", 6) && app.session.name == "other name"
+        app.session.record_compaction("a summary", app.session.messages[1].id, 100, 7)
+        app.persist_session()
+        assert app.run_session_command("session", "", 8)
+        for command in ["tree", "fork", "clone"] { assert app.run_session_command(command, "", 8) }
+        assert app.run_export_command("export", "/ws/out.jsonl", 8)
+        assert app.run_export_command("export", "", 8)
+        let shown = drawn_session(mut app)
+        assert count_in_session_screen(shown, "This session is not saved") == 4 && shown.contains("Cannot export in-memory session to HTML")
+        assert app.handle_command("new", "", 9)
+        app.record_user_prompt("in the next one", pi_tui.runtime_now_ms())
+        app.stop_session()
+        assert !app.session_save_failed && all_files("/")? == before
+    }
+}
+
+test "a session is chosen or left before the chat starts" {
+    provide { CliSessionHost } {
+        prepare_cli_sessions()?
+        let app = CodingApp.new(pi_tui.Terminal.memory(160, 60), pi_coding_core.AppConfig.default("/ws"), 1)
+        app.session_start = SessionStart { folder: Option.Some(""), is_choosing: true }
+        app.use_session_folder()
+        app.show_resume(false)
+        for _ in 0..20 { app.poll_session(2) }
+        assert !drawn_session(mut app).contains("rename")
+        assert app.take_start_answer(3).is_none()
+        let _ = app.ui.handle_input("\r", 4)
+        assert (app.take_start_answer(5) ?? "").starts_with(CLI_FOLDER)
+        app.show_resume(false)
+        let _ = app.ui.handle_input("\u{1b}", 6)
+        assert app.take_start_answer(7) == Option.Some("")
+        app.ask_missing_folder("/gone", "/ws")
+        let _ = app.ui.handle_input("\r", 8)
+        assert app.take_start_answer(9) == Option.Some(CONTINUE_CHOICE.clone())
+    }
+}
+
+test "export writes a page and leaves the session as it is" {
+    provide { CliSessionHost, pi_agent_assets.AssetFiles.Embedded } {
+        prepare_cli_sessions()?
+        let old = "{\"type\":\"session\",\"id\":\"old\",\"timestamp\":\"2025-01-01T00:00:00.000Z\",\"cwd\":\"/x\"}\n{\"type\":\"message\",\"timestamp\":\"2025-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}}\n"
+        std.sys.write_text("/elsewhere/old.jsonl", old)?
+        std.sys.write_text("/elsewhere/empty.jsonl", "")?
+        std.sys.Fs.make_dir_all(std.sys.temp_dir())?
+        for source in ["/elsewhere/old.jsonl", "/elsewhere/empty.jsonl", "$CLI_FOLDER/a_here-1.jsonl"] {
+            let before = std.sys.Fs.read_text(source)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_export_command(cli_of(["--export", source.clone(), "/ws/page.html"]), source) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "Exported to: /ws/page.html\n"
+            assert std.sys.Fs.read_text("/ws/page.html")?.contains("id=\"session-data\"")
+            assert std.sys.Fs.read_text(source)? == before
+        }
+        assert std.sys.Fs.list(std.sys.temp_dir())?.is_empty()
+        assert run_export_command(cli_of(["--export", "/no.jsonl"]), "/no.jsonl") == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: File not found: /no.jsonl\n"
+        let own = "$CLI_FOLDER/b_here-2.jsonl"
+        let before = std.sys.Fs.read_text(own)?
+        assert run_export_command(cli_of(["--export", "/elsewhere/old.jsonl", own.clone()]), "/elsewhere/old.jsonl") == 1
+        assert std.sys.Fs.read_text(own)? == before
+    }
+}
+
+test "an empty export path is no export" {
+    provide { CliSessionHost, pi_agent_assets.AssetFiles.Embedded } {
+        prepare_cli_sessions()?
+        assert run_cli(["--export", "", "-p", "--session", "nope", "x"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "No session found matching 'nope'\n"
+    }
+}
+
+test "export keeps the name as written and says why a link leads nowhere" {
+    provide { CliSessionHost, pi_agent_assets.AssetFiles.Embedded } {
+        prepare_cli_sessions()?
+        std.sys.Fs.make_dir_all(std.sys.temp_dir())?
+        let source = "$CLI_FOLDER/a_here-1.jsonl"
+        assert run_export_command(cli_of(["--export", source.clone(), "~page.html"]), source) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Exported to: ~page.html\n"
+        std.sys.Fs.symlink("/ws/nowhere.html", "/ws/link.html")?
+        assert run_export_command(cli_of(["--export", source.clone(), "/ws/link.html"]), source) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: ENOENT: no such file or directory, open '/ws/link.html'\n"
+    }
+}
+
+test "a refused file is named in pi's words" {
+    provide { CliSessionHost } {
+        let denied = pi_coding_core.SessionError.Io { kind: std.sys.IoKind.Denied, path: "/ws/locked.jsonl" }
+        assert open_problem("/ws/locked.jsonl", denied, "unused") == "Error: EACCES: permission denied, open '/ws/locked.jsonl'"
+    }
+}

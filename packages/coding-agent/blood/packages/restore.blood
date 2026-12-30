@@ -1,0 +1,125 @@
+namespace pi_agent_packages
+
+priv const COPY_SUFFIX: str = ".pi-backup"
+priv const PARTIAL_SUFFIX: str = ".partial"
+priv const LOCK_STALE_MS: u64 = 60_000
+priv const LOCK_ATTEMPTS: u64 = 250
+priv const TREE_ENTRIES_MAX: u64 = 1_000_000
+priv const OWNER_MODE: u32 = 0o700
+priv const PERMISSION_BITS: u32 = 0o777
+priv const GIT_DATA_NAME: str = ".git"
+priv const GIT_DATA_FOLDER: str = ".git/"
+priv const GIT_OBJECTS_FOLDER: str = ".git/objects/"
+
+/// A copy of an installed folder that is put back when a change fails.
+/// npm and git replace files instead of rewriting them, so files are linked. The few they rewrite are copied.
+priv struct RestorePoint {
+    folder: str
+    copy: str
+}
+
+priv fn copy_place(folder: str) -> str {
+    std.path.join(std.path.parent(folder) ?? "/", ".${std.path.file_name(folder) ?? ""}$COPY_SUFFIX")
+}
+
+priv fn is_rewritten(relative: str) -> bool {
+    if relative.starts_with(GIT_DATA_FOLDER) { return !relative.starts_with(GIT_OBJECTS_FOLDER) }
+    !relative.contains("/") || (std.path.file_name(relative) ?? "").starts_with(".")
+}
+
+priv fn copy_entry(source: str, target: str, relative: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_rewritten(relative) {
+        let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(target))
+        if linked.is_ok() { return }
+    }
+    let _ = std.sys.Fs.copy_file(source, target)?
+}
+
+priv fn copy_tree(source: str, target: str, mut lock: pi_provider.FileLock) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let pending: Vec<str> = [""]
+    let entry_count: u64 = 0
+    let at: u64 = 0
+    while at < pending.len() {
+        let relative = pending[at].clone()
+        at += 1
+        let folder = if relative.is_empty() { source.clone() } else { std.path.join(source, relative) }
+        let mode = std.sys.Fs.stat(folder)?.mode.to_u32() & PERMISSION_BITS
+        std.sys.Fs.create_dir_mode(if relative.is_empty() { target.clone() } else { std.path.join(target, relative) }, mode | OWNER_MODE)?
+        for entry in std.sys.Fs.list(folder)? {
+            entry_count += 1
+            let _ = lock.keep_fresh()
+            if entry_count > TREE_ENTRIES_MAX { fail std.sys.IoError { kind: .Invalid, path: source.clone() } }
+            let child = if relative.is_empty() { entry.name.clone() } else { "$relative/${entry.name}" }
+            let from = std.path.join(source, child)
+            let to = std.path.join(target, child)
+            match entry.kind {
+                .Dir => pending.push(child),
+                .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)?,
+                .File => copy_entry(from, to, child)?,
+                .Other => (),
+            }
+        }
+    }
+}
+
+/// Finishes what an earlier run was stopped at: a whole copy is put back, a partial one goes. The caller holds the lock.
+priv fn settle_copy(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let copy = copy_place(folder)
+    std.sys.Fs.remove_tree("$copy$PARTIAL_SUFFIX")?
+    if !(std.sys.Fs.exists(copy)?) { return }
+    std.sys.Fs.remove_tree(folder)?
+    std.sys.Fs.rename(copy, folder)?
+}
+
+priv fn keep_copy(folder: str, mut lock: pi_provider.FileLock) -> RestorePoint needs { std.sys.Fs, std.sys.Clock } fails { PackageError } {
+    let point = RestorePoint { folder: folder.clone(), copy: copy_place(folder) }
+    try {
+        let partial = "${point.copy}$PARTIAL_SUFFIX"
+        copy_tree(folder, partial, mut lock)?
+        check_lock(lock, folder)?
+        std.sys.Fs.rename(partial, point.copy)?
+    } catch {
+        PackageError { message, is_stopped } => fail PackageError { message, is_stopped },
+        std.sys.IoError { kind, path } => {
+            if lock.is_held() { std.sys.Fs.remove_tree("${point.copy}$PARTIAL_SUFFIX") ?? () }
+            fail failure("Could not keep a copy of $folder, so nothing was changed: ${kind.message()} ($path)")
+        },
+    }
+    point
+}
+
+/// Drops the copy. It is renamed first, so that a stop in between never leaves a half copy that looks whole.
+priv fn discard_copy(point: view RestorePoint) needs { std.sys.Fs } {
+    let partial = "${point.copy}$PARTIAL_SUFFIX"
+    try {
+        std.sys.Fs.rename(point.copy, partial)?
+        std.sys.Fs.remove_tree(partial)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+/// Puts the copy back. Returns the problem to report, which names the copy when that did not work.
+priv fn put_back(point: view RestorePoint, problem: PackageError) -> PackageError needs { std.sys.Fs } {
+    let done = try {
+        std.sys.Fs.remove_tree(point.folder)?
+        std.sys.Fs.rename(point.copy, point.folder)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if done { return PackageError { message: problem.message.clone(), is_stopped: problem.is_stopped } }
+    PackageError { message: "${problem.message}\nThe earlier install could not be put back. A copy is in ${point.copy}", is_stopped: problem.is_stopped }
+}
+
+/// Refuses to go on when another process took the lock over, because the folders are now its own.
+priv fn check_lock(lock: view pi_provider.FileLock, place: str) needs { std.sys.Fs } fails { PackageError } {
+    if !lock.is_held() { fail failure("Another pi took over the packages in $place. Nothing more was changed there; try again when it is done") }
+}
+
+/// Keeps other apps of this kind out of a package folder. The lock has to be kept fresh during long work.
+priv fn hold_root(root: str) -> pi_provider.FileLock needs { std.sys.Fs, std.sys.Clock } fails { PackageError } {
+    match move pi_provider.FileLock.acquire("$root.lock", LOCK_STALE_MS, LOCK_ATTEMPTS) {
+        .Ok(lock) => move lock,
+        .Err(error) => match error {
+            .Busy => fail failure("Another pi is changing the packages in $root. Try again when it is done"),
+            .Io { message } => fail failure("Could not lock $root: $message"),
+        },
+    }
+}

@@ -20,16 +20,18 @@ const replyWords = 6000;
 const sessionTurns = 4000;
 const fake = resolve(here, "../claude_cli/test/fake-claude.mjs");
 const pi = values.pi && resolve(values.pi);
+const packageFolder = pi && [resolve(dirname(pi), ".."), resolve(dirname(pi), "../..")].find((folder) => existsSync(join(folder, "package.json")));
+if (pi && !packageFolder) throw new Error(`No package.json above ${pi}`);
 
 const mock = createServer((request, response) => {
 	let body = "";
 	request.on("data", (data) => { body += data; });
 	request.on("end", async () => {
-		const { messages, tools = [] } = JSON.parse(body);
+		const { messages } = JSON.parse(body);
 		response.writeHead(200, { "content-type": "text/event-stream" });
 		const send = (delta, reason = null) => response.write(`data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 1, model: "mock-a", choices: [{ index: 0, delta, finish_reason: reason }] })}\n\n`);
 		if (JSON.stringify(messages.at(-1).content).includes("command")) {
-			const name = tools.some((tool) => tool.function.name === "bash") ? "bash" : "run_command";
+			const name = "bash";
 			send({ role: "assistant", content: "Running it." });
 			send({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name, arguments: JSON.stringify({ command: "echo streaming-now; sleep 60" }) } }] });
 			send({}, "tool_calls");
@@ -89,7 +91,7 @@ async function measure(name, scene, command) {
 	}
 	if (scene.prompt) steps.push({ send: scene.prompt, calm: 0.5 }, { send: "\r", until: "streaming-now", live: true, limit: 30 });
 	const env = { HOME: home, USER: "test", PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, TMPDIR: home, TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "en_US.UTF-8", PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_CODING_AUTO_APPROVE: "1", PI_CLAUDE_CLI_COMMAND: scene.isClaude ? fake : "/nonexistent/claude", FAKE_CLAUDE_DIR: state };
-	if (name !== "pi" && pi) env.PI_PACKAGE_DIR = resolve(dirname(pi), "..");
+	if (name !== "pi" && pi) env.PI_PACKAGE_DIR = packageFolder;
 	const file = join(home, "spec.json");
 	writeFileSync(file, JSON.stringify({ cols: 143, rows: 50, keys: Number(values.keys), gap: [0.04, 0.11], cwd: work, command, steps, env }));
 	const child = spawn("python3", ["-I", join(here, "drive.py"), file], { stdio: ["ignore", "pipe", "inherit"] });

@@ -11,7 +11,7 @@ pub struct CompactionFeature {
     pub failed_prompt_id: Option<u64> = Option.None,
 }
 
-priv enum CompactionOutcome { Compacted, NothingToCompact, Cancelled, Failed }
+priv enum CompactionOutcome { Compacted, NothingToCompact, Cancelled, Failed { reason: str } }
 
 pub fn compaction_commands() -> Vec<pi_coding_ui.UiCommand> {
     [pi_coding_ui.UiCommand {
@@ -64,7 +64,7 @@ pub fn CodingApp.compact_before_request(mut app: CodingApp) needs { std.sys.Stdi
     if app.compaction_feature.failed_prompt_id == Option.Some(prompt_id) {
         return
     }
-    if app.compact_during_turn("") is .Failed {
+    if app.compact_during_turn("") is .Failed { .. } {
         app.compaction_feature.failed_prompt_id = Option.Some(prompt_id)
     }
 }
@@ -250,7 +250,12 @@ priv fn CodingApp.context_tokens(app: view CodingApp) -> u64 {
 priv fn CodingApp.compact_during_turn(mut app: CodingApp, reason: str) -> CompactionOutcome needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
     let activity = app.activity.clone()
     app.set_activity("${reason}Auto-compacting... ${app.cancel_hint()}", pi_tui.runtime_now_ms())
+    app.begin_compaction_report(if reason.is_empty() { "threshold" } else { "overflow" })
     let outcome = app.compact_session("")
+    if app.has_sink() {
+        let problem = if outcome is .Failed { reason: failure } { "${if reason.is_empty() { "Auto-compaction failed" } else { "Context overflow recovery failed" }}: $failure" } else { "" }
+        if outcome is .NothingToCompact { app.sink.compaction_reason = "" } else { app.end_compaction_report(problem, outcome is .Cancelled, !reason.is_empty() && outcome is .Compacted) }
+    }
     if !(outcome is .Cancelled) {
         app.set_activity(activity, pi_tui.runtime_now_ms())
     }
@@ -261,9 +266,27 @@ priv fn CodingApp.compact_session(mut app: CodingApp, instructions: str) -> Comp
     app.summarize_session(instructions) catch {
         tui_utils.TextReleased { .. } => {
             app.ui.add_error_message("Compaction failed: ${tui_utils.TextReleased {}.message()}")
-            CompactionOutcome.Failed
+            CompactionOutcome.Failed { reason: tui_utils.TextReleased {}.message() }
         },
     }
+}
+
+/// Compacts for a client and returns the result as JSON.
+pub fn CodingApp.compact_for_client(mut app: CodingApp, instructions: str) -> Result<str, str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    app.begin_busy(WORKING_ACTIVITY, pi_tui.runtime_now_ms())
+    app.refresh_login_before_request()
+    app.begin_compaction_report("manual")
+    let outcome = app.compact_session(instructions)
+    let was_compacted = !app.session.compactions.is_empty() && app.session.compactions[app.session.compactions.len() - 1].message_count == app.session.messages.len()
+    app.end_busy(pi_tui.runtime_now_ms())
+    let failure = match outcome {
+        .Compacted => "",
+        .Cancelled => "Compaction cancelled",
+        .NothingToCompact => if was_compacted { "Already compacted" } else { "Nothing to compact (session too small)" },
+        .Failed { reason } => reason.clone(),
+    }
+    app.end_compaction_report(if failure.is_empty() || outcome is .Cancelled { "" } else { "Compaction failed: $failure" }, outcome is .Cancelled, false)
+    if failure.is_empty() { Result.Ok(app.sink.compaction_json.clone()) } else { Result.Err(failure) }
 }
 
 priv fn CodingApp.summarize_session(mut app: CodingApp, instructions: str) -> CompactionOutcome needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } fails { tui_utils.TextReleased } {
@@ -284,17 +307,24 @@ priv fn CodingApp.summarize_session(mut app: CodingApp, instructions: str) -> Co
         },
         error => {
             app.ui.add_error_message("Compaction failed: ${error.describe()}")
-            return CompactionOutcome.Failed
+            return CompactionOutcome.Failed { reason: error.describe() }
         },
     }
     let first_kept_id = app.session.messages[indexes[plan.first_kept_index - summary_count]].id
     app.session.record_compaction(summary, first_kept_id, tokens_before, pi_tui.runtime_now_ms())
+    let place = app.session.compactions.len() - 1
+    if app.session.compactions[place].system.clone() is .Some(kept) {
+        let system = kept.clone()
+        system.at_ms = app.saved_at_ms()
+        app.session.compactions[place].system = Option.Some(system)
+    }
     app.session.total_input_tokens += usage.input_tokens
     app.session.total_output_tokens += usage.output_tokens
     app.session.total_cost_usd += usage.cost_usd
     app.compaction_feature.usage = Option.None
     app.compaction_feature.failed_prompt_id = Option.None
     app.persist_session()
+    if app.has_sink() { app.keep_compaction_json(usage, plan.files) }
     app.rebuild_transcript(true)
     if app.session_save_failed {
         app.ui.add_error_message("The compacted session could not be saved")
@@ -310,7 +340,7 @@ priv fn CodingApp.send_summary_request(mut app: CodingApp, request: pi_provider.
     pi_provider.stream_provider_live(
         app.config.provider.clone(),
         request,
-        STDIN_FD,
+        app.watched_input(),
         |_event: Option<pi_provider.ProviderEvent>| -> bool {
             let _ = app.refresh_dimensions()
             app.stream_tick(pi_tui.runtime_now_ms())
@@ -324,16 +354,19 @@ pub fn CodingApp.stream_summary_request(mut app: CodingApp, request: pi_provider
     let attempt: u64 = 0
     loop {
         let result = app.send_summary_request(request)
+        if attempt > 0 { app.report_summary_end() }
         if !(result.status is .Failed) || !result.retryable || attempt >= options.retries_max || app.abort_requested || app.exit_requested {
             return result
         }
         attempt += 1
-        if shows_errors {
+        app.report_summary_retry(options, attempt, result.error_message)
+        if shows_errors && !app.has_sink() {
             app.ui.add_error_message(result.error_message)
         }
         if !app.wait_for_retry(options, attempt) {
             return pi_provider.ProviderStreamResult { status: pi_provider.ProviderStatus.Aborted, stop_reason: pi_provider.StopReason.Aborted }
         }
+        app.report_summary_attempt()
     }
 }
 
@@ -355,6 +388,11 @@ priv fn CodingApp.stream_summary(
         usage.input_tokens += result.usage.input_tokens
         usage.output_tokens += result.usage.output_tokens
         usage.cost_usd += result.usage.cost_usd
+        usage.cache_read_tokens += result.usage.cache_read_tokens
+        usage.cache_write_tokens += result.usage.cache_write_tokens
+        usage.cost_parts = added_cost(usage.cost_parts, result.usage.cost_parts)
+        usage.is_total_from_provider = result.usage.is_total_from_provider
+        if result.usage.reasoning_tokens is .Some(count) { usage.reasoning_tokens = Option.Some((usage.reasoning_tokens ?? 0) + count) }
     }
     pi_agent_compaction.finish_compaction_summary(plan, texts)?
 }

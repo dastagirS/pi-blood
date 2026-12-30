@@ -1,0 +1,243 @@
+namespace pi_agent_search
+
+priv const GIT_NAME: str = ".git"
+priv const JUJUTSU_NAME: str = ".jj"
+priv const GIT_IGNORE_NAME: str = ".gitignore"
+priv const IGNORE_NAME: str = ".ignore"
+priv const FD_IGNORE_NAME: str = ".fdignore"
+priv const EXCLUDE_NAME: str = "info/exclude"
+priv const SYSTEM_GIT_CONFIG: str = "/etc/gitconfig"
+priv const GIT_FOLDER_LABEL: str = "gitdir: "
+priv const EXCLUDES_FILE_REGEX: str = "(?im)^\\s*excludesfile\\s*=\\s*\"?\\s*(\\S+?)\\s*\"?\\s*$$"
+priv const OUTSIDE_WORKING_FOLDER: str = "\u{1}/"
+
+/// Which of the names that change the ignore rules a folder may hold. The file system decides whether it does.
+@derive(Copy)
+pub struct RuleNames {
+    priv has_git: bool = false
+    priv has_jujutsu: bool = false
+    priv has_git_ignore: bool = false
+    priv has_ignore: bool = false
+    priv has_fd_ignore: bool = false
+}
+
+/// Where `FindIgnores.leave` cuts the rules back to.
+@derive(Copy)
+pub struct RuleMark {
+    priv rules: (u64, u64)
+    priv repository: u64
+    priv is_in_repository: bool
+}
+
+/// The ignore rules that hold for the open folder, with fd's sources and their precedence.
+pub struct FindIgnores {
+    priv rules: walk.Ignore
+    priv git_global: walk.Ignore
+    priv fd_global: walk.Ignore
+    priv needs_no_repository: bool
+    priv is_in_repository: bool = false
+    priv working_folder: str
+    priv subject: std.bytes.Bytes
+}
+
+pub fn RuleNames.all() -> RuleNames {
+    RuleNames { has_git: true, has_jujutsu: true, has_git_ignore: true, has_ignore: true, has_fd_ignore: true }
+}
+
+pub fn RuleNames.note(mut names: RuleNames, name: str) {
+    names.has_git = names.has_git || name == GIT_NAME
+    names.has_jujutsu = names.has_jujutsu || name == JUJUTSU_NAME
+    names.has_git_ignore = names.has_git_ignore || name == GIT_IGNORE_NAME
+    names.has_ignore = names.has_ignore || name == IGNORE_NAME
+    names.has_fd_ignore = names.has_fd_ignore || name == FD_IGNORE_NAME
+}
+
+priv fn names_entry(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether `folder` or a folder above it holds `.git`, as pi asks before it runs fd.
+priv fn is_inside_repository(folder: str) -> bool needs { std.sys.Fs } {
+    let current = folder.clone()
+    for _ in 0..=folder.len() {
+        if names_entry(std.path.join(current, GIT_NAME)) {
+            return true
+        }
+        current = std.path.parent(current) catch { NotFound {} => return false }
+    }
+    false
+}
+
+/// The text of a rule file up to its first line that is not UTF-8, where fd stops reading too.
+priv fn rule_text(path: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let empty = std.bytes.Bytes.new()
+    let .Ok { data } = walk.read_ignore_file_fs(path) else {
+        return empty
+    }
+    let bytes = data.view_of()
+    if is_utf8(bytes) {
+        return data
+    }
+    let start: u64 = 0
+    while start < bytes.len {
+        let end = std.bytes.find_byte(bytes, start, bytes.len, '\n')
+        if !is_utf8(bytes[start..end]) {
+            break
+        }
+        start = std.num.min(end + 1, bytes.len)
+    }
+    empty.push_bytes(bytes[0..start])
+    empty
+}
+
+priv fn is_utf8(bytes: [u8]) -> bool {
+    try { std.bytes.validate_utf8(bytes)?; true } catch { std.Malformed { .. } => false }
+}
+
+priv fn git_config_folder(folders: SearchFolders) -> str {
+    std.path.join(folders.cwd, if folders.config_dir.len() > 0 { folders.config_dir } else { std.path.join(folders.home_dir, ".config") })
+}
+
+priv fn fd_config_folder(folders: SearchFolders) -> str {
+    if std.path.is_abs(folders.config_dir) { folders.config_dir.clone() } else { std.path.join(folders.home_dir, ".config") }
+}
+
+/// The file that git's `core.excludesFile` names, or git's default one. As in fd, every `~` stands for the home folder.
+priv fn git_excludes_file(folders: SearchFolders) -> str needs { std.sys.Fs } {
+    let config = git_config_folder(folders)
+    let pattern = try {
+        regex.Matcher.from_parsed(regex.parse_runtime_bytes(EXCLUDES_FILE_REGEX)?, regex.CompileOptions { budget: .Runtime })?
+    } catch {
+        regex.Refused { .. } => return ""
+    }
+    for file in [std.path.join(folders.home_dir, ".gitconfig"), std.path.join(config, "git/config"), SYSTEM_GIT_CONFIG.clone()] {
+        let .Ok { data } = walk.read_ignore_file_fs(file) else {
+            continue
+        }
+        let found = regex.pike_captures_all_bytes_raw(pattern, data.view_of())
+        if found.len() > 0 && found[0].get(1) is .Some(span) {
+            let name = data.view_of()[span.lo..span.hi]
+            if is_utf8(name) {
+                return std.path.join(folders.cwd, std.text.from_utf8_lossy(name).replace("~", folders.home_dir))
+            }
+        }
+    }
+    std.path.join(config, "git/ignore")
+}
+
+priv fn first_line(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(rule_text(path).view_of())
+    if text.len() == 0 {
+        return Option.None
+    }
+    let end = std.text.find_byte_in(text, 0, text.len(), '\n')
+    let line = text[..end].clone()
+    Option.Some(if end < text.len() && line.ends_with("\r") { line[..end - 1].clone() } else { line })
+}
+
+/// The exclude file for the `.git` at `git_path`. That of a linked worktree is a file which names the git folder; fd
+/// reads a relative name from the working folder.
+priv fn exclude_file(git_path: str, working_folder: str) -> Option<str> needs { std.sys.Fs } {
+    let kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(git_path))?.kind } catch { std.sys.IoError { .. } => return Option.None }
+    if !(kind is .File) {
+        return Option.Some(std.path.join(git_path, EXCLUDE_NAME))
+    }
+    let link = first_line(git_path)?
+    if !link.starts_with(GIT_FOLDER_LABEL) {
+        return Option.None
+    }
+    let git_folder = std.path.join(working_folder, link[GIT_FOLDER_LABEL.len()..].clone())
+    let common = first_line(std.path.join(git_folder, "commondir"))?
+    let common_folder = std.path.join(if common.starts_with(".") { git_folder } else { working_folder }, common)
+    Option.Some(std.path.join(common_folder, EXCLUDE_NAME))
+}
+
+priv fn global_rules(path: str) -> walk.Ignore needs { std.sys.Fs } {
+    let rules = walk.Ignore.empty()
+    let text = plain_rules(std.text.from_utf8_lossy(rule_text(path).view_of()))
+    if text.len() > 0 {
+        rules.add_tiered_bytes(b"", walk.BaseKind.UnderRoot, text, walk.Tier.Global)
+    }
+    rules
+}
+
+/// The rules above `real_root`, a folder without links in its path.
+pub fn FindIgnores.above(real_root: str, needs_no_repository: bool, folders: SearchFolders) -> FindIgnores needs { std.sys.Fs } {
+    let ignores = FindIgnores {
+        rules: walk.Ignore.empty(),
+        git_global: global_rules(git_excludes_file(folders)),
+        fd_global: global_rules(std.path.join(fd_config_folder(folders), "fd/ignore")),
+        needs_no_repository,
+        working_folder: folders.cwd.clone(),
+        subject: std.bytes.Bytes.new(),
+    }
+    let bytes: [u8] = real_root
+    for index in 0..bytes.len {
+        if bytes[index] == '/' {
+            let _ = ignores.enter(if index == 0 { "/" } else { real_root[..index] }, RuleNames.all())
+        }
+    }
+    ignores
+}
+
+/// Adds the rules of `folder`, which lies in the folder entered before.
+pub fn FindIgnores.enter(mut ignores: FindIgnores, folder: str, names: RuleNames) -> RuleMark needs { std.sys.Fs } {
+    let mark = RuleMark { rules: ignores.rules.mark(), repository: ignores.rules.peek_repo(), is_in_repository: ignores.is_in_repository }
+    let git_path = std.path.join(folder, GIT_NAME)
+    let has_git = names.has_git && names_entry(git_path)
+    let is_repository = has_git || (names.has_jujutsu && names_entry(std.path.join(folder, JUJUTSU_NAME)))
+    if is_repository && !ignores.needs_no_repository {
+        let _ = ignores.rules.enter_repo()
+        ignores.is_in_repository = true
+    }
+    if has_git && exclude_file(git_path, ignores.working_folder) is .Some(exclude) {
+        ignores.add(folder, exclude, walk.Tier.Exclude)
+    }
+    if names.has_git_ignore && (ignores.needs_no_repository || ignores.is_in_repository) {
+        ignores.add(folder, std.path.join(folder, GIT_IGNORE_NAME), walk.Tier.Gitignore)
+    }
+    if names.has_ignore {
+        ignores.add(folder, std.path.join(folder, IGNORE_NAME), walk.Tier.Ignore)
+    }
+    if names.has_fd_ignore {
+        ignores.add(folder, std.path.join(folder, FD_IGNORE_NAME), walk.Tier.FdIgnore)
+    }
+    mark
+}
+
+priv fn FindIgnores.add(mut ignores: FindIgnores, folder: str, file: str, tier: walk.Tier) needs { std.sys.Fs } {
+    let text = plain_rules(std.text.from_utf8_lossy(rule_text(file).view_of()))
+    if text.len() > 0 {
+        ignores.rules.add_tiered_bytes(folder[1..], walk.BaseKind.UnderRoot, text, tier)
+    }
+}
+
+pub fn FindIgnores.leave(mut ignores: FindIgnores, mark: RuleMark) {
+    ignores.rules.rewind(mark.rules)
+    ignores.rules.restore_repo(mark.repository)
+    ignores.is_in_repository = mark.is_in_repository
+}
+
+/// Whether the rules hide the entry at `real_path`, whose path below the given search path is `shown_path`.
+pub fn FindIgnores.hides(mut ignores: FindIgnores, real_path: [u8], shown_path: [u8], is_folder: bool) -> bool {
+    let kind = if is_folder { walk.EntryKind.Dir } else { walk.EntryKind.File }
+    if ignores.rules.has_any_rules() && ignores.rules.verdict_bytes(real_path[1..], kind) is .Some(is_hidden) {
+        return is_hidden
+    }
+    let reads_git_global = ignores.git_global.has_any_rules() && (ignores.needs_no_repository || ignores.is_in_repository)
+    if !reads_git_global && !ignores.fd_global.has_any_rules() {
+        return false
+    }
+    ignores.subject.clear()
+    let base = ignores.working_folder.len()
+    if shown_path.len >= base && std.bytes.eq(shown_path[0..base], ignores.working_folder) {
+        ignores.subject.push_bytes(shown_path[if shown_path.len > base && shown_path[base] == '/' { base + 1 } else { base }..])
+    } else {
+        ignores.subject.push_str(OUTSIDE_WORKING_FOLDER)
+        ignores.subject.push_bytes(shown_path[1..])
+    }
+    if reads_git_global && ignores.git_global.verdict_bytes(ignores.subject.view_of(), kind) is .Some(is_hidden) {
+        return is_hidden
+    }
+    ignores.fd_global.verdict_bytes(ignores.subject.view_of(), kind) ?? false
+}

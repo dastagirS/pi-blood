@@ -2,7 +2,25 @@ namespace pi_agent_tools
 
 priv const DIFF_CONTEXT_LINES: u64 = 4
 priv const DIFF_WINDOW_LINES: u64 = 32
-priv const DIFF_EDITS_MAX: u64 = 2_000
+priv const DIFF_EDITS_MAX: u64 = 4_000
+
+/// What pi stores as the details of an edit.
+priv struct EditDiff {
+    diff: str = ""
+    patch: str = ""
+    first_changed_line: Option<u64> = .None
+}
+
+/// Whole lines around one or more replacements, in the old and in the new text.
+@derive(Copy)
+priv struct DiffWindow {
+    old_start: u64
+    old_end: u64
+    old_line: u64
+    new_start: u64
+    new_end: u64
+    new_line: u64
+}
 
 @derive(Copy)
 priv struct DiffPlace {
@@ -10,60 +28,179 @@ priv struct DiffPlace {
     new_line: u64
 }
 
-pub fn edit_diff(old_text: str, new_text: str, position: u64, old_length: u64, new_length: u64) -> str {
+priv struct PatchHunk {
+    old_start: u64
+    new_start: u64
+    old_count: u64 = 0
+    new_count: u64 = 0
+    lines: Vec<str> = []
+}
+
+priv fn edit_details(found: EditDiff) -> str {
+    let line = if found.first_changed_line is .Some(number) { ",\"firstChangedLine\":$number" } else { "" }
+    "{\"diff\":${std.json.encode<str>(found.diff)},\"patch\":${std.json.encode<str>(found.patch)}$line}"
+}
+
+/// Compares the texts around the replacements only, so that the work follows the size of the change.
+priv fn edit_diff(path: str, old_text: str, new_text: str, replacements: Vec<Replacement>) -> EditDiff {
     let digits = "${std.num.max<u64>(std.text.count(old_text, "\n"), std.text.count(new_text, "\n")) + 1}".len()
-    let start = position
-    for _ in 0..DIFF_WINDOW_LINES + 1 {
-        start = line_start(old_text, start.saturating_sub(1))
+    let skipped = " ${std.text.repeat(" ", digits)} ..."
+    let result = EditDiff {}
+    let shown: Vec<str> = []
+    let patch: Vec<str> = ["--- $path", "+++ $path"]
+    for window in diff_windows(old_text, replacements) {
+        let old_lines = whole_lines(old_text[window.old_start..window.old_end])
+        let new_lines = whole_lines(new_text[window.new_start..window.new_end])
+        let runs = tui_utils.diff_tokens(old_lines.len(), new_lines.len(), DIFF_EDITS_MAX) { old_index, new_index => old_lines[old_index] == new_lines[new_index] }
+        let lines: Vec<str> = []
+        let first_changed = push_shown(mut lines, runs, old_lines, new_lines, window, digits)
+        if result.first_changed_line.is_none() { result.first_changed_line = first_changed }
+        let repeats_mark = !shown.is_empty() && !lines.is_empty() && shown[shown.len() - 1] == skipped && lines[0] == skipped
+        for index in (if repeats_mark { 1u64 } else { 0u64 })..lines.len() { shown.push(lines[index].clone()) }
+        push_hunks(mut patch, runs, old_lines, new_lines, window)
     }
-    let first_line = std.text.count(old_text[0..start], "\n") + 1
-    let old_lines = whole_lines(old_text[start..window_end(old_text, position + old_length)])
-    let new_lines = whole_lines(new_text[start..window_end(new_text, position + new_length)])
-    let runs = tui_utils.diff_tokens(old_lines.len(), new_lines.len(), DIFF_EDITS_MAX) { old_index, new_index => old_lines[old_index] == new_lines[new_index] }
-    let out = Vec.new<str>()
+    result.diff = std.text.join(shown, "\n")
+    result.patch = "${std.text.join(patch, "\n")}\n"
+    result
+}
+
+/// Adds the lines with their numbers and returns the first changed line of the new text.
+priv fn push_shown(mut out: Vec<str>, runs: Vec<tui_utils.DiffRun>, old_lines: Vec<str>, new_lines: Vec<str>, window: DiffWindow, digits: u64) -> Option<u64> {
+    let first_changed: Option<u64> = .None
     let place = DiffPlace { old_line: 0, new_line: 0 }
     for index in 0..runs.len() {
         let count = runs[index].count
+        if runs[index].kind != tui_utils.DiffKind.Kept && first_changed.is_none() { first_changed = .Some(window.new_line + place.new_line + 1) }
         match runs[index].kind {
             .Kept => {
                 let is_after = index > 0
                 let is_before = index + 1 < runs.len()
                 let head = if is_after { std.num.min<u64>(count, DIFF_CONTEXT_LINES) } else { 0 }
                 let tail = if is_before { std.num.min<u64>(count - head, DIFF_CONTEXT_LINES) } else { 0 }
-                push_kept(mut out, old_lines, place.old_line, head, first_line, digits)
-                if (is_after || is_before) && head + tail < count {
-                    out.push(" ${std.text.repeat(" ", digits)} ...")
-                }
-                push_kept(mut out, old_lines, place.old_line + count - tail, tail, first_line, digits)
+                push_numbered(mut out, " ", old_lines, place.old_line, head, window.old_line, digits)
+                if (is_after || is_before) && head + tail < count { out.push(" ${std.text.repeat(" ", digits)} ...") }
+                push_numbered(mut out, " ", old_lines, place.old_line + count - tail, tail, window.old_line, digits)
                 place.old_line += count
                 place.new_line += count
             },
             .Removed => {
-                for line in place.old_line..place.old_line + count {
-                    out.push("-${padded(first_line + line, digits)} ${without_line_end(old_lines[line])}")
-                }
+                push_numbered(mut out, "-", old_lines, place.old_line, count, window.old_line, digits)
                 place.old_line += count
             },
             .Added => {
-                for line in place.new_line..place.new_line + count {
-                    out.push("+${padded(first_line + line, digits)} ${without_line_end(new_lines[line])}")
-                }
+                push_numbered(mut out, "+", new_lines, place.new_line, count, window.new_line, digits)
                 place.new_line += count
             },
         }
     }
-    std.text.join(out, "\n")
+    first_changed
 }
 
-priv fn push_kept(mut out: Vec<str>, lines: view Vec<str>, start: u64, count: u64, first_line: u64, digits: u64) {
+priv fn push_numbered(mut out: Vec<str>, mark: str, lines: Vec<str>, start: u64, count: u64, lines_before: u64, digits: u64) {
     for line in start..start + count {
-        out.push(" ${padded(first_line + line, digits)} ${without_line_end(lines[line])}")
+        let number = "${lines_before + line + 1}"
+        out.push("$mark${std.text.repeat(" ", digits - number.len())}$number ${without_line_end(lines[line])}")
     }
 }
 
-priv fn padded(number: u64, digits: u64) -> str {
-    let text = "$number"
-    "${std.text.repeat(" ", digits - text.len())}$text"
+/// Adds the hunks of a unified patch.
+priv fn push_hunks(mut out: Vec<str>, runs: Vec<tui_utils.DiffRun>, old_lines: Vec<str>, new_lines: Vec<str>, window: DiffWindow) {
+    let hunk: Option<PatchHunk> = .None
+    let place = DiffPlace { old_line: 0, new_line: 0 }
+    for index in 0..runs.len() {
+        let count = runs[index].count
+        if runs[index].kind == tui_utils.DiffKind.Kept {
+            if hunk is .Some(started) {
+                let open = started.clone()
+                let is_joined = count <= DIFF_CONTEXT_LINES * 2 && index + 1 < runs.len()
+                open.push_kept(old_lines, place.old_line, if is_joined { count } else { std.num.min<u64>(count, DIFF_CONTEXT_LINES) })
+                if !is_joined { open.close(mut out) }
+                hunk = if is_joined { .Some(open) } else { .None }
+            }
+            place.old_line += count
+            place.new_line += count
+            continue
+        }
+        let open = if hunk is .Some(started) { started.clone() } else {
+            let before = if index > 0 { std.num.min<u64>(runs[index - 1].count, DIFF_CONTEXT_LINES) } else { 0 }
+            let created = PatchHunk { old_start: window.old_line + place.old_line + 1 - before, new_start: window.new_line + place.new_line + 1 - before }
+            created.push_kept(old_lines, place.old_line - before, before)
+            created
+        }
+        if runs[index].kind == tui_utils.DiffKind.Removed {
+            for line in place.old_line..place.old_line + count { open.push_line("-", old_lines[line]) }
+            open.old_count += count
+            place.old_line += count
+        } else {
+            for line in place.new_line..place.new_line + count { open.push_line("+", new_lines[line]) }
+            open.new_count += count
+            place.new_line += count
+        }
+        hunk = .Some(open)
+    }
+    if hunk is .Some(open) { open.close(mut out) }
+}
+
+priv fn PatchHunk.push_kept(mut hunk: PatchHunk, lines: Vec<str>, start: u64, count: u64) {
+    for line in start..start + count { hunk.push_line(" ", lines[line]) }
+    hunk.old_count += count
+    hunk.new_count += count
+}
+
+priv fn PatchHunk.push_line(mut hunk: PatchHunk, mark: str, line: str) {
+    hunk.lines.push("$mark${without_line_end(line)}")
+    if !line.ends_with("\n") { hunk.lines.push("\\ No newline at end of file") }
+}
+
+priv fn PatchHunk.close(hunk: PatchHunk, mut out: Vec<str>) {
+    let old_start = if hunk.old_count == 0 { hunk.old_start - 1 } else { hunk.old_start }
+    let new_start = if hunk.new_count == 0 { hunk.new_start - 1 } else { hunk.new_start }
+    out.push("@@ -$old_start,${hunk.old_count} +$new_start,${hunk.new_count} @@")
+    for line in hunk.lines { out.push(line.clone()) }
+}
+
+/// Windows around the replacements, which are sorted and apart. Windows that touch become one.
+priv fn diff_windows(old_text: str, replacements: Vec<Replacement>) -> Vec<DiffWindow> {
+    let windows: Vec<DiffWindow> = []
+    let grown_bytes: i64 = 0
+    let grown_lines: i64 = 0
+    let counted_to: u64 = 0
+    let counted_lines: u64 = 0
+    for replacement in replacements {
+        let match_end = replacement.start + replacement.length
+        let start = line_start(old_text, replacement.start)
+        for _ in 0..DIFF_WINDOW_LINES {
+            if start == 0 { break }
+            start = line_start(old_text, start - 1)
+        }
+        let end = match_end
+        for index in 0..DIFF_WINDOW_LINES + 1 {
+            if end >= old_text.len() { break }
+            let from = if index == 0 { std.num.max<u64>(match_end.saturating_sub(1), replacement.start) } else { end }
+            end = std.num.min<u64>(std.text.find_byte_in(old_text, from, old_text.len(), '\n') + 1, old_text.len())
+        }
+        let more_bytes = replacement.new_text.len().to_i64() - replacement.length.to_i64()
+        let more_lines = std.text.count(replacement.new_text, "\n").to_i64() - std.text.count(old_text[replacement.start..match_end], "\n").to_i64()
+        let last = windows.len()
+        if last > 0 && start <= windows[last - 1].old_end {
+            windows[last - 1].old_end = std.num.max<u64>(windows[last - 1].old_end, end)
+            windows[last - 1].new_end = (windows[last - 1].old_end.to_i64() + grown_bytes + more_bytes).to_u64()
+        } else {
+            counted_lines += std.text.count(old_text[counted_to..start], "\n")
+            counted_to = start
+            windows.push(DiffWindow {
+                old_start: start,
+                old_end: end,
+                old_line: counted_lines,
+                new_start: (start.to_i64() + grown_bytes).to_u64(),
+                new_end: (end.to_i64() + grown_bytes + more_bytes).to_u64(),
+                new_line: (counted_lines.to_i64() + grown_lines).to_u64(),
+            })
+        }
+        grown_bytes += more_bytes
+        grown_lines += more_lines
+    }
+    windows
 }
 
 priv fn without_line_end(line: str) -> str {
@@ -72,27 +209,8 @@ priv fn without_line_end(line: str) -> str {
 
 priv fn line_start(text: str, at: u64) -> u64 {
     let start = at
-    while start > 0 && text.byte(start - 1) != '\n' {
-        start -= 1
-    }
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
     start
 }
 
-priv fn window_end(text: str, at: u64) -> u64 {
-    let end = at
-    for _ in 0..DIFF_WINDOW_LINES + 1 {
-        end = std.num.min<u64>(std.text.find_byte_in(text, end, text.len(), '\n') + 1, text.len())
-    }
-    end
-}
-
-priv fn whole_lines(text: str) -> Vec<str> {
-    let lines = Vec.new<str>()
-    let at: u64 = 0
-    while at < text.len() {
-        let end = std.num.min<u64>(std.text.find_byte_in(text, at, text.len(), '\n') + 1, text.len())
-        lines.push(text[at..end].clone())
-        at = end
-    }
-    lines
-}
+priv fn whole_lines(text: str) -> Vec<str> { [text[span.start..span.end].clone() for span in line_spans(text)] }

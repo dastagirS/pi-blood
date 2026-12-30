@@ -1,0 +1,217 @@
+namespace pi_agent_search
+
+priv fn lay_out(files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    for (path, text) in files {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.write_text(path, text)?
+    }
+}
+
+priv fn found_with(pattern: str, path: str, limit: u64) -> SearchOutcome needs { std.sys.Fs } {
+    run_find(FindRequest { pattern: pattern.clone(), path: path.clone(), limit }, SearchFolders { cwd: "/w", home_dir: "/home/me" }, std.sync.Atomic.new(false))
+}
+
+priv fn found_in(pattern: str, path: str) -> str needs { std.sys.Fs } {
+    found_with(pattern, path, FIND_LIMIT_DEFAULT).output
+}
+
+test "names match at any depth and paths are anchored at the search folder" {
+    provide { std.sys.MemFs } {
+        lay_out([("/w/src/a.ts", ""), ("/w/pkg/src/b.ts", ""), ("/w/.cfg/c.ts", ""), ("/w/package.json", "")])?
+        assert found_in("*.ts", "") == ".cfg/c.ts\npkg/src/b.ts\nsrc/a.ts"
+        assert found_in("src/*.ts", "") == "src/a.ts"
+        assert found_in("././src/*.ts", "") == "src/a.ts"
+        assert found_in("**/src/*.ts", "") == "pkg/src/b.ts\nsrc/a.ts"
+        assert found_in("/w/pkg/**", "") == "pkg/src/\npkg/src/b.ts"
+        assert found_in("src", "pkg") == "src/"
+        assert found_in("--help", "") == "No files found matching pattern"
+    }
+}
+
+test "rule files follow the gitignore documentation" {
+    provide { std.sys.MemFs } {
+        lay_out([
+            ("/w/.gitignore", "*.log\n!keep.log\n/top\nout/\ndoc/*.txt\n"), ("/w/a.log", ""), ("/w/keep.log", ""), ("/w/top", ""), ("/w/s/top", ""),
+            ("/w/out/x", ""), ("/w/s/out", ""), ("/w/doc/a.txt", ""), ("/w/doc/s/a.txt", ""), ("/w/s/.gitignore", "!a.log\n"), ("/w/s/a.log", ""),
+        ])?
+        assert found_in("[a-z]*", "") == "doc/\ndoc/s/\ndoc/s/a.txt\nkeep.log\ns/\ns/a.log\ns/out\ns/top"
+    }
+}
+
+test "a nested repository keeps the outer rules out and an outer file above the search folder counts" {
+    provide { std.sys.MemFs } {
+        lay_out([("/w/.git/HEAD", ""), ("/w/.gitignore", "*.x\n"), ("/w/a.x", ""), ("/w/in/.git/HEAD", ""), ("/w/in/a.x", ""), ("/w/sub/a.x", "")])?
+        assert found_in("*.x", "") == "in/a.x"
+        assert found_in("*.x", "sub") == "No files found matching pattern"
+        lay_out([("/o/.gitignore", "*.x\n"), ("/o/in/.gitignore", "!a.x\n"), ("/o/a.x", ""), ("/o/in/a.x", ""), ("/o/in/b.x", "")])?
+        assert found_in("*.x", "/o") == "in/a.x"
+    }
+}
+
+test "fdignore wins over ignore and ignore over gitignore" {
+    provide { std.sys.MemFs } {
+        lay_out([
+            ("/w/.gitignore", "a\nb\n"), ("/w/.ignore", "!a\n!b\nc\n"), ("/w/.fdignore", "b\n!c\n"), ("/w/.rgignore", "d\n"),
+            ("/w/a", ""), ("/w/b", ""), ("/w/c", ""), ("/w/d", ""),
+        ])?
+        assert found_in("?", "") == "a\nc\nd"
+    }
+}
+
+priv fn found_from(cwd: str, config_dir: str) -> str needs { std.sys.Fs } {
+    run_find(FindRequest { pattern: "?", path: "/w" }, SearchFolders { cwd: cwd.clone(), home_dir: "/h", config_dir: config_dir.clone() }, std.sync.Atomic.new(false)).output
+}
+
+test "git's excludesFile is found, read and anchored as fd does" {
+    let cases: Vec<(str, str)> = [
+        ("excludesFile = ~/i", "b\nc\nd"), ("EXCLUDESFILE=\" ~/i \"", "b\nc\nd"), ("excludesFile = ~/a~b", "a\nb\nc\nd"), ("excludesFile = /h/~/i", "a\nb\nc\nd"),
+        ("excludesFile = i", "a\nb\nc"), ("excludesFile = ~x/i", "a\nb\nd"), ("excludesFile = ~/none", "a\nb\nc\nd"), ("excludesFile = ~/i\u{a0}", "a\nb\nc\nd"),
+        ("exclude\u{17f}File = ~/i", "a\nb\nc\nd"), ("excludesFile = ~/i\nexcludesFile = ~/a~b", "b\nc\nd"), ("# excludesFile = ~/i", "a\nb\nc\nd"),
+    ]
+    for (entry, shown) in cases {
+        provide { std.sys.MemFs } {
+            lay_out([
+                ("/w/a", ""), ("/w/b", ""), ("/w/c", ""), ("/w/d", ""), ("/h/i", "/a\n"), ("/h/a~b", "/b\n"), ("/h/~/i", "/b\n"), ("/hx/i", "/c\n"), ("/w/i", "/d\n"),
+                ("/h/.gitconfig", "[core]\n${entry}\n"),
+            ])?
+            assert found_from("/w", "").replace("i\n", "").replace("\ni", "") == shown
+        }
+    }
+}
+
+test "git's config is read past bytes that are not UTF-8 and the system's config comes last" {
+    provide { std.sys.MemFs } {
+        lay_out([("/w/a", ""), ("/w/b", ""), ("/h/i", "/a\n"), ("/h/j", "/b\n"), ("/etc/gitconfig", "[core]\nexcludesFile = ~/j\n")])?
+        assert found_from("/w", "") == "a"
+        std.sys.Fs.write("/h/.gitconfig", b"x = \xff\n[core]\nexcludesFile = ~/i\n")?
+        assert found_from("/w", "") == "b"
+    }
+}
+
+test "a relative config folder counts from the working folder for git and not for fd" {
+    provide { std.sys.MemFs } {
+        lay_out([("/w/a", ""), ("/w/b", ""), ("/w/c", ""), ("/w/d", ""), ("/w/conf/git/ignore", "/a\n"), ("/w/conf/fd/ignore", "/b\n"), ("/h/.config/git/ignore", "/c\n"), ("/h/.config/fd/ignore", "/d\n")])?
+        assert found_from("/w", "conf") == "b\nc"
+        assert found_from("/w", "") == "a\nb"
+        assert found_from("/w", "/w/conf") == "c\nd"
+        assert found_from("/", "") == "a\nb\nc\nd"
+    }
+}
+
+test "a global rule is anchored at the working folder, whose path fd strips even inside a name" {
+    let cases: Vec<(str, str, str)> = [("/", "/root/a", "b"), ("/roo", "/t/a", "b"), ("/roo", "/root/a", "a\nb"), ("/root", "/a", "b"), ("/else", "/a", "a\nb")]
+    for (cwd, rule, shown) in cases {
+        provide { std.sys.MemFs } {
+            lay_out([("/root/a", ""), ("/root/b", ""), ("/h/.config/git/ignore", "${rule}\n")])?
+            let found = run_find(FindRequest { pattern: "?", path: "/root" }, SearchFolders { cwd: cwd.clone(), home_dir: "/h" }, std.sync.Atomic.new(false))
+            assert found.output == shown
+        }
+    }
+}
+
+test "the working folder itself is matched as an empty path, as fd does" {
+    let cases: Vec<(str, str)> = [("src/", "src/\nsrc/a"), ("/*", "No files found matching pattern"), ("*", "No files found matching pattern"), ("**", "No files found matching pattern"), ("s*", "src/\nsrc/a"), ("?*", "src/"), ("!src/\n*", "No files found matching pattern"), ("*\n!/*", "src/\nsrc/a")]
+    for (rules, shown) in cases {
+        provide { std.sys.MemFs } {
+            lay_out([("/w/src/a", ""), ("/h/.config/fd/ignore", "${rules}\n")])?
+            let found = run_find(FindRequest { pattern: "*", path: "/w" }, SearchFolders { cwd: "/w/src", home_dir: "/h" }, std.sync.Atomic.new(false))
+            assert found.output == shown
+        }
+    }
+}
+
+test "the git folder of a linked worktree is read as strictly as fd does" {
+    let cases: Vec<(str, str, str)> = [
+        ("gitdir: /m/w\n", "..\n", "b\nc"), ("gitdir: /m/w\r\n", "..\r\n", "b\nc"), ("gitdir: m/w", "..", "b\nc"), ("gitdir: /m/w", "/m", "b\nc"),
+        ("gitdir: /m/w ", "..", "a\nb\nc"), ("gitdir:/m/w", "..", "a\nb\nc"), (" gitdir: /m/w", "..", "a\nb\nc"), ("gitdir: /m/w", "", "a\nb\nc"), ("gitdir: /m/w", ".", "a\nc"),
+        ("gitdir: /m/w", "own", "a\nb"), ("text", "..", "a\nb\nc"),
+    ]
+    for (link, common, shown) in cases {
+        provide { std.sys.MemFs } {
+            lay_out([("/w/a", ""), ("/w/b", ""), ("/w/c", ""), ("/w/.git", link.clone()), ("/m/w/commondir", common.clone()), ("/m/info/exclude", "a\n"), ("/m/w/info/exclude", "b\n"), ("/own/info/exclude", "c\n")])?
+            assert found_from("/", "") == shown
+        }
+    }
+}
+
+test "a jujutsu folder starts a repository of its own" {
+    provide { std.sys.MemFs } {
+        lay_out([("/w/.git/info/exclude", "b\n"), ("/w/.gitignore", "a\n"), ("/w/a", ""), ("/w/b", ""), ("/w/s/.jj/x", ""), ("/w/s/a", ""), ("/w/s/b", ""), ("/w/s/.gitignore", "x\n")])?
+        assert found_from("/w", "") == "s/\ns/a\ns/b"
+        assert found_with("?", "/w/s", 10).output == "a\nb"
+    }
+}
+
+test "rule files and repositories below the search folder count only in lower case, as in fd" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("pi-find")?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        lay_out([("${root}/.git/HEAD", ""), ("${root}/.gitignore", "a\n"), ("${root}/s/.JJ/repo", ""), ("${root}/s/a", ""), ("${root}/s/b", ""), ("${root}/t/.IGNORE", "b\n"), ("${root}/t/b", "")])?
+        assert found_in("?", root) == "s/\ns/b\nt/\nt/b"
+    }
+}
+
+test "the limit is reported only when one more result exists" {
+    provide { std.sys.MemFs } {
+        lay_out([("/w/a.txt", ""), ("/w/b.txt", ""), ("/w/c.txt", "")])?
+        let exact = found_with("*.txt", "", 3)
+        assert exact.output == "a.txt\nb.txt\nc.txt" && exact.details_json == ""
+        let over = found_with("*.txt", "", 2)
+        assert over.output == "a.txt\nb.txt\n\n[2 results limit reached. Use limit=4 for more, or refine pattern]"
+        assert over.details_json == "{\"resultLimitReached\":2}"
+        assert found_with("*.txt", "", 0).output == "a.txt\n\n[1 results limit reached. Use limit=2 for more, or refine pattern]"
+    }
+}
+
+test "the byte limit keeps whole lines and reports the totals of all results" {
+    provide { std.sys.MemFs } {
+        let filler = std.text.repeat("x", 193)
+        for index in 0..300 {
+            lay_out([("/w/${index + 100}${filler}.txt", "")])?
+        }
+        let outcome = found_in("*.txt", "")
+        assert outcome.ends_with(".txt\n\n[50.0KB limit reached]")
+        let details = std.json.Value.parse(found_with("*.txt", "", 1_000).details_json)?
+        let truncation = details.get("truncation") ?? std.json.Value.Null
+        assert truncation.get("totalLines")?.as_u64() == Option.Some(300) && truncation.get("totalBytes")?.as_u64() == Option.Some(60_299)
+        assert truncation.get("outputLines")?.as_u64() == Option.Some(254)
+        assert details.get_view("resultLimitReached").is_none()
+    }
+}
+
+test "errors name the search folder or the glob as fd does" {
+    provide { std.sys.MemFs } {
+        lay_out([("/w/a", "")])?
+        assert found_in("*", "none") == "[fd error]: Search path \"/w/none\" is not a directory.\n[fd error]: No valid search paths given."
+        assert found_with("*", "a", 1).is_error
+        assert found_in("[", "") == "[fd error]: error parsing glob '[': unclosed character class; missing ']'"
+    }
+}
+
+test "a cancelled search stops" {
+    provide { std.sys.MemFs } {
+        let outcome = run_find(FindRequest { pattern: "*" }, SearchFolders { cwd: "/" }, std.sync.Atomic.new(true))
+        assert outcome.is_error && outcome.output == ABORTED
+    }
+}
+
+test "links are listed and never followed" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("pi-find")?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        lay_out([("${root}/s/a", "")])?
+        std.sys.Fs.symlink(".", "${root}/s/loop")?
+        std.sys.Fs.symlink("missing", "${root}/dangling")?
+        assert found_in("*", root) == "dangling\ns/\ns/a\ns/loop"
+        assert found_in("*", "${root}/s/loop") == "a\nloop"
+    }
+}
+
+test "white space around a name is dropped and a name with a line break gives two lines" {
+    assert result_lines("/w/a ") == ["/w/a"]
+    assert result_lines("/w/a\nb") == ["/w/a", "b"]
+    assert result_lines("/w/ \r\n") == ["/w/"]
+    assert relative_result("/w/s/", "/w") == "s/" && relative_result("b", "/w") == "b"
+}

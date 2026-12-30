@@ -1,0 +1,182 @@
+namespace pi_coding_agent
+
+priv const MCP_HELP_HINT: str = "Use \"pi mcp --help\" for usage."
+priv const MCP_NAME_DISTANCE_MAX: u64 = 2
+priv const HTTP_ONLY_OPTIONS: [str; 7] = ["header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port", "oauth-client-name", "oauth-client-registration"]
+priv const STDIO_ONLY_OPTIONS: [str; 2] = ["env", "cwd"]
+priv const MCP_ADD_VALUES: [str; 12] = ["url", "env", "cwd", "header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port", "oauth-client-name", "oauth-client-registration", "exposure", "description"]
+priv const CALLBACK_PORT_MAX: f64 = 65_535.0
+priv const INVALID_PORT_JSON: str = "-1"
+
+pub struct NamedText {
+    pub name: str
+    pub value: str
+}
+
+/// Options and plain arguments of a `pi mcp` command.
+pub struct McpArguments {
+    pub positional: Vec<str> = []
+    pub options: Vec<NamedText> = []
+}
+
+priv struct McpUsageProblem {
+    message: str
+    has_hint: bool = false
+}
+
+pub fn McpArguments.value(arguments: McpArguments, name: str) -> Option<str> {
+    let found: Option<str> = Option.None
+    for option in arguments.options {
+        if option.name == name { found = Option.Some(option.value.clone()) }
+    }
+    found
+}
+
+/// Splits arguments. `--` ends the options, and so do `positional_max` plain arguments, so that a command keeps its own options.
+priv fn parse_mcp_arguments(args: Vec<str>, flags: Vec<str>, values: Vec<str>, positional_max: u64) -> McpArguments fails { McpUsageProblem } {
+    let parsed = McpArguments {}
+    let index: u64 = 0
+    while index < args.len() {
+        let typed = args[index].clone()
+        let option = if typed == "-l" { "--local" } else { typed.clone() }
+        if option == "--" || parsed.positional.len() >= positional_max {
+            let first = if option == "--" { index + 1 } else { index }
+            for rest in first..args.len() { parsed.positional.push(args[rest].clone()) }
+            break
+        }
+        index += 1
+        if !option.starts_with("--") {
+            parsed.positional.push(option)
+            continue
+        }
+        let name: str = option[2..].clone()
+        if flags.contains(name) {
+            parsed.options.push(NamedText { name, value: "" })
+            continue
+        }
+        if !values.contains(name) { fail McpUsageProblem { message: "Unknown option $typed.", has_hint: true } }
+        if index >= args.len() { fail McpUsageProblem { message: "$option needs a value." } }
+        parsed.options.push(NamedText { name, value: args[index].clone() })
+        index += 1
+    }
+    parsed
+}
+
+/// The number a text stands for, read as JavaScript's `Number` does. Nothing stands for NaN.
+priv fn javascript_number(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return Option.Some(0.0) }
+    let lower = std.text.ascii_lower_str(trimmed)
+    for (prefix, radix) in [("0x", 16u8), ("0o", 8u8), ("0b", 2u8)] {
+        if lower.starts_with(prefix) {
+            return try { Option.Some(std.num.parse_u64_radix(lower[2..], radix)?.to_f64()) } catch { std.Malformed { .. } | std.Overflow => Option.None }
+        }
+    }
+    for index in 0..lower.len() {
+        let byte = lower.byte(index)
+        if !((byte >= '0' && byte <= '9') || byte == '.' || byte == 'e' || byte == '+' || byte == '-') { return Option.None }
+    }
+    try { Option.Some(std.num.parse_f64(lower)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+/// Reads `KEY=VALUE` options. A repeated key keeps its place and takes the last value.
+priv fn option_pairs(arguments: McpArguments, name: str) -> Vec<NamedText> fails { McpUsageProblem } {
+    let pairs: Vec<NamedText> = []
+    for option in arguments.options {
+        if option.name != name { continue }
+        let separator = option.value.find("=") ?? 0
+        if separator == 0 { fail McpUsageProblem { message: "--$name expects KEY=VALUE, got \"${option.value}\"." } }
+        put_named(mut pairs, option.value[0..separator].clone(), option.value[separator + 1..].clone())
+    }
+    pairs
+}
+
+priv fn put_named(mut pairs: Vec<NamedText>, name: str, value: str) {
+    for pair in mut pairs {
+        if pair.name == name {
+            pair.value = value.clone()
+            return
+        }
+    }
+    pairs.push(NamedText { name: name.clone(), value: value.clone() })
+}
+
+priv fn named_object_text(fields: Vec<NamedText>) -> str {
+    let parts = ["${std.json.encode(field.name)}:${field.value}" for field in fields]
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn put_texts(mut fields: Vec<NamedText>, name: str, pairs: Vec<NamedText>) {
+    if pairs.is_empty() { return }
+    let quoted = [NamedText { name: pair.name.clone(), value: std.json.encode(pair.value) } for pair in pairs]
+    fields.push(NamedText { name: name.clone(), value: named_object_text(quoted) })
+}
+
+/// The `mcp.json` entry that the options of `pi mcp add` describe, with the plain arguments after the name as its command.
+priv fn mcp_entry_json(arguments: McpArguments) -> str fails { McpUsageProblem } {
+    let fields: Vec<NamedText> = []
+    if arguments.value("url") is .Some(url) {
+        let headers = option_pairs(arguments, "header")?
+        if arguments.value("bearer-token-env-var") is .Some(variable) { put_named(mut headers, "Authorization", "Bearer $${${variable}}") }
+        fields.push(NamedText { name: "url", value: std.json.encode(url) })
+        put_texts(mut fields, "headers", headers)
+        let oauth: Vec<NamedText> = []
+        for (option, field) in [("oauth-client-id", "clientId"), ("oauth-client-secret", "clientSecret"), ("oauth-callback-port", "callbackPort"), ("oauth-client-name", "clientName"), ("oauth-client-registration", "clientRegistration")] {
+            let value = arguments.value(option) ?? continue
+            oauth.push(NamedText { name: field.clone(), value: if option == "oauth-callback-port" { callback_port_json(value) } else { std.json.encode(value) } })
+        }
+        if !oauth.is_empty() { fields.push(NamedText { name: "oauth", value: named_object_text(oauth) }) }
+    } else {
+        let env = option_pairs(arguments, "env")?
+        fields.push(NamedText { name: "command", value: std.json.encode(arguments.positional[1]) })
+        let rest = arguments.positional.slice(2, arguments.positional.len())
+        if !rest.is_empty() { fields.push(NamedText { name: "args", value: std.json.encode(rest) }) }
+        put_texts(mut fields, "env", env)
+        if arguments.value("cwd") is .Some(folder) { fields.push(NamedText { name: "cwd", value: std.json.encode(folder) }) }
+    }
+    if arguments.value("exposure") is .Some(exposure) { fields.push(NamedText { name: "exposure", value: std.json.encode(if exposure == "codemode-deferred" { "codemode" } else { exposure }) }) }
+    if arguments.value("description") is .Some(description) { fields.push(NamedText { name: "description", value: std.json.encode(description) }) }
+    named_object_text(fields)
+}
+
+priv fn callback_port_json(text: str) -> str {
+    let port = javascript_number(text) ?? return INVALID_PORT_JSON
+    if port >= 1.0 && port <= CALLBACK_PORT_MAX && port == std.f64.floor(port) { "${port.to_u64()}" } else { INVALID_PORT_JSON }
+}
+
+/// The first option that does not fit the kind of server.
+priv fn misplaced_option(arguments: McpArguments) -> Option<str> {
+    let is_http = arguments.value("url").is_some()
+    let misplaced: Vec<str> = if is_http { [name.clone() for name in STDIO_ONLY_OPTIONS] } else { [name.clone() for name in HTTP_ONLY_OPTIONS] }
+    for name in misplaced {
+        if arguments.value(name).is_some() { return Option.Some("--$name only applies to ${if is_http { "stdio servers" } else { "HTTP servers (--url)" }}.") }
+    }
+    Option.None
+}
+
+priv fn letters_of(text: str) -> Vec<std.text.Char> {
+    let letters: Vec<std.text.Char> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        letters.push(decoded.c)
+        at += decoded.len
+    }
+    letters
+}
+
+/// How many letters have to change to turn one name into the other.
+priv fn edit_distance(from: str, to: str) -> u64 {
+    let source = letters_of(from)
+    let target = letters_of(to)
+    let previous: Vec<u64> = [index for index in 0..target.len() + 1]
+    for i in 1..source.len() + 1 {
+        let current: Vec<u64> = [i]
+        for j in 1..target.len() + 1 {
+            let replaced = previous[j - 1] + (if source[i - 1] == target[j - 1] { 0 } else { 1 })
+            current.push(std.num.min(std.num.min(previous[j] + 1, current[j - 1] + 1), replaced))
+        }
+        previous = current
+    }
+    previous[target.len()]
+}

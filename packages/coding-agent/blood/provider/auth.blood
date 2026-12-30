@@ -19,6 +19,7 @@ priv const AUTH_LOCK_STALE_MS: u64 = 30_000
 priv const AUTH_LOCK_ATTEMPTS: u64 = 50
 priv const AUTH_EMPTY_TEXT: str = "{}"
 priv const AUTH_EXPIRES_MAX: f64 = 9_007_199_254_740_991.0
+priv const REPLACED_FILE_BYTES_MAX: u64 = 4_194_304
 priv const LOCK_DIR_MODE: u32 = 0o777
 priv const LOCK_RETRY_DELAY_NS: i64 = 20_000_000
 priv const LOCK_REFRESH_INTERVAL_NS: u64 = 4_000_000_000
@@ -498,7 +499,7 @@ pub fn read_locked_json(path: str, lock: view FileLock, bytes_max: u64) -> Resul
 
 /// Replace a file's text without replacing the file, so its mode and any link to it stay.
 /// Leftover bytes of a longer old text are blanked before they are cut off, so a stop in between
-/// leaves valid JSON. `mode` applies only when the file is created.
+/// leaves valid JSON. The old text is put back when the new one cannot be written whole. `mode` applies only when the file is created.
 pub fn write_in_place(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, mode)?
     let written = try auth_overwrite(fd, text)
@@ -527,6 +528,44 @@ pub fn load_auth_at(path: str) -> Result<AuthRecord, AuthError> needs { std.sys.
 /// Take the lock that every pi holds while it changes the auth file or renews a login.
 pub fn try_lock_auth_at(path: str) -> Result<FileLock, AuthError> needs { std.sys.Fs, std.sys.Clock } {
     auth_lock(path, 1)
+}
+
+/// Lock a file of credentials in the way the TypeScript pi does, creating it as an empty JSON object when it is missing.
+pub fn lock_credential_file(path: str, mode: u32, stale_ms: u64, attempts: u64) -> Result<FileLock, AuthError> needs { std.sys.Fs, std.sys.Clock } {
+    if auth_ensure_parent_dir(path) is .Err(error) {
+        return .Err(error.clone())
+    }
+    if auth_create_empty(path, mode) is .Err(error) {
+        return .Err(error.clone())
+    }
+    match move FileLock.acquire("${auth_target(path)}.lock", stale_ms, attempts) {
+        .Ok(lock) => .Ok(move lock),
+        .Err(error) => match error {
+            FileLockError.Busy => .Err(AuthError.Busy),
+            FileLockError.Io { message } => .Err(AuthError.Io { message }),
+        },
+    }
+}
+
+priv fn auth_create_empty(path: str, mode: u32) -> Result<(), AuthError> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false {
+        return .Ok(())
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mode) catch {
+        std.sys.IoError { kind, .. } => return if kind is .Exists { .Ok(()) } else { .Err(auth_io_error(kind)) },
+    }
+    let written = try std.sys.Fs.write_all(fd, AUTH_EMPTY_TEXT)
+    std.sys.Fs.close_quiet(move fd)
+    match written {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(auth_io_error(error.kind)),
+    }
+}
+
+/// What V8's JSON parser says about a text, or nothing for valid JSON.
+pub fn json_syntax_problem(text: str) -> Option<str> {
+    let _ = parse_json_tree(text.clone()) catch { JsonFault { message } => return .Some(message) }
+    .None
 }
 
 /// Store a credential in the default auth file.
@@ -888,7 +927,7 @@ priv fn auth_home_dir() -> str needs { std.sys.Env } {
     ""
 }
 
-priv fn auth_expand_home(path: str) -> str needs { std.sys.Env } {
+pub fn auth_expand_home(path: str) -> str needs { std.sys.Env } {
     if path == "~" {
         let home = auth_home_dir()
         if home.is_empty() {
@@ -1094,10 +1133,30 @@ priv fn auth_is_json(text: str) -> bool {
 }
 
 priv fn auth_overwrite(fd: std.os.Fd, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let old: Vec<u8> = if size <= REPLACED_FILE_BYTES_MAX { std.sys.Fs.read_exact_at(fd, 0, size)? } else { [] }
     let padded = text.clone()
-    padded.push(std.text.repeat(" ", std.sys.Fs.size(fd)?.saturating_sub(text.len())))
-    std.sys.Fs.write_all(fd, padded)?
-    std.sys.Fs.truncate(fd, text.len())?
+    padded.push(std.text.repeat(" ", size.saturating_sub(text.len())))
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, padded)?
+        std.sys.Fs.truncate(fd, text.len())?
+        Result.Ok(())
+    } catch { error => Result.Err(error) }
+    if written is .Err(error) {
+        if !old.is_empty() { let _ = try auth_put_back(fd, old) }
+        fail error.clone()
+    }
+}
+
+/// Writes the old bytes over a new text that is only there in part.
+priv fn auth_put_back(fd: std.os.Fd, old: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < old.len() {
+        let count = std.sys.Fs.write_at(fd, at, old[at..old.len()])?
+        if count == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+        at += count
+    }
+    std.sys.Fs.truncate(fd, old.len())?
 }
 
 priv fn auth_delete_locked(path: str, provider: str) -> Result<bool, AuthError> needs { std.sys.Fs } {

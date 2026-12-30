@@ -1,0 +1,151 @@
+namespace pi_agent_search
+
+priv const PATH_FORM_COUNT: u64 = 10
+priv const NARROW_NO_BREAK_SPACE: str = "\u{202f}"
+priv const CURLY_APOSTROPHE: str = "\u{2019}"
+
+/// A path that cannot be placed, with the message pi shows.
+pub struct PlaceError { pub message: str }
+
+/// One spelling of a given path and where it places.
+@derive(Eq, Show)
+pub struct PathCandidate {
+    pub spelling: str
+    pub absolute_path: str
+}
+
+/// What `find_existing` found. `Unchecked` has one spelling, which nothing was asked about: the tool's own check
+/// answers. `Missing` holds the path as written.
+pub enum PathLookup {
+    Unchecked { candidate: PathCandidate },
+    Found { candidate: PathCandidate, stat: std.sys.Stat },
+    Missing { candidate: PathCandidate },
+    Failed { candidate: PathCandidate, kind: std.sys.IoKind },
+}
+
+/// `path` placed in `cwd` as written, what `write` creates: `~`, absolute paths and file URLs.
+pub fn resolve_to_cwd(path: str, cwd: str, home_dir: str) -> str fails { PlaceError } {
+    let expanded = if path == "~" {
+        home_dir.clone()
+    } else if path.starts_with("~/") {
+        "${home_dir}/${path[2..]}"
+    } else if path.starts_with(FILE_URL_PREFIX) {
+        file_url_path(path)?
+    } else {
+        path.clone()
+    }
+    std.path.normalize(std.path.join(cwd, expanded))
+}
+
+/// Where a path given to a tool that needs an existing entry may name one, in the order to try. The first is the path
+/// as written; only the given spelling is varied, never `cwd` or `home_dir`.
+pub fn read_candidates(path: str, cwd: str, home_dir: str) -> Vec<PathCandidate> fails { PlaceError } {
+    let spellings = if path.starts_with(FILE_URL_PREFIX) { file_url_forms(path) } else { path_forms(path) }
+    let candidates = [PathCandidate { spelling: path.clone(), absolute_path: resolve_to_cwd(path, cwd, home_dir)? }]
+    for spelling in spellings {
+        let absolute_path = resolve_to_cwd(spelling, cwd, home_dir)?
+        let is_known = false
+        for candidate in candidates {
+            is_known = is_known || candidate.absolute_path == absolute_path
+        }
+        if !is_known {
+            candidates.push(PathCandidate { spelling: spelling.clone(), absolute_path })
+        }
+    }
+    candidates
+}
+
+/// The first of `candidates` that names an entry, links not followed. Only absence moves on to the next spelling.
+pub fn find_existing(candidates: Vec<PathCandidate>) -> PathLookup needs { std.sys.Fs } {
+    if candidates.len() == 1 {
+        return PathLookup.Unchecked { candidate: candidates[0].clone() }
+    }
+    for candidate in candidates {
+        let stat = std.sys.Fs.lstat(candidate.absolute_path) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    continue
+                }
+                return PathLookup.Failed { candidate: candidate.clone(), kind }
+            },
+        }
+        return PathLookup.Found { candidate: candidate.clone(), stat }
+    }
+    PathLookup.Missing { candidate: candidates[0].clone() }
+}
+
+/// The error a tool reports when asking about `candidate` failed for another reason than its absence.
+pub fn lookup_failure(candidate: PathCandidate, kind: std.sys.IoKind) -> str {
+    "Could not check ${candidate.absolute_path}: ${system_error_text(kind, "lstat", candidate.absolute_path)}"
+}
+
+/// A file system error as Node words it, for example `ENOENT: no such file or directory, lstat '/a'`.
+pub fn system_error_text(kind: std.sys.IoKind, call: str, path: str) -> str {
+    let reason = match kind {
+        std.sys.IoKind.NotFound => "ENOENT: no such file or directory",
+        std.sys.IoKind.Denied => "EACCES: permission denied",
+        std.sys.IoKind.Exists => "EEXIST: file already exists",
+        std.sys.IoKind.NotDir => "ENOTDIR: not a directory",
+        std.sys.IoKind.IsDir => "EISDIR: illegal operation on a directory",
+        std.sys.IoKind.Invalid => "EINVAL: invalid argument",
+        std.sys.IoKind.NotEmpty => "ENOTEMPTY: directory not empty",
+        std.sys.IoKind.TimedOut => "ETIMEDOUT: connection timed out",
+        std.sys.IoKind.BrokenPipe => "EPIPE: broken pipe",
+        std.sys.IoKind.WouldBlock => "EAGAIN: resource temporarily unavailable",
+        std.sys.IoKind.UnexpectedEof => "EOF: end of file",
+        std.sys.IoKind.Other { code } => other_error_text(code),
+    }
+    "${reason}, ${call} '${path}'"
+}
+
+priv fn other_error_text(code: i32) -> str {
+    if code == std.os.ELOOP { return "ELOOP: too many symbolic links encountered" }
+    if code == std.os.ENAMETOOLONG { return "ENAMETOOLONG: name too long" }
+    if code == std.os.EIO { return "EIO: i/o error" }
+    if code == std.os.EPERM { return "EPERM: operation not permitted" }
+    if code == std.os.EROFS { return "EROFS: read-only file system" }
+    if code == std.os.EMFILE { return "EMFILE: too many open files" }
+    if code == std.os.ENOSPC { return "ENOSPC: no space left on device" }
+    if code == std.os.EBUSY { return "EBUSY: resource busy or locked" }
+    std.sys.IoKind.message(std.sys.IoKind.Other { code })
+}
+
+/// The spellings of `path`, then those of `path` with its Unicode spaces as plain ones: always `PATH_FORM_COUNT`,
+/// repeats included, so the names of a file URL are varied alike.
+priv fn path_forms(path: str) -> Vec<str> {
+    let forms = Vec.with_capacity<str>(PATH_FORM_COUNT)
+    for base in [path.clone(), with_plain_spaces(path)] {
+        let decomposed = decomposed_text(base)
+        let curly_decomposed = decomposed.replace("'", CURLY_APOSTROPHE)
+        forms.push(base.clone())
+        forms.push(with_screenshot_space(base))
+        forms.push(decomposed)
+        forms.push(base.replace("'", CURLY_APOSTROPHE))
+        forms.push(curly_decomposed)
+    }
+    forms
+}
+
+priv fn with_plain_spaces(path: str) -> str {
+    let plain = ""
+    for scalar in path.chars() {
+        let is_space = scalar == 0xA0 || (scalar >= 0x2000 && scalar <= 0x200A) || scalar == 0x202F || scalar == 0x205F || scalar == 0x3000
+        std.text.push_scalar(mut plain, if is_space { ' ' } else { scalar })
+    }
+    plain
+}
+
+priv fn with_screenshot_space(path: str) -> str {
+    let lower = std.text.ascii_lower_str(path)
+    let varied = ""
+    let copied: u64 = 0
+    for index in 0..path.len().saturating_sub(3) {
+        if std.text.matches_at(lower, index, " am.") || std.text.matches_at(lower, index, " pm.") {
+            varied.push(path[copied..index])
+            varied.push(NARROW_NO_BREAK_SPACE)
+            copied = index + 1
+        }
+    }
+    varied.push(path[copied..])
+    varied
+}

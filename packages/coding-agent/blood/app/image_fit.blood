@@ -53,6 +53,65 @@ priv fn is_opaque(picture: view image.Image) -> bool {
     true
 }
 
+priv const READ_IMAGE_BASE64_MAX: u64 = 4_718_592
+priv const READ_JPEG_QUALITIES: [u32; 5] = [80, 85, 70, 55, 40]
+priv const READ_IMAGE_SHRINKS_MAX: u64 = 64
+priv const READ_NOT_CONVERTED: str = "[Image omitted: could not be converted to a supported inline image format.]"
+priv const READ_NOT_RESIZED: str = "[Image omitted: could not be resized below the inline image size limit.]"
+
+/// An image as `read` gives it to the model, with pi's notes about what was changed.
+priv struct ReadImage {
+    picture: FittedImage
+    notes: Vec<str> = []
+}
+
+priv fn fits_inline(byte_count: u64) -> bool { std.enc.base64_encoded_len(byte_count, std.enc.Base64.Standard) < READ_IMAGE_BASE64_MAX }
+
+/// Converts and shrinks an image as pi's `processImage`, or gives the note that stands for it.
+priv fn read_image(bytes: [u8], mime_type: str, resizes: bool) -> Result<ReadImage, str> {
+    let is_bmp = mime_type == "image/bmp"
+    if !is_bmp && !resizes { return Result.Ok(ReadImage { picture: FittedImage { mime_type: mime_type.clone(), bytes: bytes.to_vec() } }) }
+    let caps = image.Caps { max_pixels: FIT_PIXELS_MAX, max_chunks: IMAGE_HEADER_CHUNKS_MAX }
+    try {
+        let decoded = turned_image(image.decode(bytes, caps)?, exif_orientation(bytes))
+        let source = FittedImage { mime_type: mime_type.clone(), bytes: if is_bmp { image.png_encode(decoded)? } else { bytes.to_vec() } }
+        if is_bmp { source.mime_type = "image/png" }
+        let longest = std.num.max<u32>(decoded.w, decoded.h).to_u64()
+        if !resizes || (longest <= SENT_IMAGE_EDGE_MAX && fits_inline(source.bytes.len())) {
+            let notes: Vec<str> = if is_bmp { ["[Image converted from image/bmp to image/png.]"] } else { [] }
+            return Result.Ok(ReadImage { picture: source, notes })
+        }
+        let .Some(shrunk) = shrunk_image(decoded)? else { return Result.Err(READ_NOT_RESIZED.clone()) }
+        let notes: Vec<str> = if is_bmp { ["[Image converted from image/bmp to ${shrunk.0.mime_type}.]"] } else { [] }
+        let hundredths = (decoded.w.to_u64() * 200 + shrunk.1.to_u64()) / (shrunk.1.to_u64() * 2)
+        let scale = "${hundredths / 100}.${hundredths % 100 / 10}${hundredths % 10}"
+        notes.push("[Image: original ${decoded.w}x${decoded.h}, displayed at ${shrunk.1}x${shrunk.2}. Multiply coordinates by $scale to map to original image.]")
+        Result.Ok(ReadImage { picture: shrunk.0.clone(), notes })
+    } catch {
+        _ => Result.Err(if is_bmp { READ_NOT_CONVERTED.clone() } else { READ_NOT_RESIZED.clone() }),
+    }
+}
+
+/// The first encoding that fits, with its width and height: at the largest size, then at three quarters of it and so on.
+priv fn shrunk_image(decoded: view image.Image) -> Option<(FittedImage, u32, u32)> fails { image.Error } {
+    let longest = std.num.max<u32>(decoded.w, decoded.h).to_u64()
+    let width = if longest > SENT_IMAGE_EDGE_MAX { fitted_side(decoded.w, longest) } else { decoded.w }
+    let height = if longest > SENT_IMAGE_EDGE_MAX { fitted_side(decoded.h, longest) } else { decoded.h }
+    for _ in 0..READ_IMAGE_SHRINKS_MAX {
+        let resized = image.resample(decoded, width, height, .Lanczos)?
+        let png = image.png_encode(resized)?
+        for index in 0..READ_JPEG_QUALITIES.len() {
+            let jpeg = image.jpeg_encode(resized, READ_JPEG_QUALITIES[index])?
+            if index == 0 && png.len() <= jpeg.len() && fits_inline(png.len()) { return Option.Some((FittedImage { mime_type: "image/png", bytes: png }, width, height)) }
+            if fits_inline(jpeg.len()) { return Option.Some((FittedImage { mime_type: "image/jpeg", bytes: jpeg }, width, height)) }
+        }
+        if width == 1 && height == 1 { break }
+        width = std.num.max<u32>(width * 3 / 4, 1)
+        height = std.num.max<u32>(height * 3 / 4, 1)
+    }
+    Option.None
+}
+
 /// How a camera held the picture, from 1 to 8. Encoding it again would lose that note.
 priv fn exif_orientation(bytes: [u8]) -> u64 {
     if bytes.len < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 { return 1 }

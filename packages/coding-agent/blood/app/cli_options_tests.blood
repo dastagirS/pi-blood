@@ -1,0 +1,116 @@
+namespace pi_coding_agent
+
+priv const CLI_TEST_SECRET: str = "sk-only-for-this-run"
+priv const CLI_TEST_MODELS: str = "{\"providers\":{\"mock\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"api\":\"openai-completions\",\"apiKey\":\"k\",\"models\":[{\"id\":\"alpha\",\"reasoning\":true},{\"id\":\"beta\"}]},\"bare\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"gamma\"}]}}}"
+
+priv fn cli_app(args: Vec<str>, settings: str = "{}") -> CodingApp needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", "/home/me")
+    std.sys.Env.Test.set(pi_provider.BLOOD_AGENT_DIR_ENV, "/agent")
+    std.sys.Fs.make_dir_all("/agent")?
+    std.sys.Fs.make_dir_all("/ws")?
+    std.sys.write_text("/agent/models.json", CLI_TEST_MODELS)?
+    std.sys.write_text("/agent/settings.json", settings)?
+    let config = pi_coding_core.AppConfig.default("/ws")
+    config.session_id = "cli"
+    let app = test_log_app(CodingApp.new(pi_tui.Terminal.memory(140, 50), config, 1))
+    app.cli = pi_agent_cli.parse_args(args)
+    app.ui.screen.start(1)
+    app
+}
+
+priv fn cli_problems(app: view CodingApp) -> Vec<str> { ["${if problem.is_error { "Error" } else { "Warning" }}: ${problem.message}" for problem in app.cli_feature.problems] }
+
+priv fn start_cli_app(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    app.load_cli_state()
+    app.start_settings(1)
+    app.start_models(1)
+}
+
+test "the first message joins piped input, files and the first prompt" {
+    provide { ModelsTestHost } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Fs.make_dir_all("/home/me")?
+        std.sys.write_text("/home/me/a.txt", "\u{feff}hello")?
+        std.sys.write_text("/home/me/empty", "")?
+        std.sys.write_text("/home/me/shot 1\u{202f}PM.txt", "x")?
+        let png = std.bytes.Bytes.new()
+        png.push_bytes(b"\x89PNG\r\n\x1a\nrest")
+        std.sys.Fs.write("/home/me/p.png", std.bytes.Bytes.into_vec(move png))?
+        let messages: Vec<str> = ["say", "more"]
+        let .Ok(first) = build_first_message(["~/a.txt", "/home/me/empty", "~/shot 1 PM.txt", "~/p.png"], mut messages, Option.Some("piped")) else { assert false; return }
+        assert first.text == Option.Some("piped<file name=\"/home/me/a.txt\">\nhello\n</file>\n<file name=\"/home/me/shot 1\u{202f}PM.txt\">\nx\n</file>\n<file name=\"/home/me/p.png\"></file>\nsay")
+        assert messages == ["more"] && first.images.len() == 1 && first.images[0].mime_type == "image/png"
+        let none: Vec<str> = []
+        assert build_first_message([], mut none, Option.None) is .Ok(nothing) && nothing.text.is_none()
+        assert build_first_message(["/home/me/missing"], mut none, Option.None) is .Err(reason) && reason == "File not found: /home/me/missing"
+    }
+}
+
+test "model options win over settings and are not saved" {
+    provide { ModelsTestHost } {
+        let app = cli_app(["--model", "mock/alpha:high"], "{\"defaultProvider\":\"mock\",\"defaultModel\":\"beta\"}")?
+        start_cli_app(mut app)
+        assert cli_problems(app).is_empty() && app.config.provider.model.id == "alpha" && app.session.thinking_level == "high"
+        assert std.sys.Fs.read_text("/agent/settings.json")? == "{\"defaultProvider\":\"mock\",\"defaultModel\":\"beta\"}"
+        let explicit = cli_app(["--model", "mock/alpha:high", "--thinking", "low"])?
+        start_cli_app(mut explicit)
+        assert explicit.session.thinking_level == "low"
+        let scoped = cli_app(["--models", "beta,nope"])?
+        start_cli_app(mut scoped)
+        assert scoped.config.provider.model.id == "beta" && scoped.models_feature.scoped.len() == 1
+        assert cli_problems(scoped) == ["Warning: No models match pattern \"nope\""]
+    }
+}
+
+test "wrong model options are errors" {
+    provide { ModelsTestHost } {
+        let cases: Vec<(Vec<str>, str)> = [
+            (["--provider", "mock"], "Error: --provider requires --model (for example: --provider mock --model <pattern>)"),
+            (["--api-key", CLI_TEST_SECRET], "Error: --api-key requires a model to be specified via --model, --provider/--model, or --models"),
+            (["--model", "nope"], "Error: Model \"nope\" not found. Use --list-models to see available models."),
+        ]
+        for (args, wanted) in cases {
+            let app = cli_app(args)?
+            app.load_cli_state()
+            assert cli_problems(app) == [wanted.clone()]
+        }
+    }
+}
+
+test "the key of the command line is used but neither saved nor shown" {
+    provide { ModelsTestHost } {
+        let app = cli_app(["--model", "bare/gamma", "--api-key", CLI_TEST_SECRET])?
+        start_cli_app(mut app)
+        assert app.config.provider.effective_api_key() == CLI_TEST_SECRET && app.missing_key_message().is_none()
+        app.record_user_prompt("hello", 2)
+        app.persist_session()
+        assert app.cli.api_key.is_none() && !models_drawn(mut app).contains(CLI_TEST_SECRET)
+        let folders: Vec<str> = ["/agent", "/ws"]
+        let seen: u64 = 0
+        for _ in 0..1_000 {
+            let .Some(folder) = folders.try_pop() else { break }
+            for entry in std.sys.Fs.list(folder)? {
+                let path = std.path.join(folder, entry.name)
+                if entry.kind is .Dir { folders.push(path) } else {
+                    seen += 1
+                    assert !std.sys.Fs.read_text(path)?.contains(CLI_TEST_SECRET)
+                }
+            }
+        }
+        assert seen >= 3
+    }
+}
+
+test "a start without any usable model warns once, and not when one is there or chosen" {
+    provide { ModelsTestHost } {
+        let cases: Vec<(Vec<str>, str, u64)> = [([], "{}", 1), (["--model", "bare/gamma"], CLI_TEST_MODELS, 0), ([], CLI_TEST_MODELS, 0)]
+        for (args, models, wanted) in cases {
+            let app = cli_app(args)?
+            std.sys.write_text("/agent/models.json", models)?
+            app.load_cli_state()
+            app.check_available_models()
+            app.check_available_models()
+            assert [problem.clone() for problem in cli_problems(app) if problem.starts_with("Warning: No models available. ")].len() == wanted
+        }
+    }
+}

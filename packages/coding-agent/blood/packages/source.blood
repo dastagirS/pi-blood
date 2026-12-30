@@ -1,0 +1,373 @@
+namespace pi_agent_packages
+
+priv const NPM_PREFIX: str = "npm:"
+priv const GIT_PREFIX: str = "git:"
+priv const GIT_SUFFIX: str = ".git"
+priv const SCP_USER: str = "git@"
+priv const FILE_URL_PREFIX: str = "file://"
+priv const REMOTE_PREFIXES: [str; 7] = ["npm:", "git:", "github:", "http:", "https:", "ssh:", "builtin:"]
+priv const URL_SCHEMES: [str; 4] = ["https://", "http://", "ssh://", "git://"]
+priv const GITHUB_DOMAIN: str = "github.com"
+priv const SHORTCUTS: [(str, str); 5] = [
+    ("github:", "github.com"), ("gist:", "gist.github.com"), ("gitlab:", "gitlab.com"),
+    ("bitbucket:", "bitbucket.org"), ("sourcehut:", "git.sr.ht"),
+]
+
+@derive(Eq)
+pub struct NpmSource {
+    pub spec: str
+    pub name: str
+    pub version: str = ""
+}
+
+@derive(Eq)
+pub struct GitSource {
+    pub repo: str
+    pub host: str
+    pub path: str
+    pub reference: str = ""
+}
+
+/// Where a package comes from, as pi reads an entry of the `packages` setting.
+@derive(Eq)
+pub enum PackageSource {
+    Npm(NpmSource),
+    Git(GitSource),
+    Local(str),
+}
+
+priv struct WebAddress {
+    scheme: str
+    user: str
+    host: str
+    port: str
+    path: str
+    query: str
+    fragment: str
+}
+
+priv struct SplitAddress {
+    repo: str
+    reference: str = ""
+}
+
+priv struct HostedRepo {
+    domain: str
+    user: str
+    project: str
+    committish: str = ""
+}
+
+pub fn parse_source(source: str) -> PackageSource {
+    if source.starts_with(NPM_PREFIX) { return PackageSource.Npm(parse_npm(source[NPM_PREFIX.len()..].trim())) }
+    if is_local_source(source) { return PackageSource.Local(source.clone()) }
+    if parse_git(source) is .Some(found) { return PackageSource.Git(found.clone()) }
+    PackageSource.Local(source.clone())
+}
+
+pub fn is_local_source(source: str) -> bool {
+    let trimmed = source.trim()
+    for prefix in REMOTE_PREFIXES {
+        if trimmed.starts_with(prefix) { return false }
+    }
+    true
+}
+
+priv fn parse_npm(spec: str) -> NpmSource {
+    let start: u64 = if spec.starts_with("@") { 1 } else { 0 }
+    let at = spec.find_from("@", start) ?? spec.len()
+    if at == start || at + 1 >= spec.len() { return NpmSource { spec: spec.clone(), name: spec.clone() } }
+    NpmSource { spec: spec.clone(), name: spec[0..at].clone(), version: spec[at + 1..].clone() }
+}
+
+/// Why a source must not be handed to npm or git, or nothing.
+pub fn source_danger(source: view PackageSource) -> Option<str> {
+    match source {
+        .Npm(npm) => {
+            if npm.spec.is_empty() { return Option.Some("the package name is missing") }
+            if npm.spec.starts_with("-") { return Option.Some("a package name cannot start with a dash") }
+            if npm.name.split("/").contains("..") { return Option.Some("a package name cannot contain \"..\"") }
+            Option.None
+        },
+        .Git(git) => {
+            if git.reference.starts_with("-") { return Option.Some("a git ref cannot start with a dash") }
+            if git.host.starts_with("-") { return Option.Some("a host name cannot start with a dash") }
+            for part in "${git.host}/${git.path}".split("/") {
+                if part.is_empty() || part == "." || part == ".." { return Option.Some("the address does not name one repository") }
+            }
+            Option.None
+        },
+        .Local(path) => if !is_local_source(path) && path.split("/").contains("..") { Option.Some("the source is not understood") } else { Option.None },
+    }
+}
+
+/// Resolves a local source against a folder. `~` and `file:` addresses count as in pi.
+pub fn resolve_local(source: str, base: str, home: str) -> str {
+    let path = source.trim()
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return std.path.normalize(std.path.join(home, path[2..].clone())) }
+    if path.starts_with(FILE_URL_PREFIX) {
+        let plain = ""
+        std.enc.push_percent_decode_lossy(mut plain, path[FILE_URL_PREFIX.len()..])
+        path = plain
+    }
+    std.path.normalize(std.path.join(base, path))
+}
+
+priv fn read_address(text: str) -> Option<WebAddress> {
+    let colon = text.find(":") ?? text.len()
+    if colon == 0 || colon >= text.len() { return Option.None }
+    let start = colon + 1
+    while start < text.len() && text.byte(start) == '/' { start += 1 }
+    let end = start
+    while end < text.len() && !(text.byte(end) == '/' || text.byte(end) == '?' || text.byte(end) == '#') { end += 1 }
+    let authority = text[start..end].clone()
+    let user = ""
+    for index in 0..authority.len() {
+        let at = authority.len() - 1 - index
+        if authority.byte(at) == '@' {
+            user = authority[0..at].clone()
+            authority = authority[at + 1..].clone()
+            break
+        }
+    }
+    let port = ""
+    let port_mark = authority.find(":") ?? authority.len()
+    if port_mark < authority.len() {
+        port = authority[port_mark + 1..].clone()
+        if !port.is_empty() && !is_all_digits(port) { return Option.None }
+        authority = authority[0..port_mark].clone()
+    }
+    if authority.is_empty() || authority.contains(" ") { return Option.None }
+    let hash = text.find_from("#", end) ?? text.len()
+    let query = std.num.min<u64>(text.find_from("?", end) ?? text.len(), hash)
+    Option.Some(WebAddress {
+        scheme: std.text.ascii_lower_str(text[0..colon].clone()),
+        user,
+        host: std.text.ascii_lower_str(authority),
+        port,
+        path: clean_path(text[end..query].clone()),
+        query: text[query..hash].clone(),
+        fragment: if hash < text.len() { text[hash + 1..].clone() } else { "" },
+    })
+}
+
+priv fn clean_path(path: str) -> str {
+    if path.is_empty() { return "/" }
+    let kept = Vec.new<str>()
+    let parts = path[1..].clone().split("/")
+    for index in 0..parts.len() {
+        let is_last = index + 1 == parts.len()
+        if parts[index] == ".." {
+            kept.truncate(kept.len().saturating_sub(1))
+            if is_last { kept.push("") }
+        } else if parts[index] == "." {
+            if is_last { kept.push("") }
+        } else {
+            kept.push(parts[index].clone())
+        }
+    }
+    "/${std.text.join(kept, "/")}"
+}
+
+priv fn address_text(address: view WebAddress) -> str {
+    let user = if address.user.is_empty() { "" } else { "${address.user}@" }
+    let port = if address.port.is_empty() { "" } else { ":${address.port}" }
+    let fragment = if address.fragment.is_empty() { "" } else { "#${address.fragment}" }
+    "${address.scheme}://$user${address.host}$port${address.path}${address.query}$fragment"
+}
+
+priv fn trim_slashes(path: str) -> str {
+    let start: u64 = 0
+    while start < path.len() && path.byte(start) == '/' { start += 1 }
+    path[start..].clone()
+}
+
+priv fn scp_parts(url: str) -> Option<(str, str)> {
+    if !url.starts_with(SCP_USER) { return Option.None }
+    let colon = url.find(":") ?? url.len()
+    if colon <= SCP_USER.len() || colon + 1 >= url.len() { return Option.None }
+    Option.Some((url[SCP_USER.len()..colon].clone(), url[colon + 1..].clone()))
+}
+
+priv fn split_path(path: str) -> Option<(str, str)> {
+    let at = path.find("@") ?? path.len()
+    if at == 0 || at + 1 >= path.len() { return Option.None }
+    Option.Some((path[0..at].clone(), path[at + 1..].clone()))
+}
+
+priv fn split_reference(url: str) -> SplitAddress {
+    let whole = SplitAddress { repo: url.clone() }
+    if scp_parts(url) is .Some(scp) {
+        let .Some(split) = split_path(scp.1) else { return whole }
+        return SplitAddress { repo: "$SCP_USER${scp.0}:${split.0}", reference: split.1.clone() }
+    }
+    if url.contains("://") {
+        let .Some(address) = read_address(url) else { return whole }
+        let .Some(split) = split_path(trim_slashes(address.path)) else { return whole }
+        address.path = "/${split.0}"
+        let repo = address_text(address)
+        if repo.ends_with("/") { repo = repo[0..repo.len() - 1].clone() }
+        return SplitAddress { repo, reference: split.1.clone() }
+    }
+    let slash = url.find("/") ?? url.len()
+    if slash >= url.len() { return whole }
+    let .Some(split) = split_path(url[slash + 1..].clone()) else { return whole }
+    SplitAddress { repo: "${url[0..slash]}/${split.0}", reference: split.1.clone() }
+}
+
+priv fn decoded(text: str) -> Option<str> {
+    let out = ""
+    try { std.enc.push_percent_decode(mut out, text)? } catch { std.Malformed { .. } => return Option.None }
+    Option.Some(out)
+}
+
+priv fn is_unsafe_part(value: str, allows_slash: bool) -> bool {
+    let .Some(plain) = decoded(value) else { return true }
+    for candidate in [value.clone(), plain.clone()] {
+        if candidate.contains("\u{0}") || candidate.contains("\\") || candidate.starts_with("/") { return true }
+        if !allows_slash && candidate.contains("/") { return true }
+        if candidate.split("/").contains("..") { return true }
+    }
+    false
+}
+
+priv fn without_git_suffix(name: str) -> str {
+    if name.ends_with(GIT_SUFFIX) { name[0..name.len() - GIT_SUFFIX.len()].clone() } else { name.clone() }
+}
+
+priv fn build_git(repo: str, host: str, path: str, reference: str) -> Option<GitSource> {
+    if path.starts_with("/") { return Option.None }
+    let clean = without_git_suffix(path)
+    if host.is_empty() || clean.is_empty() || clean.split("/").len() < 2 { return Option.None }
+    if is_unsafe_part(host, false) || is_unsafe_part(clean, true) { return Option.None }
+    Option.Some(GitSource { repo: repo.clone(), host: host.clone(), path: clean, reference: reference.clone() })
+}
+
+priv fn is_github_shorthand(text: str) -> bool {
+    let hash = text.find("#") ?? text.len()
+    let name = text[0..hash].clone()
+    let slash = name.find("/") ?? 0
+    if slash == 0 || name.starts_with(".") || name.ends_with("/") { return false }
+    if name.contains("@") || name.contains(":") || name[slash + 1..].contains("/") { return false }
+    std.text.split_whitespace("$name.").len() == 1
+}
+
+priv fn host_accepts(domain: str, scheme: str) -> bool {
+    match scheme {
+        "git+ssh" | "https" => true,
+        "ssh" | "git+https" => domain != "git.sr.ht",
+        "git" => domain == GITHUB_DOMAIN || domain == "gist.github.com",
+        "http" => domain == GITHUB_DOMAIN,
+        _ => false,
+    }
+}
+
+priv fn hosted_parts(address: view WebAddress, domain: str) -> Option<HostedRepo> {
+    let parts = address.path[1..].clone().split("/")
+    let committish = address.fragment.clone()
+    let user = parts[0].clone()
+    let project = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let extra = if parts.len() > 2 { parts[2].clone() } else { "" }
+    match domain {
+        "github.com" => {
+            if !extra.is_empty() && extra != "tree" { return Option.None }
+            if !extra.is_empty() { committish = if parts.len() > 3 { parts[3].clone() } else { "" } }
+        },
+        "bitbucket.org" => { if extra == "get" { return Option.None } },
+        "git.sr.ht" => { if extra == "archive" { return Option.None } },
+        "gitlab.com" => {
+            if address.path.contains("/-/") || address.path.contains("/archive.tar.gz") { return Option.None }
+            project = parts[parts.len() - 1].clone()
+            user = std.text.join(parts.slice(0, parts.len() - 1), "/")
+        },
+        _ => {
+            if extra == "raw" { return Option.None }
+            if project.is_empty() {
+                project = user
+                user = "null"
+            }
+        },
+    }
+    project = without_git_suffix(project)
+    if user.is_empty() || project.is_empty() { return Option.None }
+    Option.Some(HostedRepo { domain: domain.clone(), user: decoded(user)?, project: decoded(project)?, committish: decoded(committish)? })
+}
+
+priv fn shortcut_repo(text: str, domain: str) -> Option<HostedRepo> {
+    let hash = text.find("#") ?? text.len()
+    let name = text[0..hash].clone()
+    if name.starts_with("/") { name = name[1..].clone() }
+    let at = name.find("@") ?? name.len()
+    if at < name.len() { name = name[at + 1..].clone() }
+    let parts = name.split("/")
+    let user = std.text.join(parts.slice(0, parts.len() - 1), "/")
+    Option.Some(HostedRepo {
+        domain: domain.clone(),
+        user: if user.is_empty() { "null" } else { decoded(user)? },
+        project: without_git_suffix(decoded(parts[parts.len() - 1])?),
+        committish: if hash < text.len() { decoded(text[hash + 1..].clone())? } else { "" },
+    })
+}
+
+/// A repository of a host that pi knows, read as the package hosted-git-info reads it.
+priv fn hosted_repo(text: str) -> Option<HostedRepo> {
+    if is_github_shorthand(text) { return shortcut_repo(text, GITHUB_DOMAIN) }
+    for (shortcut, domain) in SHORTCUTS {
+        if text.starts_with(shortcut) { return shortcut_repo(text[shortcut.len()..].clone(), domain) }
+    }
+    let url = text.clone()
+    if scp_parts(text) is .Some(scp) {
+        url = "git+ssh://$SCP_USER${scp.0}/${scp.1}"
+    } else if !text.contains(":") && text.contains("@") {
+        url = "git+ssh://$text"
+    }
+    let address = read_address(url)?
+    let host = if address.host.starts_with("www.") { address.host[4..].clone() } else { address.host.clone() }
+    let is_known = false
+    for (_, domain) in SHORTCUTS { is_known = is_known || domain == host }
+    if !is_known || !host_accepts(host, address.scheme) { return Option.None }
+    hosted_parts(address, host)
+}
+
+priv fn has_url_scheme(url: str) -> bool {
+    for scheme in URL_SCHEMES {
+        if url.starts_with(scheme) { return true }
+    }
+    false
+}
+
+priv fn parse_git(source: str) -> Option<GitSource> {
+    let trimmed = source.trim()
+    let has_prefix = trimmed.starts_with(GIT_PREFIX)
+    let url = if has_prefix { trimmed[GIT_PREFIX.len()..].trim() } else { trimmed }
+    if !has_prefix && !has_url_scheme(std.text.ascii_lower_str(url)) { return Option.None }
+    let split = split_reference(url)
+    let is_complete = split.repo.starts_with(SCP_USER) || has_url_scheme(split.repo)
+    for prefix in ["", "https://"] {
+        let candidates = Vec.new<str>()
+        if !split.reference.is_empty() { candidates.push("$prefix${split.repo}#${split.reference}") }
+        candidates.push("$prefix$url")
+        for candidate in candidates {
+            let .Some(found) = hosted_repo(candidate) else { continue }
+            if !split.reference.is_empty() && found.project.contains("@") { continue }
+            let repo = if prefix.is_empty() && is_complete { split.repo.clone() } else { "https://${split.repo}" }
+            let reference = if found.committish.is_empty() { split.reference.clone() } else { found.committish.clone() }
+            return build_git(repo, found.domain, "${found.user}/${found.project}", reference)
+        }
+    }
+    parse_generic_git(split)
+}
+
+priv fn parse_generic_git(split: view SplitAddress) -> Option<GitSource> {
+    if scp_parts(split.repo) is .Some(scp) { return build_git(split.repo, scp.0, scp.1, split.reference) }
+    if has_url_scheme(split.repo) {
+        let address = read_address(split.repo)?
+        return build_git(split.repo, address.host, trim_slashes(address.path), split.reference)
+    }
+    let slash = split.repo.find("/") ?? split.repo.len()
+    if slash >= split.repo.len() { return Option.None }
+    let host = split.repo[0..slash].clone()
+    if !host.contains(".") && host != "localhost" { return Option.None }
+    build_git("https://${split.repo}", host, split.repo[slash + 1..].clone(), split.reference)
+}

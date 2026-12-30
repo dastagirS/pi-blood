@@ -11,6 +11,7 @@ const extensions = [];
 const running = new Map();
 const changed = new Set();
 const bus = new Map();
+const flagDefaults = new Map();
 const READ_AHEAD_MAX = 64;
 const session = { id: "", entries: [], places: [], leaf: "" };
 const ahead = new Map();
@@ -20,6 +21,7 @@ const SENT_EVENTS = new Set(["session_start", "session_shutdown", "session_tree"
 let modules;
 let providers;
 let state = {};
+let givenFlags = {};
 let cwd = process.cwd();
 
 const messageOf = (cause) => (cause instanceof Error ? cause.message : String(cause));
@@ -27,7 +29,7 @@ const isOffered = (tool) => tool.exposure !== "hidden";
 
 function describeTool(tool) {
 	return {
-		name: tool.name, label: tool.label ?? tool.name, description: tool.description ?? "", parameters: tool.parameters,
+		name: tool.name, label: tool.label ?? tool.name, description: tool.description ?? "", parameters: tool.parameters, sampling: tool.constrainedSampling,
 		snippet: tool.promptSnippet ?? "", guidelines: tool.promptGuidelines ?? [], offered: isOffered(tool), active: tool.defaultActive !== false,
 		readOnly: tool.annotations?.readOnlyHint === true, destructive: tool.annotations?.destructiveHint === true,
 	};
@@ -38,6 +40,7 @@ function describe(extension) {
 		path: extension.path, error: extension.error, files: extension.files,
 		tools: [...extension.tools.values()].map(describeTool),
 		commands: [...extension.commands].map(([name, command]) => ({ name, description: command.description ?? "" })),
+		flags: [...extension.flags].map(([name, flag]) => ({ name, description: flag.description ?? `Registered by ${extension.path}`, takesValue: flag.type === "string" })),
 		events: [...extension.handlers.keys()], missing: [...extension.missing],
 		providers: extension.providers, environment: providers.variables(),
 	};
@@ -216,7 +219,9 @@ function refuse(extension, name) {
 
 function createContext(extension, signal) {
 	return {
-		ui: extension.ui, mode: "tui", hasUI: true, cwd, sessionManager: extension.sessionManager, signal,
+		ui: extension.ui, cwd, sessionManager: extension.sessionManager, signal,
+		get mode() { return state.mode ?? "tui"; },
+		get hasUI() { return state.mode !== "print" && state.mode !== "json"; },
 		get model() { return state.model; },
 		get thinkingLevel() { return state.thinkingLevel; },
 		get modelRegistry() { return refuse(extension, "ctx.modelRegistry")(); },
@@ -281,8 +286,20 @@ function createApi(extension) {
 			providers.unregister(extension.index, id);
 			if (extension.isLoaded) void noteProviders(extension);
 		},
-		registerFlag: (name, options) => extension.flags.set(name, options.default),
-		getFlag: (name) => extension.flags.get(name),
+		registerFlag(name, options) {
+			if (options.default !== undefined && typeof options.default !== options.type) {
+				throw new Error(`Invalid default for flag "${name}": expected ${options.type}, got ${typeof options.default}`);
+			}
+			extension.flags.set(name, options);
+			if (options.default !== undefined && !flagDefaults.has(name)) flagDefaults.set(name, options.default);
+		},
+		getFlag(name) {
+			const flag = extension.flags.get(name);
+			if (!flag) return undefined;
+			const given = extension.isLoaded && Object.hasOwn(givenFlags, name) ? givenFlags[name] : undefined;
+			if (given !== undefined && flag.type === "boolean") return true;
+			return typeof given === "string" ? given : flagDefaults.get(name);
+		},
 		sendMessage: act((message, options) => tell(extension.index, "sendMessage", {
 			customType: message.customType, text: textOf(message.content), display: message.display !== false, details: message.details, triggerTurn: options?.triggerTurn === true,
 		})),
@@ -325,7 +342,7 @@ async function loadExtension({ path, index }) {
 		extension.providers = await providers.describe(index);
 	} catch (cause) {
 		extension.error = messageOf(cause) || "unknown error";
-		for (const part of [extension.tools, extension.commands, extension.handlers]) part.clear();
+		for (const part of [extension.tools, extension.commands, extension.handlers, extension.flags]) part.clear();
 	}
 	extension.files = modules.takeFiles(path, extension.providers.length > 0 ? providers.files() : []);
 	extension.isLoaded = true;
@@ -336,6 +353,7 @@ function* handlersOf(type) {
 	for (const extension of extensions) for (const handler of [...(extension.handlers.get(type) ?? [])]) yield { extension, handler };
 }
 
+const SECTION_NAME = /^[a-z][a-z0-9_-]*$/;
 const RESULT_FIELDS = ["content", "details", "isError"];
 
 async function emitToolCall(event, signal) {
@@ -372,7 +390,7 @@ async function emitContext(signal) {
 }
 
 async function emitBeforeStart(event, signal) {
-	const options = { cwd, skills: [], sections: {}, contextFiles: [] };
+	const options = { cwd, skills: [], sections: { ...event.sections }, contextFiles: [] };
 	const errors = [];
 	const messages = [];
 	let systemPrompt = event.systemPrompt;
@@ -385,10 +403,15 @@ async function emitBeforeStart(event, signal) {
 		} catch (cause) {
 			errors.push({ extension: extension.index, message: messageOf(cause) });
 		}
+		for (const name of Object.keys(options.sections)) {
+			if (SECTION_NAME.test(name) && name !== "preamble") continue;
+			errors.push({ extension: extension.index, message: `Invalid system prompt section name: ${name}` });
+			delete options.sections[name];
+		}
 		if (result?.message) messages.push({ customType: result.message.customType, text: textOf(result.message.content), display: result.message.display !== false, details: result.message.details });
 		if (result?.systemPrompt !== undefined) systemPrompt = result.systemPrompt;
 	}
-	return { errors, messages, systemPrompt, system: Object.values(options.sections).filter((text) => typeof text === "string").join("\n\n") };
+	return { errors, messages, systemPrompt, sections: Object.fromEntries(Object.entries(options.sections).filter(([, text]) => text).map(([name, text]) => [name, String(text)])) };
 }
 
 async function emitPlain(event, signal) {
@@ -402,7 +425,7 @@ async function emitPlain(event, signal) {
 			errors.push({ extension: extension.index, message: messageOf(cause) });
 		}
 	}
-	return event.type === "tool_result" ? { content: event.content, isError: event.isError === true, errors } : { errors };
+	return event.type === "tool_result" ? { content: event.content, details: event.details, isError: event.isError === true, errors } : { errors };
 }
 
 function runMessages() {
@@ -455,6 +478,7 @@ async function start(message) {
 	try {
 		if (message.protocol !== PROTOCOL) throw new Error(`The app speaks protocol ${message.protocol}, the extension host ${PROTOCOL}`);
 		cwd = message.cwd;
+		givenFlags = message.flags ?? {};
 		process.env.PI_CODING_AGENT_DIR = message.agentDir;
 		updateState(message.state);
 		modules = new Modules({ piFolder: findPi(message.agentDir), agentDir: message.agentDir, cacheFolder: message.cacheFolder });

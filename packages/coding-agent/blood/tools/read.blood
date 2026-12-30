@@ -1,0 +1,199 @@
+namespace pi_agent_tools
+
+priv const READ_LINES_MAX: u64 = 2_000
+priv const READ_CHUNK_BYTES: u64 = 262_144
+priv const READ_CHUNKS_PER_TICK: u64 = 64
+/// How much of a file is read that does not tell its size, such as those in /proc.
+priv const UNSIZED_FILE_BYTES_MAX: u64 = 1_073_741_824
+/// What is kept past the byte limit, so that `truncate_head` sees that there is more.
+priv const KEPT_BYTES_MAX: u64 = pi_agent_search.RESULT_BYTES_MAX + 4
+/// The largest image file that is read.
+priv const IMAGE_READ_BYTES_MAX: u64 = 268_435_456
+priv const READ_NO_FIRST_LINE: str = "The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer. Received undefined"
+
+/// The lines `start..end` of a text that arrives in pieces: their beginning and their sizes.
+priv struct LineSelection {
+    start: u64
+    end: u64
+    line: u64 = 0
+    kept: std.bytes.Bytes = std.bytes.Bytes.new()
+    selected_bytes: u64 = 0
+    selected_newlines: u64 = 0
+    ends_with_newline: bool = false
+    first_line_bytes: Option<u64> = .None
+}
+
+priv fn LineSelection.is_selected(selection: LineSelection) -> bool { selection.line >= selection.start && selection.line < selection.end }
+
+priv fn LineSelection.keep(mut selection: LineSelection, piece: [u8]) {
+    if piece.len == 0 { return }
+    let room = KEPT_BYTES_MAX.saturating_sub(selection.kept.len())
+    selection.kept.push_bytes(piece[0..std.num.min<u64>(piece.len, room)])
+    selection.selected_bytes += piece.len
+    selection.selected_newlines += std.bytes.count_byte(piece, '\n')
+    selection.ends_with_newline = piece[piece.len - 1] == '\n'
+}
+
+/// Takes the next piece of the text.
+priv fn LineSelection.take(mut selection: LineSelection, piece: [u8]) {
+    let at: u64 = 0
+    while selection.line < selection.start && at < piece.len {
+        let line_end = std.bytes.find_byte(piece, at, piece.len, '\n')
+        if line_end == piece.len { return }
+        selection.line += 1
+        at = line_end + 1
+    }
+    if !selection.is_selected() {
+        selection.line += std.bytes.count_byte(piece[at..], '\n')
+        return
+    }
+    if selection.first_line_bytes.is_none() {
+        let line_end = std.bytes.find_byte(piece, at, piece.len, '\n')
+        if line_end < piece.len { selection.first_line_bytes = .Some(selection.selected_bytes + line_end - at) }
+    }
+    let left = selection.end - selection.line
+    let newlines = std.bytes.count_byte(piece[at..], '\n')
+    if newlines < left {
+        selection.keep(piece[at..])
+        selection.line += newlines
+        return
+    }
+    let stop = at
+    for index in 0..left { stop = std.bytes.find_byte(piece, if index == 0 { at } else { stop + 1 }, piece.len, '\n') }
+    selection.keep(piece[at..stop])
+    selection.line += newlines
+}
+
+/// What `truncate_head` gives for the whole selection.
+priv fn LineSelection.truncation(selection: LineSelection) -> pi_agent_search.Truncation {
+    let kept = selection.kept.view_of()
+    let text = std.text.from_utf8_lossy(kept[0..std.bytes.utf8_safe_prefix_len(kept, kept.len)])
+    if text.len() < selection.selected_bytes && text.len() <= pi_agent_search.RESULT_BYTES_MAX { text.push("    ") }
+    let truncation = pi_agent_search.truncate_head(text, READ_LINES_MAX, pi_agent_search.RESULT_BYTES_MAX)
+    truncation.total_bytes = selection.selected_bytes
+    truncation.total_lines = if selection.selected_bytes == 0 { 0 } else { selection.selected_newlines + (if selection.ends_with_newline { 0 } else { 1 }) }
+    if !truncation.is_truncated() { truncation.output_lines = truncation.total_lines }
+    truncation
+}
+
+/// Hands the text of an open file to `take` in pieces of whole characters, with invalid ones replaced.
+priv fn read_pieces(fd: std.os.Fd, path: str, size: u64, take: [u8] -> (), goes_on: () -> bool) needs { std.sys.Fs } fails { ToolFailure } {
+    let bytes_max = if size > 0 { size } else { UNSIZED_FILE_BYTES_MAX }
+    let waiting = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES + 4)
+    let at: u64 = 0
+    let chunk_count: u64 = 0
+    while at < bytes_max {
+        let count = std.sys.Fs.read_at(fd, at, std.num.min<u64>(READ_CHUNK_BYTES, bytes_max - at), mut waiting) catch {
+            std.sys.IoError { kind, .. } => fail system_failure(kind, "read", path),
+        }
+        if count == 0 { break }
+        at += count
+        let whole = std.bytes.utf8_safe_prefix_len(waiting.view_of(), waiting.len())
+        push_piece(waiting.view_range(0, whole), take)
+        waiting.consume(whole)
+        chunk_count += 1
+        if chunk_count % READ_CHUNKS_PER_TICK == 0 && !goes_on() { fail ToolFailure { message: ABORTED.clone() } }
+    }
+    push_piece(waiting.view_of(), take)
+}
+
+priv fn selected_lines(fd: std.os.Fd, path: str, size: u64, start: u64, end: u64, goes_on: () -> bool) -> LineSelection needs { std.sys.Fs } fails { ToolFailure } {
+    let selection = LineSelection { start, end }
+    read_pieces(fd, path, size, { piece => selection.take(piece) }, goes_on)?
+    selection
+}
+
+priv fn push_piece(piece: [u8], take: [u8] -> ()) {
+    if std.bytes.is_valid_utf8(piece) {
+        take(piece)
+    } else {
+        let text = std.text.from_utf8_lossy(piece)
+        take(std.bytes.of_str(text))
+    }
+}
+
+/// Where JavaScript's `slice` starts or ends for the position `at` in a list of `count` items.
+priv fn slice_place(at: f64, count: u64) -> u64 {
+    let place = at.trunc()
+    if place < 0.0 { count.saturating_sub((-place).to_u64()) } else { std.num.min<u64>(place.to_u64(), count) }
+}
+
+pub struct ReadRequest {
+    pub path: str
+    pub offset: Option<f64> = .None
+    pub limit: Option<f64> = .None
+}
+
+/// Reads a text file or an image as pi's `read` does. Only the lines that are shown are kept in memory.
+priv fn run_read(request: ReadRequest, folders: pi_agent_search.SearchFolders, goes_on: () -> bool) -> ToolResult needs { std.sys.Fs } fails { ToolFailure } {
+    let lookup = pi_agent_search.find_existing(tool_candidates(request.path, folders)?)
+    let (candidate, call) = match lookup {
+        .Unchecked { candidate } => (candidate.clone(), "access"),
+        .Found { candidate, .. } => (candidate.clone(), "access"),
+        .Missing { candidate } => fail system_failure(.NotFound, "lstat", candidate.absolute_path),
+        .Failed { candidate, kind } => fail system_failure(kind, "lstat", candidate.absolute_path),
+    }
+    let kind = followed_kind(candidate.absolute_path) catch { std.sys.IoError { kind, .. } => fail system_failure(kind, call, candidate.absolute_path) }
+    if kind is .Other { fail special_file_failure(candidate.absolute_path) }
+    let fd = std.sys.Fs.open(candidate.absolute_path, .ReadNonBlock) catch { std.sys.IoError { kind, .. } => fail system_failure(kind, call, candidate.absolute_path) }
+    defer std.sys.close_quiet(move fd)
+    read_open_file(fd, candidate, request, goes_on)?
+}
+
+priv fn read_open_file(fd: std.os.Fd, candidate: pi_agent_search.PathCandidate, request: ReadRequest, goes_on: () -> bool) -> ToolResult needs { std.sys.Fs } fails { ToolFailure } {
+    let path = candidate.absolute_path.clone()
+    let stat = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, .. } => fail system_failure(kind, "fstat", path) }
+    if stat.kind is .Dir { fail folder_failure() }
+    if stat.kind is .Other { fail special_file_failure(path) }
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, IMAGE_SNIFF_BYTES, mut head) catch { std.sys.IoError { kind, .. } => fail system_failure(kind, "read", path) }
+    if sniffed_image_type(head.view_of()) is .Some(mime_type) {
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, IMAGE_READ_BYTES_MAX) catch { std.sys.IoError { kind, .. } => fail system_failure(kind, "read", path) }
+        return ToolResult {
+            output: "Read image file ${candidate.spelling}",
+            image: .Some(ToolImage { mime_type: mime_type.clone(), bytes: std.bytes.Bytes.into_vec(move bytes) }),
+        }
+    }
+    let offset = request.offset ?? 0.0
+    let start = if offset > 0.0 { std.num.max<f64>(0.0, offset - 1.0) } else { 0.0 }
+    let is_plain = start == start.trunc() && (request.limit.is_none() || (request.limit ?? 0.0) >= 0.0 && (request.limit ?? 0.0) == (request.limit ?? 0.0).trunc())
+    let selection_start = start.to_u64()
+    let selection_end = if request.limit is .Some(limit) { (start + std.num.max<f64>(limit, 0.0)).to_u64() } else { std.u64.MAX }
+    if !is_plain {
+        let total = selected_lines(fd, path, stat.len, std.u64.MAX, std.u64.MAX, goes_on)?.line + 1
+        selection_start = slice_place(start, total)
+        selection_end = if request.limit is .Some(limit) { std.num.max<u64>(slice_place(std.num.min<f64>(start + limit, total.to_f64()), total), selection_start) } else { total }
+    }
+    shown_lines(selected_lines(fd, path, stat.len, selection_start, selection_end, goes_on)?, candidate.spelling, start, request)?
+}
+
+/// The result for the selected lines, with pi's notes about what was left out.
+priv fn shown_lines(selection: LineSelection, shown: str, start: f64, request: ReadRequest) -> ToolResult fails { ToolFailure } {
+    let total = (selection.line + 1).to_f64()
+    if start >= total {
+        fail ToolFailure { message: "Offset ${pi_provider.script_number_text(request.offset ?? 0.0)} is beyond end of file (${selection.line + 1} lines total)" }
+    }
+    let truncation = selection.truncation()
+    let first = start + 1.0
+    let result = ToolResult { output: truncation.content.clone() }
+    if truncation.is_truncated() {
+        let limit_text = pi_agent_search.format_size(pi_agent_search.RESULT_BYTES_MAX)
+        let first_text = pi_provider.script_number_text(first)
+        result.details_json = "{\"truncation\":${truncation.to_json()}}"
+        if truncation.first_line_exceeds_limit {
+            if start != start.trunc() { fail ToolFailure { message: READ_NO_FIRST_LINE.clone() } }
+            let size = pi_agent_search.format_size(selection.first_line_bytes ?? selection.selected_bytes)
+            result.output = "[Line $first_text is $size, exceeds $limit_text limit. Use bash: sed -n '${first_text}p' $shown | head -c ${pi_agent_search.RESULT_BYTES_MAX}]"
+            return result
+        }
+        let last = first + truncation.output_lines.to_f64() - 1.0
+        let by_bytes = truncation.truncated_by is .Some(.Bytes)
+        result.output.push("\n\n[Showing lines $first_text-${pi_provider.script_number_text(last)} of ${selection.line + 1}${if by_bytes { " ($limit_text limit)" } else { "" }}. Use offset=${pi_provider.script_number_text(last + 1.0)} to continue.]")
+        return result
+    }
+    if request.limit is .Some(limit) {
+        let end = std.num.min<f64>(start + limit, total)
+        if end < total { result.output.push("\n\n[${pi_provider.script_number_text(total - end)} more lines in file. Use offset=${pi_provider.script_number_text(end + 1.0)} to continue.]") }
+    }
+    result
+}

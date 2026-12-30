@@ -1,0 +1,143 @@
+namespace pi_agent_mcp
+
+/// Starts the app as the process that only renews the tokens of one server.
+pub const RENEW_OPTION: str = "--renew-mcp-tokens"
+priv const RENEWAL_LIMIT_NS: u64 = 60_000_000_000
+priv const RENEWAL_JOB_BYTES_MAX: u64 = 1_048_576
+priv const RENEWAL_ROUNDS_MAX: u64 = 60_000
+priv const ANSWER_SIGNED_IN: str = "signed-in"
+priv const ANSWER_NEEDS_USER: str = "needs-user"
+priv const ANSWER_FAILED: str = "failed"
+
+/// What the renewing process gets through its standard input. The client secret is already resolved.
+@derive(std.Json)
+priv struct RenewalJob {
+    folder: str
+    name: str
+    url: str
+    settings: McpOAuthConfig
+    challenge: OAuthChallenge
+    stale_token: str
+    redirect_url: str
+    is_sign_in: bool
+}
+
+@derive(std.Json)
+priv struct RenewalAnswer {
+    outcome: str
+    message: str = ""
+    is_network: bool = false
+}
+
+/// Leaves a renewing process alone. One that has ended is cleaned up.
+priv fn helper_leave(move helper: std.sys.IoChild) needs { std.sys.Process } {
+    let has_ended = try { helper.try_wait()? is .Some(_) } catch { std.sys.IoError { .. } => true }
+    if has_ended { std.sys.IoChild.abort(move helper) } else { child_leave(move helper) }
+}
+
+priv fn flow_start_helper(mut flow: OAuthFlow, now_ns: u64) -> bool needs { std.sys.Process, std.sys.Env } {
+    if flow.program.is_empty() { return false }
+    let job = RenewalJob {
+        folder: flow.store.folder.clone(),
+        name: flow.name.clone(),
+        url: flow.server_url.clone(),
+        settings: flow.settings.clone(),
+        challenge: flow.challenge.clone(),
+        stale_token: flow.stale_token.clone(),
+        redirect_url: flow.callback.redirect_url.clone(),
+        is_sign_in: flow.is_sign_in,
+    }
+    try {
+        let command = std.sys.command(flow.program)
+        std.sys.arg(mut command, RENEW_OPTION)
+        std.sys.in_dir(mut command, "/")
+        command.env = .Some(child_environment([])?)
+        command.timeout_ns = 0
+        let helper = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        let is_sent = try {
+            helper.write_all(std.json.encode(job))?
+            helper.close_stdin()
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !is_sent {
+            std.sys.IoChild.abort(move helper)
+            return false
+        }
+        flow.helpers.push_linear(move helper)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return false },
+    }
+    flow.helper_answer.clear()
+    flow.step = FlowStep.Helper
+    flow.deadline_ns = now_ns + RENEWAL_LIMIT_NS
+    true
+}
+
+/// Waits for the answer of the renewing process. Without a usable one this process renews the tokens itself.
+priv fn flow_pump_helper(mut flow: OAuthFlow, now_ns: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, http.Tls } fails { OAuthProblem } {
+    let count = try { flow.helpers[0].read_stdout_within(mut flow.helper_answer, 0)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut || kind is .WouldBlock || kind.is_interrupted() {
+                if now_ns >= flow.deadline_ns { fail oauth_problem("The operation was aborted due to timeout") }
+                return false
+            }
+            0
+        },
+    }
+    if count > 0 { return true }
+    let decoded: Option<RenewalAnswer> = try { .Some(std.json.decode_bytes<RenewalAnswer>(flow.helper_answer.view_of())?) } catch { std.json.Bad { .. } => .None }
+    Vec.drain_with(move std.mem.replace(mut flow.helpers, Vec.new_linear())) { move helper => std.sys.IoChild.abort(move helper) }
+    let answer = decoded ?? RenewalAnswer { outcome: "" }
+    if answer.outcome == ANSWER_SIGNED_IN {
+        flow_store(mut flow, StoreNext.Renewed, [], now_ns)
+    } else if answer.outcome == ANSWER_NEEDS_USER {
+        flow_needs_browser(mut flow, now_ns)?
+    } else if answer.outcome == ANSWER_FAILED {
+        flow_finish(mut flow, FlowOutcome.Failed { message: answer.message.clone(), is_network: answer.is_network })
+    } else {
+        flow.program = ""
+        flow_await_lock(mut flow, now_ns)
+    }
+    true
+}
+
+/// Reads one `RenewalJob` from standard input, renews the tokens and writes how it ended.
+pub fn renew_listed_tokens() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let read: Option<RenewalJob> = try {
+        let bytes = std.sys.Stdio.read_all_bytes(RENEWAL_JOB_BYTES_MAX)?
+        .Some(std.json.decode_bytes<RenewalJob>(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(job) = read else { return 1 }
+    let answer = renewal_answer(job)
+    let is_written = try { std.sys.Stdio.write_out_or_broken_pipe(std.json.encode(answer))? } catch { std.sys.IoError { .. } => false }
+    if is_written { 0 } else { 1 }
+}
+
+priv fn renewal_answer(job: RenewalJob) -> RenewalAnswer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let config = McpServerConfig {
+        name: job.name.clone(),
+        endpoint: McpEndpoint.Http { url: job.url.clone(), headers: [], auth_provider: "" },
+        oauth: job.settings.clone(),
+    }
+    let flow = flow_new(config, oauth_store(job.folder, job.name, job.url), job.challenge, false)
+    flow.stale_token = job.stale_token.clone()
+    flow.takes_any_token = job.is_sign_in
+    flow.callback.redirect_url = job.redirect_url.clone()
+    let deadline_ns = std.sys.Clock.now() + RENEWAL_LIMIT_NS
+    flow_await_lock(mut flow, std.sys.Clock.now())
+    for _round in 0..RENEWAL_ROUNDS_MAX {
+        let now_ns = std.sys.Clock.now()
+        if flow_is_finished(flow) || now_ns >= deadline_ns { break }
+        if !flow_pump(mut flow, now_ns) { std.sys.Clock.sleep(std.time.nanos(IDLE_WAIT_NS)) }
+    }
+    let outcome = std.mem.replace(mut flow.outcome, .None) ?? FlowOutcome.Failed { message: "The operation was aborted due to timeout", is_network: true }
+    flow_release(move flow)
+    match outcome {
+        FlowOutcome.SignedIn => RenewalAnswer { outcome: ANSWER_SIGNED_IN },
+        FlowOutcome.NeedsUser | FlowOutcome.Cancelled => RenewalAnswer { outcome: ANSWER_NEEDS_USER },
+        FlowOutcome.Failed { message, is_network } => RenewalAnswer { outcome: ANSWER_FAILED, message: message.clone(), is_network },
+    }
+}

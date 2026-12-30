@@ -1,0 +1,245 @@
+namespace pi_coding_agent
+
+/// The tools that pi turns on when nothing changes them, by pi's names.
+priv const DEFAULT_TOOLS: [str; 4] = ["read", "bash", "edit", "write"]
+/// Every tool that comes with pi. One that `tool_specs` does not have yet is named in a warning.
+priv const PI_TOOLS: [str; 10] = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls", "codemode", "tool_search"]
+
+/// The tools of pi that no extension brings.
+priv const PI_BASE_TOOLS: [str; 8] = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]
+
+/// The tools that a session or a reload carries on with, in place of the defaults.
+priv struct RestoredTools {
+    /// On, also when they are registered only later.
+    names: Vec<str> = Vec.new<str>()
+    /// Tools of extensions and servers that stay off, unless they are registered anew.
+    blocked: Vec<str> = Vec.new<str>()
+    /// What extensions and servers had registered when the tools were restored.
+    registered: Vec<str> = Vec.new<str>()
+}
+
+/// Which tools the options and the `defaultTools` setting leave on. Names are pi's.
+pub struct ToolChoice {
+    /// Only tools that match one of these may be used. Without a list all may.
+    pub allowed: Option<Vec<str>> = Option.None
+    pub excluded: Vec<str> = Vec.new<str>()
+    /// The tools that are on without being asked for.
+    pub active: Vec<str> = ["read", "bash", "edit", "write"]
+    priv defaults: Vec<str> = ["read", "bash", "edit", "write"]
+    priv restored: Option<RestoredTools> = Option.None
+}
+
+pub fn ToolChoice.restored_names(choice: view ToolChoice) -> Vec<str> {
+    if choice.restored is .Some(restored) { restored.names.clone() } else { [] }
+}
+
+priv fn is_tool_change(entry: str) -> bool { entry.starts_with("+") || entry.starts_with("-") }
+
+/// `base` after the `+name` and `-name` entries, in their order.
+priv fn changed_tools(base: Vec<str>, entries: Vec<str>) -> Vec<str> {
+    let tools = base.clone()
+    for entry in entries {
+        if !is_tool_change(entry) || entry.len() < 2 { continue }
+        let name = entry[1..].clone()
+        if entry.starts_with("-") {
+            tools.retain { tool => tool != name }
+        } else if !tools.contains(name) {
+            tools.push(name)
+        }
+    }
+    tools
+}
+
+priv fn default_tools(setting: Option<Vec<str>>) -> Vec<str> {
+    let base: Vec<str> = [name.clone() for name in DEFAULT_TOOLS]
+    let .Some(entries) = setting else { return base }
+    let plain = [entry.clone() for entry in entries if !is_tool_change(entry)]
+    changed_tools(if plain.is_empty() && !entries.is_empty() { base } else { plain }, entries)
+}
+
+/// Reads the tool options over the `defaultTools` setting, as pi's createAgentSession does.
+pub fn choose_tools(cli: view pi_agent_cli.CliArgs, setting: Option<Vec<str>>) -> ToolChoice {
+    let defaults: Vec<str> = if cli.no_tools || cli.no_builtin_tools { [] } else { default_tools(setting) }
+    let choice = ToolChoice { excluded: cli.exclude_tools.clone() ?? [], active: defaults.clone(), defaults }
+    let named: Vec<str> = cli.tools.clone() ?? []
+    let changes_only = !named.is_empty() && is_tool_change(named[0])
+    if changes_only {
+        choice.active = changed_tools(choice.active, named)
+        choice.defaults = choice.active.clone()
+        if cli.no_tools { choice.allowed = Option.Some(choice.active.clone()) }
+    } else if cli.tools.is_some() {
+        choice.allowed = Option.Some(named)
+    } else if cli.no_tools {
+        choice.allowed = Option.Some([])
+    }
+    choice
+}
+
+priv fn matches_tool(entries: Vec<str>, name: str) -> bool {
+    for entry in entries {
+        if entry == name || (entry.contains("*") && fits_tool_pattern(entry, name)) { return true }
+    }
+    false
+}
+
+priv fn fits_tool_pattern(pattern: str, name: str) -> bool {
+    let parts = pattern.split("*")
+    let last = parts[parts.len() - 1].clone()
+    if !name.starts_with(parts[0]) || name.len() < parts[0].len() + last.len() || !name.ends_with(last) { return false }
+    let rest = name[parts[0].len()..name.len() - last.len()].clone()
+    for index in 1..parts.len() - 1 {
+        let found = rest.find(parts[index]) ?? return false
+        rest = rest[found + parts[index].len()..].clone()
+    }
+    true
+}
+
+/// Whether the options let a tool be used at all. Nothing in the app can turn on a tool for which this says no.
+pub fn ToolChoice.permits(choice: view ToolChoice, name: str) -> bool {
+    if matches_tool(choice.excluded, name) { return false }
+    if choice.allowed is .Some(entries) { matches_tool(entries, name) } else { true }
+}
+
+/// Whether a tool is on. Every tool that is offered to the model or run for it goes through here.
+/// An extension's `setActiveTools` counts only for tools that the options permit.
+pub fn CodingApp.tool_is_on(app: view CodingApp, name: str) -> bool {
+    let choice: view ToolChoice = app.cli_feature.tools
+    if !choice.permits(name) { return false }
+    let is_default = false
+    let is_extension = false
+    let is_new = true
+    for tool in app.node_extensions_feature.tools {
+        if tool.spec.name == name {
+            is_extension = true
+            is_new = tool.is_late
+            is_default = tool.is_active || choice.active.contains(name)
+        }
+    }
+    if !is_extension {
+        if pi_agent_mcp.is_mcp_tool_name(name) {
+            is_default = true
+        } else if !pi_agent_tools.is_built_in_tool(name) {
+            return false
+        } else {
+            is_default = choice.active.contains(name)
+        }
+    }
+    if app.node_extensions_feature.tool_choices.lookup(name) is .Some(is_chosen) { return is_chosen }
+    if choice.restored is .Some(restored) {
+        if restored.names.contains(name) { return true }
+        if is_pi_base_tool(name) { return false }
+        let is_registered_anew = is_new && !restored.registered.contains(name)
+        for tool in app.node_extensions_feature.tools {
+            if tool.spec.name == name { is_default = tool.is_active }
+        }
+        return if is_registered_anew { is_default || choice.allowed.is_some() } else { is_default && !restored.blocked.contains(name) }
+    }
+    is_default || choice.allowed.is_some()
+}
+
+priv fn is_pi_base_tool(name: str) -> bool {
+    for known in PI_BASE_TOOLS {
+        if known == name { return true }
+    }
+    false
+}
+
+priv fn CodingApp.registered_tools(app: view CodingApp) -> Vec<str> {
+    let names = [tool.spec.name.clone() for tool in app.node_extensions_feature.tools]
+    for spec in app.mcp_tool_specs() { names.push(spec.name.clone()) }
+    names
+}
+
+/// Forgets tools that were to come on once they are registered.
+pub fn CodingApp.drop_missing_tools(mut app: CodingApp) {
+    let present = app.registered_tools()
+    for spec in pi_agent_tools.tool_specs() { present.push(spec.name.clone()) }
+    let choice = app.cli_feature.tools.clone()
+    if choice.restored.clone() is .Some(restored) {
+        let kept = restored.clone()
+        kept.names.retain { name => present.contains(name) }
+        choice.restored = Option.Some(kept)
+        app.cli_feature.tools = choice
+    }
+}
+
+/// Turns on the tools that the open session recorded. Without a record the tools stay as they are.
+priv fn CodingApp.restore_tools(mut app: CodingApp, changes: Vec<str>, registered: Vec<str>) {
+    app.drop_missing_tools()
+    let .Some(saved) = app.session.saved_tools() else { return }
+    let names = changed_tools(saved.current, changes)
+    let blocked = [name.clone() for name in saved.mentioned if !names.contains(name)]
+    for entry in changes {
+        if entry.starts_with("-") && !names.contains(entry[1..].clone()) { blocked.push(entry[1..].clone()) }
+    }
+    app.node_extensions_feature.tool_choices.clear()
+    app.cli_feature.tools.restored = Option.Some(RestoredTools { names, blocked, registered: registered.clone() })
+}
+
+/// Chooses the tools for a session that was just opened or started. `--tools` with names, `--no-tools` and `--no-builtin-tools` win over what it recorded.
+pub fn CodingApp.open_session_tools(mut app: CodingApp) {
+    app.cli_feature.tools.restored = Option.None
+    app.refresh_tool_choice(false)
+    app.node_extensions_feature.tool_choices.clear()
+    let changes: Vec<str> = app.cli.tools.clone() ?? []
+    let has_names = app.cli.tools.is_some() && (changes.is_empty() || !is_tool_change(changes[0]))
+    if !has_names && !app.cli.no_tools && !app.cli.no_builtin_tools { app.restore_tools(changes, []) }
+}
+
+/// Turns on the tools of the place that `/tree` moved to.
+pub fn CodingApp.move_session_tools(mut app: CodingApp) { app.restore_tools([], app.registered_tools()) }
+
+/// The tools of pi that `entries` turn on and that this app does not have.
+priv fn missing_tools(entries: Vec<str>) -> Vec<str> {
+    let present = [spec.name.clone() for spec in pi_agent_tools.tool_specs()]
+    let missing: Vec<str> = []
+    for entry in entries {
+        let name = if entry.starts_with("+") { entry[1..].clone() } else { entry.clone() }
+        for known in PI_TOOLS {
+            if known == name && !present.contains(name) && !missing.contains(name) { missing.push(name.clone()) }
+        }
+    }
+    missing
+}
+
+priv fn CodingApp.default_tools_setting(app: view CodingApp) -> Option<Vec<str>> {
+    let json = app.setting_json("defaultTools") ?? return Option.None
+    let value = std.json.Value.parse(json) ?? std.json.Value.Null
+    let names: Vec<str> = []
+    for index in 0..value.len() {
+        if value.at_view(index) is .Some(item) && item.as_str() is .Some(name) { names.push(name) }
+    }
+    Option.Some(names)
+}
+
+/// Works out the tools again after the settings were read. A reload only adds tools that are new in `defaultTools`, as in pi.
+pub fn CodingApp.refresh_tool_choice(mut app: CodingApp, is_reload: bool) {
+    let choice = choose_tools(app.cli, app.default_tools_setting())
+    choice.restored = app.cli_feature.tools.restored.clone()
+    if is_reload {
+        let kept = app.active_node_tools()
+        let present = app.registered_tools()
+        for name in app.cli_feature.tools.restored_names() {
+            if !present.contains(name) && !pi_agent_tools.is_built_in_tool(name) && !is_pi_base_tool(name) && !kept.contains(name) { kept.push(name.clone()) }
+        }
+        for name in choice.defaults {
+            if !app.cli_feature.tools.defaults.contains(name) && !kept.contains(name) { kept.push(name.clone()) }
+        }
+        choice.restored = if choice.allowed.is_some() { Option.None } else { Option.Some(RestoredTools { names: kept }) }
+    }
+    app.cli_feature.tools = choice
+}
+
+/// Warns about tools that pi has and this app does not, when an option or the setting turns them on.
+pub fn CodingApp.check_tool_names(mut app: CodingApp) {
+    let entries: Vec<str> = app.cli.tools.clone() ?? []
+    if !app.cli.no_tools && !app.cli.no_builtin_tools { entries.append_move(app.default_tools_setting() ?? []) }
+    for name in missing_tools(entries) {
+        app.add_cli_problem(false, "The tool \"$name\" is not available in this version of pi yet, so it stays off")
+    }
+}
+
+/// The built-in tools that are on, by the names the model knows.
+pub fn CodingApp.built_in_tools(app: view CodingApp) -> Vec<pi_provider.ProviderToolSpec> {
+    [spec.clone() for spec in pi_agent_tools.tool_specs() if app.tool_is_on(spec.name)]
+}

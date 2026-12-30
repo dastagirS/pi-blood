@@ -1,0 +1,242 @@
+namespace pi_agent_tools
+
+priv const BASH_LINES_MAX: u64 = 2_000
+priv const BASH_ROLLING_BYTES: u64 = 102_400
+priv const BASH_PROGRESS_MS: u64 = 100
+/// How long the output is waited for before the app gets its turn.
+priv const BASH_WAIT_MS: u64 = 1
+priv const TIMEOUT_MS_MAX: f64 = 2_147_483_647.0
+priv const CONTINUATION_MASK: u8 = 0xC0
+priv const CONTINUATION_BITS: u8 = 0x80
+
+/// How commands run: the chosen shell, what goes before every command, and the variables.
+pub struct ShellSettings {
+    pub path: str = ""
+    pub prefix: str = ""
+    pub environment: Option<Vec<str>> = .None
+}
+
+/// What a tool has so far: pi's text and `details` object.
+pub struct ToolProgress {
+    pub output: str = ""
+    pub details_json: str = ""
+}
+
+/// The end of a command's output in bounded memory, with the counts of all of it. See pi's OutputAccumulator.
+priv linear struct BashOutput {
+    tail: std.bytes.Bytes
+    starts_at_line: bool
+    total_bytes: u64
+    raw_bytes: u64
+    newlines: u64
+    line_bytes: u64
+    waiting: std.bytes.Bytes
+    file: pi_agent_command.OutputFile
+}
+
+/// The last lines or bytes of an output, with the fields of pi's TruncationResult.
+priv struct TailCut {
+    content: str = ""
+    truncated_by: Option<pi_agent_search.TruncatedBy> = .None
+    total_lines: u64 = 0
+    total_bytes: u64 = 0
+    output_lines: u64 = 0
+    output_bytes: u64 = 0
+    is_partial: bool = false
+}
+
+priv fn TailCut.to_json(cut: TailCut) -> str {
+    let by = match cut.truncated_by {
+        .Some(.Lines) => "\"lines\"",
+        .Some(.Bytes) => "\"bytes\"",
+        .None => "null",
+    }
+    "{\"content\":${std.json.encode<str>(cut.content)},\"truncated\":${cut.truncated_by.is_some()},\"truncatedBy\":$by,\"totalLines\":${cut.total_lines},\"totalBytes\":${cut.total_bytes},\"outputLines\":${cut.output_lines},\"outputBytes\":${cut.output_bytes},\"lastLinePartial\":${cut.is_partial},\"firstLineExceedsLimit\":false,\"maxLines\":$BASH_LINES_MAX,\"maxBytes\":${pi_agent_search.RESULT_BYTES_MAX}}"
+}
+
+/// Keeps the last whole lines that fit both limits, or the end of a line that alone is too long.
+priv fn cut_tail(text: str) -> TailCut {
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    let total = if text.is_empty() { 0 } else { std.bytes.count_byte(std.bytes.of_str(text)[0..end], '\n') + 1 }
+    let cut = TailCut { total_lines: total, total_bytes: text.len() }
+    if total <= BASH_LINES_MAX && text.len() <= pi_agent_search.RESULT_BYTES_MAX {
+        cut.content = text.clone()
+        cut.output_lines = total
+        cut.output_bytes = text.len()
+        return cut
+    }
+    cut.truncated_by = .Some(.Lines)
+    let start = end
+    let line_end = end
+    let is_blank = true
+    for count in 0..BASH_LINES_MAX {
+        let from = line_start(text, line_end)
+        if end - from > pi_agent_search.RESULT_BYTES_MAX {
+            cut.truncated_by = .Some(.Bytes)
+            let taken = if count == 0 { 0 } else { end - start + 1 }
+            let line: view str = text[from..line_end]
+            if count == 0 || (is_blank && !script_trimmed(line).is_empty() && taken < pi_agent_search.RESULT_BYTES_MAX) {
+                start = end - pi_agent_search.RESULT_BYTES_MAX
+                while start < line_end && !text.is_char_boundary(start) { start += 1 }
+                cut.output_lines += 1
+                cut.is_partial = true
+            }
+            break
+        }
+        is_blank = is_blank && script_trimmed(text[from..line_end]).is_empty()
+        start = from
+        cut.output_lines += 1
+        if from == 0 { break }
+        line_end = from - 1
+    }
+    cut.content = text[start..end].clone()
+    cut.output_bytes = end - start
+    cut
+}
+
+priv fn BashOutput.new() -> BashOutput {
+    BashOutput { tail: std.bytes.Bytes.new(), starts_at_line: true, total_bytes: 0, raw_bytes: 0, newlines: 0, line_bytes: 0, waiting: std.bytes.Bytes.new(), file: pi_agent_command.OutputFile.unopened() }
+}
+
+priv fn BashOutput.total_lines(output: view BashOutput) -> u64 { output.newlines + (if output.line_bytes > 0 { 1 } else { 0 }) }
+
+priv fn BashOutput.append(mut output: BashOutput, text: str, raw: [u8]) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    output.raw_bytes += raw.len
+    output.total_bytes += text.len()
+    output.tail.push_str(text)
+    let bytes: [u8] = text
+    let newlines = std.bytes.count_byte(bytes, '\n')
+    output.newlines += newlines
+    output.line_bytes = if newlines == 0 { output.line_bytes + text.len() } else { text.len() - line_start(text, text.len()) }
+    if output.tail.len() > BASH_ROLLING_BYTES * 2 {
+        let start = output.tail.len() - BASH_ROLLING_BYTES
+        while start < output.tail.len() && output.tail.byte(start) & CONTINUATION_MASK == CONTINUATION_BITS { start += 1 }
+        output.starts_at_line = output.tail.byte(start - 1) == '\n'
+        output.tail.consume(start)
+    }
+    if output.file.is_started() {
+        output.file.write(raw)
+        return
+    }
+    output.waiting.push_bytes(raw)
+    if output.raw_bytes > pi_agent_search.RESULT_BYTES_MAX || output.is_cut() { output.save() }
+}
+
+priv fn BashOutput.is_cut(output: view BashOutput) -> bool { output.total_lines() > BASH_LINES_MAX || output.total_bytes > pi_agent_search.RESULT_BYTES_MAX }
+
+priv fn BashOutput.save(mut output: BashOutput) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    output.file.start()
+    output.file.write(output.waiting.view_of())
+    output.waiting.clear()
+}
+
+priv fn BashOutput.shown(output: view BashOutput) -> TailCut {
+    let text = std.text.from_utf8_lossy(output.tail.view_of())
+    let line_end = std.text.find_byte_in(text, 0, text.len(), '\n')
+    let whole = if output.starts_at_line || line_end == text.len() { text.clone() } else { text[line_end + 1..].clone() }
+    let cut = cut_tail(if script_trimmed(whole).is_empty() { text } else { whole })
+    cut.total_lines = output.total_lines()
+    cut.total_bytes = output.total_bytes
+    cut.truncated_by = if !output.is_cut() { .None } else if cut.truncated_by.is_some() { cut.truncated_by } else if output.total_bytes > pi_agent_search.RESULT_BYTES_MAX { .Some(.Bytes) } else { .Some(.Lines) }
+    cut
+}
+
+priv fn bash_details(cut: TailCut, saved: pi_agent_command.SavedOutput) -> str {
+    let parts: Vec<str> = []
+    if cut.truncated_by.is_some() { parts.push("\"truncation\":${cut.to_json()}") }
+    if !saved.path.is_empty() { parts.push("\"fullOutputPath\":${std.json.encode<str>(saved.path)}") }
+    if !saved.error.is_empty() { parts.push("\"fullOutputError\":${std.json.encode<str>(saved.error)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The output with pi's note about what was left out.
+priv fn noted_output(cut: TailCut, line_bytes: u64, saved: pi_agent_command.SavedOutput, empty_text: str) -> str {
+    let text = if cut.content.is_empty() { empty_text.clone() } else { cut.content.clone() }
+    if cut.truncated_by.is_none() { return text }
+    let place = if saved.error.is_empty() { "Full output: ${saved.path}" } else { "Could not save the full output: ${saved.error}" }
+    let first = cut.total_lines + 1 - cut.output_lines
+    let note = if cut.is_partial {
+        "Showing last ${pi_agent_search.format_size(cut.output_bytes)} of line $first (line is ${pi_agent_search.format_size(line_bytes)}). $place"
+    } else {
+        let limit = if cut.truncated_by is .Some(.Bytes) { " (${pi_agent_search.format_size(pi_agent_search.RESULT_BYTES_MAX)} limit)" } else { "" }
+        "Showing lines $first-${cut.total_lines} of ${cut.total_lines}$limit. $place"
+    }
+    "$text\n\n[$note]"
+}
+
+priv fn with_status(text: str, status: str) -> str { if text.is_empty() { status.clone() } else { "$text\n\n$status" } }
+
+/// The time limit in milliseconds, checked as pi checks it.
+priv fn timeout_ms_of(seconds: Option<f64>) -> Option<u64> fails { ToolFailure } {
+    let .Some(given) = seconds else { return .None }
+    if given <= 0.0 { fail ToolFailure { message: "Invalid timeout: must be a finite number of seconds" } }
+    if given * 1_000.0 > TIMEOUT_MS_MAX { fail ToolFailure { message: "Invalid timeout: maximum is ${pi_provider.script_number_text(TIMEOUT_MS_MAX / 1_000.0)} seconds" } }
+    .Some(std.num.max<u64>((given * 1_000.0).to_u64(), 1))
+}
+
+/// Runs a command as pi's `bash` does. `on_progress` gets the output about ten times a second, and nothing in between.
+priv fn run_bash(command: str, timeout: Option<f64>, cwd: str, shell: ShellSettings, on_progress: Option<ToolProgress> -> bool) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } fails { ToolFailure } {
+    let request = pi_agent_command.CommandRequest {
+        command: if shell.prefix.is_empty() { command.clone() } else { "${shell.prefix}\n$command" },
+        cwd: cwd.clone(),
+        timeout_ms: timeout_ms_of(timeout)?,
+        output_bytes_max: 1,
+        shell_path: shell.path.clone(),
+        environment: shell.environment.clone(),
+        keeps_raw: true,
+    }
+    let running = pi_agent_command.RunningCommand.start(request) catch {
+        pi_agent_command.CommandStartError.InvalidWorkingDirectory { cwd, .. } => fail ToolFailure { message: "Working directory does not exist: $cwd\nCannot execute bash commands." },
+        error => fail ToolFailure { message: error.message() },
+    }
+    let output = BashOutput.new()
+    let shown_ns: u64 = 0
+    let is_fresh = false
+    let _ = on_progress(.Some(ToolProgress {}))
+    while running.state() is .Running {
+        let step = running.poll(BASH_WAIT_MS)
+        if !step.raw.is_empty() || !step.text.is_empty() {
+            output.append(step.text, step.raw)
+            is_fresh = true
+        }
+        let now_ns = std.sys.Clock.now()
+        let progress: Option<ToolProgress> = .None
+        if is_fresh && now_ns >= shown_ns + BASH_PROGRESS_MS * NANOS_PER_MILLI {
+            let cut = output.shown()
+            progress = .Some(ToolProgress { output: cut.content.clone(), details_json: bash_details(cut, output.file.place()) })
+            shown_ns = now_ns
+            is_fresh = false
+        }
+        if !on_progress(progress) { running.cancel() }
+    }
+    let rest = running.poll(0)
+    output.append(rest.text, rest.raw)
+    let outcome = pi_agent_command.RunningCommand.finish(move running)
+    let cut = output.shown()
+    let line_bytes = output.line_bytes
+    let BashOutput { file, .. } = move output
+    let saved = pi_agent_command.OutputFile.close(move file)
+    if is_fresh || !rest.raw.is_empty() { let _ = on_progress(.Some(ToolProgress { output: cut.content.clone(), details_json: bash_details(cut, saved) })) }
+    let code: i32 = match outcome.state {
+        .Exited { code } => code.to_i32(),
+        .Signaled { number } => pi_agent_command.SIGNAL_EXIT_BASE.to_i32() + number.to_i32(),
+        .EndedWithoutStatus => 1,
+        .TimedOut => {
+            let status = "Command timed out after ${pi_provider.script_number_text(timeout ?? 0.0)} seconds"
+            if outcome.early_exit is .Some(exit) {
+                let tenths = (exit.after_ms + 50) / 100
+                status.push(". The shell exited with code ${exit.code} after ${pi_provider.script_number_text(tenths.to_f64() / 10.0)} seconds, but background processes it started kept writing output until the timeout.")
+            }
+            fail ToolFailure { message: with_status(noted_output(cut, line_bytes, saved, ""), status) }
+        },
+        .Running | .Cancelled => fail ToolFailure { message: with_status(noted_output(cut, line_bytes, saved, ""), "Command aborted") },
+        .Failed { kind } => fail system_failure(kind, "read", cwd),
+    }
+    let text = noted_output(cut, line_bytes, saved, "(no output)")
+    ToolResult {
+        output: if code == 0 { text } else { with_status(text, "Command exited with code $code") },
+        is_error: code != 0,
+        exit_code: .Some(code),
+        details_json: if cut.truncated_by.is_some() { bash_details(cut, saved) } else { "" },
+    }
+}

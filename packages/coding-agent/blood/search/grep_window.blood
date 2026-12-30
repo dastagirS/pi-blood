@@ -1,0 +1,169 @@
+namespace pi_agent_search
+
+/// ripgrep's first read, which looks for a byte order mark, its buffer, and how the buffer grows for long lines.
+priv const FIRST_READ_BYTES: u64 = 3
+priv const WINDOW_BYTES: u64 = 65_536
+priv const WINDOW_GROWTH: u64 = 3
+/// The largest window: a line, with the context lines kept before it, has to fit.
+pub const WINDOW_BYTES_MAX: u64 = 47_775_744
+priv const DECODED_READ_BYTES: u64 = 8_192
+
+/// What to do about a NUL byte: a file found in a folder is left at the first one, a named file goes on.
+@derive(Copy, Eq)
+pub enum BinaryFiles { Leave, ReadNulAsNewline }
+
+@derive(Copy, Eq)
+priv enum TextEncoding { Bytes, Utf16Little, Utf16Big }
+
+@derive(Copy, Eq)
+pub enum WindowFill { Lines, End, TooLong }
+
+/// The part of a file that is in memory. It moves and grows as ripgrep's does, because that decides which lines
+/// before a NUL byte are still found.
+pub struct FileWindow {
+    pub bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The end of the last whole line.
+    pub lines_end: u64 = 0
+    priv capacity: u64 = WINDOW_BYTES
+    priv binary: BinaryFiles
+    priv encoding: TextEncoding = TextEncoding.Bytes
+    priv is_started: bool = false
+    priv is_at_end: bool = false
+    priv raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What the first read brought beyond the bytes that ripgrep looks at first.
+    priv ahead: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv high_surrogate: Option<u16> = .None
+}
+
+pub fn FileWindow.new(binary: BinaryFiles) -> FileWindow {
+    FileWindow { binary }
+}
+
+/// Makes the window ready for another file. Keeps its memory unless a long line made it grow.
+pub fn FileWindow.reuse(mut window: FileWindow, binary: BinaryFiles) {
+    let bytes = if window.capacity == WINDOW_BYTES { std.mem.replace(mut window.bytes, std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
+    bytes.clear()
+    let ahead = std.mem.replace(mut window.ahead, std.bytes.Bytes.new())
+    ahead.clear()
+    window = FileWindow { binary, bytes, ahead }
+}
+
+/// Drops the first `count` bytes and reads until there is a new whole line.
+pub fn FileWindow.advance(mut window: FileWindow, fd: std.os.Fd, count: u64, stop: std.sync.Atomic<bool>) -> WindowFill needs { std.sys.Fs } fails { std.sys.IoError } {
+    window.bytes.consume(count)
+    window.lines_end = 0
+    while !window.is_at_end && !is_stopped(stop) {
+        if window.bytes.len() >= window.capacity {
+            if window.capacity >= WINDOW_BYTES_MAX { return WindowFill.TooLong }
+            window.capacity *= WINDOW_GROWTH
+        }
+        let start = window.bytes.len()
+        window.read_more(fd)?
+        let end = window.bytes.len()
+        let nul = std.bytes.find_byte(window.bytes, start, end, 0)
+        if nul < end {
+            if window.binary == BinaryFiles.Leave { return WindowFill.End }
+            nul_to_newline(mut window.bytes, nul)
+        }
+        if std.bytes.rfind_byte(window.bytes.view_of()[start..end], '\n') is .Some(place) {
+            window.lines_end = start + place + 1
+            return WindowFill.Lines
+        }
+    }
+    window.lines_end = window.bytes.len()
+    if window.bytes.is_empty() { WindowFill.End } else { WindowFill.Lines }
+}
+
+/// Leaves out the rest of a line that is too long, with everything before it.
+pub fn FileWindow.skip_line(mut window: FileWindow, fd: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    window.bytes = std.bytes.Bytes.new()
+    window.capacity = WINDOW_BYTES
+    while !window.is_at_end && !is_stopped(stop) {
+        window.bytes.clear()
+        window.read_more(fd)?
+        let end = window.bytes.len()
+        let nul = std.bytes.find_byte(window.bytes, 0, end, 0)
+        let newline = std.bytes.find_byte(window.bytes, 0, end, '\n')
+        if nul < end && window.binary == BinaryFiles.Leave {
+            window.is_at_end = true
+            window.bytes.clear()
+        } else if std.num.min(nul, newline) < end {
+            nul_to_newline(mut window.bytes, 0)
+            window.bytes.consume(std.num.min(nul, newline) + 1)
+            return
+        }
+    }
+    window.bytes.clear()
+}
+
+/// Whether the whole lines in memory are the last of the file.
+pub fn FileWindow.is_last(window: FileWindow) -> bool { window.is_at_end && window.lines_end == window.bytes.len() }
+
+priv fn FileWindow.read_more(mut window: FileWindow, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !window.is_started {
+        window.is_started = true
+        let _ = std.sys.Fs.read_some_max(fd, mut window.ahead, WINDOW_BYTES)?
+        let has_more = window.ahead.len() >= FIRST_READ_BYTES || read_up_to(fd, mut window.ahead, FIRST_READ_BYTES)?
+        window.is_at_end = !has_more
+        let count = std.num.min(window.ahead.len(), FIRST_READ_BYTES)
+        window.bytes.push_bytes(window.ahead.view_of()[0..count])
+        window.ahead.consume(count)
+        let first = window.bytes.view_of()
+        if std.bytes.starts_with(first, b"\xef\xbb\xbf") {
+            window.bytes.consume(FIRST_READ_BYTES)
+        } else if std.bytes.starts_with(first, b"\xff\xfe") || std.bytes.starts_with(first, b"\xfe\xff") {
+            window.encoding = if first[0] == 0xffu8 { TextEncoding.Utf16Little } else { TextEncoding.Utf16Big }
+            window.raw.push_bytes(first[2..])
+            window.bytes.clear()
+            if window.is_at_end { window.decode() }
+        }
+        return
+    }
+    if window.encoding == TextEncoding.Bytes {
+        window.bytes.push_bytes(window.ahead.view_of())
+        window.ahead.clear()
+        window.is_at_end = !read_up_to(fd, mut window.bytes, window.capacity)?
+        return
+    }
+    let ready = std.num.min(window.ahead.len(), DECODED_READ_BYTES - window.raw.len())
+    window.raw.push_bytes(window.ahead.view_of()[0..ready])
+    window.ahead.consume(ready)
+    window.is_at_end = !read_up_to(fd, mut window.raw, DECODED_READ_BYTES)?
+    window.decode()
+}
+
+/// Reads until `into` holds `length` bytes. False once the file has no more.
+priv fn read_up_to(fd: std.os.Fd, mut into: std.bytes.Bytes, length: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    while into.len() < length {
+        if std.sys.Fs.read_some_max(fd, mut into, length - into.len())? == 0 { return false }
+    }
+    true
+}
+
+/// Turns the read UTF-16 bytes into UTF-8. What is cut in half waits for the next read, or counts as damaged at the end.
+priv fn FileWindow.decode(mut window: FileWindow) {
+    let units = Vec.with_capacity<u16>(window.raw.len() / 2 + 1)
+    if window.high_surrogate is .Some(unit) { units.push(unit) }
+    window.high_surrogate = Option.None
+    let whole = window.raw.len() / 2 * 2
+    for index in 0..whole / 2 {
+        let first = window.raw.byte(index * 2).to_u16()
+        let second = window.raw.byte(index * 2 + 1).to_u16()
+        units.push(if window.encoding == TextEncoding.Utf16Little { first | (second << 8) } else { (first << 8) | second })
+    }
+    window.raw.consume(whole)
+    if !window.is_at_end && !units.is_empty() && std.utf16.is_high_surrogate(units[units.len() - 1]) {
+        window.high_surrogate = Option.Some(units[units.len() - 1])
+        units.truncate(units.len() - 1)
+    }
+    window.bytes.push_str(std.utf16.utf16_to_utf8_lossy(units))
+    if window.is_at_end && !window.raw.is_empty() { window.bytes.push_str("\u{fffd}") }
+}
+
+priv fn nul_to_newline(mut bytes: std.bytes.Bytes, from: u64) {
+    let end = bytes.len()
+    let part = bytes.slice_mut(from, end)
+    for index in 0..part.len {
+        if part[index] == 0 { part[index] = '\n' }
+    }
+}

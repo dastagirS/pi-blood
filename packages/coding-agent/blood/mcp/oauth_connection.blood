@@ -1,0 +1,293 @@
+namespace pi_agent_mcp
+
+priv const RENEW_BEFORE_MS: f64 = 30_000.0
+
+/// How far a sign-in has come.
+@derive(Eq)
+pub enum McpSignInStep {
+    Idle,
+    Contacting,
+    Browser { url: str },
+}
+
+/// How a sign-in or a sign-out ended.
+@derive(Eq)
+pub enum McpSignInResult {
+    SignedIn,
+    SignedOut { was_stored: bool },
+    Cancelled,
+    Failed { message: str },
+}
+
+/// Whether a server is signed in to with OAuth: an HTTP server without `auth` and without an Authorization header.
+pub fn McpServerConfig.uses_oauth(config: McpServerConfig) -> bool {
+    let McpEndpoint.Http { headers, auth_provider, .. } = config.endpoint else { return false }
+    if !auth_provider.is_empty() { return false }
+    for header in headers {
+        if std.text.eq_ignore_ascii_case(header.name, "authorization") { return false }
+    }
+    true
+}
+
+priv fn connection_store(c: Connection) -> OAuthStore {
+    oauth_store(c.credentials_dir, c.config.name, if c.config.endpoint is .Http { url, .. } { url } else { "" })
+}
+
+/// Tokens go only to servers that are reached over https or on this machine.
+priv fn connection_sends_tokens(c: Connection) -> bool {
+    if c.credentials_dir.is_empty() || !c.config.uses_oauth() { return false }
+    if c.config.endpoint is .Http { url, .. } && parsed_url(url) is .Some(found) { is_secure_url(found) } else { false }
+}
+
+priv fn sign_in_failure(config: McpServerConfig) -> LinkFailure { LinkFailure { message: sign_in_message(config), status: 401 } }
+
+priv fn connection_renew(mut c: Connection, stale_token: str) {
+    let flow = renewal_flow(c.config, connection_store(c), c.challenge, stale_token)
+    flow.program = c.renewal_program.clone()
+    c.renewals.push_linear(move flow)
+    c.http[0].is_held = true
+}
+
+/// Gives the link the token to send, and starts a renewal when the token ends soon or was rejected.
+priv fn connection_supply_token(mut c: Connection, now_ns: u64, mut events: Vec<LinkEvent>) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, http.Tls } {
+    if c.http.len_linear() == 0 || !c.http[0].uses_tokens || c.renewals.len_linear() > 0 { return }
+    let rejected = first_unauthorized(c.http[0])
+    if rejected.is_none() && !http_link_wants_token(c.http[0], now_ns) { return }
+    let state = store_load(connection_store(c)) catch {
+        problem => {
+            c.http[0].is_held = problem.is_busy
+            if !problem.is_busy { http_link_fail_held(mut c.http[0], link_failure(problem.message), now_ns, mut events) }
+            return
+        },
+    }
+    c.http[0].is_held = false
+    let token = stored_token(state, "access_token")
+    let can_renew = !stored_token(state, "refresh_token").is_empty()
+    if rejected is .Some(index) {
+        c.challenge = parse_challenge(c.http[0].exchanges[index].challenge)
+        if c.challenge.error == INSUFFICIENT_SCOPE {
+            http_link_fail_held(mut c.http[0], sign_in_failure(c.config), now_ns, mut events)
+        } else if token != c.http[0].exchanges[index].token {
+            c.http[0].bearer = token
+            http_link_retry_rejected(mut c.http[0])
+        } else if can_renew {
+            connection_renew(mut c, token)
+        } else {
+            http_link_fail_held(mut c.http[0], sign_in_failure(c.config), now_ns, mut events)
+        }
+        return
+    }
+    let ends_soon = number_of(state, "tokensExpireAt") is .Some(expires_ms) && expires_ms - RENEW_BEFORE_MS <= wall_ms()
+    if ends_soon && can_renew && !c.has_failed_renewal {
+        connection_renew(mut c, token)
+        return
+    }
+    c.has_failed_renewal = false
+    c.http[0].bearer = token
+}
+
+/// Moves a renewal on. A failed one lets the request go out with the old token, unless the server rejected that already.
+priv fn connection_pump_renewal(mut c: Connection, now_ns: u64, mut events: Vec<LinkEvent>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    if c.renewals.len_linear() == 0 { return false }
+    let progressed = flow_pump(mut c.renewals[0], now_ns)
+    if !flow_is_finished(c.renewals[0]) { return progressed }
+    let outcome = std.mem.replace(mut c.renewals[0].outcome, .None) ?? FlowOutcome.Cancelled
+    let renewed = stored_token(c.renewals[0].stored, "access_token")
+    let finished = c.renewals.pop_linear() catch { std.NotFound { .. } => { return progressed } }
+    flow_release(move finished)
+    if c.http.len_linear() == 0 { return true }
+    c.http[0].is_held = false
+    if outcome is .SignedIn {
+        c.http[0].bearer = renewed
+        http_link_retry_rejected(mut c.http[0])
+        return true
+    }
+    if first_unauthorized(c.http[0]).is_none() {
+        c.has_failed_renewal = true
+        return true
+    }
+    let failure = match outcome {
+        FlowOutcome.Failed { message, is_network } => LinkFailure { message: message.clone(), transient: is_network },
+        _ => sign_in_failure(c.config),
+    }
+    http_link_fail_held(mut c.http[0], failure, now_ns, mut events)
+    true
+}
+
+priv fn connection_pump_sign_in(mut c: Connection, now_ns: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    if c.sign_ins.len_linear() == 0 { return false }
+    let progressed = flow_pump(mut c.sign_ins[0], now_ns)
+    if !flow_is_finished(c.sign_ins[0]) { return progressed }
+    let outcome = std.mem.replace(mut c.sign_ins[0].outcome, .None) ?? FlowOutcome.Cancelled
+    connection_drop_sign_in(mut c)
+    c.sign_in_result = .Some(match outcome {
+        FlowOutcome.SignedIn => McpSignInResult.SignedIn,
+        FlowOutcome.Failed { message, .. } => McpSignInResult.Failed { message: message.clone() },
+        FlowOutcome.NeedsUser | FlowOutcome.Cancelled => McpSignInResult.Cancelled,
+    })
+    if outcome is .SignedIn {
+        c.challenge = OAuthChallenge {}
+        connection_stop(mut c, McpServerState.Idle, link_failure("MCP server is reconnecting"))
+        connection_start(mut c)
+    }
+    true
+}
+
+/// Ends the sign-in. One that is spending the stored refresh token goes on unseen, because its answer must be stored.
+priv fn connection_drop_sign_in(mut c: Connection) needs { std.sys.Net, std.sys.Fs, std.sys.Process, http.Tls } {
+    Vec.drain_with(move std.mem.replace(mut c.sign_ins, Vec.new_linear())) { move flow =>
+        connection_leave_flow(mut c, move flow)
+    }
+}
+
+priv fn connection_leave_flow(mut c: Connection, move flow: OAuthFlow) needs { std.sys.Net, std.sys.Fs, std.sys.Process, http.Tls } {
+    if flow_is_spending(flow) || flow.step is .Helper {
+        flow.is_sign_in = false
+        callback_close(mut flow.callback)
+        c.leaving.push_linear(move flow)
+    } else {
+        flow_release(move flow)
+    }
+}
+
+/// Removes the stored tokens as soon as no other pi holds the file. A renewal under way cannot bring them back.
+priv fn connection_pump_sign_out(mut c: Connection, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if c.sign_out_deadline_ns == 0 || now_ns < c.sign_out_at_ns { return false }
+    c.sign_out_at_ns = now_ns + STORE_RETRY_NS
+    let result = try { McpSignInResult.SignedOut { was_stored: store_remove(connection_store(c), 1)? } } catch {
+        problem => {
+            if problem.is_busy && now_ns < c.sign_out_deadline_ns { return false }
+            McpSignInResult.Failed { message: problem.message.clone() }
+        },
+    }
+    c.sign_out_deadline_ns = 0
+    if result is .SignedOut { .. } && !(c.state is .Disabled) { connection_stop(mut c, McpServerState.NeedsAuth, sign_in_failure(c.config)) }
+    c.sign_in_result = .Some(result)
+    true
+}
+
+/// Moves on what does not depend on an open link.
+priv fn connection_pump_flows(mut c: Connection, now_ns: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let progressed = connection_pump_sign_in(mut c, now_ns)
+    if connection_pump_sign_out(mut c, now_ns) { progressed = true }
+    let ignored: Vec<LinkEvent> = []
+    if c.http.len_linear() == 0 && connection_pump_renewal(mut c, now_ns, mut ignored) { progressed = true }
+    Vec.drain_with(move std.mem.replace(mut c.leaving, Vec.new_linear())) { move flow =>
+        if flow_pump(mut flow, now_ns) { progressed = true }
+        if flow_is_finished(flow) { flow_release(move flow) } else { c.leaving.push_linear(move flow) }
+    }
+    progressed
+}
+
+/// Waits for flows that are spending a refresh token, or the sign-in is lost, and ends the others.
+priv fn settle_flows(mut flows: Vec<OAuthFlow>, deadline_ns: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    for index in 0..flows.len_linear() {
+        for _round in 0..MAX_SETTLE_ROUNDS {
+            let now_ns = std.sys.Clock.now()
+            if !flow_is_spending(flows[index]) || now_ns >= deadline_ns { break }
+            if !flow_pump(mut flows[index], now_ns) { std.sys.Clock.sleep(std.time.nanos(IDLE_WAIT_NS)) }
+        }
+    }
+    Vec.drain_with(move std.mem.replace(mut flows, Vec.new_linear())) { move flow => flow_release(move flow) }
+}
+
+/// Ends sign-ins and renewals and leaves the link with the token that is stored now, for closing the session.
+priv fn connection_settle_tokens(mut c: Connection) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    connection_drop_sign_in(mut c)
+    let has_renewals = c.renewals.len_linear() + c.leaving.len_linear() > 0
+    let has_helper = false
+    for index in 0..c.renewals.len_linear() { has_helper = has_helper || c.renewals[index].step is .Helper }
+    for index in 0..c.leaving.len_linear() { has_helper = has_helper || c.leaving[index].step is .Helper }
+    let deadline_ns = std.sys.Clock.now() + OAUTH_REQUEST_NS
+    settle_flows(mut c.renewals, deadline_ns)
+    settle_flows(mut c.leaving, deadline_ns)
+    if !has_renewals || c.http.len_linear() == 0 { return }
+    c.http[0].awaits_renewal = has_helper
+    let token = try { stored_token(store_peek(connection_store(c))?, "access_token") } catch { OAuthProblem { .. } => { return } }
+    c.http[0].bearer = token
+}
+
+/// Keeps sign-ins and their tokens in the credential file of `folder`. Without it, servers are used without OAuth.
+pub fn McpManager.use_credentials(mut manager: McpManager, folder: str) {
+    manager.credentials_dir = folder.clone()
+    for i in 0..manager.connections.len_linear() { manager.connections[i].credentials_dir = folder.clone() }
+}
+
+/// Renews tokens in a process of `program`, started with `RENEW_OPTION`, so that the caller can end at any time.
+pub fn McpManager.renew_with(mut manager: McpManager, program: str) {
+    manager.renewal_program = program.clone()
+    for i in 0..manager.connections.len_linear() { manager.connections[i].renewal_program = program.clone() }
+}
+
+/// Whether a server is signed in to with OAuth.
+pub fn McpManager.uses_oauth(manager: McpManager, server: str) -> bool {
+    let .Some(index) = server_index(manager, server) else { return false }
+    manager.connections[index].config.uses_oauth()
+}
+
+/// Starts signing in to a server. It goes on in `pump`; `sign_in_step` tells when to open the browser.
+pub fn McpManager.start_sign_in(mut manager: McpManager, server: str) -> Result<(), str> needs { std.sys.Net, std.sys.Fs, std.sys.Process, http.Tls } {
+    let index = server_index(manager, server) ?? return .Err("No MCP server named \"$server\".")
+    if !manager.connections[index].config.uses_oauth() || manager.credentials_dir.is_empty() { return .Err("MCP server \"$server\" does not use OAuth.") }
+    connection_drop_sign_in(mut manager.connections[index])
+    manager.connections[index].sign_in_result = .None
+    manager.connections[index].sign_out_deadline_ns = 0
+    let flow = flow_new(manager.connections[index].config, connection_store(manager.connections[index]), manager.connections[index].challenge, true)
+    flow.program = manager.renewal_program.clone()
+    manager.connections[index].sign_ins.push_linear(move flow)
+    .Ok(())
+}
+
+pub fn McpManager.sign_in_step(manager: McpManager, server: str) -> McpSignInStep {
+    let index = server_index(manager, server) ?? return .Idle
+    if manager.connections[index].sign_ins.len_linear() == 0 { return .Idle }
+    let url = manager.connections[index].sign_ins[0].authorization_url.clone()
+    if url.is_empty() { .Contacting } else { .Browser { url } }
+}
+
+/// How the last sign-in or sign-out ended. Answers once.
+pub fn McpManager.take_sign_in_result(mut manager: McpManager, server: str) -> Option<McpSignInResult> {
+    let index = server_index(manager, server) ?? return .None
+    std.mem.replace(mut manager.connections[index].sign_in_result, .None)
+}
+
+/// Takes the address that the browser was sent to, for a browser that cannot reach this machine.
+pub fn McpManager.submit_redirect(mut manager: McpManager, server: str, address: str) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, http.Tls } {
+    let index = server_index(manager, server) ?? return
+    if manager.connections[index].sign_ins.len_linear() == 0 { return }
+    flow_submit_redirect(mut manager.connections[index].sign_ins[0], address, std.sys.Clock.now())
+}
+
+pub fn McpManager.cancel_sign_in(mut manager: McpManager, server: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, http.Tls } {
+    let index = server_index(manager, server) ?? return
+    connection_drop_sign_in(mut manager.connections[index])
+}
+
+/// Starts removing the stored sign-in of a server and disconnects it. `take_sign_in_result` tells when it is done.
+pub fn McpManager.start_sign_out(mut manager: McpManager, server: str) -> Result<(), str> needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Tls } {
+    let index = server_index(manager, server) ?? return .Err("No MCP server named \"$server\".")
+    if !manager.connections[index].config.uses_oauth() || manager.credentials_dir.is_empty() { return .Err("MCP server \"$server\" does not use OAuth.") }
+    connection_drop_sign_in(mut manager.connections[index])
+    Vec.drain_with(move std.mem.replace(mut manager.connections[index].renewals, Vec.new_linear())) { move flow => connection_leave_flow(mut manager.connections[index], move flow) }
+    if manager.connections[index].http.len_linear() > 0 { manager.connections[index].http[0].is_held = false }
+    let now_ns = std.sys.Clock.now()
+    manager.connections[index].sign_in_result = .None
+    manager.connections[index].sign_out_at_ns = now_ns
+    manager.connections[index].sign_out_deadline_ns = now_ns + STORE_WAIT_NS
+    .Ok(())
+}
+
+/// Removes the stored sign-in of a server, waiting up to a second for another pi. Answers whether there was one.
+pub fn remove_mcp_credentials(folder: str, name: str, url: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock } {
+    try { .Ok(store_remove(oauth_store(folder, name, url), STORE_WAIT_ATTEMPTS)?) } catch { OAuthProblem { message, .. } => .Err(message) }
+}
+
+/// Connects servers again that needed a sign-in and got one from another process, such as `pi mcp login`.
+pub fn McpManager.reconnect_signed_in(mut manager: McpManager) needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..manager.connections.len_linear() {
+        if !(manager.connections[i].state is .NeedsAuth) || !connection_sends_tokens(manager.connections[i]) { continue }
+        let token = try { stored_token(store_peek(connection_store(manager.connections[i]))?, "access_token") } catch { OAuthProblem { .. } => continue }
+        if token.is_empty() || token == manager.connections[i].rejected_token { continue }
+        connection_start(mut manager.connections[i])
+    }
+}

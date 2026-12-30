@@ -1,0 +1,210 @@
+namespace pi_coding_agent
+
+priv const TOOL_TEST_EXTENSION: str = r#"exports.default = (pi) => {
+	const tool = (name, more) => pi.registerTool({ name, description: name, parameters: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: name + " ran" }] }), ...more });
+	tool("own", {});
+	tool("idle", { defaultActive: false });
+	pi.registerCommand("everything", { description: "all on", handler: async () => pi.setActiveTools(["read", "bash", "edit", "write", "ls", "own", "idle", "mcp__one__echo"]) });
+};
+"#
+
+priv fn tools_left(args: Vec<str>, setting: Option<Vec<str>> = Option.None) -> str {
+    let choice = choose_tools(pi_agent_cli.parse_args(args), setting)
+    let names: Vec<str> = []
+    for name in ["read", "bash", "edit", "write", "ls", "grep"] {
+        if choice.permits(name) && (choice.active.contains(name) || choice.allowed.is_some()) { names.push(name.clone()) }
+    }
+    std.text.join(names, " ")
+}
+
+test "tool options and defaultTools choose like pi" {
+    assert tools_left([]) == "read bash edit write"
+    assert tools_left(["--tools", "read,ls,nope"]) == "read ls" && tools_left(["-t", "*ea*,b*"]) == "read bash"
+    assert tools_left(["--tools", "-write,+ls"]) == "read bash edit ls" && tools_left(["-xt", "e*,bash"]) == "read write"
+    assert tools_left(["-nt"]) == "" && tools_left(["-nbt"]) == "" && tools_left(["-nt", "-t", "+read"]) == "read"
+    assert tools_left([], Option.Some(["read", "+grep", "-bash"])) == "read grep" && tools_left([], Option.Some([])) == ""
+    assert tools_left([], Option.Some(["-bash", "+grep"])) == "read edit write grep"
+    assert tools_left(["-t", "+ls"], Option.Some(["read"])) == "read ls" && tools_left(["-t", "edit"], Option.Some(["read"])) == "edit"
+    let choice = choose_tools(pi_agent_cli.parse_args(["-xt", "run_command,mcp__a__*"]), Option.None)
+    assert choice.permits("bash") && choice.permits("bash") && !choice.permits("mcp__a__b") && choice.permits("mcp__b__b")
+    let by_pattern = choose_tools(pi_agent_cli.parse_args(["-t", "r*,*t"]), Option.None)
+    assert by_pattern.permits("read") && !by_pattern.permits("bash") && !by_pattern.permits("ls")
+    let by_shared_name = choose_tools(pi_agent_cli.parse_args(["-xt", "bash,ls"]), Option.None)
+    assert !by_shared_name.permits("bash") && !by_shared_name.permits("bash") && !by_shared_name.permits("ls")
+}
+
+test "patterns match whole names" {
+    assert fits_tool_pattern("*", "") && fits_tool_pattern("a*c*e", "abcde") && fits_tool_pattern("mcp__*__get", "mcp__a__get")
+    assert !fits_tool_pattern("a*a", "a") && !fits_tool_pattern("ab*", "a") && !fits_tool_pattern("a*b*c", "acb")
+}
+
+test "tools that only pi has are named in a warning" {
+    assert missing_tools(["read", "powershell", "+codemode", "-tool_search", "nope", "codemode"]) == ["powershell", "codemode"]
+    provide { ModelsTestHost } {
+        let app = cli_app(["--tools", "read,powershell"])?
+        app.load_cli_state()
+        assert cli_problems(app) == ["Warning: The tool \"powershell\" is not available in this version of pi yet, so it stays off"]
+        let quiet = cli_app(["--no-tools"], "{\"defaultTools\":[\"+codemode\"]}")?
+        quiet.load_cli_state()
+        assert cli_problems(quiet).is_empty()
+    }
+}
+
+priv fn offered(app: view CodingApp) -> str {
+    let names = [spec.name.clone() for spec in app.turn_tools()]
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    std.text.join(names, " ")
+}
+
+test "a tool that is off is neither offered nor run, whoever provides it" {
+    let search_path = provide { std.sys.Host } { std.sys.Env.var("PATH") ?? "" }
+    let cases: Vec<(Vec<str>, Vec<str>)> = [
+        ([], ["read", "bash", "own", "mcp__one__echo"]),
+        (["-nt"], []),
+        (["-nbt"], ["own", "mcp__one__echo"]),
+        (["-xt", "bash,own,mcp__one__*"], ["read"]),
+        (["-t", "bash,idle,mcp__one__echo"], ["bash", "idle", "mcp__one__echo"]),
+        (["-t", "read"], ["read"]),
+    ]
+    for (args, on) in cases {
+        provide { McpTestHost } {
+            let folder = std.r#test.TempDir.new_in("/tmp", "tools-app")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let app = node_app(folder.path(), search_path, [("own.js", TOOL_TEST_EXTENSION)])?
+            write_mcp_config("${folder.path()}/agent", mock_server("one", "mock-stdio.mjs", "normal")?)?
+            std.sys.write_text("${folder.path()}/project/a.txt", "text of a")?
+            app.cli = pi_agent_cli.parse_args(args)
+            app.load_settings()
+            app.refresh_tool_choice(false)
+            assert app.wait_for_node_extensions().is_none()
+            app.start_mcp(1)
+            settle_mcp(mut app)
+            for step in 0..2 {
+                let names = offered(app)
+                for (name, called, arguments, output) in [
+                    ("read", "read", "{\"path\":\"a.txt\"}", "text of a"),
+                    ("bash", "bash", "{\"command\":\"echo it ran\"}", "it ran"),
+                    ("own", "own", "{}", "own ran"),
+                    ("idle", "idle", "{}", "idle ran"),
+                    ("mcp__one__echo", "mcp__one__echo", "{\"text\":\"hello mcp\"}", "hello mcp"),
+                ] {
+                    let wanted = on.contains(name) || (step == 1 && app.cli_feature.tools.permits(name))
+                    std.test.assert_msg(names.split(" ").contains(name) == wanted, "$name offered in $names, step $step, options ${std.text.join(args, " ")}")
+                    let _ = call_mcp(mut app, called, arguments, "")
+                    let answer = last_result(app)
+                    std.test.assert_msg(answer.output.contains(output) == wanted, "$called answered ${answer.output}, step $step, options ${std.text.join(args, " ")}")
+                    if !wanted { assert answer.is_error && answer.output == "Tool $called not found" }
+                }
+                app.choose_node_tools(["read", "bash", "edit", "write", "ls", "own", "idle", "mcp__one__echo"])
+            }
+            app.stop_mcp()
+            app.stop_node_extensions()
+        }
+    }
+}
+
+test "a reload adds tools that are new in defaultTools and brings none back" {
+    provide { ModelsTestHost } {
+        let app = cli_app([])?
+        start_cli_app(mut app)
+        assert !app.tool_is_on("ls") && app.tool_is_on("bash")
+        std.sys.write_text("/agent/settings.json", "{\"defaultTools\":[\"read\",\"ls\"]}")?
+        app.load_settings()
+        app.refresh_tool_choice(true)
+        assert app.tool_is_on("ls") && app.tool_is_on("bash")
+        let limited = cli_app(["--tools", "-bash"])?
+        start_cli_app(mut limited)
+        limited.refresh_tool_choice(true)
+        assert !limited.tool_is_on("bash")
+    }
+}
+
+priv const TOOL_CHOICE_CASES: str = "coding-agent/blood/app/test/tool-choice.jsonl"
+priv const TOOL_CHOICE_CASES_MIN: u64 = 1_000
+priv const TOOL_CHOICE_FAILURES_SHOWN: u64 = 12
+
+@derive(std.Json)
+priv struct ToolChoiceCase {
+    args: Vec<str>
+    setting: Option<Vec<str>>
+    tools: str
+}
+
+priv fn compared_tool(name: str, is_active: bool = true) -> NodeTool {
+    NodeTool { extension: 0, source: "", spec: pi_provider.ProviderToolSpec { name: name.clone(), description: "", parameters_json: "{}" }, guidelines: [], is_active, is_destructive: false }
+}
+
+test "tools are chosen as the real pi 1.11.0 chose them on generated options" {
+    let cases = provide { std.sys.Host } { std.sys.Fs.read_text(TOOL_CHOICE_CASES)? }
+    let present = [spec.name.clone() for spec in pi_agent_tools.tool_specs()]
+    provide { ModelsTestHost } {
+        let app = cli_app([])?
+        app.node_extensions_feature.tools = [compared_tool("own"), compared_tool("idle", false)]
+        let count: u64 = 0
+        let failures: Vec<str> = []
+        for line in cases.lines() {
+            if line.is_empty() { continue }
+            count += 1
+            let compared = std.json.decode<ToolChoiceCase>(line)?
+            let parsed = pi_agent_cli.parse_args(compared.args)
+            let is_refused = false
+            for problem in parsed.diagnostics { is_refused = is_refused || problem.is_error }
+            let choice = choose_tools(parsed, compared.setting)
+            app.cli_feature.tools = choice.clone()
+            let on: Vec<str> = []
+            for (shared, name) in [("read", "read"), ("bash", "bash"), ("edit", "edit"), ("write", "write"), ("ls", "ls"), ("grep", "grep"), ("find", "find"), ("own", "own"), ("idle", "idle"), ("mcp__one__echo", "mcp__one__echo"), ("mcp__two__get", "mcp__two__get")] {
+                let is_missing = (shared == "grep" || shared == "find") && !present.contains(shared)
+                let is_on = if is_missing { choice.permits(name) && (choice.active.contains(name) || choice.allowed.is_some()) } else { app.tool_is_on(name) }
+                if is_on { on.push(shared.clone()) }
+            }
+            let got = if is_refused { "refused" } else { std.text.join(on, " ") }
+            if got != compared.tools { failures.push("$line, here: $got") }
+        }
+        assert count >= TOOL_CHOICE_CASES_MIN
+        std.test.assert_msg(failures.is_empty(), "${failures.len()} of $count differ:\n${std.text.join(failures.slice(0, std.num.min<u64>(failures.len(), TOOL_CHOICE_FAILURES_SHOWN)), "\n")}")
+    }
+}
+
+priv fn tools_on(app: view CodingApp) -> str {
+    let names = [name.clone() for name in ["bash", "edit", "gone", "idle", "ls", "own", "read", "write"] if app.tool_is_on(name)]
+    std.text.join(names, " ")
+}
+
+priv fn saved_loadout(added: Vec<str>, removed: Vec<str> = []) -> pi_coding_core.SystemEntry {
+    pi_coding_core.SystemEntry { at_ms: 1, added: [pi_coding_core.DeclaredTool { name: name.clone(), json: "{}" } for name in added], removed: removed.clone() }
+}
+
+test "an opened session brings its tools back and /tree the ones of its place" {
+    provide { ModelsTestHost } {
+        let app = cli_app(["--tools", "+ls", "--exclude-tools", "write"])?
+        start_cli_app(mut app)
+        app.node_extensions_feature.tools = [compared_tool("own"), compared_tool("idle", false)]
+        app.session.systems = [saved_loadout(["read", "write", "idle", "gone"])]
+        app.open_session_tools()
+        assert tools_on(app) == "idle ls own read"
+        app.choose_node_tools(["read"])
+        assert tools_on(app) == "read"
+        app.session.systems.push(saved_loadout(["bash"], ["read", "own"]))
+        app.move_session_tools()
+        assert tools_on(app) == "bash idle"
+        app.node_extensions_feature.tools.push(compared_tool("gone"))
+        assert tools_on(app) == "bash gone idle"
+        app.session.systems.clear()
+        app.move_session_tools()
+        assert tools_on(app) == "bash gone idle"
+        app.open_session_tools()
+        assert tools_on(app) == "bash edit gone ls own read"
+    }
+}
+
+test "a restored tool that never registers is dropped with the next request" {
+    provide { ModelsTestHost } {
+        let app = cli_app([])?
+        start_cli_app(mut app)
+        app.session.systems = [saved_loadout(["read", "gone"])]
+        app.open_session_tools()
+        app.drop_missing_tools()
+        app.node_extensions_feature.tools = [compared_tool("gone", false)]
+        assert tools_on(app) == "read"
+    }
+}

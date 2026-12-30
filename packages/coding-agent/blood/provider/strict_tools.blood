@@ -1,0 +1,339 @@
+namespace pi_provider
+
+/// Keywords that no provider takes in a strict schema.
+priv const STRICT_REFUSED_KEYS: [str; 16] = [
+    "$$ref", "$$defs", "definitions", "allOf", "oneOf", "patternProperties", "dependentSchemas", "dependencies",
+    "unevaluatedProperties", "propertyNames", "contains", "prefixItems", "not", "if", "then", "else",
+]
+/// Keywords for which Anthropic refuses the whole request.
+priv const ANTHROPIC_REFUSED_KEYS: [str; 11] = [
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "maxItems", "uniqueItems",
+    "minContains", "maxContains", "minProperties", "maxProperties",
+]
+priv const ANTHROPIC_FORMATS: [str; 10] = ["date-time", "time", "date", "duration", "email", "hostname", "uri", "ipv4", "ipv6", "uuid"]
+/// How Claude, on its own API and on Bedrock, words that it refuses the strict tools of a request.
+priv const STRICT_REFUSALS: [str; 4] = [
+    "The compiled grammar is too large",
+    "Too many strict tools (",
+    "Schemas contains too many parameters with union types (",
+    "is not supported, because it is not a JSON Schema keyword",
+]
+priv const STRICT_REFUSAL_STATUS: u16 = 400
+/// The stop reason of a reply that could not follow a strict schema.
+priv const STRICT_UNFOLLOWED: str = "schema_enforcement_failed"
+priv const GEMINI_NAMES: [str; 2] = ["gemini-live-", "gemini-"]
+priv const GEMINI_STRICT_VERSION: u64 = 3
+
+/// pi's `constrainedSampling` of its own tools.
+pub const STRICT_PREFERENCE_JSON: str = "{\"type\":\"json_schema\",\"strict\":\"prefer\"}"
+
+/// Which rules besides the common ones a strict schema has to follow.
+@derive(Copy, Eq)
+priv enum StrictRules { Common, Anthropic }
+
+/// What a tool asks for with pi's `constrainedSampling`. `Other` is a value of `strict` that pi does not know: it wants
+/// a strict schema where that works, and is not taken back when Claude refuses strict tools.
+@derive(Copy, Eq)
+priv enum StrictChoice { Unasked, Prefer, Require, Other }
+
+priv fn strict_choice(tool: view ProviderToolSpec) -> StrictChoice {
+    if tool.sampling_json.is_empty() { return StrictChoice.Unasked }
+    let sampling = std.json.Value.parse(tool.sampling_json) ?? std.json.Value.Null
+    let kind = if sampling.get_view("type") is .Some(value) { value.as_str() ?? "" } else { "" }
+    if kind != "json_schema" { return StrictChoice.Unasked }
+    let strict = if sampling.get_view("strict") is .Some(value) { value.as_str() ?? "" } else { "" }
+    match strict {
+        "prefer" => StrictChoice.Prefer,
+        "require" => StrictChoice.Require,
+        _ => StrictChoice.Other,
+    }
+}
+
+/// The rules for strict tools of the configured model behind `api`, or nothing when it gets none.
+priv fn strict_support(config: view ProviderConfig, api: ProviderApi) -> Option<StrictRules> {
+    let traits = config.model_traits()
+    let is_supported = match api {
+        .AnthropicMessages => return if traits.supports_strict_tools { Option.Some(StrictRules.Anthropic) } else { Option.None },
+        .OpenAiCodexResponses | .AzureOpenAiResponses => traits.supports_strict_mode ?? true,
+        .GoogleGenerativeAi | .GoogleVertex => traits.supports_strict_mode ?? is_strict_gemini(config.model.id),
+        _ => traits.supports_strict_mode ?? false,
+    }
+    if is_supported { Option.Some(StrictRules.Common) } else { Option.None }
+}
+
+/// The strict schema of a tool, nothing when it is sent as it is, or why the tool cannot be sent at all.
+priv fn resolve_strict(tool: view ProviderToolSpec, support: Option<StrictRules>, avoids_strict: bool) -> Result<Option<str>, str> {
+    let choice = strict_choice(tool)
+    if choice == StrictChoice.Unasked || (avoids_strict && choice == StrictChoice.Prefer) { return Result.Ok(Option.None) }
+    let made: Result<str, str> = if support is .Some(rules) { strict_schema(tool.parameters_json, rules) } else { Result.Err("strict tools are unsupported") }
+    match made {
+        .Ok(schema) => Result.Ok(Option.Some(schema.clone())),
+        .Err(reason) => if choice == StrictChoice.Require {
+            Result.Err("Tool \"${tool.name}\" requires JSON-schema constrained sampling, but $reason.")
+        } else {
+            Result.Ok(Option.None)
+        },
+    }
+}
+
+priv fn strict_parameters(tool: view ProviderToolSpec, support: Option<StrictRules>, avoids_strict: bool = false) -> Option<str> {
+    if resolve_strict(tool, support, avoids_strict) is .Ok(found) { found.clone() } else { Option.None }
+}
+
+/// Whether tools are sent strict that would also do without.
+priv fn has_preferred_strict(request: view ProviderRequest, support: Option<StrictRules>) -> bool {
+    for index in 0..request.tools.len() {
+        if strict_choice(request.tools[index]) == StrictChoice.Prefer && strict_parameters(request.tools[index], support, request.avoids_strict).is_some() { return true }
+    }
+    false
+}
+
+/// Why a request cannot be sent: a tool requires a strict schema and cannot have one.
+priv fn strict_problem(config: view ProviderConfig, request: view ProviderRequest) -> Option<str> {
+    if config.api is .Faux | .GoogleInteractions | .PiMessages | .Unsupported { return Option.None }
+    let support = strict_support(config, config.api)
+    for index in 0..request.tools.len() {
+        if resolve_strict(request.tools[index], support, false) is .Err(reason) { return Option.Some(reason.clone()) }
+    }
+    Option.None
+}
+
+/// The keywords beside `properties` and `required` that Anthropic takes at the root of a schema.
+priv const ANTHROPIC_ROOT_KEYS: [str; 4] = ["additionalProperties", "$$schema", "$$defs", "definitions"]
+
+/// The schema of a tool as pi writes it for Anthropic, which refuses other keywords such as `anyOf` at the root.
+priv fn anthropic_input_schema(schema: str, is_strict: bool) -> str {
+    let tree = parse_json_tree(schema.clone()) catch { JsonFault { .. } => return anthropic_input_schema_of([], false) }
+    let members: Vec<(str, str)> = []
+    for place in 0..tree.nodes[0].keys.len() { members.push((tree.nodes[0].keys[place].clone(), json_raw(tree, tree.nodes[0].children[place]))) }
+    anthropic_input_schema_of(members, is_strict)
+}
+
+priv fn anthropic_input_schema_of(members: Vec<(str, str)>, is_strict: bool) -> str {
+    let out: Vec<(str, str)> = if is_strict { members.clone() } else { [("type", "\"object\"")] }
+    for (key, empty) in [("properties", "{}"), ("required", "[]")] {
+        if is_strict && members.find_index({ member => member.0 == key }).is_some() { continue }
+        let given = if members.find_index({ member => member.0 == key }) is .Some(place) { members[place].1.clone() } else { "null" }
+        out.push((key.clone(), if given == "null" { empty.clone() } else { given }))
+    }
+    if is_strict { return json_members_text(out) }
+    for key in ANTHROPIC_ROOT_KEYS {
+        if members.find_index({ member => member.0 == key }) is .Some(place) { out.push(members[place].clone()) }
+    }
+    json_members_text(out)
+}
+
+pub fn refuses_strict_tools(message: str) -> bool {
+    for refusal in STRICT_REFUSALS {
+        if message.contains(refusal) { return true }
+    }
+    false
+}
+
+/// Whether a model id names Gemini 3 or later by its version.
+priv fn is_strict_gemini(model_id: str) -> bool {
+    let id = std.text.lower(model_id)
+    for start in 0..id.len() {
+        for name in GEMINI_NAMES {
+            if !std.text.matches_at(id, start, name) { continue }
+            let from = start + name.len()
+            let end = json_skip_digits(std.bytes.of_str(id), from)
+            if end > from { return (config_parse_u64(id[from..end]) ?? GEMINI_STRICT_VERSION) >= GEMINI_STRICT_VERSION }
+        }
+    }
+    false
+}
+
+priv fn has_kind(tree: view JsonTree, schema: u64, key: str, kind: JsonKind) -> bool {
+    if json_member(tree, schema, key) is .Some(member) { tree.nodes[member].kind == kind } else { false }
+}
+
+/// Whether `type` is the word `name` or a list with it.
+priv fn names_type(tree: view JsonTree, schema: u64, name: str) -> bool {
+    let .Some(member) = json_member(tree, schema, "type") else { return false }
+    if tree.nodes[member].kind == JsonKind.Text { return json_text(tree, member) == name }
+    if tree.nodes[member].kind != JsonKind.Array { return false }
+    for item in tree.nodes[member].children {
+        if tree.nodes[item].kind == JsonKind.Text && json_text(tree, item) == name { return true }
+    }
+    false
+}
+
+priv fn is_structured(tree: view JsonTree, schema: u64) -> bool {
+    names_type(tree, schema, "object") || names_type(tree, schema, "array") || json_member(tree, schema, "properties").is_some() || json_member(tree, schema, "items").is_some()
+}
+
+priv fn allows_null(tree: view JsonTree, schema: u64) -> bool {
+    let waiting: Vec<u64> = [schema]
+    let next: u64 = 0
+    while next < waiting.len() {
+        let node = waiting[next]
+        next += 1
+        if tree.nodes[node].kind != JsonKind.Object { continue }
+        if names_type(tree, node, "null") || has_kind(tree, node, "const", JsonKind.Null) { return true }
+        if has_kind(tree, node, "enum", JsonKind.Array) && json_member(tree, node, "enum") is .Some(values) {
+            for item in tree.nodes[values].children {
+                if tree.nodes[item].kind == JsonKind.Null { return true }
+            }
+        }
+        if has_kind(tree, node, "anyOf", JsonKind.Array) && json_member(tree, node, "anyOf") is .Some(variants) {
+            for item in tree.nodes[variants].children { waiting.push(item) }
+        }
+    }
+    false
+}
+
+/// Whether only Anthropic refuses this keyword with this value.
+priv fn is_anthropic_refused(tree: view JsonTree, key: str, value: u64) -> bool {
+    for refused in ANTHROPIC_REFUSED_KEYS {
+        if key == refused { return true }
+    }
+    if key == "minItems" {
+        let count = json_number(tree, value) ?? return true
+        return count != 0.0 && count != 1.0
+    }
+    if key != "format" { return false }
+    for format in ANTHROPIC_FORMATS {
+        if tree.nodes[value].kind == JsonKind.Text && json_text(tree, value) == format { return false }
+    }
+    true
+}
+
+/// A step of the walk through a schema. `Variant` is one of an `anyOf`; `Members` comes after the schemas in front of
+/// the properties.
+@derive(Copy)
+priv enum StrictStep { Schema { node: u64 }, Variant { node: u64 }, Members { node: u64 } }
+
+/// Checks a schema and adds the steps for what is inside it, the first one last. The error is why it cannot be strict.
+priv fn check_strict_schema(tree: view JsonTree, schema: u64, rules: StrictRules, mut steps: Vec<StrictStep>) -> Result<(), str> {
+    if tree.nodes[schema].kind != JsonKind.Object { return Result.Err("boolean schemas are unsupported") }
+    for key in STRICT_REFUSED_KEYS {
+        if json_member(tree, schema, key).is_some() { return Result.Err("$key schemas are unsupported") }
+    }
+    if rules == StrictRules.Anthropic {
+        for place in 0..tree.nodes[schema].keys.len() {
+            let value = tree.nodes[schema].children[place]
+            if is_anthropic_refused(tree, tree.nodes[schema].keys[place], value) { return Result.Err("${tree.nodes[schema].keys[place]}: ${json_raw(tree, value)} is unsupported") }
+        }
+    }
+    let variants = json_member(tree, schema, "anyOf")
+    if variants.is_none() && json_member(tree, schema, "type").is_none() && json_member(tree, schema, "enum").is_none() { return Result.Err("schemas without a type are unsupported") }
+    steps.push(StrictStep.Members { node: schema })
+    if json_member(tree, schema, "items") is .Some(items) { steps.push(StrictStep.Schema { node: items }) }
+    if variants is .Some(list) {
+        let count = tree.nodes[list].children.len()
+        if tree.nodes[list].kind != JsonKind.Array || count == 0 { return Result.Err("anyOf must contain at least one schema") }
+        for offset in 0..count { steps.push(StrictStep.Variant { node: tree.nodes[list].children[count - 1 - offset] }) }
+    }
+    Result.Ok(())
+}
+
+priv fn check_strict_members(tree: view JsonTree, schema: u64, mut steps: Vec<StrictStep>) -> Result<(), str> {
+    let properties = json_member(tree, schema, "properties")
+    if !is_object_schema(tree, schema) { return if properties.is_some() { Result.Err("properties require type object") } else { Result.Ok(()) } }
+    if json_member(tree, schema, "additionalProperties").is_some() && !has_kind(tree, schema, "additionalProperties", JsonKind.False) {
+        return Result.Err("schema-valued or true additionalProperties is unsupported")
+    }
+    if properties is .Some(members) && tree.nodes[members].kind != JsonKind.Object { return Result.Err("object properties must be a schema map") }
+    if json_member(tree, schema, "required") is .Some(required) {
+        let names = tree.nodes[required].children.clone()
+        let is_list = tree.nodes[required].kind == JsonKind.Array
+        for item in names { is_list = is_list && tree.nodes[item].kind == JsonKind.Text }
+        if !is_list { return Result.Err("object required must be a string array") }
+        for item in names {
+            let is_known = if properties is .Some(members) { json_member(tree, members, json_text(tree, item)).is_some() } else { false }
+            if !is_known { return Result.Err("required contains an unknown property") }
+        }
+    }
+    if properties is .Some(members) {
+        let count = tree.nodes[members].children.len()
+        for offset in 0..count { steps.push(StrictStep.Schema { node: tree.nodes[members].children[count - 1 - offset] }) }
+    }
+    Result.Ok(())
+}
+
+priv fn is_object_schema(tree: view JsonTree, schema: u64) -> bool { json_member_text(tree, schema, "type") == Option.Some("object") }
+
+priv fn is_required(tree: view JsonTree, schema: u64, name: str) -> bool {
+    let required = json_member(tree, schema, "required") ?? return false
+    for item in tree.nodes[required].children {
+        if json_text(tree, item) == name { return true }
+    }
+    false
+}
+
+priv fn json_members_text(members: Vec<(str, str)>) -> str {
+    let parts = ["${std.json.encode<str>(member.0)}:${member.1}" for member in members]
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// `schema` in the strict form that providers take: every property is required, optional ones may be null instead, and
+/// no others are allowed. The error is pi's reason why it has no such form.
+priv fn strict_schema(schema: str, rules: StrictRules) -> Result<str, str> {
+    let tree = parse_json_tree(schema.clone()) catch { JsonFault { .. } => return Result.Err("root schema must have type object") }
+    if tree.nodes[0].kind != JsonKind.Object { return Result.Err("root schema must have type object") }
+    let order: Vec<u64> = []
+    let steps: Vec<StrictStep> = [StrictStep.Schema { node: 0 }]
+    for _ in 0..tree.nodes.len() * 2 {
+        if steps.is_empty() { break }
+        let step = steps[steps.len() - 1]
+        steps.truncate(steps.len() - 1)
+        match step {
+            .Members { node } => check_strict_members(tree, node, mut steps)?,
+            .Schema { node } => {
+                if tree.nodes[node].kind == JsonKind.Array && !order.is_empty() && is_tuple(tree, node, order) { return Result.Err("tuple schemas are unsupported") }
+                check_strict_schema(tree, node, rules, mut steps)?
+                order.push(node)
+            },
+            .Variant { node } => {
+                if tree.nodes[node].kind == JsonKind.Object && is_structured(tree, node) { return Result.Err("object and array unions are unsupported") }
+                check_strict_schema(tree, node, rules, mut steps)?
+                order.push(node)
+            },
+        }
+    }
+    if !is_object_schema(tree, 0) { return Result.Err("root schema must have type object") }
+    let texts = [json_raw(tree, node) for node in 0..tree.nodes.len()]
+    order.reverse()
+    for node in order { texts[node] = strict_node(tree, node, texts) }
+    Result.Ok(texts[0].clone())
+}
+
+/// Whether `node` is the `items` list of one of `schemas`.
+priv fn is_tuple(tree: view JsonTree, node: u64, schemas: Vec<u64>) -> bool {
+    for schema in schemas {
+        if json_member(tree, schema, "items") == Option.Some(node) { return true }
+    }
+    false
+}
+
+/// One schema of the tree, with the strict texts of the schemas inside it.
+priv fn strict_node(tree: view JsonTree, schema: u64, texts: Vec<str>) -> str {
+    let names: Vec<str> = []
+    let properties: Vec<(str, str)> = []
+    if json_member(tree, schema, "properties") is .Some(members) {
+        for place in 0..tree.nodes[members].keys.len() {
+            let name = tree.nodes[members].keys[place].clone()
+            let member = tree.nodes[members].children[place]
+            let is_wrapped = !is_required(tree, schema, name) && !allows_null(tree, member)
+            properties.push((name.clone(), if is_wrapped { "{\"anyOf\":[${texts[member]},{\"type\":\"null\"}]}" } else { texts[member].clone() }))
+            names.push(std.json.encode<str>(name))
+        }
+    }
+    let is_object = is_object_schema(tree, schema)
+    let required = "[${std.text.join(names, ",")}]"
+    let out: Vec<(str, str)> = []
+    for place in 0..tree.nodes[schema].keys.len() {
+        let key = tree.nodes[schema].keys[place].clone()
+        let value = tree.nodes[schema].children[place]
+        out.push((key.clone(), match key {
+            "properties" => json_members_text(properties),
+            "required" if is_object => required.clone(),
+            "anyOf" => "[${std.text.join([texts[variant].clone() for variant in tree.nodes[value].children], ",")}]",
+            _ => texts[value].clone(),
+        }))
+    }
+    if is_object && json_member(tree, schema, "required").is_none() { out.push(("required", required)) }
+    if is_object && json_member(tree, schema, "additionalProperties").is_none() { out.push(("additionalProperties", "false")) }
+    json_members_text(out)
+}

@@ -1,0 +1,381 @@
+namespace pi_agent_packages
+
+pub const PROJECT_FOLDER: str = ".pi"
+priv const NPM_FOLDER: str = "npm"
+priv const GIT_FOLDER: str = "git"
+priv const MODULES_FOLDER: str = "node_modules"
+priv const PACKAGE_RANK: u64 = 4
+
+/// The settings of one scope that name packages and resources.
+pub struct ScopeSettings {
+    /// The `packages` setting as JSON.
+    pub packages: str = "[]"
+    pub extensions: Vec<str> = Vec.new<str>()
+    pub skills: Vec<str> = Vec.new<str>()
+    pub prompts: Vec<str> = Vec.new<str>()
+    pub themes: Vec<str> = Vec.new<str>()
+}
+
+/// Where packages and resources are looked for.
+pub struct PackagePlaces {
+    pub agent_dir: str = ""
+    pub workspace: str = ""
+    pub home: str = ""
+    pub is_trusted: bool = false
+    pub user: ScopeSettings = ScopeSettings {}
+    pub project: ScopeSettings = ScopeSettings {}
+    /// Folders of npm packages that an old pi installed globally, by package name.
+    pub global_npm: Map<str, str> = Map.new<str, str>()
+    /// The ending of native extensions for this system. Without one they are ignored.
+    pub native_suffix: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum ResourceOwner { Settings, Folder, Package }
+
+@derive(Eq)
+pub struct ResolvedResource {
+    pub path: str
+    pub kind: ResourceType
+    pub is_enabled: bool
+    pub is_project: bool
+    pub owner: ResourceOwner
+    /// The package source as the settings name it. Empty for other resources.
+    pub source: str = ""
+    pub base_dir: str = ""
+}
+
+/// One entry of the `packages` setting.
+@derive(Eq)
+pub struct PackageEntry {
+    pub source: str
+    pub is_project: bool
+    /// Whether the entry is an object, which can filter resources.
+    pub is_filtered: bool = false
+    pub loads_all: bool = true
+    priv filter: str = ""
+    /// The user package whose install a project entry only filters.
+    pub base: str = ""
+}
+
+pub struct ResolvedPackages {
+    pub resources: Vec<ResolvedResource> = Vec.new<ResolvedResource>()
+    /// Packages that are not installed.
+    pub missing: Vec<PackageEntry> = Vec.new<PackageEntry>()
+}
+
+priv struct Collector {
+    seen: Set<str> = Set.new<str>()
+    found: Vec<ResolvedResource> = Vec.new<ResolvedResource>()
+}
+
+pub fn ScopeSettings.entries(settings: view ScopeSettings, kind: ResourceType) -> view Vec<str> {
+    match kind { .Extensions => settings.extensions, .Skills => settings.skills, .Prompts => settings.prompts, .Themes => settings.themes }
+}
+
+/// The settings of a scope as the settings file has them.
+pub fn read_scope(settings: view pi_agent_settings.Settings, scope: pi_agent_settings.SettingsScope) -> ScopeSettings {
+    ScopeSettings {
+        packages: settings.scope_json(scope, "packages"),
+        extensions: settings.texts(scope, "extensions"),
+        skills: settings.texts(scope, "skills"),
+        prompts: settings.texts(scope, "prompts"),
+        themes: settings.texts(scope, "themes"),
+    }
+}
+
+pub fn PackagePlaces.scope_dir(places: view PackagePlaces, is_project: bool) -> str {
+    if is_project { std.path.join(places.workspace, PROJECT_FOLDER) } else { places.agent_dir.clone() }
+}
+
+pub fn package_entries(json: str, is_project: bool) -> Vec<PackageEntry> {
+    let list = std.json.Value.parse(json) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let entries = Vec.new<PackageEntry>()
+    for index in 0..list.len() {
+        let .Some(item) = list.at_view(index) else { continue }
+        let entry = PackageEntry { source: item.as_str() ?? "", is_project }
+        if item.is_object() {
+            entry.source = pi_agent_settings.field_of(item, "source").as_str() ?? ""
+            entry.loads_all = pi_agent_settings.field_of(item, "autoload").as_bool() ?? true
+            entry.is_filtered = true
+            entry.filter = item.encode()
+        }
+        if !entry.source.is_empty() { entries.push(entry) }
+    }
+    entries
+}
+
+/// What makes two entries the same package: the name, the repository or the folder.
+pub fn PackagePlaces.identity(places: view PackagePlaces, source: str, base: str) -> str {
+    match parse_source(source) {
+        .Npm(npm) => "npm:${npm.name}",
+        .Git(git) => "git:${git.host}/${git.path}",
+        .Local(path) => "local:${resolve_local(path, base, places.home)}",
+    }
+}
+
+/// All entries in pi's order, project before user. The project's entry replaces the user's one, unless it only filters it.
+pub fn PackagePlaces.entries(places: view PackagePlaces) -> Vec<PackageEntry> {
+    let all = if places.is_trusted { package_entries(places.project.packages, true) } else { [] }
+    all.append_move(package_entries(places.user.packages, false))
+    let kept = Vec.new<PackageEntry>()
+    let index_by_identity = Map.new<str, u64>()
+    for entry in all {
+        let identity = places.identity(entry.source, places.scope_dir(entry.is_project))
+        let .Some(index) = index_by_identity.lookup(identity) else {
+            index_by_identity.insert(identity, kept.len())
+            kept.push(entry.clone())
+            continue
+        }
+        if kept[index].is_project && !entry.is_project {
+            if !kept[index].loads_all {
+                kept[index].base = entry.source.clone()
+                kept.push(entry.clone())
+            }
+        } else if entry.is_project {
+            kept[index] = entry.clone()
+        }
+    }
+    kept
+}
+
+/// The folder or file of a package, whether it exists or not.
+pub fn PackagePlaces.package_path(places: view PackagePlaces, source: str, is_project: bool) -> str needs { std.sys.Fs } {
+    let base = places.scope_dir(is_project)
+    match parse_source(source) {
+        .Npm(npm) => {
+            let managed = std.path.normalize(std.path.join(std.path.join(std.path.join(base, NPM_FOLDER), MODULES_FOLDER), npm.name))
+            if is_project || exists(managed) { return managed }
+            places.global_npm.lookup(npm.name) ?? managed
+        },
+        .Git(git) => std.path.join(std.path.join(std.path.join(base, GIT_FOLDER), git.host), git.path),
+        .Local(path) => resolve_local(path, base, places.home),
+    }
+}
+
+/// The installed version of an npm package, or nothing.
+pub fn installed_version(folder: str) -> Option<str> needs { std.sys.Fs } {
+    pi_agent_settings.field_of(read_json_file(std.path.join(folder, MANIFEST_FILE)), "version").as_str()
+}
+
+/// Whether a package has to be installed before it can be used. Local packages never are.
+pub fn PackagePlaces.is_missing(places: view PackagePlaces, source: str, is_project: bool) -> bool needs { std.sys.Fs } {
+    let parsed = parse_source(source)
+    if source_danger(parsed).is_some() { return true }
+    let folder = places.package_path(source, is_project)
+    match parsed {
+        .Npm(npm) => {
+            let .Some(version) = installed_version(folder) else { return true }
+            if npm.version.is_empty() { return false }
+            let .Some(range) = read_range(npm.version) else { return false }
+            let .Some(installed) = read_version(version) else { return true }
+            !range_accepts(range, installed)
+        },
+        .Git(_) => !exists(folder),
+        .Local(_) => false,
+    }
+}
+
+priv fn add_resource(mut collector: Collector, move resource: ResolvedResource) {
+    if collector.seen.insert(resource.path.clone()) { collector.found.push(resource) }
+}
+
+priv fn manifest_files(manifest: view std.json.Value, root: str, kind: ResourceType, native_suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = manifest_entries(manifest, kind) ?? []
+    if entries.is_empty() { return files_in(std.path.join(root, ResourceType.name(kind)), kind, native_suffix) }
+    let paths = Vec.new<str>()
+    let overrides = Vec.new<str>()
+    for entry in entries {
+        if is_override(entry) {
+            overrides.push(entry.clone())
+        } else if has_wildcard(entry) {
+            paths.append_move(expand_glob(entry, root))
+        } else {
+            paths.push(std.path.normalize(std.path.join(root, entry)))
+        }
+    }
+    [path.clone() for path in files_at(paths, kind, native_suffix) if is_switched_on(path, overrides, root, "")]
+}
+
+priv fn collect_package(mut collector: Collector, places: view PackagePlaces, entry: view PackageEntry, root: str, manifest: view std.json.Value, kind: ResourceType) needs { std.sys.Fs } {
+    let has_manifest = false
+    for each in RESOURCE_TYPES { has_manifest = has_manifest || manifest_entries(manifest, each).is_some() }
+    let declared = manifest_entries(manifest, kind)
+    let filter = std.json.Value.parse(entry.filter) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let chosen = text_list(pi_agent_settings.field_of(filter, ResourceType.name(kind)))
+    let is_delta = entry.is_filtered && !entry.loads_all
+    if is_delta && (chosen ?? []).is_empty() { return }
+    if chosen.is_none() && (has_manifest || entry.is_filtered) && (declared ?? ["-"]).is_empty() { return }
+    if !entry.is_filtered && has_manifest && declared.is_none() { return }
+    let patterns = chosen ?? []
+    for path in manifest_files(manifest, root, kind, places.native_suffix) {
+        let is_enabled = true
+        if is_delta {
+            let .Some(choice) = delta_choice(path, patterns, root, places.home) else { continue }
+            is_enabled = choice
+        } else if chosen.is_some() {
+            is_enabled = !patterns.is_empty() && is_chosen(path, patterns, root, places.home)
+        }
+        add_resource(mut collector, ResolvedResource { path: path.clone(), kind, is_enabled, is_project: entry.is_project, owner: .Package, source: entry.source.clone(), base_dir: root.clone() })
+    }
+}
+
+priv fn names_resources(manifest: view std.json.Value, root: str) -> bool needs { std.sys.Fs } {
+    for kind in RESOURCE_TYPES {
+        if manifest_entries(manifest, kind).is_some() || exists(std.path.join(root, ResourceType.name(kind))) { return true }
+    }
+    false
+}
+
+priv fn push_top_level(mut collector: Collector, files: Vec<str>, kind: ResourceType, is_project: bool, owner: ResourceOwner, entries: Vec<str>, base: str, home: str) {
+    let patterns = if owner == .Settings { [entry.clone() for entry in entries if is_override(entry) || has_wildcard(entry)] } else { entries.clone() }
+    for path in files {
+        let is_enabled = if owner == .Settings { is_chosen(path, patterns, base, home) } else { is_switched_on(path, patterns, base, home) }
+        add_resource(mut collector, ResolvedResource { path: path.clone(), kind, is_enabled, is_project, owner, base_dir: if owner == .Folder { base.clone() } else { "" } })
+    }
+}
+
+priv fn collect_top_level(mut collector: Collector, places: view PackagePlaces, kind: ResourceType, is_project: bool, owner: ResourceOwner) needs { std.sys.Fs } {
+    let base = places.scope_dir(is_project)
+    let entries: Vec<str> = if is_project { places.project.entries(kind).to_owned() } else { places.user.entries(kind).to_owned() }
+    if owner == .Settings {
+        let named = [resolve_local(entry, base, places.home) for entry in entries if !is_override(entry) && !has_wildcard(entry)]
+        push_top_level(mut collector, files_at(named, kind, places.native_suffix), kind, is_project, owner, entries, base, places.home)
+        return
+    }
+    let folder = std.path.join(base, ResourceType.name(kind))
+    let files = match kind {
+        .Extensions => extensions_in(folder, places.native_suffix),
+        .Skills => pi_agent_resources.find_resource_files(folder, .PiSkills),
+        .Prompts => pi_agent_resources.find_resource_files(folder, .Prompts),
+        .Themes => pi_agent_resources.find_resource_files(folder, .Themes),
+    }
+    push_top_level(mut collector, files, kind, is_project, owner, entries, base, places.home)
+    if kind != .Skills { return }
+    for agents in pi_agent_resources.agents_skill_folders(places.workspace, places.home, is_project) {
+        push_top_level(mut collector, pi_agent_resources.find_resource_files(agents, .AgentSkills), kind, is_project, owner, entries, std.path.parent(agents) ?? agents, places.home)
+    }
+}
+
+priv fn precedence(resource: view ResolvedResource) -> u64 {
+    match resource.owner {
+        .Package => PACKAGE_RANK,
+        .Settings => if resource.is_project { 0 } else { 2 },
+        .Folder => if resource.is_project { 1 } else { 3 },
+    }
+}
+
+/// The extension files of a resource. A local package without named resources counts as one folder in pi.
+pub fn extension_files(resource: view ResolvedResource, native_suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    if is_folder(resource.path) { extension_entries(resource.path, native_suffix) } else { [resource.path.clone()] }
+}
+
+/// Whether a folder is laid out as a package of pi.
+pub fn is_package_folder(folder: str) -> bool needs { std.sys.Fs } { names_resources(read_manifest(folder), folder) }
+
+/// Whether a folder has parts of a package beside extensions. A manifest that names any part decides alone.
+pub fn holds_other_resources(folder: str) -> bool needs { std.sys.Fs } {
+    let manifest = read_manifest(folder)
+    let has_manifest = false
+    let is_declared = false
+    for kind in RESOURCE_TYPES {
+        if manifest_entries(manifest, kind) is .Some(entries) {
+            has_manifest = true
+            is_declared = is_declared || (kind != .Extensions && !entries.is_empty())
+        }
+    }
+    if has_manifest { return is_declared }
+    for kind in RESOURCE_TYPES {
+        if kind != .Extensions && is_folder(std.path.join(folder, ResourceType.name(kind))) { return true }
+    }
+    false
+}
+
+/// The extension files at an absolute path: the file itself, or those of the package in the folder.
+pub fn named_extension_files(path: str, native_suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    if is_file(path) { return [path.clone()] }
+    let entry = PackageEntry { source: path.clone(), is_project: false }
+    let manifest = read_manifest(path)
+    if !names_resources(manifest, path) { return extension_entries(path, native_suffix) }
+    let collector = Collector {}
+    collect_package(mut collector, PackagePlaces { native_suffix: native_suffix.clone() }, entry, path, manifest, .Extensions)
+    [resource.path.clone() for resource in collector.found if resource.is_enabled]
+}
+
+/// Whether an extension that is part of the app is on, `path` being `builtin:<name>`. A project entry about it wins over the user's.
+pub fn is_built_in_on(path: str, user_entries: Vec<str>, project_entries: Vec<str>) -> bool {
+    let decided: Option<bool> = Option.None
+    for entry in project_entries {
+        if is_override(entry) && names_built_in(entry, path) { decided = Option.Some(entry.starts_with("+")) }
+    }
+    if decided is .Some(is_on) { return is_on }
+    let is_on = true
+    for mark in ["!", "+", "-"] {
+        for entry in user_entries {
+            if entry.starts_with(mark) && names_built_in(entry, path) { is_on = mark == "+" }
+        }
+    }
+    is_on
+}
+
+priv fn names_built_in(entry: str, path: str) -> bool {
+    let name = entry_target(entry)
+    if entry.starts_with("!") { return pi_agent_resources.matches_resource_pattern(path, "/", name, "") }
+    path == (if name.starts_with("./") { name[2..].clone() } else { name })
+}
+
+/// Finds resources and says which are switched on, in pi's order: project, user, then packages.
+/// The same file found twice counts once.
+pub fn PackagePlaces.resolve(places: view PackagePlaces, kinds: Vec<ResourceType>, has_top_level: bool) -> ResolvedPackages needs { std.sys.Fs } {
+    let resolved = ResolvedPackages {}
+    let collectors = [Collector {} for _ in kinds]
+    for entry in places.entries() {
+        let source = if entry.base.is_empty() { entry.source.clone() } else { entry.base.clone() }
+        let is_project = entry.is_project && entry.base.is_empty()
+        let root = places.package_path(source, is_project)
+        let is_local = parse_source(source) is .Local(_)
+        if places.is_missing(source, is_project) {
+            if entry.base.is_empty() { resolved.missing.push(entry.clone()) }
+            if !exists(root) || source_danger(parse_source(source)).is_some() { continue }
+        }
+        let itself: Option<ResolvedResource> = Option.None
+        let manifest = std.json.Value.Null
+        if is_file(root) {
+            itself = Option.Some(package_itself(entry, root, std.path.parent(root) ?? "/"))
+        } else if is_folder(root) {
+            manifest = read_manifest(root)
+            if !entry.is_filtered && !names_resources(manifest, root) { itself = Option.Some(package_itself(entry, root, root)) }
+        } else {
+            continue
+        }
+        for index in 0..kinds.len() {
+            if itself is .Some(whole) {
+                if kinds[index] != .Extensions { continue }
+                let paths: Vec<str> = if is_local { [whole.path.clone()] } else { extension_entries(root, places.native_suffix) }
+                for path in paths { add_resource(mut collectors[index], package_itself(entry, path, whole.base_dir)) }
+            } else {
+                collect_package(mut collectors[index], places, entry, root, manifest, kinds[index])
+            }
+        }
+    }
+    for index in 0..kinds.len() {
+        if has_top_level {
+            for owner in [ResourceOwner.Settings, ResourceOwner.Folder] {
+                if places.is_trusted { collect_top_level(mut collectors[index], places, kinds[index], true, owner) }
+                collect_top_level(mut collectors[index], places, kinds[index], false, owner)
+            }
+        }
+        let seen = Set.new<str>()
+        for rank in 0..=PACKAGE_RANK {
+            for resource in collectors[index].found {
+                if precedence(resource) != rank { continue }
+                if seen.insert(std.sys.Fs.resolve(resource.path) catch { std.sys.IoError { .. } => resource.path.clone() }) { resolved.resources.push(resource.clone()) }
+            }
+        }
+    }
+    resolved
+}
+
+priv fn package_itself(entry: view PackageEntry, path: str, base_dir: str) -> ResolvedResource {
+    ResolvedResource { path: path.clone(), kind: .Extensions, is_enabled: true, is_project: entry.is_project, owner: .Package, source: entry.source.clone(), base_dir: base_dir.clone() }
+}

@@ -1,0 +1,264 @@
+namespace pi_agent_search
+
+priv const GLOB_DEPTH_MAX: u64 = 30
+priv const ANY_IN_NAME: str = "[^/]*"
+priv const UNCLOSED_CLASS: str = "unclosed character class; missing ']'"
+
+priv enum GlobToken {
+    Text { regex: str },
+    Separator,
+    RecursivePrefix,
+    RecursiveSuffix,
+    RecursiveMiddle,
+}
+
+/// One `{...}` being read: the finished alternatives and the tokens of the current one. The first level is the glob
+/// itself.
+priv struct GlobLevel {
+    priv alternatives: Vec<str> = []
+    priv tokens: Vec<GlobToken> = []
+}
+
+/// A glob that fd refuses, with the reason fd prints.
+pub struct GlobError { pub reason: str }
+
+pub struct FindGlob { priv matcher: regex.Matcher }
+
+/// Compiles `glob` as fd does. `*` and `?` stay inside one name; names are compared byte by byte.
+pub fn FindGlob.compile(glob: str, ignore_case: bool) -> FindGlob fails { GlobError } {
+    let body = glob_regex(glob)?
+    let flags = if ignore_case || !has_uppercase(glob) { "(?si)" } else { "(?s)" }
+    try {
+        let parsed = regex.parse_runtime_bytes("${flags}\\A(?:${body})\\z")?
+        FindGlob { matcher: regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })? }
+    } catch {
+        regex.Refused { why, .. } => fail GlobError { reason: why },
+    }
+}
+
+pub fn FindGlob.matches(glob: FindGlob, subject: [u8]) -> bool {
+    regex.is_match_bytes(glob.matcher, subject)
+}
+
+priv fn has_uppercase(text: str) -> bool {
+    has_property(text, "Uppercase")
+}
+
+/// Whether `text` equals its lowercase form.
+priv fn is_lowercase(text: str) -> bool {
+    !has_property(text, "Changes_When_Lowercased")
+}
+
+priv fn has_property(text: str, property: str) -> bool {
+    if std.bytes.is_ascii(text) {
+        return std.text.ascii_lower_str(text) != text
+    }
+    let matcher = regex.Matcher.compile("\\p{${property}}", regex.CompileOptions {}) catch { regex.Refused { .. } => return false }
+    regex.is_match(matcher, text)
+}
+
+priv fn push_byte_regex(mut target: str, byte: u8) {
+    if std.text.is_ascii_alnum(byte) {
+        std.text.push_byte(mut target, byte)
+    } else {
+        target.push("\\x")
+        std.text.push_byte(mut target, std.enc.hex_digit_lower((byte >> 4).to_u64()))
+        std.text.push_byte(mut target, std.enc.hex_digit_lower((byte & 15).to_u64()))
+    }
+}
+
+priv fn text_token(text: str) -> GlobToken {
+    if text == "/" {
+        return GlobToken.Separator
+    }
+    let literal = ""
+    let bytes: [u8] = text
+    for index in 0..bytes.len {
+        push_byte_regex(mut literal, bytes[index])
+    }
+    GlobToken.Text { regex: literal }
+}
+
+priv fn tokens_regex(tokens: Vec<GlobToken>, is_whole: bool) -> str {
+    if is_whole && tokens.len() == 1 && tokens[0] is .RecursivePrefix {
+        return ".*"
+    }
+    let result = ""
+    let follows_any = false
+    for token in tokens {
+        let is_any = token is .Text { regex: text } && text == ANY_IN_NAME
+        if is_any && follows_any {
+            continue
+        }
+        follows_any = is_any
+        match token {
+            .Text { regex: text } => result.push(text),
+            .Separator => result.push("/"),
+            .RecursivePrefix => result.push("(?:/?|.*/)"),
+            .RecursiveSuffix => result.push("/.*"),
+            .RecursiveMiddle => result.push("(?:/|/.*/)"),
+        }
+    }
+    result
+}
+
+priv fn GlobLevel.end_alternative(mut level: GlobLevel) {
+    let alternative = tokens_regex(level.tokens, false)
+    if alternative.len() > 0 && !level.alternatives.contains(alternative) {
+        level.alternatives.push(alternative)
+    }
+    level.tokens.clear()
+}
+
+priv fn glob_chars(glob: str) -> Vec<str> {
+    let chars = Vec.new<str>()
+    for scalar in glob.chars() {
+        chars.push(std.text.from_scalar(scalar))
+    }
+    chars
+}
+
+priv fn glob_regex(glob: str) -> str fails { GlobError } {
+    let chars = glob_chars(glob)
+    let levels: Vec<GlobLevel> = [GlobLevel {}]
+    let at: u64 = 0
+    while at < chars.len() {
+        let top = levels.len() - 1
+        let current = chars[at].clone()
+        at += 1
+        match current {
+            "?" => levels[top].tokens.push(GlobToken.Text { regex: "[^/]" }),
+            "*" => at = push_star(mut levels[top], chars, at, top > 0),
+            "[" => {
+                let (class, end) = class_regex(chars, at)?
+                levels[top].tokens.push(GlobToken.Text { regex: class })
+                at = end
+            },
+            "{" => {
+                if levels.len() > GLOB_DEPTH_MAX {
+                    fail GlobError { reason: "alternate groups are nested too deeply" }
+                }
+                levels.push(GlobLevel {})
+            },
+            "}" => {
+                if top == 0 {
+                    fail GlobError { reason: "unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)" }
+                }
+                levels[top].end_alternative()
+                let joined = std.text.join(levels[top].alternatives, "|")
+                let group = if levels[top].alternatives.len() > 1 { "(?:${joined})" } else { joined }
+                levels.truncate(top)
+                if group.len() > 0 {
+                    levels[top - 1].tokens.push(GlobToken.Text { regex: group })
+                }
+            },
+            "," if top > 0 => levels[top].end_alternative(),
+            "\\" => {
+                if at == chars.len() {
+                    fail GlobError { reason: "dangling '\\'" }
+                }
+                levels[top].tokens.push(text_token(chars[at]))
+                at += 1
+            },
+            _ => levels[top].tokens.push(text_token(current)),
+        }
+    }
+    if levels.len() > 1 {
+        fail GlobError { reason: "unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)" }
+    }
+    tokens_regex(levels[0].tokens, true)
+}
+
+/// Reads what follows a `*` at `at - 1` and returns where reading goes on. `**` spans folders only as a whole name.
+priv fn push_star(mut level: GlobLevel, chars: Vec<str>, at: u64, is_nested: bool) -> u64 {
+    if at == chars.len() || chars[at] != "*" {
+        level.tokens.push(GlobToken.Text { regex: ANY_IN_NAME })
+        return at
+    }
+    let next = at + 1
+    let ends_glob = next == chars.len()
+    let is_before_separator = !ends_glob && chars[next] == "/"
+    let ends_alternative = is_nested && !ends_glob && (chars[next] == "," || chars[next] == "}")
+    if level.tokens.len() == 0 && (ends_glob || is_before_separator) {
+        level.tokens.push(GlobToken.RecursivePrefix)
+        return if ends_glob { next } else { next + 1 }
+    }
+    let follows_separator = at >= 2 && chars[at - 2] == "/"
+    if level.tokens.len() == 0 || !follows_separator || !(ends_glob || is_before_separator || ends_alternative) {
+        level.tokens.push(GlobToken.Text { regex: ANY_IN_NAME })
+        return next
+    }
+    let previous = level.tokens.pop() catch { NotFound {} => return next }
+    level.tokens.push(match previous {
+        .RecursivePrefix => GlobToken.RecursivePrefix,
+        .RecursiveSuffix => GlobToken.RecursiveSuffix,
+        _ => if is_before_separator { GlobToken.RecursiveMiddle } else { GlobToken.RecursiveSuffix },
+    })
+    if is_before_separator { next + 1 } else { next }
+}
+
+priv fn push_class_char(mut class: str, text: str) {
+    let bytes: [u8] = text
+    for index in 0..bytes.len {
+        push_byte_regex(mut class, bytes[index])
+    }
+}
+
+priv fn class_regex(chars: Vec<str>, start: u64) -> (str, u64) fails { GlobError } {
+    let class = GlobClass.read(chars, start)?
+    let text = if class.is_negated { "[^" } else { "[" }
+    for range in class.ranges {
+        push_class_char(mut text, range.0)
+        if range.0 != range.1 {
+            text.push("-")
+            push_class_char(mut text, range.1)
+        }
+    }
+    text.push("]")
+    (text, class.end)
+}
+
+/// A `[...]` as fd reads it: a backslash and a POSIX class name are plain characters.
+pub struct GlobClass {
+    pub is_negated: bool = false
+    pub ranges: Vec<(str, str)> = []
+    pub end: u64 = 0
+}
+
+pub fn GlobClass.matches_separator(class: GlobClass) -> bool {
+    let is_listed = class.ranges.find_index({ range => range.0.scalar_at(0) <= '/' && range.1.scalar_at(0) >= '/' }).is_some()
+    is_listed != class.is_negated
+}
+
+/// Reads the class whose first character is at `start`. `end` is where reading goes on after its `]`.
+pub fn GlobClass.read(chars: Vec<str>, start: u64) -> GlobClass fails { GlobError } {
+    let class = GlobClass { is_negated: start < chars.len() && (chars[start] == "!" || chars[start] == "^") }
+    let at = if class.is_negated { start + 1 } else { start }
+    let is_first = true
+    let is_range = false
+    while at < chars.len() {
+        let current = chars[at].clone()
+        at += 1
+        if current == "]" && !is_first {
+            if is_range {
+                class.ranges.push(("-", "-"))
+            }
+            class.end = at
+            return class
+        }
+        if is_range {
+            let last = class.ranges.len() - 1
+            if current.scalar_at(0) < class.ranges[last].0.scalar_at(0) {
+                fail GlobError { reason: "invalid range; '${class.ranges[last].0}' > '${current}'" }
+            }
+            class.ranges[last].1 = current
+            is_range = false
+        } else if current == "-" && !is_first {
+            is_range = true
+        } else {
+            class.ranges.push((current.clone(), current))
+        }
+        is_first = false
+    }
+    fail GlobError { reason: UNCLOSED_CLASS }
+}

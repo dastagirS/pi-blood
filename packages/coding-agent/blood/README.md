@@ -1,16 +1,19 @@
 # Pi Coding Agent in Blood
 
-Full coding-agent-style application built on the pure-Blood alternate-screen TUI library (`pi_tui`). The application streams model output, renders a Markdown transcript with thinking/tool cards, executes workspace-confined tools with approval prompts, saves sessions in the JSONL files of the TypeScript pi, and supports a deterministic faux provider plus the multi-provider Blood streaming stack with a provider/model catalog and credential resolution.
+Full coding-agent-style application built on the pure-Blood alternate-screen TUI library (`pi_tui`). The application streams model output, renders a Markdown transcript with thinking/tool cards, executes pi's tools with optional approval prompts, saves sessions in the JSONL files of the TypeScript pi, and supports a deterministic faux provider plus the multi-provider Blood streaming stack with a provider/model catalog and credential resolution.
 
 ## Workspace packages
 
 - `provider` (`pi_provider`) - model/request types, multi-provider configuration and model resolution, a 44-provider/1,759-model catalog, Blood-owned `auth.json` credential resolution, OAuth credential records, deterministic faux scenarios, and SSE/EventStream drivers for OpenAI Chat Completions, OpenAI Responses, Azure OpenAI Responses, OpenAI Codex Responses, Anthropic Messages, Google Generative AI, Google Vertex, Google Interactions, Bedrock ConverseStream, Mistral Conversations, and pi-messages over the official `http`/`http.tls` packages, with retries, timeouts, cancellation, usage and cost accounting.
-- `tools` (`pi_agent_tools`) - tool JSON schemas and argument validation, approval metadata, workspace-confined `list`, `read`, `write`, `edit`, and `run_command` execution with bounded input/output and diff results.
-- `core` (`pi_coding_core`) - app config/env loading, system prompts, `AgentSession` message/token/cost state, `SessionLog` saving to pi's JSONL session files, slash-command parsing and builtins.
+- `tools` (`pi_agent_tools`) - tool JSON schemas and argument validation, approval metadata, and pi's `read`, `bash`, `edit`, `write`, `ls`, `grep` and `find` with its texts, limits and details.
+- `search` (`pi_agent_search`) - the engine of `grep` and `find`, with ignore files and several searching tasks, without ripgrep or fd.
+- `cli` (`pi_agent_cli`) - pi's command-line options and help texts.
+- `packages` (`pi_agent_packages`) - `pi install`, `remove`, `update`, `list` and `config`.
+- `core` (`pi_coding_core`) - app config/env loading, `AgentSession` message/token/cost state, `SessionLog` saving to pi's JSONL session files, slash-command parsing and builtins.
 - `ui` (`pi_coding_ui`) - `CodingUi` over `pi_tui.TuiAltScreen`: header/footer chrome, scrollable transcript, Markdown assistant/user rendering, thinking sections, tool cards, composer editor with autocomplete, loader, flash, overlays (settings/models/sessions/help/approval), mouse, and input routing.
 - `command` (`pi_agent_command`) - shell commands with live output, cancellation and process-group cleanup.
 - `compaction` (`pi_agent_compaction`) - context estimates, cut points and summaries for long conversations.
-- `resources` (`pi_agent_resources`) - context files, skills, prompt templates, themes and project trust.
+- `resources` (`pi_agent_resources`) - the system prompt as pi builds it, context files, skills, prompt templates, themes and project trust.
 - `login` (`pi_agent_login`) - API key, browser and device sign-in, token renewal and logout.
 - `mcp` (`pi_agent_mcp`) - MCP servers over stdio and streamable HTTP.
 - `claude_cli` (`pi_claude_cli`) - the `pi-claude-cli` provider, which runs models through an installed Claude Code. See its `README.md`.
@@ -40,7 +43,7 @@ Defaults to the deterministic faux provider with no network access or credential
 | `PI_CODING_WORKSPACE` | Workspace root used for file tools and session storage (default `.`) |
 | `PI_CODING_SESSION_DIR` | Session directory override for this app only. Wins over the two TypeScript options below |
 | `PI_CODING_AGENT_SESSION_DIR` | Session directory, as in the TypeScript pi. Wins over the `sessionDir` setting. Default: `<agent folder>/sessions/--<workspace path with dashes>--` |
-| `PI_CODING_AUTO_APPROVE` | Set to `0` to be asked before `write`, `edit`, `run_command`, MCP and extension tools run. Default: on, as the TypeScript pi has no such question |
+| `PI_CODING_AUTO_APPROVE` | Set to `0` to be asked before `write`, `edit`, `bash`, MCP and extension tools run. Default: on, as the TypeScript pi has no such question |
 | `PI_CODING_SHOW_THINKING` | Show thinking sections (`1`/`true`/`on`, default on) |
 | `PI_CODING_SHOW_TOOL_DETAILS` | Show tool detail text (default on) |
 | `PI_CODING_TIMEOUT_MS` / `PI_PROVIDER_TIMEOUT_MS` | Request timeout override |
@@ -51,14 +54,25 @@ Requests select the transport from the resolved model API: OpenAI-compatible sen
 
 ## Tools and approval
 
-- `list` and `read` are read-only and run without approval.
+- `read`, `ls`, `grep` and `find` only read and run without approval.
 - Quitting does not wait for MCP servers. The app hands them to a second process of itself (`--close-mcp-servers`), which closes all of them at the same time, kills local ones that do not stop after about 2.5 seconds and ends after 10 seconds at most. If that process does not take over, the app closes them itself.
-- Tools run without asking, as in the TypeScript pi. With `PI_CODING_AUTO_APPROVE=0`, or auto-approve turned off in `/settings`, `write`, `edit`, `run_command`, MCP and extension tools ask first.
+- Tools run without asking, as in the TypeScript pi. With `PI_CODING_AUTO_APPROVE=0`, or auto-approve turned off in `/settings`, `write`, `edit`, `bash`, MCP and extension tools ask first.
 - At the question, No or `n` refuses only that tool. Escape and Ctrl+C refuse it and stop the turn; Ctrl+C twice or Ctrl+D quits. MCP tools ask the same question.
 - Tool calls of a reply cut off at the output token limit never run and never ask. Each gets an error result, and the model can send them again.
 - Commands you type yourself with `!` or `!!` run without a question (see below). Tool calls cannot start them.
-- File paths are lexically confined to the configured workspace; symlink escapes are rejected.
+- File tools take any path, as in pi: relative to the workspace, absolute, with `~` or as a `file://` address. Links are followed. The question before `write` and `edit` shows the real path. Pipes and devices are refused.
 - Command execution and file reads are bounded; tool output/diffs are recorded in the session.
+
+## Command line
+
+The options and commands are those of the TypeScript pi 1.11.0. `--help` lists them.
+
+- `-p` prints one reply, and `--mode json` and `--mode rpc` serve other programs.
+- `--continue`, `--resume`, `--session` and `--fork` choose a session.
+- `install`, `remove`, `update`, `list` and `config` manage packages, `auth` logins and `mcp` MCP servers.
+- `grep` and `find` are off by default, as in pi. Turn them on with `--tools +grep,+find` or `defaultTools` in `settings.json`.
+- `pi update self` never touches an installed TypeScript pi and ends with an error, as do `--tui-mode regular` and `-e` with an npm or git address.
+- `powershell`, `codemode` and tool search are missing. Tools of extensions that ask for a grammar are sent as normal tools.
 
 ## Shell mode
 
@@ -67,7 +81,7 @@ Requests select the transport from the resolved model API: OpenAI-compatible sen
 - Escape stops the command and its child processes. During a reply, the first Escape stops the reply and the next one the command.
 - Only one command runs at a time. A command typed during a reply starts at once, and its result is added when the reply ends.
 - Output over 2,000 lines or 50 KB is cut to its end, and the full output is kept in a private file in the temporary folder.
-- `shellPath` and `shellCommandPrefix` in `settings.json` apply to typed commands only. Without `shellPath`, Windows uses `cmd`, not Git Bash as the TypeScript pi does.
+- `shellPath` and `shellCommandPrefix` in `settings.json` apply to typed commands and to the `bash` tool. Without `shellPath`, Windows uses `cmd`, not Git Bash as the TypeScript pi does.
 
 ## Session persistence
 

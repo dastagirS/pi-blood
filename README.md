@@ -26,7 +26,7 @@ It is an unofficial rewrite of Pi, which is written in TypeScript. The aim is th
 | Memory after a long reply and 1,000 file reads | 424 MB | **89 MB** | 5x less |
 | Show a fast reply sent in 5,000 pieces | 235 ms | **54 ms** | 4x faster |
 | 1,000 file reads asked for by the model | 861 ms | **762 ms** | 1.1x faster |
-| Size on disk | 165 MB, plus Node.js | **11 MB** | 15x smaller |
+| Size on disk | 165 MB, plus Node.js | **13 MB** | 12x smaller |
 
 The difference grows with the length of the session:
 
@@ -68,7 +68,7 @@ Two things are not better. A key press reaches the screen in 1 to 2 ms in both, 
 ## What works
 
 - Streaming replies, thinking levels and tool calls, with 11 provider APIs, including OpenAI, Anthropic, Google, Amazon Bedrock and Mistral.
-- Tools to list, read, write and edit files and to run commands. They run without asking, as in Pi. Turn off auto-approve in `/settings`, or set `PI_CODING_AUTO_APPROVE=0`, to be asked before writing, editing and running commands.
+- Pi's tools to list, read, write and edit files and to run commands, plus `grep` and `find`, which are off by default as in Pi. They run without asking, as in Pi. Turn off auto-approve in `/settings`, or set `PI_CODING_AUTO_APPROVE=0`, to be asked before writing, editing and running commands.
 - Sessions: `/resume`, `/tree`, `/fork`, `/clone`, `/compact`, `/import`, and `/export` to HTML or JSONL.
 - MCP servers, skills, prompt templates, themes, custom key bindings and `models.json`.
 - API keys and sign-in with `/login`.

@@ -1,0 +1,93 @@
+namespace pi_coding_agent
+
+priv const AGENT_DIR_VARIABLE: str = "PI_CODING_AGENT_DIR"
+priv const OFFLINE_VARIABLE: str = "PI_OFFLINE"
+priv const SKIP_VERSION_CHECK_VARIABLE: str = "PI_SKIP_VERSION_CHECK"
+
+/// What the app does with its output, decided from the options and the terminal.
+@derive(Copy, Eq)
+pub enum AppMode { Interactive, Print, Json, Rpc }
+
+@derive(Copy, Eq)
+pub enum CliTone { Plain, Error, Warning, Dim }
+
+/// The text with its colour when the output `fd` is a terminal.
+pub fn cli_toned(text: str, tone: CliTone, fd: i32) -> str needs { std.sys.Stdio, std.sys.Env } {
+    let code = match tone { .Plain => "", .Error => "31", .Warning => "33", .Dim => "2" }
+    let has_color = !code.is_empty() && std.sys.Stdio.is_tty(fd) && std.sys.Env.var_non_empty("NO_COLOR").is_none()
+    if has_color { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() }
+}
+
+/// Writes a line to standard error, coloured only in a terminal.
+pub fn cli_note(text: str, tone: CliTone) needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Stdio.write_err_bytes("${cli_toned(text, tone, 2)}\n") catch { std.sys.IoError { .. } => () }
+}
+
+/// Writes to standard output. Returns the exit code: 1 when nobody can read it.
+pub fn cli_print(text: str) -> u8 needs { std.sys.Stdio } {
+    let is_written = std.sys.Stdio.write_out_or_broken_pipe(text) catch { std.sys.IoError { .. } => false }
+    if is_written { 0 } else { 1 }
+}
+
+priv fn is_yes(value: str) -> bool {
+    let lower = std.text.lower(value)
+    lower == "1" || lower == "true" || lower == "yes"
+}
+
+/// Runs what the arguments ask for. `--agent-dir` and `--offline` count as the variables they stand for.
+pub fn run_cli(args: Vec<str>) -> u8 needs { pi_agent_assets.AssetFiles, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let taken = pi_agent_cli.take_agent_dir(args)
+    if taken is .Err(problem) {
+        cli_note("Error: $problem", .Error)
+        return 1
+    }
+    let .Ok(rest) = taken else { return 1 }
+    let is_offline = rest.args.contains("--offline") || is_yes(std.sys.Env.var(OFFLINE_VARIABLE) ?? "")
+    let patch = std.sys.EnvPatch.new()
+    try {
+        if rest.agent_dir is .Some(folder) { patch = patch.set(AGENT_DIR_VARIABLE, std.path.resolve(pi_provider.auth_expand_home(folder))?)? }
+        if is_offline { patch = patch.set(OFFLINE_VARIABLE, "1")?.set(SKIP_VERSION_CHECK_VARIABLE, "1")? }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            cli_note("Error: --agent-dir names a folder that cannot be used", .Error)
+            return 1
+        },
+    }
+    provide { std.sys.Env.Overlay(move patch) } { run_command_line(rest.args) }
+}
+
+priv fn run_command_line(args: Vec<str>) -> u8 needs { pi_agent_assets.AssetFiles, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let command = if args.is_empty() { "" } else { args[0].clone() }
+    match command {
+        "auth" => return run_auth_command(args),
+        "install" | "remove" | "uninstall" | "update" | "list" | "config" => return run_package_command(args),
+        "mcp" => return run_mcp_cli(args.slice(1, args.len())),
+        _ => (),
+    }
+    let cli = pi_agent_cli.parse_args(args)
+    let has_error = false
+    for problem in cli.diagnostics {
+        has_error = has_error || problem.is_error
+        cli_note("${if problem.is_error { "Error" } else { "Warning" }}: ${problem.message}", if problem.is_error { .Error } else { .Warning })
+    }
+    if has_error { return 1 }
+    if cli.version { return cli_print("${pi_provider.PI_VERSION}\n") }
+    if cli.export is .Some(source) && !source.is_empty() { return run_export_command(cli, source) }
+    let mode = app_mode(cli)
+    if mode == .Rpc && !cli.file_args.is_empty() {
+        cli_note("Error: @file arguments are not supported in RPC mode", .Error)
+        return 1
+    }
+    if session_flags_problem(cli) is .Some(problem) {
+        cli_note("Error: $problem", .Error)
+        return 1
+    }
+    if cli.help || cli.list_models { return run_listing_command(cli) }
+    launch(cli, mode)
+}
+
+pub fn app_mode(cli: view pi_agent_cli.CliArgs) -> AppMode needs { std.sys.Stdio } {
+    if cli.mode == Option.Some(.Rpc) { return .Rpc }
+    if cli.mode == Option.Some(.Json) { return .Json }
+    if cli.print || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { .Print } else { .Interactive }
+}

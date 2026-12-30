@@ -1,0 +1,158 @@
+namespace pi_agent_search
+
+priv const GLOB_BYTES_MAX: u64 = 16_384
+priv const BYTE_ORDER_MARK: u32 = 0xFEFF
+priv const NEXT_LINE: u32 = 0x85
+priv const LINE_SEPARATOR: u32 = 0x2028
+priv const PARAGRAPH_SEPARATOR: u32 = 0x2029
+priv const NO_MATCH: str = "No files found matching pattern"
+
+/// Finds files by glob in the order of a sorted depth-first walk, with the text, notices and errors of pi's find tool.
+pub fn run_find(request: FindRequest, folders: SearchFolders, stop: std.sync.Atomic<bool>) -> SearchOutcome needs { std.sys.Fs } {
+    if is_stopped(stop) {
+        return search_error(ABORTED)
+    }
+    let candidates = read_candidates(if request.path.len() > 0 { request.path } else { "." }, folders.cwd, folders.home_dir) catch {
+        PlaceError { message } => return search_error(message)
+    }
+    let root = match find_existing(candidates) {
+        .Failed { candidate, kind } => return search_error(lookup_failure(candidate, kind)),
+        .Unchecked { candidate } | .Missing { candidate } | .Found { candidate, .. } => candidate.absolute_path.clone(),
+    }
+    let is_folder = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    if !is_folder {
+        return search_error("[fd error]: Search path \"${root}\" is not a directory.\n[fd error]: No valid search paths given.")
+    }
+    let search = find_pattern(request.pattern, root)
+    if search.glob.len() > GLOB_BYTES_MAX {
+        return search_error("The glob pattern is too long")
+    }
+    let glob: Option<FindGlob> = Option.None
+    if search.glob.len() > 0 {
+        glob = Option.Some(FindGlob.compile(search.glob, search.ignore_case) catch {
+            GlobError { reason } => return search_error("[fd error]: error parsing glob '${search.glob}': ${reason}")
+        })
+    }
+    try {
+        collect_results(FindWalk.start(root, move glob, search.is_full_path, folders, stop)?, root, std.num.max(request.limit, 1), stop)?
+    } catch {
+        Stopped {} => search_error(ABORTED)
+    }
+}
+
+priv struct FindPattern {
+    priv glob: str
+    priv is_full_path: bool
+    priv ignore_case: bool = false
+}
+
+/// The glob pi hands to fd: without a leading `./`, and a relative one with a `/` placed below the search path.
+priv fn find_pattern(pattern: str, root: str) -> FindPattern {
+    let start: u64 = 0
+    while pattern[start..].starts_with("./") {
+        start += 2
+    }
+    let glob = pattern[start..].clone()
+    if !glob.contains("/") || glob.starts_with("/") {
+        return FindPattern { is_full_path: glob.contains("/"), glob }
+    }
+    let escaped = ""
+    for scalar in root.chars() {
+        if scalar == '\\' || scalar == '*' || scalar == '?' || scalar == '[' || scalar == ']' || scalar == '{' || scalar == '}' {
+            escaped.push("\\")
+        }
+        std.text.push_scalar(mut escaped, scalar)
+    }
+    if escaped == "/" {
+        escaped = ""
+    }
+    FindPattern { glob: "${escaped}/${glob}", is_full_path: true, ignore_case: is_lowercase(glob) }
+}
+
+priv fn collect_results(move found: FindWalk, root: str, limit: u64, stop: std.sync.Atomic<bool>) -> SearchOutcome needs { std.sys.Fs } fails { Stopped } {
+    let stored = ""
+    let count: u64 = 0
+    let bytes: u64 = 0
+    let is_limit_reached = false
+    while !is_limit_reached && found.next(stop)? is .Some(path) {
+        for line in result_lines(std.text.from_utf8_lossy(path.view_of())) {
+            if count == limit {
+                is_limit_reached = true
+                break
+            }
+            let result = relative_result(line, root)
+            if bytes <= RESULT_BYTES_MAX + 1 {
+                if count > 0 {
+                    stored.push("\n")
+                }
+                stored.push(result)
+            }
+            count += 1
+            bytes += result.len() + 1
+        }
+    }
+    if count == 0 {
+        return SearchOutcome { output: NO_MATCH }
+    }
+    let truncation = truncate_head(stored, LINES_UNLIMITED, RESULT_BYTES_MAX)
+    truncation.total_lines = count
+    truncation.total_bytes = bytes - 1
+    let notices = Vec.new<str>()
+    let details = Vec.new<str>()
+    if is_limit_reached {
+        notices.push("${limit} results limit reached. Use limit=${limit.saturating_mul(2)} for more, or refine pattern")
+        details.push("\"resultLimitReached\":${limit}")
+    }
+    if truncation.is_truncated() {
+        notices.push("${format_size(RESULT_BYTES_MAX)} limit reached")
+        details.push("\"truncation\":${truncation.to_json()}")
+    }
+    let output = truncation.content.clone()
+    if notices.len() == 0 {
+        return SearchOutcome { output }
+    }
+    output.push("\n\n[${std.text.join(notices, ". ")}]")
+    SearchOutcome { output, details_json: "{${std.text.join(details, ",")}}" }
+}
+
+/// The lines pi reads from fd's output for one path: a name with line breaks gives several, white space around a line
+/// is dropped.
+priv fn result_lines(path: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    let has_text = false
+    for scalar in path.chars() {
+        let next = at + std.text.scalar_len(path.byte(at))
+        let is_break = scalar == '\n' || scalar == '\r' || scalar == LINE_SEPARATOR || scalar == PARAGRAPH_SEPARATOR
+        let is_space = is_break || scalar == BYTE_ORDER_MARK || (std.text.is_whitespace(scalar) && scalar != NEXT_LINE)
+        if is_break && has_text {
+            lines.push(path[start..end].clone())
+            has_text = false
+        } else if !is_space {
+            if !has_text {
+                start = at
+            }
+            has_text = true
+            end = next
+        }
+        at = next
+    }
+    if has_text {
+        lines.push(path[start..end].clone())
+    }
+    lines
+}
+
+/// `line` below `root` as pi shows it; a line that is no absolute path stays as it is.
+priv fn relative_result(line: str, root: str) -> str {
+    if !line.starts_with("/") {
+        return line.clone()
+    }
+    let relative = std.path.relative(root, line)
+    if relative == "." {
+        relative = ""
+    }
+    if line.ends_with("/") && !relative.ends_with("/") { "${relative}/" } else { relative }
+}

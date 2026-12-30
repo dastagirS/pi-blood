@@ -1,0 +1,223 @@
+namespace pi_coding_agent
+
+priv const EXTENSION_HINT: str = "Hint: Start without extensions using \"pi -ne\"."
+priv const EXTENSION_FAILURE: str = "Failed to load extension"
+priv const BUILT_IN_PREFIX: str = "builtin:"
+priv const MCP_EXTENSION: str = "builtin:mcp"
+priv const REMOTE_PREFIXES: [str; 7] = ["npm:", "git:", "github:", "http:", "https:", "ssh:", "builtin:"]
+priv const EXTENSION_LOAD_ROUNDS_MAX: u64 = 60_000
+priv const LIST_COLUMN_GAP: str = "  "
+priv const THOUSAND: u64 = 1_000
+priv const MILLION: u64 = 1_000_000
+
+priv fn is_local_source(value: str) -> bool {
+    let trimmed = value.trim()
+    for prefix in REMOTE_PREFIXES {
+        if trimmed.starts_with(prefix) { return false }
+    }
+    true
+}
+
+/// Where the paths of an option are, seen from the folder the app was started in. As in pi, spaces at the end are dropped and those at the start are part of the name.
+priv fn cli_paths(values: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let folder = resolved_path(".")
+    let home = std.sys.Env.var("HOME") ?? ""
+    [(pi_agent_search.resolve_to_cwd(value, folder, home) catch { pi_agent_search.PlaceError { .. } => value.clone() }).trim() for value in values]
+}
+
+/// Whether an extension comes with pi and this app does not have it.
+priv fn is_missing_built_in(name: str) -> bool {
+    match name {
+        "builtin:llama.cpp" | "builtin:codemode" | "builtin:tool-search" => true,
+        _ => false,
+    }
+}
+
+/// The files and folders that `-e` names.
+pub fn CodingApp.named_extensions(app: view CodingApp) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    cli_paths([value.clone() for value in app.cli.extensions if is_local_source(value)])
+}
+
+/// The options that nobody knew as a JSON object, for the extensions that registered them.
+pub fn CodingApp.extension_options_json(app: view CodingApp) -> str {
+    let options = std.json.Writer.new()
+    options.begin_object()
+    for flag in app.cli.unknown_flags {
+        if flag.value is .Some(value) { options.field_str(flag.name, value) } else { options.field_bool(flag.name, true) }
+    }
+    options.end_object()
+    options.finish()
+}
+
+/// Whether the built-in MCP support runs, as `--no-mcp`, `-ne`, `-e builtin:mcp` and the `extensions` settings say.
+pub fn CodingApp.mcp_is_on(app: view CodingApp) -> bool {
+    if app.cli.no_mcp { return false }
+    if app.cli.extensions.contains(MCP_EXTENSION) { return true }
+    if app.cli.no_extensions { return false }
+    let settings: view pi_agent_settings.Settings = app.settings_feature.settings
+    pi_agent_packages.is_built_in_on(MCP_EXTENSION, settings.texts(.Global, "extensions"), settings.texts(.Project, "extensions"))
+}
+
+/// Whether something has to be known from the extensions before the app may open.
+priv fn CodingApp.needs_extensions_early(app: view CodingApp, mode: AppMode) -> bool {
+    let cli: view pi_agent_cli.CliArgs = app.cli
+    !(mode is .Interactive) || cli.help || cli.list_models || cli.model.is_some() || cli.models.is_some() || !cli.extensions.is_empty() || !cli.unknown_flags.is_empty()
+}
+
+/// Loads the extensions and reports what is wrong with them and with the options that they registered.
+/// They get `session_start` later, once the app runs.
+pub fn CodingApp.load_cli_extensions(mut app: CodingApp, mode: AppMode) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !app.needs_extensions_early(mode) { return }
+    app.start_node_extensions("startup")
+    let is_loaded = app.node_extensions_feature.handle == 0
+    for _ in 0..EXTENSION_LOAD_ROUNDS_MAX {
+        if is_loaded { break }
+        let now_ns = std.sys.Clock.now()
+        is_loaded = std.hot.try_with_box_mut<pi_node_extensions.NodeExtensions, bool>(app.node_extensions_feature.handle) { mut manager =>
+            if !manager.is_loaded() { manager.pump(NODE_WAIT_NS, now_ns) }
+            manager.is_loaded()
+        } ?? true
+        if !is_loaded { std.sys.Clock.sleep(std.time.nanos(NODE_PAUSE_NS)) }
+    }
+    app.refresh_node_registry()
+    app.check_extension_options()
+    app.check_extension_sources()
+}
+
+priv fn CodingApp.loaded_extensions(app: view CodingApp) -> Vec<pi_node_extensions.ExtensionInfo> {
+    std.hot.try_with_box<pi_node_extensions.NodeExtensions, Vec<pi_node_extensions.ExtensionInfo>>(app.node_extensions_feature.handle) { manager =>
+        let infos: Vec<pi_node_extensions.ExtensionInfo> = []
+        for index in 0..manager.count() {
+            if manager.info(index) is .Some(info) { infos.push(info) }
+        }
+        infos
+    } ?? []
+}
+
+priv fn CodingApp.check_extension_options(mut app: CodingApp) {
+    if app.cli.unknown_flags.is_empty() { return }
+    let takes_value = Map.new<str, bool>()
+    for info in app.loaded_extensions() {
+        for option in info.options { takes_value.insert(option.name.clone(), option.takes_value) }
+    }
+    let unknown: Vec<str> = []
+    for flag in app.cli.unknown_flags.clone() {
+        match takes_value.lookup(flag.name) {
+            .None => unknown.push("--${flag.name}"),
+            .Some(needs_value) => if needs_value && flag.value.is_none() { app.add_cli_problem(true, "Extension flag \"--${flag.name}\" requires a value") },
+        }
+    }
+    if !unknown.is_empty() { app.add_cli_problem(true, "Unknown option${if unknown.len() == 1 { "" } else { "s" }}: ${std.text.join(unknown, ", ")}") }
+}
+
+priv fn CodingApp.add_extension_failure(mut app: CodingApp, path: str, reason: str) { app.add_cli_problem(true, "$EXTENSION_FAILURE \"$path\": $reason") }
+
+priv fn CodingApp.check_extension_sources(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env } {
+    let infos = app.loaded_extensions()
+    let named = pi_node_extensions.find_extensions(pi_node_extensions.ExtensionPlaces { named: app.named_extensions(), only_named: true })
+    let failed = [info.path.clone() for info in infos if !info.error.is_empty()]
+    let ordered: Vec<str> = []
+    for given in app.named_extensions() {
+        if named.empty.contains(given) { ordered.push(given.clone()) }
+        for path in failed { if is_inside(path, given) { ordered.push(path.clone()) } }
+    }
+    ordered.append_move(failed.clone())
+    let reported = Set.new<str>()
+    for path in ordered {
+        if !reported.insert(path.clone()) { continue }
+        let error = "Cannot find module '$path'"
+        for info in infos { if info.path == path { error = info.error.clone() } }
+        app.add_extension_failure(path, if error.starts_with("Extension does not export") { error } else { "$EXTENSION_FAILURE: $error" })
+    }
+    if failed.is_empty() && app.node_readiness() is .Blocked { reason } { app.add_cli_problem(true, "$EXTENSION_FAILURE: $reason") }
+    for source in app.cli.extensions.clone() {
+        if is_local_source(source) { continue }
+        let name = source.trim()
+        if !name.starts_with(BUILT_IN_PREFIX) {
+            app.add_extension_failure(name, "Loading a package for one run is not available in this version of pi yet. Install it with pi install, or name its folder")
+        } else if is_missing_built_in(name) {
+            app.add_cli_problem(false, "The built-in extension \"$name\" is not available in this version of pi yet, so it is not loaded")
+        } else if name != MCP_EXTENSION {
+            app.add_extension_failure(name, "Unknown built-in extension: $name")
+        }
+    }
+    let tool_owners = Map.new<str, str>()
+    let option_owners = Map.new<str, str>()
+    for info in infos {
+        for tool in info.tools {
+            if tool_owners.lookup(tool.name) is .Some(owner) { app.add_extension_failure(info.path, "Tool \"${tool.name}\" conflicts with $owner") } else { tool_owners.insert(tool.name.clone(), info.path.clone()) }
+        }
+        for option in info.options {
+            if option_owners.lookup(option.name) is .Some(owner) { app.add_extension_failure(info.path, "Flag \"--${option.name}\" conflicts with $owner") } else { option_owners.insert(option.name.clone(), info.path.clone()) }
+        }
+    }
+    for path in named.missing { app.add_extension_failure(path, "Extension path does not exist: $path") }
+    for path in named.with_resources {
+        app.add_cli_problem(false, "The skills, prompts and themes in \"$path\" are not loaded, -e only loads extensions in this version of pi yet. Name them with --skill, --prompt-template and --theme")
+    }
+}
+
+/// How to get past an extension that cannot be loaded, if that is what stops the start.
+pub fn CodingApp.extension_hint(app: view CodingApp) -> Option<str> {
+    for problem in app.cli_feature.problems {
+        if problem.is_error && problem.message.contains(EXTENSION_FAILURE) { return Option.Some(EXTENSION_HINT.clone()) }
+    }
+    Option.None
+}
+
+/// Adds what the resource options name or switch off.
+pub fn CodingApp.add_resource_options(app: view CodingApp, mut options: pi_agent_resources.ResourceOptions) needs { std.sys.Fs, std.sys.Env } {
+    let cli: view pi_agent_cli.CliArgs = app.cli
+    options.explicit_paths = pi_agent_resources.ResourcePaths { skills: cli_paths(cli.skills), prompts: cli_paths(cli.prompt_templates), themes: cli_paths(cli.themes) }
+    options.discover_skills = !cli.no_skills
+    options.discover_prompts = !cli.no_prompt_templates
+    options.discover_themes = !cli.no_themes
+    options.discover_context_files = !cli.no_context_files
+    options.system_prompt = cli.system_prompt.clone()
+    options.append_system_prompt = cli.append_system_prompt.clone()
+}
+
+/// The help with the options of the loaded extensions.
+pub fn CodingApp.extension_help(app: view CodingApp, has_color: bool) -> str {
+    let flags = Vec.new<pi_agent_cli.ExtensionFlag>()
+    for info in app.loaded_extensions() {
+        for option in info.options { flags.push(pi_agent_cli.ExtensionFlag { name: option.name.clone(), takes_value: option.takes_value, description: option.description.clone() }) }
+    }
+    pi_agent_cli.help_text(flags, has_color)
+}
+
+priv fn token_count_text(count: u64) -> str {
+    for (unit, mark) in [(MILLION, "M"), (THOUSAND, "K")] {
+        if count < unit { continue }
+        if count % unit == 0 { return "${count / unit}$mark" }
+        return "${std.text.fmt_f64_fixed(count.to_f64() / unit.to_f64(), 1)}$mark"
+    }
+    "$count"
+}
+
+priv fn yes_or_no(value: bool) -> str { if value { "yes" } else { "no" } }
+
+/// The table of `--list-models`, or why it is empty.
+pub fn model_table(models: Vec<pi_provider.ModelSpec>, search: str) -> str {
+    if models.is_empty() { return "${no_models_message()}\n" }
+    let shown = [models[found.index].clone() for found in tui_fuzzy.fuzzy_filter_indexed(search, ["${model.provider} ${model.id}" for model in models])]
+    if shown.is_empty() { return "No models matching \"$search\"\n" }
+    shown.sort_by { left, right =>
+        let order = pi_provider.compare_model_ids(left.provider, right.provider)
+        if order == std.Ordering.Equal { pi_provider.compare_model_ids(left.id, right.id) } else { order }
+    }
+    let rows: Vec<Vec<str>> = [["provider", "model", "context", "max-out", "thinking", "images"]]
+    for model in shown {
+        rows.push([model.provider.clone(), model.id.clone(), token_count_text(model.context_window), token_count_text(model.max_output_tokens), yes_or_no(model.supports_reasoning), yes_or_no(model.supports_images)])
+    }
+    let widths: Vec<u64> = [0 for _ in rows[0]]
+    for row in rows {
+        for index in 0..row.len() { widths[index] = std.num.max<u64>(widths[index], row[index].len()) }
+    }
+    let table = ""
+    for row in rows {
+        table.push(std.text.join(["${row[index]}${std.text.repeat(" ", widths[index] - row[index].len())}" for index in 0..row.len()], LIST_COLUMN_GAP))
+        table.push("\n")
+    }
+    table
+}

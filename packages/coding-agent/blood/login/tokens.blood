@@ -122,17 +122,17 @@ priv fn token_credential(flow: LoginFlow, body: str, now_ms: u64) -> Result<pi_p
     if account == Account.OpenRouter {
         let key = json_text_or_empty(body, "key")
         if !is_secret(key) {
-            return Result.Err(incomplete_error(account))
+            return Result.Err(incomplete_login_error(account, body))
         }
         return Result.Ok(pi_provider.Credential.oauth(flow.provider, key, "", NEVER_EXPIRES_MS, ""))
     }
     let access = json_text_or_empty(body, "access_token")
     let rotated = json_text_or_empty(body, "refresh_token")
-    let keeps_refresh = account == Account.Xai || account == Account.GoogleUltra
+    let keeps_refresh = account == Account.GoogleUltra || (account == Account.Xai && json_raw(body, "refresh_token").is_none())
     let refresh = if rotated.is_empty() && keeps_refresh { flow.secrets.refresh.clone() } else { rotated }
     let expiry = token_expiry_ms(account, body, now_ms)
     if !is_secret(access) || !is_secret(refresh) || expiry.is_none() {
-        return Result.Err(incomplete_error(account))
+        return Result.Err(if flow.refreshing { incomplete_error(account) } else { incomplete_login_error(account, body) })
     }
     let extra: Vec<pi_provider.AuthJsonField> = []
     let owner = ""
@@ -140,16 +140,16 @@ priv fn token_credential(flow: LoginFlow, body: str, now_ms: u64) -> Result<pi_p
         Account.Codex => {
             owner = json_text_or_empty(json_raw(jwt_payload(access), CODEX_CLAIM).unwrap_or(""), "chatgpt_account_id")
             if !is_secret(owner) {
-                return Result.Err(login_error(LoginErrorKind.BadResponse, "OpenAI Codex sent a token without an account ID"))
+                return Result.Err(login_error(LoginErrorKind.BadResponse, "Failed to extract accountId from token"))
             }
         },
         Account.OpenAi => {
             let scopes = std.text.split_whitespace(json_text_or_empty(body, "scope"))
             if !scopes.contains(CHATGPT_DIRECT_SCOPE) {
-                return Result.Err(login_error(LoginErrorKind.Rejected, "ChatGPT did not grant access to the OpenAI API"))
+                return Result.Err(login_error(LoginErrorKind.Rejected, if json_text_or_empty(body, "scope").trim().is_empty() { "OpenAI OAuth token response has invalid scope" } else { "OpenAI OAuth grant did not include $CHATGPT_DIRECT_SCOPE" }))
             }
             if !flow.refreshing && json_text_or_empty(body, "id_token").trim().is_empty() {
-                return Result.Err(incomplete_error(account))
+                return Result.Err(login_error(LoginErrorKind.BadResponse, "OpenAI OAuth token response did not contain an ID token"))
             }
             extra.push(extra_field("clientId", json_quote(flow.client_id)))
             extra.push(extra_field("scopes", json_text_list(scopes)))
@@ -200,8 +200,7 @@ priv fn handle_token_reply(mut flow: LoginFlow, reply: HttpReply) needs { std.sy
         if flow.refreshing && flow.account == Account.Kimi && (reply.status == 429 || reply.status >= 500) && retry_kimi(mut flow) {
             return
         }
-        let action = if flow.refreshing { "Renewing the ${account_label(flow.account)} sign-in" } else { "The ${account_label(flow.account)} sign-in" }
-        fail_flow(mut flow, rejected_error(action, reply.status, code))
+        fail_flow(mut flow, if flow.refreshing { rejected_error("Renewing the ${account_label(flow.account)} sign-in", reply.status, code) } else { exchange_error(flow, reply.status, code) })
         return
     }
     if flow.refreshing && !reply.dpop_nonce.is_empty() && is_secret(reply.dpop_nonce) {
@@ -219,19 +218,20 @@ priv fn sign_in_again(account: Account) -> LoginError {
 
 priv fn handle_meta_key(mut flow: LoginFlow, reply: HttpReply) needs { std.sys.Clock, std.sys.Fs } {
     if reply.status == 401 || reply.status == 403 {
-        fail_flow(mut flow, sign_in_again(Account.Meta))
+        fail_flow(mut flow, if flow.refreshing { sign_in_again(Account.Meta) } else { login_error(LoginErrorKind.SignInAgain, "Meta session expired (status ${reply.status}). Run `/login meta` to sign in again.") })
         return
     }
     if !is_success(reply.status) {
-        fail_flow(mut flow, rejected_error("Requesting a Meta API key", reply.status, json_oauth_error(reply.body)))
+        fail_flow(mut flow, login_error(LoginErrorKind.Rejected, with_code("Meta API key mint failed with status ${reply.status}", json_oauth_error(reply.body))))
         return
     }
     let key = json_text_or_empty(reply.body, "api_key")
     if !is_secret(key) {
         let action = trusted_url(json_text_or_empty(reply.body, "action_url"), true)
-        let hint = if action.is_some() { "Meta did not issue an API key. Complete the setup on Meta's page, then sign in again" } else { "Meta did not issue an API key" }
+        let page = action.unwrap_or("")
+        let hint = if !page.is_empty() { "Meta did not issue an API key. Complete setup at $page" } else if flow.refreshing { "Meta did not issue an API key" } else { "Meta did not issue an API key." }
         fail_flow(mut flow, login_error(LoginErrorKind.Rejected, hint))
-        flow.url = action.unwrap_or("")
+        flow.url = page
         return
     }
     complete_flow(mut flow, pi_provider.Credential.oauth(flow.provider, key, flow.secrets.refresh, now_unix_ms() + META_KEY_LIFETIME_MS, ""))

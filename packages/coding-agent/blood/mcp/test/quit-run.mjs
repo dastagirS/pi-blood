@@ -58,7 +58,7 @@ async function quit(name, { servers, change = () => {}, leave = "quit", hasMovin
 	writeFileSync(join(agent, "mcp.json"), JSON.stringify({ mcpServers: servers(home) }));
 	writeFileSync(join(agent, "settings.json"), JSON.stringify({ theme: "dark", quietStartup: true }));
 	const env = { HOME: home, USER: "test", PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, TMPDIR: temporary, TERM: "xterm-256color", LANG: "en_US.UTF-8", PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_CLAUDE_CLI_COMMAND: "/nonexistent/claude" };
-	const screen = new Screen(repository, { command: [program, "-ne"], cwd: work, root: home, cols: 100, rows: 30, env });
+	const screen = new Screen(repository, { command: [program], cwd: work, root: home, cols: 100, rows: 30, env });
 	try {
 		await screen.first;
 		await screen.settled();

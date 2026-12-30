@@ -1,0 +1,376 @@
+namespace pi_coding_agent
+
+priv const RPC_RECORDS_MAX: u64 = 1_024
+priv const RPC_IMAGES_MAX: u64 = 100
+priv const RPC_IDLE_WAIT_MS: i32 = 50
+priv const RPC_BUSY_WAIT_MS: i32 = 5
+priv const RPC_IS_WORKING: str = "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+priv const RPC_IS_COMPACTING: str = "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry."
+priv const NO_DATA: str = ""
+
+/// A command as it came in. `id` is the JSON the client gave, if any.
+pub struct RpcCommand {
+    pub id: str = ""
+    pub kind: str = ""
+    pub params: std.json.Value = std.json.Value.Null
+}
+
+pub struct RpcFeature {
+    pub input: RpcInput = RpcInput {}
+    priv records: Vec<RpcRecord> = Vec.new<RpcRecord>()
+    /// Commands that need an idle agent, in order.
+    priv jobs: Vec<RpcCommand> = Vec.new<RpcCommand>()
+    /// `bash` commands. The first one runs.
+    pub shells: Vec<RpcCommand> = Vec.new<RpcCommand>()
+    /// Commands of extensions that run, by the number of their call.
+    priv calls: Vec<(u64, str)> = Vec.new<(u64, str)>()
+    pub wants_shutdown: bool = false
+    pub last_request: u64 = 0
+}
+
+/// `pi --mode rpc`: commands as JSON lines on standard input, events and answers on standard output.
+pub fn run_rpc_mode(mut app: CodingApp) -> u8 needs { pi_agent_assets.AssetFiles, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if app.start_without_screen(.Rpc) {
+        while !app.exit_requested { app.step_rpc() }
+    } else {
+        app.finish_exit(1)
+    }
+    app.sink.is_closed = true
+    app.stop_without_screen()
+    app.exit_code
+}
+
+priv fn CodingApp.step_rpc(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let wait_ms = if app.is_shell_running() || app.node_extensions_feature.handle != 0 { RPC_BUSY_WAIT_MS } else { RPC_IDLE_WAIT_MS }
+    if app.rpc.records.is_empty() && app.rpc.jobs.is_empty() { let _ = runtime_poll_readable(STDIN_FD, wait_ms) }
+    let _ = app.stream_tick(pi_tui.runtime_now_ms())
+    if app.exit_requested { return }
+    if app.rpc.jobs.try_remove(0) is .Some(job) { app.run_rpc_job(job) }
+    if app.exit_requested { return }
+    app.poll_features(pi_tui.runtime_now_ms())
+    app.note_problems()
+    if app.rpc.wants_shutdown && app.rpc.jobs.is_empty() && app.rpc.records.is_empty() && app.rpc.calls.is_empty() { app.finish_exit(0) }
+}
+
+/// Takes commands and answers those that need no idle agent. The end of the input ends the app.
+pub fn CodingApp.tick_rpc(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    if !(app.sink.mode is .Rpc) || app.exit_requested { return }
+    if app.rpc.records.len() < RPC_RECORDS_MAX {
+        app.rpc.input.read()
+        app.rpc.records.append_move(app.rpc.input.take_records())
+    }
+    while !app.rpc.records.is_empty() && (app.busy || app.rpc.jobs.is_empty()) {
+        if app.rpc.records.try_remove(0) is .Some(record) { app.accept_rpc_record(record) }
+    }
+    app.answer_finished_calls()
+    if app.rpc.input.is_ended && app.rpc.records.is_empty() {
+        app.sink.is_closed = true
+        app.abort_requested = app.busy
+        app.finish_exit(0)
+    }
+}
+
+priv fn answer_head(id: str) -> str { if id.is_empty() { "{" } else { "{\"id\":$id," } }
+
+pub fn CodingApp.answer_rpc(mut app: CodingApp, command: view RpcCommand, data_json: str) {
+    let data = if data_json.is_empty() { "" } else { ",\"data\":$data_json" }
+    app.write_record("${answer_head(command.id)}\"type\":\"response\",\"command\":${json_string(command.kind)},\"success\":true$data}")
+}
+
+pub fn CodingApp.refuse_rpc(mut app: CodingApp, command: view RpcCommand, reason: str) {
+    let name = if command.kind.is_empty() { "" } else { ",\"command\":${json_string(command.kind)}" }
+    app.write_record("${answer_head(command.id)}\"type\":\"response\"$name,\"success\":false,\"error\":${json_string(reason)}}")
+}
+
+priv fn CodingApp.settle_rpc(mut app: CodingApp, command: view RpcCommand, result: Result<str, str>) {
+    match result {
+        .Ok(data) => app.answer_rpc(command, data),
+        .Err(reason) => app.refuse_rpc(command, reason),
+    }
+}
+
+priv fn CodingApp.accept_rpc_record(mut app: CodingApp, record: view RpcRecord) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let unread = RpcCommand { kind: "parse" }
+    let text = match record {
+        .Line { text: line } => line.clone(),
+        .TooLong => {
+            app.refuse_rpc(unread, "Failed to parse command: the line is longer than $RPC_LINE_BYTES_MAX bytes")
+            return
+        },
+    }
+    let params = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            app.refuse_rpc(unread, "Failed to parse command: the line is not valid JSON")
+            return
+        },
+    }
+    let command = RpcCommand { id: if params.get_view("id") is .Some(id) { id.encode() } else { "" }, kind: param_text(params, "type"), params }
+    if command.kind == "extension_ui_response" { app.accept_ui_response(command.params) } else { app.accept_rpc_command(command) }
+}
+
+pub fn CodingApp.accept_rpc_command(mut app: CodingApp, command: RpcCommand) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let level = app.current_thinking_level()
+    match command.kind {
+        "prompt" => app.accept_rpc_prompt(command),
+        "steer" | "follow_up" => app.settle_rpc(command, app.queue_rpc(command, command.kind == "follow_up")),
+        "abort" | "compact" | "new_session" | "switch_session" | "fork" | "clone" => {
+            app.abort_requested = app.busy
+            app.rpc.jobs.push(command.clone())
+        },
+        "clear_queue" => app.answer_rpc(command, app.clear_queued()),
+        "get_state" => app.answer_rpc(command, app.state_json()),
+        "get_messages" => app.answer_rpc(command, "{\"messages\":[${std.text.join(app.context_messages_json(), ",")}]}"),
+        "set_model" => app.settle_rpc(command, app.choose_rpc_model(command.params)),
+        "cycle_model" => app.answer_rpc(command, app.cycle_rpc_model()),
+        "get_available_models" => {
+            let models = [model_json(model, "") for model in pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key) if model.provider != "faux"]
+            app.answer_rpc(command, "{\"models\":[${std.text.join(models, ",")}]}")
+        },
+        "set_thinking_level" => match pi_provider.ThinkingLevel.from_name(param_text(command.params, "level")) {
+            .Some(wanted) => {
+                app.set_thinking_level(wanted)
+                app.report_level_change(level)
+                app.answer_rpc(command, NO_DATA)
+            },
+            .None => app.refuse_rpc(command, "Unknown thinking level: ${param_text(command.params, "level")}"),
+        },
+        "cycle_thinking_level" => {
+            if app.config.provider.model.supports_reasoning {
+                app.cycle_thinking_level()
+                app.report_level_change(level)
+                app.answer_rpc(command, "{\"level\":\"${pi_provider.ThinkingLevel.name(app.current_thinking_level())}\"}")
+            } else { app.answer_rpc(command, "null") }
+        },
+        "get_available_thinking_levels" => app.answer_rpc(command, "{\"levels\":${json_strings([pi_provider.ThinkingLevel.name(known) for known in app.config.provider.thinking_levels()])}}"),
+        "set_steering_mode" => app.settle_rpc(command, app.store_rpc_mode("steeringMode", command.params)),
+        "set_follow_up_mode" => app.settle_rpc(command, app.store_rpc_mode("followUpMode", command.params)),
+        "set_auto_compaction" => app.settle_rpc(command, app.store_rpc_flag("compaction.enabled", command.params)),
+        "set_auto_retry" => app.settle_rpc(command, app.store_rpc_flag("retry.enabled", command.params)),
+        "abort_retry" => {
+            app.sink.stops_retry = app.sink.is_retry_waiting
+            app.answer_rpc(command, NO_DATA)
+        },
+        "bash" => {
+            app.rpc.shells.push(command.clone())
+            app.start_rpc_shell()
+        },
+        "abort_bash" => {
+            app.cancel_shell()
+            app.answer_rpc(command, NO_DATA)
+        },
+        "get_session_stats" => app.settle_rpc(command, app.stats_json()),
+        "export_html" => app.settle_rpc(command, app.export_rpc(param_text(command.params, "outputPath"))),
+        "get_fork_messages" => app.settle_rpc(command, app.fork_messages_json()),
+        "get_entries" => app.settle_rpc(command, app.entries_json(if command.params.get_view("since") is .Some(since) { Option.Some(since.as_str() ?? since.encode()) } else { Option.None })),
+        "get_tree" => app.settle_rpc(command, app.tree_json()),
+        "get_last_assistant_text" => app.answer_rpc(command, app.last_reply_json()),
+        "set_session_name" => app.settle_rpc(command, app.name_rpc_session(param_text(command.params, "name"))),
+        "get_commands" => app.answer_rpc(command, app.commands_json()),
+        "" => app.refuse_rpc(command, "Unknown command: undefined"),
+        _ => app.refuse_rpc(command, "Unknown command: ${command.kind}"),
+    }
+}
+
+priv fn CodingApp.report_level_change(mut app: CodingApp, before: pi_provider.ThinkingLevel) {
+    let level = app.current_thinking_level()
+    if level != before { app.write_record("{\"type\":\"thinking_level_changed\",\"level\":\"${pi_provider.ThinkingLevel.name(level)}\"}") }
+}
+
+priv fn CodingApp.accept_rpc_prompt(mut app: CodingApp, command: RpcCommand) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let text = param_text(command.params, "message")
+    if text.starts_with("/") && pi_coding_core.parse_slash_command(text) is .Some(typed) && app.start_node_command(typed.name, typed.argument) {
+        let running = app.node_extensions_feature.watched.keys_view()
+        app.rpc.calls.push((if running.len > 0 { running[running.len - 1] } else { 0 }, command.id.clone()))
+        return
+    }
+    if app.is_compacting() {
+        app.refuse_rpc(command, RPC_IS_COMPACTING)
+        return
+    }
+    if !app.busy {
+        app.rpc.jobs.push(command.clone())
+        return
+    }
+    match param_text(command.params, "streamingBehavior") {
+        "" => app.refuse_rpc(command, RPC_IS_WORKING),
+        behavior => app.settle_rpc(command, app.queue_rpc(command, behavior == "followUp")),
+    }
+}
+
+/// Answers prompts that ran a command of an extension once it ended.
+priv fn CodingApp.answer_finished_calls(mut app: CodingApp) {
+    let index: u64 = 0
+    while index < app.rpc.calls.len() {
+        let (call, id) = app.rpc.calls[index].clone()
+        if app.node_extensions_feature.watched.contains(call) {
+            index += 1
+            continue
+        }
+        let _ = app.rpc.calls.try_remove(index)
+        app.answer_rpc(RpcCommand { id, kind: "prompt" }, "{\"disposition\":\"handled\"}")
+    }
+}
+
+priv fn CodingApp.queue_rpc(mut app: CodingApp, command: view RpcCommand, is_follow_up: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let text = param_text(command.params, "message")
+    if text.starts_with("/") && pi_coding_core.parse_slash_command(text) is .Some(typed) && app.node_command(typed.name).is_some() {
+        return Result.Err("Extension command \"/${typed.name}\" cannot be queued. Use prompt() or execute the command when not streaming.")
+    }
+    let prompt = app.expanded_prompt(text)?
+    app.attach_rpc_images(prompt, command.params)?
+    app.queue_prompt(prompt, is_follow_up)
+    Result.Ok("{\"disposition\":\"queued\"}")
+}
+
+/// Stores the images of a command until its message is added to the session.
+priv fn CodingApp.attach_rpc_images(mut app: CodingApp, prompt: str, params: view std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    let .Some(list) = params.get_view("images") else { return Result.Ok(()) }
+    if list.len() == 0 { return Result.Ok(()) }
+    if list.len() > RPC_IMAGES_MAX { return Result.Err("A message can have at most $RPC_IMAGES_MAX images") }
+    let images = Vec.new<pi_coding_core.ImageRef>()
+    for index in 0..list.len() {
+        let .Some(item) = list.at_view(index) else { continue }
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(param_text(item, "data")), std.enc.Base64.Standard) catch { std.Malformed { .. } => return Result.Err("Image ${index + 1} is not valid base64") }
+        let mime_type = pi_agent_tools.image_mime_type(bytes) ?? return Result.Err("Image ${index + 1} is not a PNG, JPEG, GIF or WebP file")
+        images.push(app.add_tool_image(mime_type, bytes)?)
+    }
+    app.sink.attached.push(SentImages { prompt: prompt.clone(), images })
+    Result.Ok(())
+}
+
+priv fn CodingApp.choose_rpc_model(mut app: CodingApp, params: view std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let provider = param_text(params, "provider")
+    let id = param_text(params, "modelId")
+    let level = app.current_thinking_level()
+    for model in pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key) {
+        if model.provider != provider || model.id != id { continue }
+        app.switch_model(model, Option.None, pi_tui.runtime_now_ms())
+        app.report_level_change(level)
+        return Result.Ok(app.current_model_json())
+    }
+    Result.Err("Model not found: $provider/$id")
+}
+
+priv fn CodingApp.cycle_rpc_model(mut app: CodingApp) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let before = model_key(app.config.provider.model)
+    let level = app.current_thinking_level()
+    app.cycle_model(true, pi_tui.runtime_now_ms())
+    if model_key(app.config.provider.model) == before { return "null" }
+    app.report_level_change(level)
+    "{\"model\":${app.current_model_json()},\"thinkingLevel\":\"${pi_provider.ThinkingLevel.name(app.current_thinking_level())}\",\"isScoped\":${!app.models_feature.scoped.is_empty()}}"
+}
+
+priv fn CodingApp.store_rpc_mode(mut app: CodingApp, name: str, params: view std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let mode = param_text(params, "mode")
+    if mode != "all" && mode != "one-at-a-time" { return Result.Err("Unknown mode: $mode") }
+    app.save_setting(name, Option.Some(json_string(mode)))?
+    Result.Ok(NO_DATA)
+}
+
+priv fn CodingApp.store_rpc_flag(mut app: CodingApp, name: str, params: view std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    app.save_setting(name, Option.Some("${param_flag(params, "enabled")}"))?
+    Result.Ok(NO_DATA)
+}
+
+priv fn CodingApp.export_rpc(mut app: CodingApp, requested: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if app.session_start.in_memory { return Result.Err("Cannot export in-memory session to HTML") }
+    let name = if requested.is_empty() { "pi-session-${app.session_file_name()}.html" } else { requested.clone() }
+    app.export_html_file(std.path.join(resolved_path(app.config.workspace_root), name))?
+    Result.Ok("{\"path\":${json_string(name)}}")
+}
+
+priv fn CodingApp.name_rpc_session(mut app: CodingApp, given: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let name = one_line(given)
+    if name.is_empty() { return Result.Err("Session name cannot be empty") }
+    app.save_session_name(name)?
+    app.write_record("{\"type\":\"session_info_changed\",\"name\":${json_string(app.session.name)}}")
+    Result.Ok(NO_DATA)
+}
+
+/// Starts the next waiting `bash` command.
+pub fn CodingApp.start_rpc_shell(mut app: CodingApp) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    while !app.is_shell_running() && !app.rpc.shells.is_empty() {
+        let command = app.rpc.shells[0].clone()
+        if app.start_shell(param_text(command.params, "command"), param_flag(command.params, "excludeFromContext"), pi_tui.runtime_now_ms()) is .Err(reason) {
+            let _ = app.rpc.shells.try_remove(0)
+            app.refuse_rpc(command, reason)
+        }
+    }
+}
+
+pub fn CodingApp.report_shell_output(mut app: CodingApp, text: str) {
+    if !(app.sink.mode is .Rpc) || app.rpc.shells.is_empty() || text.is_empty() { return }
+    let id = if app.rpc.shells[0].id.is_empty() { "" } else { ",\"id\":${app.rpc.shells[0].id}" }
+    app.write_record("{\"type\":\"bash_execution_update\"$id,\"delta\":${json_string(text)}}")
+}
+
+/// Answers the `bash` command that just ended. An empty `problem` means it ran.
+pub fn CodingApp.answer_shell(mut app: CodingApp, run: view pi_coding_core.ShellRun, output: str, problem: str) {
+    if !(app.sink.mode is .Rpc) { return }
+    let .Some(command) = app.rpc.shells.try_remove(0) else { return }
+    if !problem.is_empty() {
+        app.refuse_rpc(command, problem)
+        return
+    }
+    let code = if run.exit_code is .Some(known) { ",\"exitCode\":$known" } else { "" }
+    let path = if run.full_output_path.is_empty() { "" } else { ",\"fullOutputPath\":${json_string(run.full_output_path)}" }
+    let failure = if run.full_output_error.is_empty() { "" } else { ",\"fullOutputError\":${json_string(run.full_output_error)}" }
+    app.answer_rpc(command, "{\"output\":${json_string(output)}$code,\"cancelled\":${run.is_cancelled},\"truncated\":${run.is_truncated}$path$failure}")
+}
+
+priv fn CodingApp.run_rpc_job(mut app: CodingApp, command: view RpcCommand) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let now_ms = pi_tui.runtime_now_ms()
+    let done = "{\"cancelled\":false}"
+    match command.kind {
+        "prompt" => app.start_rpc_prompt(command),
+        "abort" => app.answer_rpc(command, NO_DATA),
+        "compact" => app.settle_rpc(command, app.compact_for_client(param_text(command.params, "customInstructions"))),
+        "new_session" => {
+            let started = app.start_session_log(param_text(command.params, "parentSession"), now_ms)
+            app.settle_rpc(command, if started is .Err(reason) { Result.Err(reason.clone()) } else { Result.Ok(done) })
+        },
+        "switch_session" => {
+            let opened = app.open_rpc_session(param_text(command.params, "sessionPath"), now_ms)
+            app.settle_rpc(command, if opened is .Err(reason) { Result.Err(reason.clone()) } else { Result.Ok(done) })
+        },
+        "fork" => match app.fork_log_at(pi_coding_core.entry_number(param_text(command.params, "entryId")), now_ms) {
+            .Ok(forked) => app.answer_rpc(command, "{\"text\":${json_string(forked.text)},\"cancelled\":false}"),
+            .Err(reason) => app.refuse_rpc(command, reason),
+        },
+        "clone" => match app.clone_log(now_ms) {
+            .Ok(true) => app.answer_rpc(command, done),
+            .Ok(false) => app.refuse_rpc(command, NOT_SAVED_YET),
+            .Err(reason) => app.refuse_rpc(command, reason),
+        },
+        _ => (),
+    }
+}
+
+priv fn CodingApp.start_rpc_prompt(mut app: CodingApp, command: view RpcCommand) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let prompt = match app.expanded_prompt(param_text(command.params, "message")) {
+        .Ok(text) => text.clone(),
+        .Err(reason) => {
+            app.refuse_rpc(command, reason)
+            return
+        },
+    }
+    let problem = app.missing_key_message()
+    if problem.is_none() && app.attach_rpc_images(prompt, command.params) is .Err(reason) { problem = Option.Some(reason.clone()) }
+    if problem is .Some(reason) {
+        app.refuse_rpc(command, reason)
+        return
+    }
+    app.answer_rpc(command, "{\"disposition\":\"started\"}")
+    app.send_prompt(prompt, pi_tui.runtime_now_ms())
+}
+
+priv fn CodingApp.open_rpc_session(mut app: CodingApp, given: str, now_ms: u64) -> Result<(), str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let path = app.resolve_path(given)
+    let header = pi_coding_core.read_pi_header(path) catch { error => return Result.Err("$path: ${error.message()}") }
+    if folder_is_missing(header.cwd) {
+        return Result.Err("Stored session working directory does not exist: ${header.cwd}\nSession file: $path\nCurrent working directory: ${resolved_path(app.config.workspace_root)}")
+    }
+    app.open_session_log(path, now_ms)?
+    app.move_workspace(header.cwd, now_ms)
+    Result.Ok(())
+}

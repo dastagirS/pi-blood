@@ -1,0 +1,431 @@
+namespace pi_coding_agent
+
+priv const MCP_LOGIN_SECONDS_DEFAULT: f64 = 300.0
+priv const MCP_LOGIN_SECONDS_MAX: f64 = 604_800.0
+priv const MCP_CLI_WAIT_MS: u64 = 20
+priv const MCP_CLI_LIMIT_NS: u64 = 604_800_000_000_000
+priv const NANOS_IN_SECOND: f64 = 1_000_000_000.0
+priv const MCP_ARGUMENTS_MAX: u64 = 100_000
+priv const PROMPT_FD_ERROR: i32 = 2
+priv const SIGNAL_CODE_BASE: u8 = 128
+priv const MCP_PASTE_QUESTION: str = "If the browser cannot reach this machine, paste the URL it was redirected to: "
+priv const MCP_HELP: str = r##"<b>Usage:</b>
+  pi mcp add <server> [options] -- <command> [args...]
+  pi mcp add <server> [options] --url <url>
+  pi mcp remove <server> [-l]
+  pi mcp list [--json]
+  pi mcp login <server> [-l] [--timeout <seconds>]
+  pi mcp logout <server> [-l]
+
+Configure and check MCP servers and sign in to OAuth servers without starting a session.
+Reads ~/.pi/agent/mcp.json and, in trusted projects, .pi/mcp.json.
+
+Commands:
+  add <server>            Add or replace a server in mcp.json
+  remove <server>         Remove a server from mcp.json
+  list                    Show state, tools, and errors (exits 1 on failure)
+  login <server>          Sign in through the browser
+  logout <server>         Delete the stored OAuth credentials
+
+Options for add, remove, login, and logout:
+  -l, --local             Use .pi/mcp.json in the current project instead of the global file
+
+Options for add:
+  --url <url>             Streamable HTTP server URL (instead of a command)
+  --env <KEY=VALUE>       Environment variable for a stdio server (repeatable)
+  --cwd <dir>             Working directory for a stdio server
+  --header <KEY=VALUE>    HTTP header (repeatable)
+  --bearer-token-env-var <NAME>
+                          Send "Authorization: Bearer ${NAME}"
+  --oauth-client-id <id>  Pre-registered OAuth client id
+  --oauth-client-secret <secret>
+                          OAuth client secret (may be ${NAME} or !command)
+  --oauth-callback-port <port>
+                          Fixed OAuth callback port
+  --oauth-client-name <name>
+                          Client name sent when registering with the OAuth server
+  --oauth-client-registration <mode>
+                          auto (default), cimd, or dcr
+  --exposure <mode>       codemode (default), deferred, direct, or hidden
+  --description <text>    What the server offers, shown in the system prompt
+
+Other options:
+  --json                  Print the list as JSON
+  --timeout <seconds>     Time limit for the whole sign-in (default: 300)
+"##
+
+priv struct McpCliPlace {
+    cwd: str
+    agent_dir: str
+    global_path: str
+    project_path: str
+    is_trusted: bool = false
+}
+
+/// `pi mcp <command>`, without the word `mcp`.
+pub fn run_mcp_cli(args: Vec<str>) -> u8 needs { pi_agent_assets.AssetFiles, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if args.is_empty() || args[0] == "help" || args.contains("--help") || args.contains("-h") {
+        let has_color = std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR").is_none()
+        return cli_print(MCP_HELP.replace("<b>", if has_color { "\u{1b}[1m" } else { "" }).replace("</b>", if has_color { "\u{1b}[22m" } else { "" }))
+    }
+    let cwd = std.path.resolve(".") catch {
+        std.sys.IoError { .. } => {
+            cli_note("Error: The current working directory no longer exists. Change to an existing directory and try again.", .Error)
+            return 1
+        },
+    }
+    let agent_dir = pi_provider.auth_dir()
+    let place = McpCliPlace { cwd, agent_dir, global_path: std.path.join(agent_dir, "mcp.json"), project_path: std.path.join(std.path.join(cwd, ".pi"), "mcp.json") }
+    let rest = args.slice(1, args.len())
+    let known: Vec<str> = ["add", "remove", "list", "login", "logout"]
+    if !known.contains(args[0]) { return mcp_usage_failure(McpUsageProblem { message: "Unknown mcp command \"${args[0]}\".", has_hint: true }) }
+    try {
+        place.is_trusted = pi_agent_resources.read_trust_decision(place.agent_dir, place.cwd)? is .Some(entry) && entry.trusted
+        match args[0] {
+            "add" => mcp_add(rest, place)?,
+            "remove" => mcp_remove(rest, place)?,
+            "list" => mcp_list(rest, place)?,
+            _ => mcp_sign_command(args[0], rest, place)?,
+        }
+    } catch {
+        McpUsageProblem { message, has_hint } => mcp_usage_failure(McpUsageProblem { message, has_hint }),
+        pi_agent_resources.ResourceDiagnostic { message, .. } => mcp_usage_failure(McpUsageProblem { message: "Error: $message" }),
+    }
+}
+
+priv fn mcp_usage_failure(problem: McpUsageProblem) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    cli_note(problem.message, .Plain)
+    if problem.has_hint { cli_note(MCP_HELP_HINT, .Dim) }
+    1
+}
+
+priv fn mcp_add(args: Vec<str>, place: McpCliPlace) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { McpUsageProblem } {
+    let arguments = parse_mcp_arguments(args, ["local"], [name.clone() for name in MCP_ADD_VALUES], 2)?
+    if arguments.positional.is_empty() || arguments.positional[0].is_empty() || arguments.value("url").is_none() == (arguments.positional.len() == 1) {
+        fail McpUsageProblem { message: "Usage: pi mcp add <server> [options] (--url <url> | -- <command> [args...])", has_hint: true }
+    }
+    if misplaced_option(arguments) is .Some(message) { fail McpUsageProblem { message } }
+    let name = arguments.positional[0].clone()
+    let entry = mcp_entry_json(arguments)?
+    if pi_agent_mcp.mcp_server_problem(name, entry) is .Some(message) { fail McpUsageProblem { message } }
+    let is_project = arguments.value("local").is_some()
+    let path = if is_project { place.project_path } else { place.global_path }
+    let is_replaced = match pi_agent_mcp.add_mcp_server(path, name, entry) {
+        .Ok(replaced) => replaced,
+        .Err(message) => fail McpUsageProblem { message: "Could not update $path: $message" },
+    }
+    let text = "${if is_replaced { "Replaced" } else { "Added" }} ${if is_project { "project" } else { "global" }} MCP server \"$name\" in $path.\n"
+    if is_project && !place.is_trusted { text.push("The project is not trusted, so $path is ignored until you start pi in the project and trust it.\n") }
+    let sends_authorization = arguments.value("bearer-token-env-var").is_some()
+    for header in option_pairs(arguments, "header")? {
+        if std.text.eq_ignore_ascii_case(header.name, "authorization") { sends_authorization = true }
+    }
+    let may_need_sign_in = arguments.value("url").is_some() && !sends_authorization
+    text.push("Check it with: pi mcp list${if may_need_sign_in { ". If it requires sign-in: pi mcp login $name" } else { "" }}\n")
+    cli_print(text)
+}
+
+priv fn mcp_remove(args: Vec<str>, place: McpCliPlace) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { McpUsageProblem } {
+    let arguments = parse_mcp_arguments(args, ["local"], [], MCP_ARGUMENTS_MAX)?
+    if arguments.positional.len() != 1 || arguments.positional[0].is_empty() { fail McpUsageProblem { message: "Usage: pi mcp remove <server> [-l]", has_hint: true } }
+    let name = arguments.positional[0].clone()
+    let is_project = arguments.value("local").is_some()
+    let path = if is_project { place.project_path } else { place.global_path }
+    let scope = if is_project { "project" } else { "global" }
+    match pi_agent_mcp.remove_mcp_server(path, name) {
+        .Ok(true) => return cli_print("Removed $scope MCP server \"$name\" from $path.\n"),
+        .Ok(false) => (),
+        .Err(message) => fail McpUsageProblem { message: "Could not update $path: $message" },
+    }
+    let hint = ""
+    for server in pi_agent_mcp.load_mcp_config(place.agent_dir, place.cwd, true).servers {
+        if server.name != name || server.scope is .Project == is_project { continue }
+        hint = " It is defined in ${server.source}${if server.scope is .Project { "; use --local" } else { "; omit --local" }}."
+        break
+    }
+    fail McpUsageProblem { message: "No $scope MCP server named \"$name\" in $path.$hint" }
+}
+
+priv fn untrusted_note(place: McpCliPlace) -> Option<str> needs { std.sys.Fs } {
+    if place.is_trusted || !(std.sys.Fs.exists(place.project_path) ?? false) { return Option.None }
+    Option.Some("${place.project_path} is ignored because the project is not trusted. Start pi in the project to trust it.")
+}
+
+priv fn mcp_exposure_name(exposure: pi_agent_mcp.McpExposure) -> str {
+    match exposure { .Codemode => "codemode", .Deferred => "deferred", .Direct => "direct", .Hidden => "hidden" }
+}
+
+priv fn mcp_state_name(state: pi_agent_mcp.McpServerState) -> str {
+    match state {
+        .Idle | .Connecting => "connecting",
+        .Disabled => "disabled",
+        .Connected => "connected",
+        .Disconnected => "disconnected",
+        .NeedsAuth => "needs-auth",
+        .Failed => "failed",
+    }
+}
+
+priv fn mcp_transport(config: pi_agent_mcp.McpServerConfig) -> str {
+    match config.endpoint {
+        pi_agent_mcp.McpEndpoint.Http { url, .. } => url.clone(),
+        pi_agent_mcp.McpEndpoint.Stdio { command, args, .. } => {
+            let words: Vec<str> = [command.clone()]
+            words.append_cloned(args)
+            std.text.join(words, " ")
+        },
+    }
+}
+
+priv fn mcp_auth_provider(config: pi_agent_mcp.McpServerConfig) -> str {
+    if config.endpoint is .Http { auth_provider, .. } { auth_provider.clone() } else { "" }
+}
+
+priv fn wait_until_connected(mut manager: pi_agent_mcp.McpManager, signals: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let deadline_ns = std.sys.Clock.now() + MCP_CLI_LIMIT_NS
+    while manager.is_connecting() && std.sys.Clock.now() < deadline_ns {
+        if received_signal(signals) is .Some(code) { return Option.Some(code) }
+        manager.pump(MCP_CLI_WAIT_MS)
+    }
+    Option.None
+}
+
+/// The exit code for a signal that asks the program to end.
+priv fn received_signal(signals: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => return Option.None }
+    match signal {
+        .Some(.Int) => Option.Some(SIGNAL_CODE_BASE + 2),
+        .Some(.Hup) => Option.Some(SIGNAL_CODE_BASE + 1),
+        .Some(_) => Option.Some(SIGNAL_CODE_BASE + 15),
+        .None => Option.None,
+    }
+}
+
+priv fn open_cli_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { McpUsageProblem } {
+    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
+        std.sys.IoError { kind, .. } => fail McpUsageProblem { message: "Error: signals cannot be watched: ${kind.message()}" },
+    }
+}
+
+/// Servers of the command line. Those that use a login of pi get its current token.
+priv fn open_mcp_servers(config: pi_agent_mcp.McpConfig, place: McpCliPlace) -> pi_agent_mcp.McpManager needs { std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup } {
+    let manager = pi_agent_mcp.McpManager.new(config, place.cwd)
+    manager.use_credentials(place.agent_dir)
+    manager.renew_with(std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" })
+    for server in config.servers {
+        let provider = mcp_auth_provider(server)
+        if provider.is_empty() || !server.enabled { continue }
+        if current_provider_token(provider) is .Some(token) { let _ = manager.set_bearer(server.name, token) }
+    }
+    manager.connect_all()
+    manager
+}
+
+priv fn mcp_list(args: Vec<str>, place: McpCliPlace) -> u8 needs { std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup } fails { McpUsageProblem } {
+    let arguments = parse_mcp_arguments(args, ["json"], [], MCP_ARGUMENTS_MAX)?
+    if !arguments.positional.is_empty() { fail McpUsageProblem { message: "Usage: pi mcp list [--json]", has_hint: true } }
+    let config = pi_agent_mcp.load_mcp_config(place.agent_dir, place.cwd, place.is_trusted)
+    let signals = open_cli_signals()?
+    let manager = open_mcp_servers(config, place)
+    let ended = wait_until_connected(mut manager, signals)
+    let statuses = manager.statuses()
+    pi_agent_mcp.McpManager.shutdown(move manager)
+    std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => () }
+    if ended is .Some(code) { return code }
+    let has_failed = !config.errors.is_empty()
+    for status in statuses { has_failed = has_failed || !(status.state is .Connected || status.state is .Disabled) }
+    let note = untrusted_note(place)
+    let text = if arguments.value("json").is_some() { mcp_list_json(config, statuses, note) } else { mcp_list_text(config, statuses, note, place) }
+    let code = cli_print(text)
+    if has_failed { 1 } else { code }
+}
+
+priv fn mcp_list_text(config: pi_agent_mcp.McpConfig, statuses: Vec<pi_agent_mcp.McpServerStatus>, note: Option<str>, place: McpCliPlace) -> str {
+    let text = ""
+    if statuses.is_empty() && config.errors.is_empty() { text.push("No MCP servers configured. Add them to ${place.global_path} or .pi/mcp.json.\n") }
+    for index in 0..statuses.len() {
+        let status = statuses[index]
+        let server = config.servers[index]
+        let state = match status.state {
+            .Connected => "connected, ${status.tool_count} tool${if status.tool_count == 1 { "" } else { "s" }}",
+            .NeedsAuth => "needs sign-in",
+            _ => mcp_state_name(status.state),
+        }
+        text.push("${status.name}: $state (${mcp_exposure_name(status.exposure)}, ${if status.scope is .Project { "project" } else { "global" }})\n  ${mcp_transport(server)}\n")
+        if !status.override_source.is_empty() { text.push("  project override: ${status.override_source}\n") }
+        if status.state is .NeedsAuth {
+            let provider = mcp_auth_provider(server)
+            text.push(if provider.is_empty() { "  sign in with: pi mcp login ${status.name}\n" } else { "  sign in with: /login $provider in pi\n" })
+        }
+        if !status.tools.is_empty() {
+            let tools = [if server.exposure_of(tool) == status.exposure { tool.clone() } else { "$tool [${mcp_exposure_name(server.exposure_of(tool))}]" } for tool in status.tools]
+            text.push("  tools: ${std.text.join(tools, ", ")}\n")
+        }
+        if status.has_resources { text.push("  offers resources\n") }
+        if shown_mcp_error(status) is .Some(error) { text.push("  ${error.replace("\n", "\n  ")}\n") }
+    }
+    for error in config.errors { text.push("config error: $error\n") }
+    if note is .Some(line) { text.push("$line\n") }
+    text
+}
+
+priv fn shown_mcp_error(status: pi_agent_mcp.McpServerStatus) -> Option<str> {
+    if status.state is .Connected || status.state is .NeedsAuth || status.state is .Disabled || status.error.is_empty() { Option.None } else { Option.Some(status.error.clone()) }
+}
+
+priv fn mcp_list_json(config: pi_agent_mcp.McpConfig, statuses: Vec<pi_agent_mcp.McpServerStatus>, note: Option<str>) -> str {
+    let reports: Vec<str> = []
+    for index in 0..statuses.len() {
+        let status = statuses[index]
+        let server = config.servers[index]
+        let fields: Vec<NamedText> = [
+            NamedText { name: "name", value: std.json.encode(status.name) },
+            NamedText { name: "scope", value: if status.scope is .Project { "\"project\"" } else { "\"global\"" } },
+            NamedText { name: "source", value: std.json.encode(status.source) },
+        ]
+        if !status.override_source.is_empty() { fields.push(NamedText { name: "override", value: std.json.encode(status.override_source) }) }
+        fields.push(NamedText { name: "enabled", value: if server.enabled { "true" } else { "false" } })
+        fields.push(NamedText { name: "exposure", value: std.json.encode(mcp_exposure_name(status.exposure)) })
+        fields.push(NamedText { name: "transport", value: std.json.encode(mcp_transport(server)) })
+        let provider = mcp_auth_provider(server)
+        if !provider.is_empty() { fields.push(NamedText { name: "authProvider", value: std.json.encode(provider) }) }
+        fields.push(NamedText { name: "state", value: std.json.encode(mcp_state_name(status.state)) })
+        fields.push(NamedText { name: "tools", value: std.json.encode(status.tools) })
+        let exposures = [NamedText { name: tool.clone(), value: mcp_exposure_name(server.exposure_of(tool)) } for tool in status.tools if server.exposure_of(tool) != status.exposure]
+        put_texts(mut fields, "toolExposure", exposures)
+        if status.has_resources { fields.push(NamedText { name: "resources", value: "true" }) }
+        if shown_mcp_error(status) is .Some(error) { fields.push(NamedText { name: "error", value: std.json.encode(error) }) }
+        reports.push(named_object_text(fields))
+    }
+    let root: Vec<NamedText> = [
+        NamedText { name: "servers", value: "[${std.text.join(reports, ",")}]" },
+        NamedText { name: "errors", value: std.json.encode(config.errors) },
+    ]
+    if note is .Some(line) { root.push(NamedText { name: "note", value: std.json.encode(line) }) }
+    let text = named_object_text(root)
+    "${std.json.format_pretty(text) catch { std.json.Bad { .. } => text }}\n"
+}
+
+priv fn mcp_sign_command(command: str, args: Vec<str>, place: McpCliPlace) -> u8 needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup } fails { McpUsageProblem } {
+    let is_login = command == "login"
+    let values: Vec<str> = if is_login { ["timeout"] } else { [] }
+    let arguments = parse_mcp_arguments(args, ["local"], values, MCP_ARGUMENTS_MAX)?
+    if arguments.positional.len() != 1 || arguments.positional[0].is_empty() { fail McpUsageProblem { message: "Usage: pi mcp $command <server> [-l]", has_hint: true } }
+    let name = arguments.positional[0].clone()
+    let config = pi_agent_mcp.load_mcp_config(place.agent_dir, place.cwd, place.is_trusted)
+    let found = config.servers.len()
+    for index in 0..config.servers.len() {
+        if config.servers[index].name == name { found = index }
+    }
+    if found == config.servers.len() { fail McpUsageProblem { message: unknown_mcp_server(name, config, untrusted_note(place)) } }
+    let server = config.servers[found].clone()
+    if arguments.value("local").is_some() && !(server.scope is .Project) { fail McpUsageProblem { message: "MCP server \"$name\" is defined in ${server.source}, not in the project; omit --local." } }
+    let provider = mcp_auth_provider(server)
+    if !provider.is_empty() { fail McpUsageProblem { message: "MCP server \"$name\" uses the credentials of provider \"$provider\". Run \"pi auth $command $provider\"." } }
+    if !server.uses_oauth() { fail McpUsageProblem { message: "MCP server \"$name\" does not use OAuth. Only HTTP servers without an Authorization header do." } }
+    if !is_login {
+        return match pi_agent_mcp.remove_mcp_credentials(place.agent_dir, name, mcp_transport(server)) {
+            .Ok(is_removed) => cli_print(if is_removed { "Signed out of MCP server \"$name\".\n" } else { "No stored credentials for MCP server \"$name\".\n" }),
+            .Err(message) => fail McpUsageProblem { message: "Error: $message" },
+        }
+    }
+    let seconds = if arguments.value("timeout") is .Some(text) { javascript_number(text) ?? 0.0 } else { MCP_LOGIN_SECONDS_DEFAULT }
+    if !(seconds > 0.0) || !std.f64.is_finite(seconds) { fail McpUsageProblem { message: "--timeout must be a positive number of seconds." } }
+    server.enabled = true
+    let signals = open_cli_signals()?
+    let manager = open_mcp_servers(pi_agent_mcp.McpConfig { servers: [server] }, place)
+    let code = mcp_login(mut manager, signals, name, seconds)
+    pi_agent_mcp.McpManager.shutdown(move manager)
+    std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => () }
+    code
+}
+
+priv fn unknown_mcp_server(name: str, config: pi_agent_mcp.McpConfig, note: Option<str>) -> str {
+    let names = [server.name.clone() for server in config.servers]
+    let suggestion = ""
+    for candidate in names {
+        if edit_distance(candidate, name) > MCP_NAME_DISTANCE_MAX { continue }
+        suggestion = " Did you mean \"$candidate\"?"
+        break
+    }
+    let listed = if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+    "No MCP server named \"$name\".$suggestion${if note is .Some(text) { " $text" } else { "" }} Configured: $listed."
+}
+
+priv fn mcp_login(mut manager: pi_agent_mcp.McpManager, signals: std.sys.SignalWatcher, name: str, seconds: f64) -> u8 needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, http.Tls, http.HostLookup } {
+    if wait_until_connected(mut manager, signals) is .Some(code) { return code }
+    let before = manager.statuses()[0].clone()
+    if before.state is .Connected { return cli_print("Already signed in to MCP server \"$name\" (${before.tool_count} tools).\n") }
+    if !(before.state is .NeedsAuth) {
+        cli_note("MCP server \"$name\" failed to connect: ${before.error}", .Plain)
+        return 1
+    }
+    let ended = match manager.start_sign_in(name) {
+        .Ok(_) => follow_mcp_sign_in(mut manager, signals, name, seconds),
+        .Err(message) => McpLoginEnd.Failed { message: message.clone() },
+    }
+    match ended {
+        .SignedIn => (),
+        .Signalled { code } => return code,
+        .Cancelled => {
+            cli_note("Sign-in to MCP server \"$name\" was cancelled or not completed within ${std.f64.round(seconds).to_u64()} seconds.", .Plain)
+            return 1
+        },
+        .Failed { message } => {
+            cli_note("Sign-in to MCP server \"$name\" failed: $message", .Plain)
+            return 1
+        },
+    }
+    if wait_until_connected(mut manager, signals) is .Some(code) { return code }
+    let after = manager.statuses()[0].clone()
+    if after.state is .Connected { return cli_print("Signed in to MCP server \"$name\" (${after.tool_count} tools).\n") }
+    cli_note(if after.state is .NeedsAuth { "Signed in, but ${after.error}" } else { "Signed in, but MCP server \"$name\" failed to connect: ${after.error}" }, .Plain)
+    1
+}
+
+priv enum McpLoginEnd {
+    SignedIn,
+    Cancelled,
+    Signalled { code: u8 },
+    Failed { message: str },
+}
+
+/// Shows and opens the sign-in page, then waits for the browser or for a pasted address.
+priv fn follow_mcp_sign_in(mut manager: pi_agent_mcp.McpManager, signals: std.sys.SignalWatcher, name: str, seconds: f64) -> McpLoginEnd needs { std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, http.Tls, http.HostLookup } {
+    let deadline_ns = std.sys.Clock.now() + (std.num.min(seconds, MCP_LOGIN_SECONDS_MAX) * NANOS_IN_SECOND).to_u64()
+    let line = TerminalLine {}
+    let is_shown = false
+    let end: Option<McpLoginEnd> = Option.None
+    while end.is_none() {
+        manager.pump(MCP_CLI_WAIT_MS)
+        if manager.take_sign_in_result(name) is .Some(result) {
+            end = Option.Some(match result {
+                pi_agent_mcp.McpSignInResult.SignedIn => McpLoginEnd.SignedIn,
+                pi_agent_mcp.McpSignInResult.Failed { message } => McpLoginEnd.Failed { message: message.clone() },
+                _ => McpLoginEnd.Cancelled,
+            })
+        } else if received_signal(signals) is .Some(code) {
+            end = Option.Some(McpLoginEnd.Signalled { code })
+        } else if std.sys.Clock.now() >= deadline_ns {
+            end = Option.Some(McpLoginEnd.Cancelled)
+        } else if !is_shown && manager.sign_in_step(name) is .Browser { url } {
+            is_shown = true
+            let _ = cli_print("Sign in to MCP server \"$name\" in your browser:\n$url\n")
+            let _ = pi_tui.open_host_url(url)
+            if std.sys.Stdio.is_tty(STDIN_FD) { let _ = line.open(MCP_PASTE_QUESTION, PROMPT_FD_ERROR, false) }
+        }
+        if end.is_some() { line.leave() }
+        let step = if line.is_open() { line.poll() } else { TerminalLineStep.Waiting }
+        match step {
+            .Waiting => (),
+            .Interrupted => end = Option.Some(McpLoginEnd.Cancelled),
+            .Entered { text } => {
+                line.close()
+                if text.trim().is_empty() { end = Option.Some(McpLoginEnd.Cancelled) } else { manager.submit_redirect(name, text) }
+            },
+        }
+    }
+    line.close()
+    if !(end is .Some(.SignedIn)) { manager.cancel_sign_in(name) }
+    end ?? McpLoginEnd.Cancelled
+}

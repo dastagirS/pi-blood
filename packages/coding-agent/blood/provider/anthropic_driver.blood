@@ -74,6 +74,7 @@ priv enum AnthropicBodyRead {
 
 priv struct AnthropicErrorPayload {
     message: str = ""
+    kind: str = ""
 }
 
 priv struct AnthropicErrorReport {
@@ -97,7 +98,29 @@ pub fn anthropic_stream(
     anthropic_stream_at(config, anthropic_endpoint(config.base_url), request, cancel, on_event)
 }
 
+/// Sends a request, and once more without strict tools when Claude refuses them.
 priv fn anthropic_stream_at(
+    config: view ProviderConfig,
+    endpoint: str,
+    request: ProviderRequest,
+    cancel: Option<std.tasks.CancelToken>,
+    on_event: ProviderEvent -> bool,
+) -> ProviderStreamResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let sends_strict = has_preferred_strict(request, strict_support(config, .AnthropicMessages))
+    let result = anthropic_send(config, endpoint, request, cancel, on_event)
+    result.refused_strict = result.refused_strict && sends_strict
+    if result.refused_strict && result.status_code == STRICT_REFUSAL_STATUS && !is_stopped(cancel) {
+        let plain = request.clone()
+        plain.avoids_strict = true
+        result = anthropic_send(config, endpoint, plain, cancel, on_event)
+        result.refused_strict = true
+    }
+    if result.attempts > 0 { report_failure(result, on_event) }
+    result
+}
+
+/// Sends a request. A failure before the first attempt is reported here, any other by the caller.
+priv fn anthropic_send(
     config: view ProviderConfig,
     endpoint: str,
     request: ProviderRequest,
@@ -109,7 +132,7 @@ priv fn anthropic_stream_at(
     let claude_code: bool = sign_in && config.auth_headers.is_empty()
     if sign_in && !anthropic_accepts_sign_in(config.base_url) {
         let _ = on_event(ProviderEvent.Error { message: anthropic_SIGN_IN_ADDRESS_ERROR, retryable: false, status_code: 0u16 })
-        return anthropic_error_attempt(anthropic_SIGN_IN_ADDRESS_ERROR, false, 0u16).result
+        return ProviderStreamResult { attempts: 0, ..anthropic_error_attempt(anthropic_SIGN_IN_ADDRESS_ERROR, false, 0u16).result }
     }
     let own_tool_names: Vec<str> = []
     if claude_code {
@@ -159,7 +182,7 @@ priv fn anthropic_stream_at(
         },
     }
 
-    let result: ProviderStreamResult = stream_attempts(base_request, ResendPolicy { max_retries: request.max_retries, server_delay_max_ms: config.max_retry_delay_ms }, cancel) {
+    stream_attempts(base_request, ResendPolicy { max_retries: request.max_retries, server_delay_max_ms: config.max_retry_delay_ms }, cancel) {
         anthropic_run_attempt(
             base_request,
             own_tool_names,
@@ -170,8 +193,6 @@ priv fn anthropic_stream_at(
             on_event,
         )
     }
-    report_failure(result, on_event)
-    result
 }
 
 priv fn anthropic_endpoint(base_url: str) -> str {
@@ -282,12 +303,13 @@ priv fn anthropic_valid_json_object(raw: str) -> str {
     }
 }
 
-priv fn anthropic_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec, claude_code: bool) fails { std.json.Bad } {
-    let parameters: str = anthropic_valid_json_object(tool.parameters_json)
+priv fn anthropic_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec, claude_code: bool, support: Option<StrictRules>, avoids_strict: bool) fails { std.json.Bad } {
+    let strict = strict_parameters(tool, support, avoids_strict)
     w.begin_object()
     w.field_str("name", if claude_code { anthropic_claude_code_name(tool.name) } else { tool.name })
     w.field_str("description", tool.description)
-    w.field_raw("input_schema", parameters)?
+    if strict.is_some() { w.field_bool("strict", true) }
+    w.field_raw("input_schema", anthropic_input_schema(strict ?? anthropic_valid_json_object(tool.parameters_json), strict.is_some()))?
     w.end_object()
 }
 
@@ -504,8 +526,9 @@ priv fn anthropic_encode_request(
     if request.tools.len() > 0u64 {
         w.key("tools")
         w.begin_array()
+        let support = strict_support(config, .AnthropicMessages)
         for tool in request.tools {
-            anthropic_write_tool(mut w, tool, claude_code)?
+            anthropic_write_tool(mut w, tool, claude_code, support, request.avoids_strict)?
         }
         w.end_array()
         w.key("tool_choice")
@@ -627,6 +650,7 @@ priv fn anthropic_truncate(text: str, max_bytes: u64) -> str {
 
 priv fn anthropic_error_payload_from_cursor(cursor: std.json.Cursor) -> AnthropicErrorPayload fails { std.json.Bad } {
     let message: str = ""
+    let kind: str = ""
     match cursor.kind()? {
         std.json.Kind.Object => {
             match cursor.opt_field("error")? {
@@ -639,6 +663,7 @@ priv fn anthropic_error_payload_from_cursor(cursor: std.json.Cursor) -> Anthropi
                             Option.Some { value } => message = value,
                             Option.None => (),
                         }
+                        kind = error_cursor.str_or("type", "")?
                     },
                     _ => (),
                 },
@@ -653,7 +678,7 @@ priv fn anthropic_error_payload_from_cursor(cursor: std.json.Cursor) -> Anthropi
         },
         _ => (),
     }
-    AnthropicErrorPayload { message }
+    AnthropicErrorPayload { message, kind }
 }
 
 priv fn anthropic_parse_error_payload(data: str) -> AnthropicErrorPayload {
@@ -787,6 +812,7 @@ priv fn anthropic_parse_usage(
         Option.Some { value } => cache_write_tokens = value,
         Option.None => (),
     }
+    let thinking_tokens = usage_detail(usage_cursor, "output_tokens_details", "thinking_tokens")
     TokenUsage {
         input_tokens,
         output_tokens,
@@ -800,6 +826,9 @@ priv fn anthropic_parse_usage(
             input_cost_per_million,
             output_cost_per_million,
         ),
+        cost_parts: cost_parts_of(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, input_cost_per_million, output_cost_per_million),
+        is_total_from_provider: Option.Some(false),
+        reasoning_tokens: if thinking_tokens.is_some() { thinking_tokens } else { current.reasoning_tokens },
     }
 }
 
@@ -1121,6 +1150,7 @@ priv fn anthropic_handle_sse_data_inner(
                         }
                         let mapped: AnthropicStopMapping = anthropic_map_stop_reason(reason, explanation)
                         state.stop_reason = mapped.stop_reason
+                        state.reply.raw_stop_reason = reason.clone()
                         state.has_stop_reason = true
                         if mapped.is_error && !mapped.error_message.is_empty() {
                             state.error_message = mapped.error_message
@@ -1398,7 +1428,10 @@ priv fn anthropic_read_sse(
         } else {
             state.error_message.clone()
         }
-        return anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_retryable_error(message), status_code)
+        let is_unfollowed: bool = message.contains(STRICT_UNFOLLOWED)
+        let failed: ProviderAttempt = anthropic_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, is_retryable_error(message), status_code)
+        failed.result.refused_strict = is_unfollowed
+        return failed
     }
     let stop_reason: StopReason = state.stop_reason
     if !on_event(ProviderEvent.Usage { usage: state.usage }) {
@@ -1446,7 +1479,11 @@ priv fn anthropic_run_attempt(
             AnthropicBodyRead.Text { text } => {
                 let message: str = anthropic_format_http_error(status_code, text)
                 let retryable: bool = is_retryable_error("$status_code $text")
-                return ProviderAttempt { refusal: .Some(refusal_of(stream)), ..anthropic_error_attempt(message, retryable, status_code) }
+                let refused: ProviderAttempt = anthropic_error_attempt(message, retryable, status_code)
+                let payload: AnthropicErrorPayload = anthropic_parse_error_payload(text)
+                refused.result.refused_strict = status_code == STRICT_REFUSAL_STATUS && payload.kind == "invalid_request_error" && refuses_strict_tools(payload.message)
+                refused.refusal = .Some(refusal_of(stream))
+                return refused
             },
         }
     }

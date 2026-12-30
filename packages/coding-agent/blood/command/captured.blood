@@ -4,9 +4,8 @@ pub const CAPTURED_LINES_MAX: u64 = 2_000
 pub const CAPTURED_BYTES_MAX: u64 = 51_200
 
 const ROLLING_BYTES_MAX: u64 = 102_400
-const OUTPUT_FILE_MODE: u32 = 0o600
-const OUTPUT_FILE_RANDOM_BYTES: u64 = 8
-const SIGNAL_EXIT_BASE: i64 = 128
+/// What shells add to the number of the signal that ended a command.
+pub const SIGNAL_EXIT_BASE: i64 = 128
 
 @derive(Eq)
 pub struct OutputEnd {
@@ -26,18 +25,17 @@ pub struct CapturedOutcome {
     pub is_truncated: bool = false
     pub full_output_path: str = ""
     pub full_output_error: str = ""
+    pub new_output: str = ""
 }
 
 pub linear struct CapturedCommand {
     priv running: RunningCommand
     priv held_back: str
+    priv fresh: Option<str>
     priv kept: str
     priv received_bytes: u64
     priv is_shortened: bool
-    priv file: Option<std.os.Fd>
-    priv file_path: str
-    priv file_bytes: u64
-    priv file_error: str
+    priv file: OutputFile
 }
 
 pub fn CapturedCommand.start(request: CommandRequest) -> CapturedCommand needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { CommandStartError } {
@@ -46,17 +44,24 @@ pub fn CapturedCommand.start(request: CommandRequest) -> CapturedCommand needs {
     CapturedCommand {
         running: RunningCommand.start(bounded)?,
         held_back: "",
+        fresh: Option.None,
         kept: "",
         received_bytes: 0,
         is_shortened: false,
-        file: .None,
-        file_path: "",
-        file_bytes: 0,
-        file_error: "",
+        file: OutputFile.unopened(),
     }
 }
 
 pub fn CapturedCommand.is_running(command: view CapturedCommand) -> bool { command.running.state() is .Running }
+
+/// Collects what arrives from now on for `take_new_output`.
+pub fn CapturedCommand.keep_new_output(mut command: CapturedCommand) { command.fresh = Option.Some("") }
+
+/// The output since the last call.
+pub fn CapturedCommand.take_new_output(mut command: CapturedCommand) -> str {
+    if command.fresh.is_none() { return "" }
+    std.mem.replace(mut command.fresh, Option.Some("")) ?? ""
+}
 
 pub fn CapturedCommand.end_of_output(command: view CapturedCommand) -> OutputEnd { end_of_text(command.kept) }
 
@@ -71,10 +76,7 @@ pub fn CapturedCommand.cancel(mut command: CapturedCommand) needs { std.sys.Proc
 
 pub fn CapturedCommand.discard(move command: CapturedCommand) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let CapturedCommand { running, file, .. } = move command
-    match move file {
-        .Some(fd) => std.sys.close_quiet(move fd),
-        .None => {},
-    }
+    let _ = OutputFile.close(move file)
     let _ = RunningCommand.finish(move running)
 }
 
@@ -84,15 +86,11 @@ pub fn CapturedCommand.finish(move command: CapturedCommand) -> CapturedOutcome 
     let _ = ended.poll(0)
     let rest = std.mem.replace(mut ended.held_back, "")
     keep_output(mut ended, clean_output(rest))
+    let new_output = ended.take_new_output()
     let end = end_of_text(ended.kept)
-    if end.is_truncated && ended.file_path.is_empty() && ended.file_error.is_empty() {
-        open_output_file(mut ended)
-    }
-    let CapturedCommand { running, file, file_path, file_error, is_shortened, .. } = move ended
-    match move file {
-        .Some(fd) => std.sys.close_quiet(move fd),
-        .None => {},
-    }
+    if end.is_truncated { open_output_file(mut ended) }
+    let CapturedCommand { running, file, is_shortened, .. } = move ended
+    let saved = OutputFile.close(move file)
     let is_truncated = is_shortened || end.is_truncated
     CapturedOutcome {
         state: match RunningCommand.finish(move running).state {
@@ -105,8 +103,9 @@ pub fn CapturedCommand.finish(move command: CapturedCommand) -> CapturedOutcome 
         },
         output: end.text,
         is_truncated,
-        full_output_path: file_path,
-        full_output_error: if is_truncated { file_error } else { "" },
+        full_output_path: saved.path.clone(),
+        full_output_error: if is_truncated { saved.error.clone() } else { "" },
+        new_output,
     }
 }
 
@@ -126,10 +125,9 @@ priv fn take_output(mut command: CapturedCommand, text: str) -> bool needs { std
 
 priv fn keep_output(mut command: CapturedCommand, clean: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     if clean.is_empty() { return }
-    if command.received_bytes > CAPTURED_BYTES_MAX && command.file_path.is_empty() && command.file_error.is_empty() {
-        open_output_file(mut command)
-    }
-    write_output_file(mut command, clean)
+    if command.received_bytes > CAPTURED_BYTES_MAX { open_output_file(mut command) }
+    command.file.write(clean)
+    if command.fresh is .Some(earlier) { command.fresh = Option.Some("$earlier$clean") }
     command.kept.push(clean)
     if command.kept.len() > ROLLING_BYTES_MAX {
         let start = std.text.floor_char_boundary(command.kept, command.kept.len() - ROLLING_BYTES_MAX)
@@ -139,50 +137,10 @@ priv fn keep_output(mut command: CapturedCommand, clean: str) needs { std.sys.Fs
 }
 
 priv fn open_output_file(mut command: CapturedCommand) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
-    try {
-        let name = std.enc.hex_str(std.sys.Random.bytes(OUTPUT_FILE_RANDOM_BYTES)?)
-        let path = std.path.join(std.sys.temp_dir(), "pi-bash-$name.log")
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, OUTPUT_FILE_MODE)?
-        let previous = std.mem.replace(mut command.file, .Some(move fd))
-        match move previous {
-            .Some(stale) => std.sys.close_quiet(move stale),
-            .None => {},
-        }
-        command.file_path = path
-    } catch {
-        std.sys.IoError { kind, .. } => command.file_error = kind.message(),
-        std.os.Errno { .. } => command.file_error = "no random file name could be made",
-    }
+    if command.file.is_started() { return }
+    command.file.start()
     let earlier = command.kept.clone()
-    write_output_file(mut command, earlier)
-}
-
-priv fn write_output_file(mut command: CapturedCommand, text: str) needs { std.sys.Fs } {
-    let opened = command.file.take()
-    match move opened {
-        .Some(fd) => {
-            let failure: Option<str> = try {
-                let _ = std.sys.Fs.write_at(fd, command.file_bytes, text)?
-                Option.None
-            } catch {
-                std.sys.IoError { kind, .. } => Option.Some(kind.message()),
-            }
-            if failure is .Some(reason) {
-                std.sys.close_quiet(move fd)
-                std.sys.Fs.remove(command.file_path) catch { std.sys.IoError { .. } => () }
-                command.file_error = reason.clone()
-                command.file_path = ""
-                return
-            }
-            command.file_bytes += text.len()
-            let vacated = std.mem.replace(mut command.file, .Some(move fd))
-            match move vacated {
-                .Some(stale) => std.sys.close_quiet(move stale),
-                .None => {},
-            }
-        },
-        .None => {},
-    }
+    command.file.write(earlier)
 }
 
 pub fn end_of_text(text: str) -> OutputEnd {

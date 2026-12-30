@@ -435,6 +435,7 @@ export const breaking = {
 			const isShown = await t.session.screen.shows("two ", 4000);
 			await t.session.screen.settled();
 			const [first, second] = [t.session.keys("one").join(""), t.session.keys("two").join("")];
+			await sleep(guardMs);
 			t.session.screen.send("Q");
 			await t.session.screen.until(() => !isOpen(t), 3000);
 			const chat = await sentAfter(t, ".");
@@ -490,7 +491,7 @@ export const breaking = {
 		const ran = () => t.mock.requests.slice(count).some((request) => request.role === "tool");
 		await t.session.command("use slow bash");
 		await screen.press([..."yes yes ".repeat(50), "\r"].map((data) => ({ data, rest: typingRestMs })));
-		t.check("the question waits unanswered", (await screen.shows("Allow run_command?", 3000)) && !ran() ? "" : "typing answered it");
+		t.check("the question waits unanswered", (await screen.shows("Allow bash?", 3000)) && !ran() ? "" : "typing answered it");
 		await sleep(hangMs);
 		screen.send("y");
 		t.check("it can be answered after a pause", (await screen.until(ran, 6000)) ? "" : "the command did not run");
@@ -553,11 +554,11 @@ export const breaking = {
 			t.check(`${name}: the window opens`, (await screen.shows("one ", 5000)) ? "" : "it never came");
 			await sleep(guardMs);
 			screen.send(`Q${data}`);
-			t.check(`${name}: the question comes`, (await screen.shows("Allow run_command?", 6000)) ? "" : "it is missing");
+			t.check(`${name}: the question comes`, (await screen.shows("Allow bash?", 6000)) ? "" : "it is missing");
 			await t.event((entry) => entry.disposed, 8000);
 			await sleep(500);
 			await screen.settled();
-			t.check(`${name}: it waits unanswered`, screen.text().includes("Allow run_command?") && !ran() ? "" : "a key typed before answered it");
+			t.check(`${name}: it waits unanswered`, screen.text().includes("Allow bash?") && !ran() ? "" : "a key typed before answered it");
 			screen.send("y");
 			t.check(`${name}: it can be answered`, (await screen.until(ran, 6000)) ? "" : "the command did not run");
 			await screen.shows("tool-finished", 5000);
@@ -600,9 +601,9 @@ export const breaking = {
 		t.check("the window opens", (await screen.shows("guard adg", 10000)) ? "" : "it never came");
 		await screen.settled();
 		screen.send("yy\r");
-		t.check("the question comes", (await screen.shows("Allow run_command?", 6000)) ? "" : "it is missing");
+		t.check("the question comes", (await screen.shows("Allow bash?", 6000)) ? "" : "it is missing");
 		await sleep(1000);
-		t.check("it waits unanswered", screen.text().includes("Allow run_command?") && !ran() ? "" : "it was answered by a key typed before");
+		t.check("it waits unanswered", screen.text().includes("Allow bash?") && !ran() ? "" : "it was answered by a key typed before");
 		screen.send("y");
 		t.check("it can be answered", (await screen.until(ran, 6000)) ? "" : "the command did not run");
 		await screen.settled();
@@ -699,7 +700,7 @@ export const breaking = {
 		await screen.settled();
 		await t.session.command("use slow bash");
 		await screen.shows("one adg", 5000);
-		t.check("the question is shown", (await screen.shows("Allow run_command?", 6000)) ? "" : "it is missing");
+		t.check("the question is shown", (await screen.shows("Allow bash?", 6000)) ? "" : "it is missing");
 		await screen.settled();
 		screen.send("y");
 		t.check("it gets the key", (await screen.shows("tool-finished", 6000)) && t.session.keys().length === 0 ? "" : `the window got ${JSON.stringify(t.session.keys())}`);

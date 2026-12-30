@@ -1,0 +1,323 @@
+namespace pi_agent_tools
+
+priv const HEX_DIGITS: u64 = 4
+priv const FIRST_PRINTABLE: u8 = 32
+priv const BYTE_ORDER_MARK: u32 = 0xfeff
+priv const NEXT_LINE: u32 = 0x85
+
+@derive(Copy, Eq)
+priv enum ArgumentKind { Text, Flag, Number, Edits }
+
+priv struct ArgumentField {
+    name: str
+    kind: ArgumentKind
+    is_required: bool = false
+}
+
+priv const PATH_FIELD: ArgumentField = ArgumentField { name: "path", kind: ArgumentKind.Text, is_required: true }
+priv const LIMIT_FIELD: ArgumentField = ArgumentField { name: "limit", kind: ArgumentKind.Number }
+
+/// The fields of a tool in the order of its schema.
+priv fn tool_fields(name: str) -> Vec<ArgumentField> {
+    match name {
+        "read" => [PATH_FIELD, ArgumentField { name: "offset", kind: .Number }, LIMIT_FIELD],
+        "bash" => [ArgumentField { name: "command", kind: .Text, is_required: true }, ArgumentField { name: "timeout", kind: .Number }],
+        "edit" => [PATH_FIELD, ArgumentField { name: "edits", kind: .Edits, is_required: true }],
+        "write" => [PATH_FIELD, ArgumentField { name: "content", kind: .Text, is_required: true }],
+        "ls" => [ArgumentField { name: "path", kind: .Text }, LIMIT_FIELD],
+        "grep" => [
+            ArgumentField { name: "pattern", kind: .Text, is_required: true },
+            ArgumentField { name: "path", kind: .Text },
+            ArgumentField { name: "glob", kind: .Text },
+            ArgumentField { name: "ignoreCase", kind: .Flag },
+            ArgumentField { name: "literal", kind: .Flag },
+            ArgumentField { name: "context", kind: .Number },
+            LIMIT_FIELD,
+        ],
+        "find" => [ArgumentField { name: "pattern", kind: .Text, is_required: true }, ArgumentField { name: "path", kind: .Text }, LIMIT_FIELD],
+        _ => [],
+    }
+}
+
+/// The arguments of a call converted towards the schema of its tool, as pi does for what models often send, or the
+/// message for the model when they are wrong. Fields that the schema does not name are kept.
+pub fn checked_arguments(name: str, arguments_json: str) -> Result<std.json.Value, str> {
+    let text = if arguments_json.trim().is_empty() { "{}" } else { arguments_json.clone() }
+    let repaired = repaired_json(text)
+    let parsed = pi_provider.read_script_json(text)
+    if parsed.is_err() && repaired != text { parsed = pi_provider.read_script_json(repaired) }
+    if parsed is .Err(problem) { return Result.Err("Invalid arguments for tool \"$name\": $problem\n\nReceived arguments:\n$text") }
+    let .Ok(read) = parsed else { return Result.Err("") }
+    if !read.is_object() { return Result.Err("Invalid arguments for tool \"$name\": Tool arguments must be a JSON object\n\nReceived arguments:\n$text") }
+    let given = if name == "edit" { prepared_edit(read) } else { read.clone() }
+    let problems: Vec<str> = []
+    let checked = checked_object(given, tool_fields(name), "", mut problems)
+    if problems.is_empty() { return Result.Ok(checked) }
+    Result.Err("Validation failed for tool \"$name\":\n  - ${std.text.join(problems, "\n  - ")}\n\nReceived arguments:\n${pi_provider.script_json_text(given)}")
+}
+
+priv fn checked_object(given: view std.json.Value, fields: Vec<ArgumentField>, place: str, mut problems: Vec<str>) -> std.json.Value {
+    for field in fields {
+        if field.is_required && given.get_view(field.name).is_none() { problems.push("$place${field.name}: missing") }
+    }
+    let converted = Map.new<str, std.json.Value>()
+    for field in fields {
+        let .Some(value) = given.get_view(field.name) else { continue }
+        if value.is_null() && !field.is_required { continue }
+        let taken = if field.kind == ArgumentKind.Edits { Option.Some(checked_edits(value, mut problems)) } else { converted_value(value, field.kind) }
+        if taken is .Some(found) {
+            converted.insert(field.name.clone(), found.clone())
+        } else {
+            problems.push("$place${field.name}: expected ${kind_name(field.kind)}, got ${json_type(value)}")
+        }
+    }
+    let out = std.json.object()
+    if given is .Object { keys, values } {
+        for index in 0..keys.len() {
+            if converted.get_view(keys[index]) is .Some(value) {
+                out.push(keys[index], value.to_owned())
+            } else if !(values[index].is_null() && names_field(fields, keys[index])) {
+                out.push(keys[index], values[index].clone())
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn names_field(fields: Vec<ArgumentField>, name: str) -> bool {
+    for field in fields {
+        if field.name == name { return true }
+    }
+    false
+}
+
+/// The list of edits. A single value counts as a list of one.
+priv fn checked_edits(value: view std.json.Value, mut problems: Vec<str>) -> std.json.Value {
+    let given: Vec<std.json.Value> = if value.is_array() { list_items(value) } else { [value.to_owned()] }
+    let fields: Vec<ArgumentField> = [ArgumentField { name: "oldText", kind: .Text, is_required: true }, ArgumentField { name: "newText", kind: .Text, is_required: true }]
+    let items = std.buf.new<std.json.Value>()
+    for index in 0..given.len() {
+        if !given[index].is_object() {
+            problems.push("edits.$index: expected object, got ${json_type(given[index])}")
+            continue
+        }
+        std.buf.push(mut items, checked_object(given[index], fields, "edits.$index.", mut problems))
+    }
+    std.json.Value.List { items }
+}
+
+priv fn list_items(value: view std.json.Value) -> Vec<std.json.Value> {
+    let items: Vec<std.json.Value> = []
+    for index in 0..value.len() {
+        if value.at_view(index) is .Some(item) { items.push(item.to_owned()) }
+    }
+    items
+}
+
+/// The arguments of `edit` before they are checked: edits written as a JSON text or as one object become a list, and
+/// `oldText` and `newText` beside the path become one more edit.
+priv fn prepared_edit(given: std.json.Value) -> std.json.Value {
+    let edits: Option<std.json.Value> = if given.get_view("edits") is .Some(found) { Option.Some(found.to_owned()) } else { Option.None }
+    if edits is .Some(found) {
+        if found.as_str() is .Some(text) {
+            if pi_provider.read_script_json(text) is .Ok(parsed) {
+                if parsed.is_array() { edits = Option.Some(parsed.clone()) } else if is_single_edit(parsed) { edits = Option.Some(one_edit(parsed)) }
+            }
+        } else if is_single_edit(found) {
+            edits = Option.Some(one_edit(found))
+        }
+    }
+    let is_legacy = is_single_edit(given)
+    if is_legacy {
+        let items = std.buf.new<std.json.Value>()
+        if edits is .Some(found) && found.is_array() {
+            for item in list_items(found) { std.buf.push(mut items, item.clone()) }
+        }
+        let single = std.json.object()
+        for name in ["oldText", "newText"] { single.push(name, std.json.Value.Str(text_of(given, name))) }
+        std.buf.push(mut items, single.finish())
+        edits = Option.Some(std.json.Value.List { items })
+    }
+    let .Some(kept) = edits else { return given.clone() }
+    let out = std.json.object()
+    let has_edits = false
+    if given is .Object { keys, values } {
+        for index in 0..keys.len() {
+            if is_legacy && (keys[index] == "oldText" || keys[index] == "newText") { continue }
+            has_edits = has_edits || keys[index] == "edits"
+            out.push(keys[index], if keys[index] == "edits" { kept.clone() } else { values[index].clone() })
+        }
+    }
+    if !has_edits { out.push("edits", kept.clone()) }
+    out.finish()
+}
+
+priv fn is_single_edit(value: view std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    for name in ["oldText", "newText"] {
+        let .Some(text) = value.get_view(name) else { return false }
+        if !text.is_str() { return false }
+    }
+    true
+}
+
+priv fn one_edit(value: view std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    std.buf.push(mut items, value.to_owned())
+    std.json.Value.List { items }
+}
+
+pub fn text_of(input: view std.json.Value, name: str) -> str {
+    if input.get_view(name) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+priv fn number_of(input: view std.json.Value, name: str) -> Option<f64> {
+    if input.get_view(name) is .Some(value) { value.as_f64() } else { Option.None }
+}
+
+priv fn flag_of(input: view std.json.Value, name: str) -> bool {
+    if input.get_view(name) is .Some(value) { value.as_bool() ?? false } else { false }
+}
+
+priv fn kind_name(kind: ArgumentKind) -> str {
+    match kind { .Text => "string", .Flag => "boolean", .Number => "number", .Edits => "array" }
+}
+
+priv fn converted_value(value: view std.json.Value, kind: ArgumentKind) -> Option<std.json.Value> {
+    match kind {
+        .Text => if converted_text(value) is .Some(text) { Option.Some(std.json.Value.Str(text.clone())) } else { Option.None },
+        .Flag => if converted_flag(value) is .Some(flag) { Option.Some(std.json.Value.Bool(flag)) } else { Option.None },
+        .Number => if converted_number(value) is .Some(number) { Option.Some(std.json.Value.Number(std.json.Number { text: pi_provider.script_number_text(number) })) } else { Option.None },
+        .Edits => Option.None,
+    }
+}
+
+priv fn json_type(value: view std.json.Value) -> str {
+    match value.kind() {
+        .Null => "null",
+        .Bool => "boolean",
+        .Number => if value.as_f64() is .Some(number) { if number == number.trunc() { "integer" } else { "number" } } else { infinity_text(value) },
+        .Str => "string",
+        .Array => "array",
+        .Object => "object",
+    }
+}
+
+priv fn converted_text(value: view std.json.Value) -> Option<str> {
+    if value.is_null() { return Option.Some("null") }
+    if value.as_bool() is .Some(flag) { return Option.Some("$flag") }
+    if value.as_f64() is .Some(number) {
+        return Option.Some(pi_provider.script_number_text(number))
+    }
+    if value.is_number() { Option.Some(infinity_text(value)) } else { value.as_str() }
+}
+
+priv fn infinity_text(value: view std.json.Value) -> str { if value.encode().starts_with("-") { "-Infinity" } else { "Infinity" } }
+
+priv fn converted_flag(value: view std.json.Value) -> Option<bool> {
+    if value.as_bool() is .Some(flag) { return Option.Some(flag) }
+    if value.as_f64() is .Some(number) { return if number == 0.0 { Option.Some(false) } else if number == 1.0 { Option.Some(true) } else { Option.None } }
+    let text = std.text.lower(value.as_str() ?? "")
+    if text == "false" || text == "0" { Option.Some(false) } else if text == "true" || text == "1" { Option.Some(true) } else { Option.None }
+}
+
+priv fn converted_number(value: view std.json.Value) -> Option<f64> {
+    if value.as_bool() is .Some(flag) { return Option.Some(if flag { 1.0 } else { 0.0 }) }
+    if value.as_f64() is .Some(number) { return Option.Some(number) }
+    if value.is_null() { return Option.Some(0.0) }
+    let .Some(text) = value.as_str() else { return Option.None }
+    if script_number(text) is .Some(number) { return Option.Some(number) }
+    let word = std.text.lower(text)
+    if word == "false" { Option.Some(0.0) } else if word == "true" { Option.Some(1.0) } else { big_number(text) }
+}
+
+/// A finite number as JavaScript's `Number(text)` reads it.
+priv fn script_number(text: str) -> Option<f64> {
+    let digits = script_trimmed(text)
+    if digits.is_empty() { return Option.Some(0.0) }
+    let prefix = std.text.lower(digits[0..std.text.floor_char_boundary(digits, std.num.min(digits.len(), 2))])
+    let base: u8 = if prefix == "0x" { 16 } else if prefix == "0o" { 8 } else if prefix == "0b" { 2 } else { 10 }
+    if base != 10 {
+        let number = 0.0
+        for index in 2..digits.len() {
+            let digit = std.enc.hex_nibble(digits.byte(index)) ?? return Option.None
+            if digit >= base { return Option.None }
+            number = number * base.to_f64() + digit.to_f64()
+        }
+        return if digits.len() > 2 && number.is_finite() { Option.Some(number) } else { Option.None }
+    }
+    for index in 0..digits.len() {
+        let byte = digits.byte(index)
+        if !((byte >= '0' && byte <= '9') || byte == '.' || byte == '+' || byte == '-' || byte == 'e' || byte == 'E') { return Option.None }
+    }
+    let number = std.num.parse_f64(digits) catch { std.Malformed { .. } => return Option.None }
+    if number.is_finite() { Option.Some(number) } else { Option.None }
+}
+
+/// `text` without the white space at its ends, by JavaScript's rules.
+priv fn script_trimmed(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let char = text.scalar_at(at)
+        let next = at + std.text.scalar_len(text.byte(at))
+        if char != BYTE_ORDER_MARK && (char == NEXT_LINE || !std.text.is_whitespace(std.text.Char(char))) {
+            start = std.num.min(start, at)
+            end = next
+        }
+        at = next
+    }
+    if start < end { text[start..end].clone() } else { "" }
+}
+
+/// A number written as a JavaScript big integer, such as `12n`.
+priv fn big_number(text: str) -> Option<f64> {
+    if !text.ends_with("n") { return Option.None }
+    let digits = text[(if text.starts_with("-") { 1 } else { 0 })..text.len() - 1].clone()
+    if digits.is_empty() || (digits.len() > 1 && digits.byte(0) == '0') { return Option.None }
+    for index in 0..digits.len() {
+        if digits.byte(index) < '0' || digits.byte(index) > '9' { return Option.None }
+    }
+    let size = std.num.parse_u64(digits) catch { _ => return Option.None }
+    if size > pi_agent_search.NUMBER_MAX { return Option.None }
+    Option.Some(if text.starts_with("-") { -size.to_f64() } else { size.to_f64() })
+}
+
+/// Escapes raw control characters in strings and doubles a backslash that starts no escape, as pi does with JSON from
+/// a model, which often holds a regex such as `\d`.
+priv fn repaired_json(json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let is_in_text = false
+    let at: u64 = 0
+    while at < json.len() {
+        let byte = json.byte(at)
+        at += 1
+        if byte == '"' {
+            is_in_text = !is_in_text
+        } else if is_in_text && byte < FIRST_PRINTABLE {
+            std.json.push_escape_byte(mut out, byte)
+            continue
+        } else if is_in_text && byte == '\\' {
+            if at < json.len() && starts_escape(json, at) {
+                out.push_byte(byte)
+                byte = json.byte(at)
+                at += 1
+            } else {
+                out.push_byte(byte)
+            }
+        }
+        out.push_byte(byte)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn starts_escape(json: str, at: u64) -> bool {
+    if json.byte(at) != 'u' { return std.text.contains("\"\\/bfnrt", json[at..at + std.text.scalar_len(json.byte(at))]) }
+    if at + HEX_DIGITS >= json.len() { return false }
+    for index in at + 1..at + 1 + HEX_DIGITS {
+        let byte = json.byte(index)
+        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')) { return false }
+    }
+    true
+}
