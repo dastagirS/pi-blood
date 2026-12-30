@@ -12,6 +12,8 @@ const typingLimitMs = 50;
 const growthLimit = 64;
 const keptLimit = 10;
 const settleMs = 2500;
+const typingRestMs = 12;
+const guardMs = 450;
 const oversizedRounds = 6;
 const goneMs = 2000;
 const noticedMs = 50;
@@ -330,6 +332,7 @@ export const breaking = {
 		await t.session.command("stream");
 		await t.session.screen.shows("streaming-now", 10000);
 		t.check("opens", (await t.session.screen.shows("one adg", 5000)) ? "" : "it never came");
+		await sleep(guardMs);
 		t.session.screen.send("abc");
 		await t.event((entry) => entry.key === "c", 2000);
 		t.check("gets the keys", t.session.keys().join("") === "abc" ? "" : JSON.stringify(t.session.keys()));
@@ -346,12 +349,14 @@ export const breaking = {
 		await t.session.command("/compact");
 		t.check("the summary is asked for", (await t.session.screen.until(() => t.mock.requests.length > count, 5000)) ? "" : "no request");
 		t.check("opens", (await t.session.screen.shows("one adg", 6000)) ? "" : "it never came");
+		await sleep(guardMs);
 		await closes(t, "closes", "Q");
 		t.check("the summary is kept", (await t.session.screen.shows("Compacted", 10000)) ? "" : "it never came");
 	},
 	"at session start": { options: () => ({ files: { "panel/start.json": [{ id: "early", options: { width: 30 } }, { id: "strip", place: "aboveEditor", color: "96;16;16" }] } }), async run(t) {
 		t.check("window", (await t.session.screen.shows("early ", 8000)) ? "" : "it never came");
 		t.check("widget", (await t.session.screen.shows("strip ", 8000)) ? "" : "it never came");
+		await sleep(guardMs);
 		await closes(t, "closes", "Q");
 	} },
 	"typing while a window opens and closes": async (t) => {
@@ -404,6 +409,7 @@ export const breaking = {
 			await t.session.command("stream");
 			await screen.shows("streaming-now", 10000);
 			t.check(`${name}: the window opens`, (await screen.shows("one ", 5000)) ? "" : "it never came");
+			await sleep(guardMs);
 			screen.send(`Q${data}`);
 			t.check(`${name}: the window closes`, (await screen.until(() => !isOpen(t), 3000)) ? "" : "it stays");
 			await sleep(hangMs);
@@ -460,6 +466,36 @@ export const breaking = {
 			t.session.forget();
 		}
 	},
+	"typing goes on when a question opens by itself": async (t) => {
+		const { screen } = t.session;
+		for (const place of ["overlay", "editor"]) {
+			await t.session.panel([{ id: "own", place, asksToWrite: true, options: { width: 40 }, after: 1500 }], { waits: false });
+			await screen.settled();
+			const count = t.mock.requests.length;
+			await screen.press([...`${"still typing ".repeat(20)}\t\r`].map((data) => ({ data, rest: typingRestMs })));
+			t.check(`${place}: the question opens`, (await screen.shows("own ", 3000)) ? "" : "it never came");
+			t.check(`${place}: no key reaches it`, t.session.keys("own").length === 0 ? "" : `it got ${JSON.stringify(t.session.keys("own").join(""))}`);
+			t.check(`${place}: nothing is written or sent`, !existsSync(join(t.session.work, "written.log")) && t.mock.requests.length === count ? "" : "it was");
+			await sleep(hangMs);
+			screen.send("\x1b");
+			t.check(`${place}: Escape closes it`, (await screen.until(() => !isOpen(t), 3000)) ? "" : "it stays");
+			const chat = await sentAfter(t, ".");
+			t.check(`${place}: the text is in the chat`, chat === `${"still typing ".repeat(20)}.` ? "" : JSON.stringify(chat));
+			t.session.forget();
+		}
+	},
+	"typing goes on when the app asks by itself": { skipsPi: "pi never asks before a tool runs", options: () => ({ approves: false }), async run(t) {
+		const { screen } = t.session;
+		const count = t.mock.requests.length;
+		const ran = () => t.mock.requests.slice(count).some((request) => request.role === "tool");
+		await t.session.command("use slow bash");
+		await screen.press([..."yes yes ".repeat(50), "\r"].map((data) => ({ data, rest: typingRestMs })));
+		t.check("the question waits unanswered", (await screen.shows("Allow run_command?", 3000)) && !ran() ? "" : "typing answered it");
+		await sleep(hangMs);
+		screen.send("y");
+		t.check("it can be answered after a pause", (await screen.until(ran, 6000)) ? "" : "the command did not run");
+		await screen.shows("tool-finished", 5000);
+	} },
 	"stray keys never allow a write": async (t) => {
 		const { screen } = t.session;
 		const wrote = () => existsSync(join(t.session.work, "written.log"));
@@ -515,6 +551,7 @@ export const breaking = {
 			await screen.settled();
 			await t.session.command("use slow bash");
 			t.check(`${name}: the window opens`, (await screen.shows("one ", 5000)) ? "" : "it never came");
+			await sleep(guardMs);
 			screen.send(`Q${data}`);
 			t.check(`${name}: the question comes`, (await screen.shows("Allow run_command?", 6000)) ? "" : "it is missing");
 			await t.event((entry) => entry.disposed, 8000);
@@ -535,6 +572,7 @@ export const breaking = {
 		await t.session.panel(Array.from({ length: openMax }, (_, index) => ({ id: `many${index}`, options: { width: 20 }, after: 3000, ...(index === openMax - 1 && { fault: { do: "hang", at: "input" } }) })), { waits: false });
 		t.check("the windows open", (await screen.shows(`many${openMax - 1} `, 8000)) && screen.area(["601010"]) ? "" : "some are missing");
 		await screen.settled();
+		await sleep(guardMs);
 		screen.send("a");
 		await sleep(hangMs);
 		screen.send(interrupt);
@@ -646,6 +684,7 @@ export const breaking = {
 		await session.panel([{ id: "wide", options: { width: 60 }, color: "96;16;16" }], { name: "second" });
 		t.check("both are shown", (await session.screen.shows("slow adg", 5000)) && session.screen.area(["601010"]) ? "" : "one is missing");
 		await session.screen.settled();
+		await sleep(guardMs);
 		session.screen.send("a");
 		await t.event((entry) => entry.key === "a", 2000);
 		await closes(t, "the upper one closes", "Q");

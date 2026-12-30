@@ -5,6 +5,7 @@ const anchors = ["center", "top-left", "top-right", "bottom-left", "bottom-right
 const blue = "123456";
 const colors = { red: ["96;16;16", "601010"], green: ["16;80;16", "105010"], violet: ["80;16;96", "501060"] };
 const defaultLines = 4;
+const guardMs = 450;
 const plainRows = 11;
 const widgetRows = (rows) => Math.max(1, rows - 12);
 const link = (address, text) => `\x1b]8;;${address}\x1b\\${text}\x1b]8;;\x1b\\`;
@@ -196,6 +197,7 @@ export const looks = {
 		await screen.settled();
 		t.check("keys go to the chat meanwhile", t.session.keys().length === 0 ? "" : "the hidden window got the key");
 		t.check("back at 120 columns", (await isGone(120)) ? "the window did not come back" : "");
+		await sleep(guardMs);
 		await t.dismiss();
 	},
 	async "light theme"(t) {
@@ -247,6 +249,7 @@ export const looks = {
 		await t.event((entry) => entry.step === "focus", 6000);
 		await screen.settled();
 		t.compare("the first one brought to the front");
+		await sleep(guardMs);
 		screen.send("b");
 		await t.event((entry) => entry.key === "b", 1500);
 		t.check("it gets the keys", session.keys("low").join("") === "b" ? "" : `got by ${JSON.stringify(session.events().filter((entry) => entry.key === "b"))}`);
@@ -276,6 +279,7 @@ export const looks = {
 		t.check("opens", isShown ? "" : "it never came");
 		t.compare("cells");
 		t.check("the draft is hidden", screen.text().includes("a draft") ? "it is still shown" : "");
+		await sleep(guardMs);
 		screen.send("x");
 		screen.send("Q");
 		t.check("the draft comes back", (await screen.shows("a draft 漢字", 3000)) ? "" : "it is lost");
