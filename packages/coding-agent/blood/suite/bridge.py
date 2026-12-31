@@ -4,6 +4,8 @@ FRAME_END = b"\x1b[?2026l"
 CHUNK_BYTES = 1 << 16
 TICK_SECONDS = 0.02
 DRAIN_SECONDS = 0.3
+START_SECONDS = 10
+QUIET_SECONDS = 0.06
 TREE_ROUNDS_MAX = 64
 
 spec = json.loads(sys.argv[1])
@@ -161,14 +163,16 @@ def press(job):
 
 
 report({"pid": app_pid})
-report({"first": wait_for(spec["first"], begun, 60)})
+report({"first": wait_for(spec["first"], begun, START_SECONDS)})
 while status is None:
     pump(TICK_SECONDS)
     if jobs:
         press(jobs.pop(0))
 deadline = time.perf_counter() + DRAIN_SECONDS
-while time.perf_counter() < deadline or pending:
-    pump(TICK_SECONDS)
+quiet_since = time.perf_counter()
+while pending or time.perf_counter() < min(deadline, quiet_since + QUIET_SECONDS):
+    if pump(TICK_SECONDS):
+        quiet_since = time.perf_counter()
 is_restored = has_terminal and termios.tcgetattr(app_fd) == terminal_before
 report({"ended": os.waitstatus_to_exitcode(status), "restored": is_restored})
 while True:

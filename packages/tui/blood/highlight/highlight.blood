@@ -1,0 +1,410 @@
+namespace tui_highlight
+
+priv const MODE_WORDS: u64 = 12
+priv const RULE_WORDS: u64 = 2
+priv const RULE_END: u32 = 0x0FFF_FFFE
+priv const LANGUAGE_WORDS: u64 = 3
+priv const NAME_WORDS: u64 = 3
+priv const RELEVANCE_UNIT: u64 = 100
+priv const LAYERS_MAX: u64 = 32
+priv const STEPS_BASE: u64 = 5_000_000
+priv const STEPS_PER_BYTE: u64 = 200
+priv const ROUNDS_MAX: u64 = 100_000
+
+priv const SKIPS: u32 = 1
+priv const EXCLUDES_BEGIN: u32 = 2
+priv const RETURNS_BEGIN: u32 = 4
+priv const EXCLUDES_END: u32 = 8
+priv const RETURNS_END: u32 = 16
+priv const ENDS_WITH_PARENT: u32 = 32
+priv const ENDS_PARENT: u32 = 64
+priv const NOT_AFTER_DOT: u32 = 256
+priv const SUB_NAMED: u32 = 1
+priv const SUB_DETECTED: u32 = 2
+priv const CHECK_SAME_END: u32 = 1
+priv const CHECK_FIRST: u32 = 2
+priv const CHECK_TAG: u32 = 3
+priv const CHECK_SYMBOL: u32 = 4
+
+/// Code up to `end`, in bytes, that has one of `TONES`.
+@derive(Copy, Eq)
+pub struct ToneRun {
+    pub end: u64
+    pub tone: u8
+}
+
+@derive(Copy, Eq)
+priv struct Mode { place: u64 }
+
+@derive(Copy)
+priv struct Hit {
+    rule: u64
+    at: u64
+    end: u64
+    group: Option<Bounds>
+}
+
+/// The best guess so far for code whose language is not named.
+priv struct Guess {
+    list: u64
+    next: u64 = 0
+    relevance: u64 = 0
+    language: u32 = NONE
+    runs: Vec<ToneRun> = Vec.new<ToneRun>()
+}
+
+/// The open modes of a language inside this one, for the next piece of it.
+priv struct Paused {
+    language: u32
+    modes: Vec<Mode>
+}
+
+/// One language at work on a part of the code. Languages inside it stand above it.
+priv struct Layer {
+    language: u32
+    bounds: Bounds
+    modes: Vec<Mode> = Vec.new<Mode>()
+    /// The tone that each of the open modes gives to its text.
+    tones: Vec<u8> = Vec.new<u8>()
+    at: u64
+    held_from: u64
+    rule_from: u64 = 0
+    is_resumed: bool = false
+    begun_at: u64 = UNSET
+    rounds: u64 = 0
+    relevance: u64 = 0
+    stops_at_illegal: bool = false
+    is_done: bool = false
+    /// How the part that waits for a language inside this one looks and counts.
+    inner_tone: u8 = 0
+    inner_counts: bool = false
+    runs: Vec<ToneRun> = Vec.new<ToneRun>()
+    paused: Vec<Paused> = Vec.new<Paused>()
+    guess: Option<Guess> = Option.None
+}
+
+priv struct Painter {
+    code: str
+    machine: Machine
+    /// What the first group of a begin matched, for modes that end the same way.
+    begins: Vec<(Mode, Bounds)> = Vec.new<(Mode, Bounds)>()
+}
+
+priv fn Mode.numbered(index: u32) -> Mode { Mode { place: MODES_AT + index.to_u64() * MODE_WORDS } }
+priv fn Mode.word(mode: Mode, index: u64) -> u32 { word_at(mode.place + index) }
+priv fn Mode.tone(mode: Mode) -> u8 { mode.word(0).to_u8() }
+priv fn Mode.has(mode: Mode, flag: u32) -> bool { mode.word(1) & flag != 0 }
+priv fn Mode.check(mode: Mode) -> u32 { (mode.word(1) >> 12) & 15 }
+priv fn Mode.sub(mode: Mode) -> u32 { mode.word(1) >> 16 }
+priv fn Mode.relevance(mode: Mode) -> u64 { mode.word(2).to_u64() }
+priv fn Mode.rule(mode: Mode, index: u64) -> u32 { word_at(mode.word(6).to_u64() + index * RULE_WORDS) }
+priv fn Mode.rule_pattern(mode: Mode, index: u64) -> u64 { word_at(mode.word(6).to_u64() + index * RULE_WORDS + 1).to_u64() }
+
+priv fn root_mode(language: u32) -> Mode { Mode.numbered(word_at(LANGUAGES_AT + language.to_u64() * LANGUAGE_WORDS)) }
+
+/// The place of a word in a sorted table: its tone and its number.
+priv fn find_word(table: u64, word: [u8]) -> Option<(u8, u32)> {
+    let texts: [u8] = TEXTS
+    let low: u64 = 0
+    let high = word_at(table).to_u64()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let entry = table + 1 + middle * NAME_WORDS
+        let start = word_at(entry).to_u64()
+        let known: [u8] = texts[start..start + (word_at(entry + 1) & 0xFFFF).to_u64()]
+        match std.bytes.cmp(known, word) {
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+            .Equal => return Option.Some(((word_at(entry + 1) >> 16).to_u8(), word_at(entry + 2))),
+        }
+    }
+    Option.None
+}
+
+/// The number of a language by its name or another name of it.
+pub fn find_language(name: str) -> Option<u32> {
+    let (_, language) = find_word(NAMES_AT, std.text.lower(name))?
+    Option.Some(language)
+}
+
+priv fn Layer.paint(mut layer: Layer, end: u64, tone: u8) {
+    let count = layer.runs.len()
+    if end <= (if count > 0 { layer.runs[count - 1].end } else { layer.bounds.start }) { return }
+    if count > 0 && layer.runs[count - 1].tone == tone { layer.runs[count - 1].end = end } else { layer.runs.push(ToneRun { end, tone }) }
+}
+
+priv fn Layer.top(layer: view Layer) -> Mode { layer.modes[layer.modes.len() - 1] }
+
+priv fn Layer.tone(layer: view Layer) -> u8 { layer.tones[layer.tones.len() - 1] }
+
+priv fn Layer.open_mode(mut layer: Layer, mode: Mode) {
+    let outer = if layer.tones.is_empty() { 0u8 } else { layer.tone() }
+    layer.tones.push(if mode.tone() == 0 { outer } else { mode.tone() })
+    layer.modes.push(mode)
+}
+
+priv fn Layer.new(language: u32, bounds: Bounds, modes: Vec<Mode> = []) -> Layer {
+    let layer = Layer { language, bounds, at: bounds.start, held_from: bounds.start }
+    if modes.is_empty() { layer.open_mode(root_mode(language)) }
+    for mode in modes { layer.open_mode(mode) }
+    layer
+}
+
+priv fn next_scalar(code: [u8], at: u64) -> u64 { at + scalar_at(code, at).1 }
+
+/// The first rule that matches at or after `from`, leaving out the rules before `rule_from`.
+priv fn Painter.search(mut painter: Painter, mode: Mode, bounds: Bounds, rule_from: u64, from: u64) -> Option<Hit> {
+    let code: [u8] = painter.code
+    let count = mode.word(7).to_u64()
+    let union = mode.word(9)
+    let at = from
+    while at <= bounds.end && rule_from < count && painter.machine.steps_left > 0 {
+        if may_start(union, true, code, bounds, at) {
+            for rule in rule_from..count {
+                let pattern = mode.rule_pattern(rule)
+                if match_at(mut painter.machine, pattern, code, bounds, at) is .Some(end) {
+                    return Option.Some(Hit { rule, at, end, group: first_group(painter.machine, pattern) })
+                }
+            }
+        }
+        if at == bounds.end { break }
+        at = next_scalar(code, at)
+    }
+    Option.None
+}
+
+priv fn Painter.next_hit(mut painter: Painter, mut layer: Layer) -> Option<Hit> {
+    let mode = layer.top()
+    let hit = painter.search(mode, layer.bounds, layer.rule_from, layer.at)
+    let passed = layer.rule_from
+    if passed > 0 {
+        let is_here = hit is .Some(found) && found.at == layer.at
+        if is_here { passed = 0 } else {
+            hit = if layer.at < layer.bounds.end { painter.search(mode, layer.bounds, 0, next_scalar(painter.code, layer.at)) } else { Option.None }
+        }
+    }
+    if hit is .Some(found) {
+        layer.rule_from = passed + found.rule + 1
+        if layer.rule_from == mode.word(8).to_u64() { layer.rule_from = 0 }
+    }
+    hit
+}
+
+/// Colours the words of the text held so far.
+priv fn Painter.paint_words(mut painter: Painter, mut layer: Layer, upto: u64) {
+    let mode = layer.top()
+    let tone = layer.tone()
+    let table = mode.word(4)
+    let bounds = Bounds { start: layer.held_from, end: upto }
+    if table != NONE {
+        let pattern = mode.word(5).to_u64()
+        let ignores_case = word_at(LANGUAGES_AT + layer.language.to_u64() * LANGUAGE_WORDS + 1) == 1
+        let at = bounds.start
+        while at < bounds.end && painter.machine.steps_left > 0 {
+            let end = match_at(mut painter.machine, pattern, painter.code, bounds, at) ?? at
+            if end == at {
+                at = next_scalar(painter.code, at)
+                continue
+            }
+            let word = painter.code[at..end]
+            let found = if ignores_case { find_word(table.to_u64(), std.text.lower(word)) } else { find_word(table.to_u64(), word) }
+            if found is .Some(known) {
+                layer.relevance += known.1.to_u64()
+                if known.0 != 0 {
+                    layer.paint(at, tone)
+                    layer.paint(end, known.0)
+                }
+            }
+            at = end
+        }
+    }
+    layer.paint(upto, tone)
+}
+
+/// Colours the text held so far. Returns the language that has to do it, if there is one.
+priv fn Painter.release(mut painter: Painter, mut layer: Layer, upto: u64) -> Option<Layer> {
+    if layer.held_from >= upto { return Option.None }
+    let mode = layer.top()
+    let bounds = Bounds { start: layer.held_from, end: upto }
+    layer.inner_tone = layer.tone()
+    layer.inner_counts = mode.relevance() > 0
+    if mode.sub() == SUB_NAMED {
+        let language = mode.word(11)
+        layer.held_from = upto
+        for paused in layer.paused {
+            if paused.language == language { return Option.Some(Layer.new(language, bounds, paused.modes)) }
+        }
+        return Option.Some(Layer.new(language, bounds))
+    }
+    if mode.sub() == SUB_DETECTED {
+        let list = mode.word(11).to_u64()
+        layer.held_from = upto
+        if word_at(list) == 0 {
+            layer.paint(upto, layer.tone())
+            return Option.None
+        }
+        layer.guess = Option.Some(Guess { list, next: 1 })
+        let inner = Layer.new(word_at(list + 1), bounds)
+        inner.stops_at_illegal = true
+        return Option.Some(inner)
+    }
+    painter.paint_words(mut layer, upto)
+    layer.held_from = upto
+    Option.None
+}
+
+priv fn Painter.is_refused(painter: view Painter, layer: view Layer, mode: Mode, hit: Hit) -> bool {
+    let code: [u8] = painter.code
+    if mode.has(NOT_AFTER_DOT) && hit.at > layer.bounds.start && code[hit.at - 1] == '.' { return true }
+    match mode.check() {
+        CHECK_FIRST => hit.at != layer.bounds.start,
+        CHECK_SYMBOL => find_word(SYMBOLS_AT, code[hit.at..hit.end]).is_none(),
+        CHECK_TAG => {
+            if hit.end >= layer.bounds.end { return false }
+            if code[hit.end] == '<' { return true }
+            code[hit.end] == '>' && !painter.code[hit.end..layer.bounds.end].contains("</${painter.code[hit.at + 1..hit.end]}")
+        },
+        _ => false,
+    }
+}
+
+priv fn Painter.begin_mode(mut painter: Painter, mut layer: Layer, mode: Mode, hit: Hit) -> Option<Layer> {
+    if painter.is_refused(layer, mode, hit) {
+        layer.at = hit.at
+        if layer.rule_from == 0 { layer.at = if hit.at < layer.bounds.end { next_scalar(painter.code, hit.at) } else { hit.at } } else { layer.is_resumed = true }
+        return Option.None
+    }
+    if mode.check() == CHECK_SAME_END {
+        painter.begins.retain { known => known.0 != mode }
+        if hit.group is .Some(group) { painter.begins.push((mode, group)) }
+    }
+    let inner: Option<Layer> = if mode.has(SKIPS) { Option.None } else { painter.release(mut layer, if mode.has(EXCLUDES_BEGIN) { hit.end } else { hit.at }) }
+    layer.open_mode(mode)
+    layer.at = if mode.has(RETURNS_BEGIN) { hit.at } else { hit.end }
+    move inner
+}
+
+priv fn Painter.fits_begin(painter: view Painter, mode: Mode, group: Option<Bounds>) -> bool {
+    let known: Option<Bounds> = Option.None
+    for begin in painter.begins { if begin.0 == mode { known = Option.Some(begin.1) } }
+    let .Some(first) = known else { return group.is_none() }
+    let .Some(second) = group else { return false }
+    painter.code[first.start..first.end] == painter.code[second.start..second.end]
+}
+
+/// The mode that the match ends, counted from the outermost one.
+priv fn Painter.ended_mode(mut painter: Painter, layer: view Layer, hit: Hit) -> Option<u64> {
+    let place = layer.modes.len()
+    let rest = Bounds { start: hit.at, end: layer.bounds.end }
+    while place > 1 {
+        place -= 1
+        let mode = layer.modes[place]
+        let pattern = mode.word(3)
+        let is_end = pattern != NONE && match_at(mut painter.machine, pattern.to_u64(), painter.code, rest, hit.at).is_some()
+        if is_end && (mode.check() != CHECK_SAME_END || painter.fits_begin(mode, hit.group)) {
+            while layer.modes[place].has(ENDS_PARENT) && place > 0 { place -= 1 }
+            return Option.Some(place)
+        }
+        if !mode.has(ENDS_WITH_PARENT) { return Option.None }
+    }
+    Option.None
+}
+
+/// Closes the modes that wait for their text to be coloured first.
+priv fn Layer.close_modes(mut layer: Layer, ended: u64) {
+    let starts = layer.modes[ended].word(10)
+    while layer.modes.len() > ended && layer.modes.try_pop() is .Some(mode) {
+        if !mode.has(SKIPS) && mode.sub() == 0 { layer.relevance += mode.relevance() }
+    }
+    layer.tones.truncate(ended)
+    if starts != NONE { layer.open_mode(Mode.numbered(starts)) }
+}
+
+/// Takes one step of a language. Returns the language that has to colour a part first, if there is one.
+priv fn Painter.step(mut painter: Painter, mut layer: Layer) -> Option<Layer> {
+    layer.rounds += 1
+    if layer.is_resumed { layer.is_resumed = false } else { layer.rule_from = 0 }
+    let .Some(hit) = painter.next_hit(mut layer) else {
+        layer.is_done = true
+        return painter.release(mut layer, layer.bounds.end)
+    }
+    let top = layer.top()
+    let rule = top.rule(hit.rule)
+    let is_empty = hit.end == hit.at
+    if rule == RULE_END && layer.begun_at == hit.at && is_empty {
+        layer.at = if hit.at < layer.bounds.end { next_scalar(painter.code, hit.at) } else { hit.at + 1 }
+        return Option.None
+    }
+    layer.begun_at = if rule < RULE_END { hit.at } else { UNSET }
+    if rule < RULE_END { return painter.begin_mode(mut layer, Mode.numbered(rule), hit) }
+    if rule == NONE && layer.stops_at_illegal {
+        layer.relevance = 0
+        layer.is_done = true
+        return Option.None
+    }
+    if rule == RULE_END && painter.ended_mode(layer, hit) is .Some(ended) {
+        let inner: Option<Layer> = if top.has(SKIPS) { Option.None } else { painter.release(mut layer, if top.has(RETURNS_END | EXCLUDES_END) { hit.at } else { hit.end }) }
+        layer.at = if top.has(RETURNS_END) { hit.at } else { hit.end }
+        layer.close_modes(ended)
+        return move inner
+    }
+    layer.at = if is_empty { if hit.at < layer.bounds.end { next_scalar(painter.code, hit.at) } else { hit.at + 1 } } else { hit.end }
+    Option.None
+}
+
+/// Takes over what a language inside this one has coloured. Returns the next one to try.
+priv fn Layer.take_inner(mut layer: Layer, inner: view Layer) -> Option<Layer> {
+    let tone = layer.inner_tone
+    let relevance = inner.relevance / RELEVANCE_UNIT * RELEVANCE_UNIT
+    let runs = inner.runs.clone()
+    if std.mem.take(mut layer.guess) is .Some(known) {
+        let guess = known
+        let is_better = relevance > guess.relevance || (relevance == guess.relevance && guess.language != NONE && word_at(LANGUAGES_AT + guess.language.to_u64() * LANGUAGE_WORDS + 2) == inner.language)
+        if is_better {
+            guess.relevance = relevance
+            guess.language = inner.language
+            guess.runs = runs
+        }
+        if guess.next < word_at(guess.list).to_u64() {
+            guess.next += 1
+            let next = Layer.new(word_at(guess.list + guess.next), inner.bounds)
+            next.stops_at_illegal = true
+            layer.guess = Option.Some(guess)
+            return Option.Some(next)
+        }
+        for run in guess.runs { layer.paint(run.end, if run.tone == 0 { tone } else { run.tone }) }
+        layer.paint(inner.bounds.end, tone)
+        if layer.inner_counts { layer.relevance += guess.relevance }
+        return Option.None
+    }
+    for run in runs { layer.paint(run.end, if run.tone == 0 { tone } else { run.tone }) }
+    layer.paint(inner.bounds.end, tone)
+    if layer.inner_counts { layer.relevance += relevance }
+    let place = layer.paused.find_index({ paused => paused.language == inner.language }) ?? layer.paused.len()
+    if place == layer.paused.len() { layer.paused.push(Paused { language: inner.language, modes: [] }) }
+    layer.paused[place].modes = inner.modes.clone()
+    Option.None
+}
+
+/// Colours code of a language found with `find_language`. Returns nothing when the code takes too long.
+pub fn highlight(code: str, language: u32) -> Option<Vec<ToneRun>> {
+    let painter = Painter { code: code.clone(), machine: Machine { steps_left: STEPS_BASE + code.len() * STEPS_PER_BYTE } }
+    let layers: Vec<Layer> = [Layer.new(language, Bounds { start: 0, end: code.len() })]
+    while painter.machine.steps_left > 0 {
+        let last = layers.len() - 1
+        let next: Option<Layer> = Option.None
+        if layers[last].is_done {
+            let .Some(done) = layers.try_pop() else { return Option.None }
+            if last == 0 { return Option.Some(done.runs) }
+            next = layers[last - 1].take_inner(done)
+        } else {
+            next = painter.step(mut layers[last])
+            if layers[last].rounds > ROUNDS_MAX && layers[last].rounds > (layers[last].at - layers[last].bounds.start) * 3 { return Option.None }
+        }
+        if move next is .Some(inner) {
+            if layers.len() >= LAYERS_MAX { return Option.None }
+            layers.push(inner)
+        }
+    }
+    Option.None
+}

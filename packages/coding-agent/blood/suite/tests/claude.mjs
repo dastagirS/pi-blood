@@ -24,7 +24,7 @@ function claude(run, files = {}) {
 		await run(t, { log, reaches: (event, count) => t.session.screen.until(() => log(event).length >= count, limitMs) });
 		if (t.session.isAlive) await t.session.quit();
 		const pids = () => entries().map((entry) => entry.pid).filter(isRunning);
-		await t.session.screen.until(() => pids().length === 0, limitMs);
+		await t.session.screen.until(() => pids().length === 0, limitMs, { outlivesApp: true });
 		t.check("no process is left", pids().join(" "));
 	} };
 }

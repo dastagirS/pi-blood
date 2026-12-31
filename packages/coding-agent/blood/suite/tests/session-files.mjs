@@ -9,7 +9,7 @@ const fakeClaude = join(import.meta.dirname, "../../claude_cli/test/fake-claude.
 const preamble = "You are a coding assistant running inside pi";
 const oldText = "OLD PROMPT TEXT";
 const defaultTools = "bash edit read write";
-const limitMs = 15000;
+const limitMs = 8000;
 const longPromptBytes = 50_000;
 const sections = (text) => ({ preamble: text, extra: `<extra>\n${text}\n</extra>` });
 const isPrompt = (message) => message.role === "system" || message.role === "developer";

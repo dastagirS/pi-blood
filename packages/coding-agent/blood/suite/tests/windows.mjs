@@ -88,10 +88,10 @@ const wide = [
 ];
 
 const extensions = { panel: "panel" };
-export const defaults = { limit: 300, options: { extensions } };
+export const defaults = { limit: 45, options: { extensions } };
 
 export const tests = {
-	...Object.fromEntries(sizes.map(([cols, rows]) => [`positions ${cols}x${rows}`, { options: { extensions, cols, rows }, limit: 300, run: checkPositions }])),
+	...Object.fromEntries(sizes.map(([cols, rows]) => [`positions ${cols}x${rows}`, { options: { extensions, cols, rows }, limit: 45, run: checkPositions }])),
 	async "options as a function"(t) {
 		t.base();
 		await t.window([{ id: "one", options: { width: 20, anchor: "top-right" }, optionsAsFunction: true, quiet: true }]);
@@ -107,8 +107,7 @@ export const tests = {
 			const wanted = [...heights.values()].reduce((sum, count) => sum + count, 0);
 			if (wanted <= widgetRows(rows)) { if (await t.window(specs, name)) t.compare(name); return; }
 			await session.panel(specs, { waits: false });
-			await sleep(600);
-			await session.screen.settled();
+			await session.drawn();
 			t.compare(name);
 			t.check(`${name}: the editor stays`, session.screen.lines().filter((line) => line.startsWith("────")).length >= 2 ? "" : "it is gone");
 		};
@@ -143,8 +142,7 @@ export const tests = {
 		t.base();
 		for (const [name, place] of [["above", "aboveEditor"], ["below", "belowEditor"], ["above again", "aboveEditor"]]) {
 			await t.session.panel([{ id: "tall", place, count, quiet: true }]);
-			await sleep(500);
-			await screen.settled();
+			await t.session.drawn();
 			const shown = screen.area([blue])?.height ?? 0;
 			t.check(`${name}: height`, shown === count ? "" : `${shown} rows instead of ${count}`, `${shown} rows`);
 			t.compare(`${name}: cells`);
@@ -213,8 +211,9 @@ export const tests = {
 		await t.dismiss();
 	},
 	"theme changed while open": { since: "the app refused this before windows", async run(t) {
-		await t.window([{ id: "one", options: { width: 30 }, steps: [{ after: 1500, do: "theme" }] }]);
+		await t.window([{ id: "one", options: { width: 30 }, steps: [{ after: "theme", do: "theme" }] }]);
 		const before = t.colorsIn(blue);
+		t.session.release("theme");
 		const step = await t.event((entry) => entry.step === "theme" || entry.failed, 6000);
 		const isRefused = t.app === "blood" && step?.themed?.success === false;
 		if (isRefused) t.known("the extension can change the theme", "refused in this app");
@@ -242,17 +241,20 @@ export const tests = {
 		const spec = (id, color, offset, more) => ({ id, color: colors[color][0], count: 6, options: { width: 30, offsetX: offset, offsetY: offset / 2 }, ...more });
 		const visible = (color) => screen.area([colors[color][1]]);
 		t.base();
-		await t.window([spec("low", "red", 0, { steps: [{ after: 5000, do: "focus" }] }), spec("middle", "green", 4, { steps: [{ after: 2500, do: "hide" }, { after: 1200, do: "show" }] }), spec("high", "violet", 8)]);
+		await t.window([spec("low", "red", 0, { steps: [{ after: "focus", do: "focus" }] }), spec("middle", "green", 4, { steps: [{ after: "hide", do: "hide" }, { after: "show", do: "show" }] }), spec("high", "violet", 8)]);
 		t.compare("three windows");
 		screen.send("a");
 		await t.event((entry) => entry.key === "a", 1500);
 		t.check("the last one gets the keys", session.keys("high").join("") === "a" ? "" : `got by ${JSON.stringify(session.events().filter((entry) => entry.key))}`);
+		session.release("hide");
 		await t.event((entry) => entry.step === "hide", 6000);
 		await screen.settled();
 		t.check("setHidden hides one", visible("green") ? "it is still shown" : "");
+		session.release("show");
 		await t.event((entry) => entry.step === "show", 6000);
 		await screen.settled();
 		t.check("and shows it again", visible("green") ? "" : "it did not come back");
+		session.release("focus");
 		await t.event((entry) => entry.step === "focus", 6000);
 		await screen.settled();
 		t.compare("the first one brought to the front");
@@ -278,9 +280,11 @@ export const tests = {
 		const { session } = t;
 		const { screen } = session;
 		t.base();
-		await session.panel([{ id: "inline", place: "editor", after: 1500 }], { waits: false });
+		await session.panel([{ id: "inline", place: "editor", after: "inline" }], { waits: false });
 		await screen.settled();
 		screen.send("a draft 漢字");
+		await screen.settled();
+		session.release("inline");
 		const isShown = await screen.shows("inline ", 6000);
 		await screen.settled();
 		t.check("opens", isShown ? "" : "it never came");

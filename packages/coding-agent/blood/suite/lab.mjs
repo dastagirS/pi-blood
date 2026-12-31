@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { startMock } from "./mock.mjs";
 import { Screen, sleep } from "./screen.mjs";
@@ -8,10 +9,13 @@ const megabyte = 1024 * 1024;
 const footprintTool = "/usr/bin/footprint";
 const folderLength = 110;
 const padding = "-qzjvk";
-const runLimitMs = 60_000;
+const runLimitMs = 10_000;
 const treeRounds = 32;
 const readyMs = 5000;
 const leaveMs = 300;
+const quietMs = { blood: 150, pi: 350 };
+const shownPart = 16;
+const shownMs = 1500;
 const pathPartMin = 8;
 const spinner = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/gu;
 const changing = /[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}|\d+\/\d+\/\d{4}, \d+:\d\d:\d\d [AP]M|\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z|Took \d+\.\ds|Elapsed \d+\.\ds|pi-bash-[0-9a-f]{16}/g;
@@ -81,14 +85,14 @@ export class Place {
 		}
 		return out;
 	}
-	remove() { rmSync(this.home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+	remove() { return rm(this.home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
 }
 
 export class Session {
 	constructor({ place, program, command, modules, cols, rows, mock }) {
 		Object.assign(this, { place, app: program, mock, home: place.home, work: place.work, agent: place.agent });
 		this.tokens = 0;
-		this.screen = new Screen(modules, { command: withoutNetwork(command), cwd: place.work, env: place.env, root: place.home, cols, rows });
+		this.screen = new Screen(modules, { quietMs: quietMs[program], findProblem: () => mock?.requests.failure, command: withoutNetwork(command), cwd: place.work, env: place.env, root: place.home, cols, rows });
 	}
 
 	async start() {
@@ -110,14 +114,31 @@ export class Session {
 
 	async command(text) {
 		this.screen.send(text);
-		await this.screen.settled(1500);
+		await this.screen.shows(text.split("\n").at(-1).slice(-shownPart), shownMs);
+		await this.screen.settled(shownMs);
 		this.screen.send("\r");
+	}
+
+	/** Lets an extension go on that waits for this signal. */
+	release(name) { writeFileSync(join(this.work, `signal-${name}`), ""); }
+
+	drawnCount() {
+		const file = join(this.work, "drawn.log");
+		return existsSync(file) ? readFileSync(file, "utf8").split("\n").length - 1 : 0;
+	}
+
+	/** Waits until everything that `panel` asked for last was drawn. */
+	async drawn(limit = 5000) {
+		const isDrawn = await this.screen.until(() => this.drawnCount() >= this.drawnWanted, limit);
+		await this.screen.settled();
+		return isDrawn;
 	}
 
 	prepare(specs, name = "panel") { writeFileSync(join(this.work, `case-${name}.json`), JSON.stringify(specs)); }
 
 	async panel(specs, { name = "panel", waits = true } = {}) {
 		this.prepare(specs, name);
+		this.drawnWanted = this.drawnCount() + specs.length;
 		await this.command(`/open-${name}`);
 		if (!waits) return true;
 		const isShown = await this.screen.shows(`${specs.at(-1).id} `, 10000);
@@ -130,7 +151,7 @@ export class Session {
 		this.tokens += 1;
 		const token = `token${this.tokens}x`;
 		this.screen.send(`say ${token}`);
-		await sleep(250);
+		await this.screen.shows(`say ${token}`, limit);
 		this.screen.send("\r");
 		if (await this.screen.shows(`heard ${token}`, limit)) return "";
 		return this.isAlive ? `no answer within ${limit / 1000} s` : "the app ended";
@@ -165,7 +186,7 @@ export class Session {
 
 	async exited(limit = 6000) {
 		const hasEnded = await this.screen.until(() => !this.isAlive, limit);
-		await this.screen.until(() => this.rowsOfTree().length === 0, 3000);
+		await this.screen.until(() => this.rowsOfTree().length === 0, 3000, { outlivesApp: true });
 		await this.screen.settled();
 		return { hasEnded, code: this.screen.ended?.ended, leftovers: this.screen.leftovers(), processes: this.rowsOfTree().map((row) => row.command.slice(0, 80)) };
 	}
@@ -205,7 +226,8 @@ function runs(line) {
 
 export async function runProgram({ place, command, args, input, limitMs = runLimitMs, talk, signalWhen, leavesWhen, signal = "SIGTERM" }) {
 	const [first, ...rest] = withoutNetwork([...command, ...args]);
-	const child = spawn(first, rest, { cwd: place.work, env: place.env, stdio: ["pipe", "pipe", "pipe"] });
+	const child = spawn(first, rest, { cwd: place.work, env: place.env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+	let isLate = false;
 	let [out, err] = ["", ""];
 	child.stdout.setEncoding("utf8");
 	if (!leavesWhen) child.stdout.on("data", (data) => { out += data; });
@@ -213,7 +235,7 @@ export async function runProgram({ place, command, args, input, limitMs = runLim
 	child.stdin.on("error", () => {});
 	const ended = new Promise((done, fail) => { child.once("error", fail); child.once("close", (code, by) => done({ code, signal: by })); });
 	const begun = performance.now();
-	const timer = setTimeout(() => child.kill("SIGKILL"), limitMs);
+	const timer = setTimeout(() => { isLate = true; endGroup(child); }, limitMs);
 	const until = async (accept) => { while (!accept(out) && child.exitCode === null && performance.now() - begun < limitMs) await sleep(10); };
 	const say = (record) => child.stdin.write(typeof record === "string" ? record : `${JSON.stringify(record)}\n`);
 	try {
@@ -221,9 +243,20 @@ export async function runProgram({ place, command, args, input, limitMs = runLim
 		child.stdin.end(input);
 		if (signalWhen) { await until(signalWhen); child.kill(signal); }
 		if (leavesWhen) { await until(leavesWhen); await sleep(leaveMs); child.stdout.destroy(); }
-		return { ...(await ended), out: place.plain(out), err: place.plain(err), ms: performance.now() - begun };
+		const how = await ended;
+		if (isLate) throw new Error(`"${args.join(" ").slice(0, 100)}" did not end within ${limitMs / 1000} s: ${place.plain(`${err}${out}`).trim().slice(-400)}`);
+		return { ...how, out: place.plain(out), err: place.plain(err), ms: performance.now() - begun };
 	} finally {
 		clearTimeout(timer);
+		if (child.exitCode === null && child.signalCode === null) endGroup(child);
+	}
+}
+
+function endGroup(child) {
+	try {
+		process.kill(-child.pid, "SIGKILL");
+	} catch (cause) {
+		if (cause.code !== "ESRCH") throw cause;
 	}
 }
 

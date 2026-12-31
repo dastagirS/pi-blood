@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSyn
 import { join } from "node:path";
 import { sleep } from "../screen.mjs";
 
-const limitMs = 20000;
+const limitMs = 8000;
 const keyPauseMs = 400;
 
 const folderOf = (cwd) => `--${cwd.replace(/^\//, "").replace(/[/:]/g, "-")}--`;

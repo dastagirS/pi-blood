@@ -42,6 +42,8 @@ export const tests = {
 	trust: script(command("/trust")),
 	name: script([say("hi there"), say("/name My session")]),
 	hotkeys: script([say("/hotkeys")]),
+	"code in many languages": script([say("code please")], { rows: 80 }),
+	"code in the light theme": script([say("code please")], { rows: 80, theme: "light" }),
 	reload: script([say("hi there"), say("/name"), say(tool("bash", { command: "echo a; echo b" })), say("/reload"), say("second question")]),
 	messages: script([say("/copy"), say("/name"), say("/import"), say("/compact"), say("/clone"), say("/reload")]),
 	session: script([say("hi there"), say("/session")]),

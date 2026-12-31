@@ -13,7 +13,8 @@ const toneFirst = 0x1f3fb;
 const toneLast = 0x1f3ff;
 const states = { plain: 0, joiner: 1, flag: 2 };
 const pollMs = 5;
-const quietMs = 150;
+const countedMs = 20;
+const lastOutputMs = 500;
 
 function paletteColor(index) {
 	if (index < 16) return basic[index];
@@ -47,7 +48,9 @@ const widths = {
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 export class Screen {
-	constructor(modules, { command, cwd, env, root, cols, rows }) {
+	constructor(modules, { command, cwd, env, root, cols, rows, quietMs, findProblem }) {
+		this.quietMs = quietMs;
+		this.findProblem = findProblem;
 		const { Terminal } = createRequire(join(modules, "package.json"))("@xterm/headless");
 		this.cols = cols;
 		this.rows = rows;
@@ -80,12 +83,12 @@ export class Screen {
 			this.terminal.write(data, () => this.bridge.stdout.resume());
 		});
 		this.first = new Promise((done) => { this.setFirst = done; });
-		this.gone.then(() => { this.setFirst(null); for (const done of this.waiting.values()) done([]); });
+		this.gone.then(() => { this.endedAt ??= performance.now(); this.ended ??= { ended: null, restored: false }; this.setFirst(null); for (const done of this.waiting.values()) done([]); });
 		createInterface({ input: this.bridge.stdio[3] }).on("line", (line) => {
 			const event = JSON.parse(line);
 			if (event.pid) this.pid = event.pid;
 			if ("first" in event) this.setFirst(event.first);
-			if ("ended" in event) this.ended = event;
+			if ("ended" in event) { this.ended = event; this.endedAt = performance.now(); }
 			if (event.id) { this.waiting.get(event.id)?.(event.times); this.waiting.delete(event.id); }
 		});
 	}
@@ -117,10 +120,14 @@ export class Screen {
 
 	text() { return this.lines().join("\n"); }
 
-	async until(test, limit = 10000) {
+	/** Waits until `test` holds. Gives up at the limit, when the mock server broke, or soon after the app ended: it cannot come true then. */
+	async until(test, limit = 10000, { outlivesApp = false } = {}) {
 		const end = performance.now() + limit;
 		while (performance.now() < end) {
 			if (test()) return true;
+			const problem = this.findProblem?.();
+			if (problem) throw problem;
+			if (!outlivesApp && this.endedAt && performance.now() - this.endedAt > lastOutputMs) return test();
 			await sleep(pollMs);
 		}
 		return test();
@@ -128,10 +135,15 @@ export class Screen {
 
 	shows(wanted, limit) { return this.until(() => this.text().includes(wanted), limit); }
 
+	/** Waits until nothing was drawn for a while. Time in which the runner itself was busy counts only a little. */
 	async settled(limit = 4000) {
-		const begun = performance.now();
-		this.changedAt = begun;
-		await this.until(() => performance.now() - this.changedAt >= quietMs, limit);
+		let [quiet, seenAt, lookedAt] = [0, this.changedAt, performance.now()];
+		await this.until(() => {
+			const now = performance.now();
+			quiet = this.changedAt === seenAt ? quiet + Math.min(now - lookedAt, countedMs) : 0;
+			[seenAt, lookedAt] = [this.changedAt, now];
+			return quiet >= this.quietMs;
+		}, limit);
 	}
 
 	cells() {

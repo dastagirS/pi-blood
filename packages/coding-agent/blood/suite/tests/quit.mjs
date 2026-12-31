@@ -65,7 +65,7 @@ async function leave(session, way) {
 const isQuick = (t, ms) => t.check("it ends at once", ms < quickMs ? "" : `${ms.toFixed(0)} ms`, `${ms.toFixed(0)} ms`);
 
 async function noneLeft(t, session, pids) {
-	await session.screen.until(() => !pids().some(isRunning), helperLimitMs);
+	await session.screen.until(() => !pids().some(isRunning), helperLimitMs, { outlivesApp: true });
 	t.check("no local server is left", pids().length === 2 && !pids().some(isRunning) ? "" : `${pids().filter(isRunning).length} of ${pids().length}`);
 }
 
@@ -84,7 +84,7 @@ export const tests = {
 				const { session } = await open(t, Object.fromEntries(Array.from({ length: webCount }, (_, index) => [`web${index}`, { url: web.url }])));
 				const opened = web.sessions.size;
 				isQuick(t, await leave(session, way));
-				await session.screen.until(() => web.sessions.size === 0, helperLimitMs);
+				await session.screen.until(() => web.sessions.size === 0, helperLimitMs, { outlivesApp: true });
 				t.check("all of them are closed", opened === webCount && web.sessions.size === 0 ? "" : `${web.sessions.size} of ${opened} left`);
 			} finally { web.close(); }
 		}],

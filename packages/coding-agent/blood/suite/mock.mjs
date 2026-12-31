@@ -1,10 +1,12 @@
 import { createServer } from "node:http";
+import { replies } from "./code-samples.mjs";
 import { sleep } from "./screen.mjs";
 
 const wordPauseMs = 15;
 const replyWords = 8000;
-const summaryMs = 4000;
-const slowToolMs = 2500;
+const summaryMs = 1000;
+const slowToolMs = 300;
+const heldEveryMs = 5;
 const markdown = "# Title\n\nHello **bold**, *italic* and `code` with a [link](https://example.com).\n\n- one\n- two\n  - nested\n\n1. first\n2. second\n\n> quoted text\n\n```js\nconst answer = 42;\n```\n\n| Name | Value |\n| --- | --- |\n| a | 1 |\n";
 
 export const contentText = (content) => (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(""));
@@ -37,12 +39,12 @@ class Reply {
 	wait() { this.response.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders(); }
 }
 
-async function usual({ last, text, count }, reply) {
+async function usual({ last, text, count, released }, reply) {
 	const isUser = last.role === "user";
 	const wanted = isUser ? /^use (slow )?(\w+)(?: (\{.*\}))?/s.exec(text) : null;
 	if (wanted) {
 		reply.text("Using a tool.");
-		if (wanted[1]) await sleep(slowToolMs);
+		if (wanted[1]) { await sleep(slowToolMs); await released(); }
 		reply.call(wanted[2], wanted[3] ?? (wanted[2] === "bash" ? { command: "echo command-ran" } : {}), 0, `call_${count}`);
 		reply.end("tool_calls");
 	} else if (isUser && text.startsWith("stream")) {
@@ -54,6 +56,7 @@ async function usual({ last, text, count }, reply) {
 		reply.end();
 	} else if (text.includes("<conversation>") || /summar/i.test(text)) {
 		await sleep(summaryMs);
+		await released();
 		reply.text("SUMMARY-DONE");
 		reply.end();
 	} else if (isUser && text.includes("fail please")) reply.refuse(400, "The mock refused this request");
@@ -63,6 +66,7 @@ async function usual({ last, text, count }, reply) {
 		reply.end();
 	} else if (isUser && text.includes("hang please")) reply.text("Partial answer");
 	else if (isUser && text.includes("wait please")) reply.wait();
+	else if (isUser && text.includes("code please")) { reply.text(replies); reply.end(); }
 	else if (isUser && text.includes("markdown please")) { reply.text(markdown); reply.end(); }
 	else {
 		reply.text(last.role === "tool" ? "tool-finished" : `heard ${text.split(" ").at(-1).slice(0, 40)}`);
@@ -70,6 +74,7 @@ async function usual({ last, text, count }, reply) {
 	}
 }
 
+/** While `isHeld` is set, slow tool calls and summaries wait. */
 export async function startMock(answer = usual) {
 	const requests = [];
 	const server = createServer((request, response) => {
@@ -81,10 +86,11 @@ export async function startMock(answer = usual) {
 			const text = contentText(last.content);
 			requests.push({ role: last.role, text, whole: body, messages: sent.messages, tools: (sent.tools ?? []).map((tool) => tool.function.name), body: sent });
 			const reply = new Reply(response);
-			const failed = await Promise.resolve(answer({ last, text, count: requests.length, requests, messages: sent.messages }, reply)).then(() => null, (cause) => cause);
+			const failed = await Promise.resolve().then(() => answer({ released: async () => { while (mock.isHeld && !reply.isGone) await sleep(heldEveryMs); }, last, text, count: requests.length, requests, messages: sent.messages }, reply)).then(() => null, (cause) => cause);
 			if (failed && !reply.isGone) { requests.failure ??= failed; response.destroy(); }
 		});
 	});
 	await new Promise((done) => server.listen(0, "127.0.0.1", done));
-	return { url: `http://127.0.0.1:${server.address().port}/v1`, requests, close: () => { server.closeAllConnections(); server.close(); } };
+	const mock = { isHeld: false, url: `http://127.0.0.1:${server.address().port}/v1`, requests, close: () => { server.closeAllConnections(); server.close(); } };
+	return mock;
 }

@@ -6,7 +6,7 @@ import { sleep } from "../screen.mjs";
 const mcpServer = join(import.meta.dirname, "../../mcp/test/mock-stdio.mjs");
 const slowSeconds = 1.5;
 const earlyMs = 1000;
-const limitMs = 15000;
+const limitMs = 8000;
 const print = 'echo "$PI_SESSION_ID|$PI_SESSION_FILE|$PI_PROVIDER|$PI_MODEL|$PI_REASONING_LEVEL|$PI_CODING_AGENT_DIR|$PI_OFFLINE"';
 const slowExtension = `export default async function (pi) {
 	await new Promise((done) => setTimeout(done, ${slowSeconds * 1000}));

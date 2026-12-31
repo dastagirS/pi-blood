@@ -1,0 +1,341 @@
+namespace tui_highlight
+
+priv const UNSET: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const NONE: u32 = 0x0FFF_FFFF
+priv const SET_WORDS: u64 = 10
+priv const WORD_BYTES: u64 = 4
+priv const WORD_MASK: u32 = 0x0810_2040
+priv const PATTERN_HEAD: u64 = 3
+priv const IGNORES_CASE: u64 = 0x8000
+priv const LINE_SEPARATOR: u32 = 0x2028
+priv const PARAGRAPH_SEPARATOR: u32 = 0x2029
+
+priv const OP_MATCH: u32 = 0
+priv const OP_CHAR: u32 = 1
+priv const OP_SET: u32 = 2
+priv const OP_JUMP: u32 = 3
+priv const OP_SPLIT: u32 = 4
+priv const OP_SPLIT_LAZY: u32 = 5
+priv const OP_SAVE: u32 = 6
+priv const OP_LINE_START: u32 = 7
+priv const OP_LINE_END: u32 = 8
+priv const OP_WORD_EDGE: u32 = 9
+priv const OP_NO_WORD_EDGE: u32 = 10
+priv const OP_BACK: u32 = 11
+priv const OP_LOOK: u32 = 12
+priv const OP_LOOK_NOT: u32 = 13
+priv const OP_LOOK_END: u32 = 14
+priv const OP_REPEAT: u32 = 15
+priv const OP_REPEAT_LAZY: u32 = 16
+priv const OP_MARK: u32 = 17
+priv const OP_PROGRESS: u32 = 18
+priv const OP_CLEAR: u32 = 19
+priv const OP_PEEK: u32 = 20
+
+@derive(Copy, Eq)
+priv enum Way {
+    Branch,
+    Restore,
+    Fewer,
+    More,
+    Look,
+    LookNot,
+}
+
+/// A place to go back to when the pattern does not fit.
+@derive(Copy)
+priv struct Retry {
+    way: Way
+    place: u32
+    at: u64
+    other: u64
+    left: u32 = 0
+}
+
+/// The part of the text that a pattern may look at.
+@derive(Copy)
+priv struct Bounds {
+    start: u64
+    end: u64
+}
+
+/// Runs the patterns of the tables as JavaScript does, without recursion and with a limit on all steps together.
+priv struct Machine {
+    retries: Vec<Retry> = Vec.new<Retry>()
+    slots: Vec<u64> = Vec.new<u64>()
+    steps_left: u64
+}
+
+/// A number of the tables: four characters of seven bits, the lowest first. The mask keeps the common ones printable.
+priv fn word_at(place: u64) -> u32 {
+    let bytes: [u8] = WORDS
+    let at = place * WORD_BYTES
+    (bytes[at].to_u32() | (bytes[at + 1].to_u32() << 7) | (bytes[at + 2].to_u32() << 14) | (bytes[at + 3].to_u32() << 21)) ^ WORD_MASK
+}
+
+priv fn scalar_at(code: [u8], at: u64) -> (u32, u64) {
+    let first = code[at]
+    if first < 0x80 { return (first.to_u32(), 1) }
+    let width: u64 = if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 }
+    if at + width > code.len() { return (0xFFFD, 1) }
+    let scalar = (first & (0x7Fu8 >> width.to_u8())).to_u32()
+    for place in 1..width { scalar = (scalar << 6) | (code[at + place] & 0x3F).to_u32() }
+    (scalar, width)
+}
+
+priv fn before(code: [u8], at: u64) -> u64 {
+    let place = at - 1
+    while place > 0 && (code[place] & 0xC0) == 0x80 { place -= 1 }
+    place
+}
+
+priv fn set_has(set: u32, scalar: u32) -> bool {
+    let base = SETS_AT + set.to_u64() * SET_WORDS
+    if scalar < 128 { return (word_at(base + (scalar >> 4).to_u64()) >> (scalar & 15)) & 1 == 1 }
+    let low = RANGES_AT + word_at(base + 8).to_u64() * 2
+    let count = word_at(base + 9).to_u64()
+    let from: u64 = 0
+    while from < count {
+        let middle = from + (count - from) / 2
+        if word_at(low + middle * 2 + 1) < scalar { from = middle + 1 } else { count = middle }
+    }
+    let place = low + from * 2
+    from < word_at(base + 9).to_u64() && word_at(place) <= scalar
+}
+
+priv fn is_line_break(code: [u8], at: u64) -> bool {
+    let byte = code[at]
+    if byte < 0x80 { return byte == '\n' || byte == '\r' }
+    let scalar = scalar_at(code, at).0
+    scalar == LINE_SEPARATOR || scalar == PARAGRAPH_SEPARATOR
+}
+
+priv fn is_word_byte(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '_' }
+
+priv fn is_word_edge(code: [u8], bounds: Bounds, at: u64) -> bool {
+    let has_before = at > bounds.start && is_word_byte(code[at - 1])
+    let has_after = at < bounds.end && is_word_byte(code[at])
+    has_before != has_after
+}
+
+/// Whether the text at `at` may start a match of the pattern.
+priv fn may_start(set: u32, at_end: bool, code: [u8], bounds: Bounds, at: u64) -> bool {
+    if set == NONE { return true }
+    if at >= bounds.end { return at_end }
+    set_has(set, scalar_at(code, at).0)
+}
+
+priv fn pattern_starts(pattern: u64, code: [u8], bounds: Bounds, at: u64) -> bool {
+    may_start(word_at(pattern), word_at(pattern + 1) == 1, code, bounds, at)
+}
+
+/// Where the first group of the last match is, when the pattern keeps it.
+priv fn first_group(machine: view Machine, pattern: u64) -> Option<Bounds> {
+    let slot = (word_at(pattern + 2) >> 12).to_u64()
+    if slot >= machine.slots.len() || machine.slots[slot] == UNSET || machine.slots[slot + 1] == UNSET { return Option.None }
+    Option.Some(Bounds { start: machine.slots[slot], end: machine.slots[slot + 1] })
+}
+
+priv fn Machine.set_slot(mut machine: Machine, slot: u64, value: u64) {
+    machine.retries.push(Retry { way: .Restore, place: slot.to_u32(), at: machine.slots[slot], other: 0 })
+    machine.slots[slot] = value
+}
+
+/// Ends a look ahead that fitted. Returns where it began, or nothing when it must not fit.
+priv fn Machine.leave_look(mut machine: Machine) -> Option<u64> {
+    let found = machine.retries.len()
+    while found > 0 {
+        found -= 1
+        if machine.retries[found].way == Way.Look || machine.retries[found].way == Way.LookNot { break }
+    }
+    let look = machine.retries[found]
+    if look.way == Way.LookNot {
+        while machine.retries.len() > found && machine.retries.try_pop() is .Some(retry) {
+            if retry.way == Way.Restore { machine.slots[retry.place.to_u64()] = retry.at }
+        }
+        return Option.None
+    }
+    let next = found
+    for place in found + 1..machine.retries.len() {
+        if machine.retries[place].way == Way.Restore {
+            machine.retries[next] = machine.retries[place]
+            next += 1
+        }
+    }
+    machine.retries.truncate(next)
+    Option.Some(look.at)
+}
+
+/// Goes back to the last place with another way. Returns the next step and the place in the text.
+priv fn Machine.go_back(mut machine: Machine, code: [u8], bounds: Bounds) -> Option<(u64, u64)> {
+    while machine.retries.try_pop() is .Some(retry) {
+        let step = retry.place.to_u64()
+        match retry.way {
+            .Branch | .LookNot => return Option.Some((step, retry.at)),
+            .Restore => machine.slots[step] = retry.at,
+            .Look => (),
+            .Fewer => {
+                let at = before(code, retry.at)
+                if at > retry.other { machine.retries.push(Retry { way: .Fewer, place: retry.place, at, other: retry.other }) }
+                return Option.Some((step, at))
+            },
+            .More => {
+                if retry.left == 0 || retry.at >= bounds.end { continue }
+                let (scalar, width) = scalar_at(code, retry.at)
+                if !set_has(retry.other.to_u32(), scalar) { continue }
+                machine.retries.push(Retry { way: .More, place: retry.place, at: retry.at + width, other: retry.other, left: if retry.left == NONE { NONE } else { retry.left - 1 } })
+                return Option.Some((step, retry.at + width))
+            },
+        }
+    }
+    Option.None
+}
+
+/// Where the match of the pattern that starts at `start` ends.
+priv fn match_at(mut machine: Machine, pattern: u64, code: [u8], bounds: Bounds, start: u64) -> Option<u64> {
+    if !pattern_starts(pattern, code, bounds, start) { return Option.None }
+    let first = pattern + PATTERN_HEAD
+    machine.retries.clear()
+    machine.slots.clear()
+    for _ in 0..word_at(pattern + 2) & 0xFFF { machine.slots.push(UNSET) }
+    let step: u64 = 0
+    let at = start
+    while machine.steps_left > 0 {
+        machine.steps_left -= 1
+        let instruction = word_at(first + step)
+        let value = instruction >> 5
+        let fits = true
+        match instruction & 31 {
+            OP_MATCH => return Option.Some(at),
+            OP_CHAR => {
+                fits = at < bounds.end
+                if fits {
+                    let (scalar, width) = scalar_at(code, at)
+                    fits = scalar == value
+                    at += width
+                    step += 1
+                }
+            },
+            OP_SET => {
+                fits = at < bounds.end
+                if fits {
+                    let (scalar, width) = scalar_at(code, at)
+                    fits = set_has(value, scalar)
+                    at += width
+                    step += 1
+                }
+            },
+            OP_JUMP => step = value.to_u64(),
+            OP_SPLIT => {
+                machine.retries.push(Retry { way: .Branch, place: value, at, other: 0 })
+                step += 1
+            },
+            OP_SPLIT_LAZY => {
+                machine.retries.push(Retry { way: .Branch, place: (step + 1).to_u32(), at, other: 0 })
+                step = value.to_u64()
+            },
+            OP_SAVE => {
+                machine.set_slot(value.to_u64(), at)
+                step += 1
+            },
+            OP_LINE_START => {
+                fits = at == bounds.start || is_line_break(code, before(code, at))
+                step += 1
+            },
+            OP_LINE_END => {
+                fits = at >= bounds.end || is_line_break(code, at)
+                step += 1
+            },
+            OP_WORD_EDGE => {
+                fits = is_word_edge(code, bounds, at)
+                step += 1
+            },
+            OP_NO_WORD_EDGE => {
+                fits = !is_word_edge(code, bounds, at)
+                step += 1
+            },
+            OP_BACK => {
+                let slot = value.to_u64() & (IGNORES_CASE - 1)
+                let (from, to) = (machine.slots[slot], machine.slots[slot + 1])
+                if from != UNSET && to != UNSET {
+                    let length = to - from
+                    fits = at + length <= bounds.end && same_text(code[from..to], code[at..std.num.min<u64>(at + length, bounds.end)], value.to_u64() & IGNORES_CASE != 0)
+                    at += length
+                }
+                step += 1
+            },
+            OP_LOOK => {
+                machine.retries.push(Retry { way: .Look, place: value, at, other: 0 })
+                step += 1
+            },
+            OP_LOOK_NOT => {
+                machine.retries.push(Retry { way: .LookNot, place: value, at, other: 0 })
+                step += 1
+            },
+            OP_LOOK_END => {
+                if machine.leave_look() is .Some(began) {
+                    at = began
+                    step += 1
+                } else { fits = false }
+            },
+            OP_REPEAT => {
+                let least = word_at(first + step + 1)
+                let most = word_at(first + step + 2)
+                let count: u32 = 0
+                let low = at
+                while count < most && at < bounds.end {
+                    let (scalar, width) = scalar_at(code, at)
+                    if !set_has(value, scalar) { break }
+                    at += width
+                    count += 1
+                    if count == least { low = at }
+                }
+                fits = count >= least
+                step += 3
+                machine.steps_left = machine.steps_left.saturating_sub(count.to_u64() / 8)
+                if fits && at > low { machine.retries.push(Retry { way: .Fewer, place: step.to_u32(), at, other: low }) }
+            },
+            OP_REPEAT_LAZY => {
+                let least = word_at(first + step + 1)
+                let most = word_at(first + step + 2)
+                let count: u32 = 0
+                while count < least && at < bounds.end {
+                    let (scalar, width) = scalar_at(code, at)
+                    if !set_has(value, scalar) { break }
+                    at += width
+                    count += 1
+                }
+                fits = count >= least
+                step += 3
+                if fits { machine.retries.push(Retry { way: .More, place: step.to_u32(), at, other: value.to_u64(), left: if most == NONE { NONE } else { most - least } }) }
+            },
+            OP_MARK => {
+                machine.set_slot(value.to_u64(), at)
+                step += 1
+            },
+            OP_PROGRESS => {
+                fits = machine.slots[value.to_u64()] != at
+                step += 1
+            },
+            OP_CLEAR => {
+                for slot in value..word_at(first + step + 1) { machine.set_slot(slot.to_u64(), UNSET) }
+                step += 2
+            },
+            _ => step = if at < bounds.end && set_has(value, scalar_at(code, at).0) { step + 2 } else { word_at(first + step + 1).to_u64() },
+        }
+        if fits { continue }
+        let .Some(back) = machine.go_back(code, bounds) else { return Option.None }
+        step = back.0
+        at = back.1
+    }
+    Option.None
+}
+
+priv fn same_text(first: [u8], second: [u8], ignores_case: bool) -> bool {
+    if first.len() != second.len() { return false }
+    for place in 0..first.len() {
+        if first[place] == second[place] { continue }
+        if !ignores_case || std.text.ascii_lower(first[place]) != std.text.ascii_lower(second[place]) { return false }
+    }
+    true
+}

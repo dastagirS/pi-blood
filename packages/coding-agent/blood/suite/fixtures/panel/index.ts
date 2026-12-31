@@ -6,7 +6,8 @@ import { matchesKey, type OverlayHandle, type OverlayOptions, type TUI, truncate
 
 type Fault = "hang" | "throw" | "exit";
 type Moment = "render" | "input" | "dispose" | "factory";
-type Step = { after: number; do: "hide" | "show" | "focus" | "unfocus" | "change" | "close" | "reload" | "theme" };
+type Start = number | string;
+type Step = { after: Start; do: "hide" | "show" | "focus" | "unfocus" | "change" | "close" | "reload" | "theme" };
 
 interface Spec {
 	id: string;
@@ -30,7 +31,7 @@ interface Spec {
 	steps?: Step[];
 	closeTwice?: boolean;
 	drawAfterClose?: boolean;
-	after?: number;
+	after?: Start;
 	next?: Spec;
 	asksToWrite?: boolean;
 	slowMs?: number;
@@ -43,13 +44,32 @@ const closeKey = "Q";
 const wordLetters = 8;
 const listRows = 18;
 const mouseTypes = new Set(["press", "release", "click", "wheel", "drag"]);
+const signalMs = 5;
+const signalWaitMs = 30_000;
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 function word(index: number): string {
 	return Array.from({ length: wordLetters }, (_, at) => String.fromCharCode(97 + ((index * 7 + at * 3) % 26))).join("");
 }
 
-function fail(kind: Fault): void {
+const signals = new Map<string, Promise<void>>();
+
+async function given(file: string): Promise<void> {
+	const end = Date.now() + signalWaitMs;
+	while (!existsSync(file) && Date.now() < end) await pause(signalMs);
+}
+
+/** Waits a time, or for the test to give the signal of that name. All that wait for one signal go on in their order. */
+async function reached(start: Start, work: string): Promise<void> {
+	if (typeof start === "number") { await pause(start); return; }
+	const file = join(work, `signal-${start}`);
+	const signal = signals.get(file) ?? given(file);
+	signals.set(file, signal);
+	await signal;
+}
+
+function fail(kind: Fault, log: (entry: object) => void): void {
+	log({ failing: kind });
 	if (kind === "throw") throw new Error("the fixture failed on purpose");
 	if (kind === "exit") process.exit(3);
 	const end = Date.now() + 600_000;
@@ -62,12 +82,13 @@ class Panel {
 	private hits = 0;
 	private selected = 0;
 	private isClosed = false;
+	private isDrawn = false;
 	private isAllowed = false;
 	private timer: ReturnType<typeof setInterval> | undefined;
 
-	constructor(private spec: Spec, private tui: TUI, private theme: Theme, private log: (entry: object) => void, private done: (result: string) => void) {
+	constructor(private spec: Spec, private tui: TUI, private theme: Theme, private log: (entry: object) => void, private done: (result: string) => void, private drawn: () => void) {
 		this.wantsKeyRelease = spec.releases ?? false;
-		if (spec.fault?.at === "factory") fail(spec.fault.do);
+		if (spec.fault?.at === "factory") fail(spec.fault.do, this.log);
 		if (spec.animateMs) this.timer = setInterval(() => this.change(), spec.animateMs);
 		if (spec.flood) void this.runFlood(spec.flood);
 	}
@@ -100,7 +121,9 @@ class Panel {
 
 	render(width: number): string[] {
 		const { spec } = this;
-		if (spec.fault?.at === "render" && (!spec.fault.key || this.hits > 0)) fail(spec.fault.do);
+		if (!this.isDrawn) this.drawn();
+		this.isDrawn = true;
+		if (spec.fault?.at === "render" && (!spec.fault.key || this.hits > 0)) fail(spec.fault.do, this.log);
 		if (spec.blow) return this.content();
 		const background = `\x1b[48;2;${spec.color ?? "18;52;86"}m`;
 		return this.content().map((line) => {
@@ -113,7 +136,7 @@ class Panel {
 		const { spec } = this;
 		if (!spec.quiet) this.log({ key: data.length > 4000 ? `${data.length} characters` : data });
 		if (spec.ignoresKeys) return;
-		if (spec.fault?.at === "input" && (!spec.fault.key || spec.fault.key === data)) fail(spec.fault.do);
+		if (spec.fault?.at === "input" && (!spec.fault.key || spec.fault.key === data)) fail(spec.fault.do, this.log);
 		const end = Date.now() + (spec.slowMs ?? 0);
 		while (Date.now() < end) {}
 		if (spec.asksToWrite) {
@@ -145,7 +168,7 @@ class Panel {
 		this.isClosed = true;
 		clearInterval(this.timer);
 		if (!this.spec.quiet) this.log({ disposed: true });
-		if (this.spec.fault?.at === "dispose") fail(this.spec.fault.do);
+		if (this.spec.fault?.at === "dispose") fail(this.spec.fault.do, this.log);
 	}
 }
 
@@ -153,16 +176,17 @@ export default function (pi: ExtensionAPI) {
 	async function open(spec: Spec, ctx: ExtensionContext & { reload?: () => Promise<void> }): Promise<string | undefined> {
 		const file = join(ctx.cwd, "events.log");
 		const log = (entry: object) => appendFileSync(file, `${JSON.stringify({ id: spec.id, ...entry })}\n`);
-		if (spec.after) await pause(spec.after);
-		if (spec.plain) { ctx.ui.setWidget(spec.id, spec.plain, { placement: spec.place === "belowEditor" ? "belowEditor" : "aboveEditor" }); return; }
+		const drawn = () => appendFileSync(join(ctx.cwd, "drawn.log"), `${spec.id}\n`);
+		if (spec.after) await reached(spec.after, ctx.cwd);
+		if (spec.plain) { ctx.ui.setWidget(spec.id, spec.plain, { placement: spec.place === "belowEditor" ? "belowEditor" : "aboveEditor" }); drawn(); return; }
 		let panel: Panel | undefined;
 		if (spec.place === "aboveEditor" || spec.place === "belowEditor") {
-			ctx.ui.setWidget(spec.id, (tui, theme) => { panel = new Panel(spec, tui, theme, log, () => ctx.ui.setWidget(spec.id, undefined)); return panel; }, { placement: spec.place });
+			ctx.ui.setWidget(spec.id, (tui, theme) => { panel = new Panel(spec, tui, theme, log, () => ctx.ui.setWidget(spec.id, undefined), drawn); return panel; }, { placement: spec.place });
 		}
 		let handle: OverlayHandle | undefined;
 		const run = async () => {
 			for (const step of spec.steps ?? []) {
-				await pause(step.after);
+				await reached(step.after, ctx.cwd);
 				if (step.do === "hide") handle?.setHidden(true);
 				if (step.do === "show") handle?.setHidden(false);
 				if (step.do === "focus") handle?.focus();
@@ -183,7 +207,7 @@ export default function (pi: ExtensionAPI) {
 		for (let round = 0; round < times; round += 1) {
 			if (openMs) setTimeout(() => panel?.close("closed by timer"), openMs);
 			try {
-				result = await ctx.ui.custom<string>((tui, theme, _keys, done) => { panel = new Panel(spec, tui, theme, log, done); return panel; }, {
+				result = await ctx.ui.custom<string>((tui, theme, _keys, done) => { panel = new Panel(spec, tui, theme, log, done, drawn); return panel; }, {
 					overlay: spec.place !== "editor",
 					overlayOptions: spec.optionsAsFunction ? () => options : options,
 					onHandle: (given) => { handle = given; },

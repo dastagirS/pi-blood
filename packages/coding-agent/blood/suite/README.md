@@ -9,13 +9,23 @@ The results in `saved/` are in git, so nothing has to be recorded first. They we
 ## Run
 
 ```sh
-node suite/run.mjs                 # all tests, six at a time
+node suite/run.mjs                 # all tests, two more at a time than there are cores
 node suite/run.mjs model "/tree"   # tests whose file or name holds one of the words
 node suite/run.mjs --list          # the names
 node suite/run.mjs model --show    # print the screens
+node suite/run.mjs --max-fails 1   # stop at the first failed test, otherwise after 10
 node suite/run.mjs --speed         # the timing tests, one after the other
 node suite/run.mjs --speed --on-pi # the same tests on pi
 ```
+
+## When something fails
+
+- A test ends at its first failed check. Compared screens are all listed.
+- Every wait ends as soon as its result is there. It also ends when the app has ended or the mock model broke. A limit is only the longest time it may take.
+- A test that hangs is ended after 30 seconds (`limit` changes that) and shows the last screen. Its processes are ended too.
+- A build that does not start, hangs or gives no answer is reported before the first test.
+
+`node --test suite/self-test.mjs` breaks apps and tests on purpose and checks all of this.
 
 ## Write a test
 

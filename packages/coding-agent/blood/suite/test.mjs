@@ -3,6 +3,7 @@ import { Place, runProgram, Session, sleep, startMock } from "./lab.mjs";
 
 const longText = 2000;
 const keptText = 300;
+const guardRestMs = 250;
 const format = (value) => (value === undefined || Number.isNaN(value) ? "-" : value >= 100 ? value.toFixed(0) : value.toFixed(1));
 
 function brief(value) {
@@ -12,27 +13,29 @@ function brief(value) {
 	return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, brief(item)]));
 }
 
+/** Ends a test after its first failed check: what follows would only wait for things that cannot come. */
+export class Stopped extends Error {}
+
 export class Test {
-	constructor({ entry, program, command, pi, modules, root, number, searchTools }) {
-		Object.assign(this, { entry, app: program, command, pi, modules, root, number, searchTools });
+	constructor({ entry, program, command, pi, modules, root, number, searchTools, goesOn }) {
+		Object.assign(this, { entry, app: program, command, pi, modules, root, number, searchTools, goesOn });
 		this.values = new Map();
 		this.notes = [];
 		this.places = [];
 		this.sessions = new Set();
 		this.opened = [];
+		this.endings = [];
 		this.keys = 200;
 		this.isOver = false;
 	}
 
 	async play() {
-		const begun = performance.now();
 		this.options = this.entry.options;
 		this.mock = await startMock(this.entry.answer?.bind(this));
 		if (!this.entry.noScreen) await this.reopen();
 		await this.entry.run(this);
 		if (this.entry.ends) await this.ending();
 		if (this.mock.requests.failure) throw this.mock.requests.failure;
-		this.ms = performance.now() - begun;
 	}
 
 	place(options = {}) {
@@ -71,10 +74,14 @@ export class Test {
 		await this.settle();
 	}
 
-	async sees(text, limit) { this.check(`shows "${text}"`, (await this.session.screen.shows(text, limit)) ? "" : `not in\n${this.session.screen.text().trimEnd()}`); }
+	async sees(text, limit) { this.check(`shows "${text}"`, (await this.session.screen.shows(text, limit)) ? "" : `${this.session.isAlive ? "not in" : "the app ended"}\n${this.session.screen.text().trimEnd()}`); }
 
 	note(word, name, detail = "") { if (!this.isOver || word === "ERROR" || word === "FAIL" || word === "PASS" || word === "KNOWN") this.notes.push({ word, name, detail }); }
-	check(name, problem, detail) { if (!this.isOver) this.note(problem ? "FAIL" : "PASS", name, problem || detail); }
+	check(name, problem, detail) {
+		if (this.isOver) return;
+		this.note(problem ? "FAIL" : "PASS", name, problem || detail);
+		if (problem && !this.goesOn) throw new Stopped(name);
+	}
 	known(name, detail) { if (!this.isOver) this.note("KNOWN", name, detail); }
 
 	same(name, value) {
@@ -100,6 +107,7 @@ export class Test {
 		const isShown = await this.session.panel(specs);
 		this.opened = specs;
 		if (!isShown) this.check(`${name} opens`, this.session.isAlive ? "it never came" : "the app ended");
+		if (!specs.at(-1).quiet) await sleep(guardRestMs);
 		return isShown;
 	}
 
@@ -132,10 +140,14 @@ export class Test {
 		this.check("no process is left", found.processes.join(", "));
 	}
 
+	/** Runs `work` when the test is over, however it ended. */
+	atEnd(work) { this.endings.push(work); }
+
 	async close() {
+		for (const work of this.endings.splice(0)) work();
 		await Promise.all([...this.sessions].map((session) => session.close()));
 		this.mock?.close();
-		for (const place of this.places) place.remove();
+		await Promise.all(this.places.map((place) => place.remove()));
 	}
 }
 

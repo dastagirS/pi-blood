@@ -1,10 +1,11 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { colorToHex, parseColor } from "../../../../tui/src/colors.ts";
+import { files, typescript } from "../code-samples.mjs";
 import { sleep } from "../screen.mjs";
 
-const SLOW_FOLDERS = 60;
-const SLOW_FILES = 250;
+const SLOW_FOLDERS = 20;
+const SLOW_FILES = 80;
 const slowSeconds = 2;
 const answered = "search-answered";
 const arriveMs = 2500;
@@ -72,15 +73,23 @@ const cases = [
 	{ name: "bash silent", tool: "bash", args: { command: "true" } },
 	{ name: "bash timeout", tool: "bash", args: { command: "echo a; sleep 9", timeout: 1 } },
 	{ name: "bash wrong argument", tool: "bash", args: { command: ["a"] } },
+	...Object.keys(files).map((path) => ({ name: `read ${path}`, tool: "read", args: { path }, opens: true })),
+	{ name: "read part of code", tool: "read", args: { path: "code.ts", offset: 3, limit: 4 }, opens: true },
+	{ name: "read missing code", tool: "read", args: { path: "none.ts" }, opens: true },
+	{ name: "write code", tool: "write", args: { path: "new.ts", content: typescript }, opens: true },
+	{ name: "write code in the light theme", tool: "write", args: { path: "new.py", content: files["tool.py"] }, theme: "light" },
+	{ name: "write unknown code", tool: "write", args: { path: "new.fish", content: files["run.fish"] }, opens: true },
+	{ name: "write code arriving", tool: "write", args: { path: "new.ts", content: typescript }, arrives: 2600, opens: true },
 	{ name: "write arriving", tool: "write", args: { path: "new.log", content: Array.from({ length: 14 }, (_, index) => `row ${index}`).join("\n") }, arrives: 90 },
 	{ name: "read arriving", tool: "read", args: { path: "rows.log", limit: 3 }, arrives: 14 },
 	{ name: "edit arriving", tool: "edit", args: { path: "notes.md", edits: [{ oldText: "alpha one", newText: "alpha 1" }] }, arrives: 40 },
 	{ name: "bash arriving", tool: "bash", args: { command: "echo one two three" }, arrives: 22 },
 ];
 
-function fillWork(work, runs) {
+function fillWork(work, runs, path) {
 	const put = (path, text) => { mkdirSync(dirname(join(work, path)), { recursive: true }); writeFileSync(join(work, path), text); };
 	const numbered = (count, text) => Array.from({ length: count }, (_, index) => text(index)).join("\n");
+	if (files[path]) put(path, files[path]);
 	put("notes.md", "first\nalpha one\nlast\nalpha two\n");
 	put("rows.log", numbered(40, (index) => `row ${index}`));
 	put("wide.log", `${"x".repeat(300)}needle${"y".repeat(400)}\nneedle\n`);
@@ -126,7 +135,7 @@ export const tests = Object.fromEntries(cases.map(({ name, opens, runs, arrives,
 	call: { ...call, arrives }, options: { cols: columns ?? 100, rows: 70, theme: theme ?? "dark", slowTools: runs ? slowSeconds : 0, args: ["--tools", "read,bash,edit,write,ls,grep,find"] },
 	async run(t) {
 		const colors = blockColors(theme ?? "dark");
-		fillWork(t.session.work, runs);
+		fillWork(t.session.work, runs, call.args.path);
 		await t.session.command("go");
 		if (runs || arrives) {
 			const sign = call.tool === "bash" ? "$" : call.tool;

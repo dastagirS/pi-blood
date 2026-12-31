@@ -120,7 +120,7 @@ The binary links native clipboard/modifier/exit-restore integration through `tui
 node packages/coding-agent/blood/suite/run.mjs
 ```
 
-It takes about 4 minutes. `suite/README.md` tells how to choose tests, write one, and move to a newer pi.
+It takes about 2 minutes. `suite/README.md` tells how to choose tests, write one, and move to a newer pi.
 
 ## Limits
 

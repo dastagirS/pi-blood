@@ -1,13 +1,16 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { availableParallelism, homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { packageFolder } from "./lab.mjs";
 import { Results, shownDifferences } from "./results.mjs";
-import { Test } from "./test.mjs";
+import { Stopped, Test } from "./test.mjs";
 
 const here = import.meta.dirname;
-const testSeconds = 120;
+const testSeconds = 30;
+const checkSeconds = 10;
 const usage = `Draws the real app in a test terminal and compares it with saved results of pi.
 
   node suite/run.mjs [words]           run the tests whose name holds one of the words, or all
@@ -15,7 +18,9 @@ const usage = `Draws the real app in a test terminal and compares it with saved 
   --show                               print every screen that is compared
   --on-pi [--pi <cli.js>]              run the tests on pi itself
   --app <path>                         another build of the app
-  --jobs <number>                      tests at the same time (6)
+  --jobs <number>                      tests at the same time (${availableParallelism() + 2})
+  --max-fails <number>                 stop the run after this many failed tests (10)
+  --tests <folder>                     other tests than the ones in tests/
   --speed                              the timing tests, alone and one after the other
   --record [--pi <cli.js>]             run pi and save its results
   --search-tools <folder>              the original rg and fd, which pi needs for the search tests
@@ -27,18 +32,20 @@ const { values, positionals } = parseArgs({
 		app: { type: "string", default: join(here, "../bin/pi-coding-agent") },
 		pi: { type: "string" },
 		modules: { type: "string", default: join(here, "../../../..") },
-		jobs: { type: "string", default: "6" },
+		jobs: { type: "string", default: String(availableParallelism() + 2) },
 		accept: { type: "string" },
+		tests: { type: "string", default: join(here, "tests") },
+		"max-fails": { type: "string", default: "10" },
 		"search-tools": { type: "string" },
 		...Object.fromEntries(["list", "show", "speed", "record", "dry", "on-pi", "help"].map((name) => [name, { type: "boolean", default: false }])),
 	},
 });
 if (values.help) { console.log(usage); process.exit(0); }
 
-const files = readdirSync(join(here, "tests")).filter((name) => name.endsWith(".mjs")).map((name) => name.slice(0, -4)).sort();
+const files = readdirSync(values.tests).filter((name) => name.endsWith(".mjs")).map((name) => name.slice(0, -4)).sort();
 const all = [];
 for (const file of files) {
-	const { tests, defaults = {} } = await import(`./tests/${file}.mjs`);
+	const { tests, defaults = {} } = await import(pathToFileURL(resolve(values.tests, `${file}.mjs`)).href);
 	for (const [name, entry] of Object.entries(tests)) {
 		const own = typeof entry === "function" ? { run: entry } : entry;
 		all.push({ file, name, ...defaults, ...own, options: { ...defaults.options, ...(typeof own.options === "function" ? own.options() : own.options) } });
@@ -57,9 +64,11 @@ const installed = join(releases, wantedVersion, "node_modules/@earendil-works/pi
 const pi = values.pi ? resolve(values.pi) : existsSync(installed) ? installed : undefined;
 const version = pi && existsSync(pi) ? JSON.parse(readFileSync(join(packageFolder(pi), "package.json"), "utf8")).version : undefined;
 const jobs = Number(values.jobs);
+const failsMax = Number(values["max-fails"]);
 const isPi = values.record || values["on-pi"];
 const problem = chosen.length === 0 ? "No test has such a name. --list shows all"
 	: !Number.isInteger(jobs) || jobs < 1 ? "--jobs needs a number from 1"
+	: !Number.isInteger(failsMax) || failsMax < 1 ? "--max-fails needs a number from 1"
 	: !version ? `Install pi ${wantedVersion} or give --pi <path to its cli.js>. Extensions run in it, and the saved results are its own`
 	: !values.record && version !== wantedVersion ? `This is pi ${version}, the suite is for ${wantedVersion}. Move with --record`
 	: needsSaved && savedVersions.length === 0 ? "The results of pi in suite/saved are missing. Restore them from git, or record all tests with --record --search-tools <folder with the original rg and fd>"
@@ -69,6 +78,10 @@ const problem = chosen.length === 0 ? "No test has such a name. --list shows all
 	: !isPi && !existsSync(values.app) ? `Not found: ${values.app}`
 	: !existsSync(join(values.modules, "node_modules/@xterm/headless")) ? "Run npm install --ignore-scripts at the repository root" : "";
 if (problem) { console.error(problem); process.exit(2); }
+if (!isPi) {
+	const { status, signal, error, stderr } = spawnSync(resolve(values.app), ["--version"], { encoding: "utf8", timeout: checkSeconds * 1000 });
+	if (status !== 0) { console.error(`The app does not start: ${error?.message ?? signal ?? `code ${status}`} ${stderr}`); process.exit(2); }
+}
 
 const base = join(realpathSync(tmpdir()), "pi-blood-tests");
 mkdirSync(base, { recursive: true });
@@ -77,23 +90,29 @@ if (root.startsWith(`${realpathSync(homedir())}/`)) { console.error("The tempora
 const program = isPi ? "pi" : "blood";
 const command = isPi ? [process.execPath, pi] : [resolve(values.app)];
 const running = new Set();
+const smoke = { file: "smoke", name: "the app starts and answers", options: {}, pi: false, limit: 20, run: async (t) => t.check("the chat works", await t.session.chatWorks()) };
+const smokeFrom = 20;
 const counts = {};
 const recorded = new Map(files.map((file) => [file, new Map()]));
 let isStopping = false;
+let failed = 0;
 let started = 0;
 
 async function play(entry) {
 	started += 1;
-	const test = new Test({ entry, program, command, pi, modules: resolve(values.modules), root, number: started, searchTools: values["search-tools"] && resolve(values["search-tools"]) });
+	const begun = performance.now();
+	const test = new Test({ entry, program, command, pi, modules: resolve(values.modules), root, number: started, searchTools: values["search-tools"] && resolve(values["search-tools"]), goesOn: isPi || values.speed || Boolean(values.accept) });
 	running.add(test);
 	let timer;
 	const work = test.play();
 	try {
 		await Promise.race([work, new Promise((_, fail) => { timer = setTimeout(() => fail(new Error(`it took over ${entry.limit ?? testSeconds} s`)), (entry.limit ?? testSeconds) * 1000); })]);
 	} catch (cause) {
-		test.note("ERROR", "did not finish", String(cause.message ?? cause));
+		test.isStopped = true;
+		if (!(cause instanceof Stopped)) test.note("ERROR", "did not finish", `${cause.message ?? cause}${test.session ? `\n${test.session.screen.text().trimEnd()}` : ""}`);
 	} finally {
 		clearTimeout(timer);
+		test.ms = performance.now() - begun;
 		test.isOver = true;
 		await test.close();
 		work.catch(() => {});
@@ -103,9 +122,9 @@ async function play(entry) {
 }
 
 function judge(entry, test) {
-	const { saved, accepted } = results.get(entry.file);
+	const { saved, accepted } = results.get(entry.file) ?? { saved: { results: {} }, accepted: {} };
 	const start = `${entry.name} | `;
-	for (const key of Object.keys(saved.results)) if (key.startsWith(start) && !test.values.has(key.slice(start.length))) test.note("FAIL", key.slice(start.length), "pi has this result, the test gave none");
+	if (!test.isStopped) for (const key of Object.keys(saved.results)) if (key.startsWith(start) && !test.values.has(key.slice(start.length))) test.note("FAIL", key.slice(start.length), "pi has this result, the test gave none");
 	for (const [name, found] of test.values) {
 		const key = `${entry.name} | ${name}`;
 		if (!(key in saved.results)) { test.note("FAIL", name, "nothing is saved for it. --record does that"); continue; }
@@ -139,11 +158,13 @@ function report(entry, word, name, detail, count = 0) {
 
 async function handle(entry) {
 	const test = await play(entry);
-	if (isStopping) return;
+	if (isStopping || hasTooMany()) return;
 	if (values.record) { keep(entry, test, await play(entry)); return; }
 	judge(entry, test);
 	if (values.show) for (const [name, value] of test.values) console.log(`--- ${entry.name} | ${name}\n${value?.rows ? value.rows.join("\n") : JSON.stringify(value, null, 1)}`);
 	const bad = test.notes.filter(({ word }) => word === "FAIL" || word === "ERROR");
+	if (bad.length > 0) failed += 1;
+	if (hasTooMany()) for (const other of running) void other.close();
 	for (const { word } of test.notes) counts[word] = (counts[word] ?? 0) + 1;
 	console.log(`${bad.length ? "FAIL" : "ok  "} ${entry.file} | ${entry.name} (${(test.ms / 1000).toFixed(1)} s)`);
 	for (const { word, name, detail } of test.notes) if (bad.length && word !== "PASS" && word !== "KNOWN" || entry.speed) console.log(`  ${word.padEnd(6)}${name}${detail ? `: ${detail}` : ""}`);
@@ -180,21 +201,29 @@ async function stop(signal) {
 	rmSync(root, { recursive: true, force: true });
 	process.exit(130);
 }
+process.on("uncaughtException", (cause) => { console.error(cause); void stop("an error in a test or in the suite"); });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(signal));
 process.on("exit", () => rmSync(root, { recursive: true, force: true }));
 
 const begun = performance.now();
-const waiting = [...chosen].sort((first, second) => Number(Boolean(first.alone)) - Number(Boolean(second.alone)));
-const together = waiting.filter((entry) => !entry.alone && !values.speed);
-const alone = waiting.filter((entry) => entry.alone || values.speed);
-await Promise.all(Array.from({ length: Math.min(jobs, together.length) }, async () => { while (together.length > 0 && !isStopping) await handle(together.shift()); }));
-for (const entry of alone) if (!isStopping) await handle(entry);
+const share = new Map();
+for (const entry of chosen) share.set(entry.file, [...(share.get(entry.file) ?? []), entry]);
+const position = (entry) => share.get(entry.file).indexOf(entry) / share.get(entry.file).length;
+const mixed = [...chosen].sort((first, second) => position(first) - position(second));
+const hasTooMany = () => failed >= failsMax && !values.accept;
+const lane = async (entries) => { while (entries.length > 0 && !isStopping && !hasTooMany()) await handle(entries.shift()); };
+const together = values.speed ? [] : mixed.filter((entry) => !entry.alone);
+const alone = values.speed ? [...chosen] : mixed.filter((entry) => entry.alone);
+if (!isPi && !values.speed && !values.accept && chosen.length >= smokeFrom) await handle(smoke);
+if (failed === 0) await Promise.all([lane(alone), ...Array.from({ length: Math.min(jobs, together.length) }, () => lane(together))]);
+const left = together.length + alone.length;
 const seconds = ((performance.now() - begun) / 1000).toFixed(0);
 let isFine;
 if (values.record) isFine = finishRecording();
 else {
 	if (values.accept) for (const file of new Set(chosen.map((entry) => entry.file))) results.get(file).writeAccepted();
-	console.log(`\n${chosen.length} tests in ${seconds} s against pi ${wantedVersion}: ${Object.entries(counts).map(([word, count]) => `${count} ${word}`).join(", ")}`);
-	isFine = !counts.FAIL && !counts.ERROR;
+	console.log(`\n${chosen.length - left} tests in ${seconds} s against pi ${wantedVersion}: ${Object.entries(counts).map(([word, count]) => `${count} ${word}`).join(", ")}`);
+	if (left > 0) console.log(`${failed === 1 && left === chosen.length ? "The app does not work at all" : `Stopped after ${failed} failed tests`}, ${left} were not run${left === chosen.length ? "" : ". --max-fails changes that"}`);
+	isFine = left === 0 && !counts.FAIL && !counts.ERROR;
 }
-process.exitCode = isFine ? 0 : 1;
+process.exit(isFine ? 0 : 1);

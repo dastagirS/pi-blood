@@ -28,6 +28,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	if (message.type === "screen") appendFileSync(join(folder, "raw-events.log"), `${line}\n`);
 	if (message.type === "call") {
 		if (message.name === "command") for (const step of JSON.parse(readFileSync(join(folder, "raw-case.json"), "utf8"))) run(step);
+		if (message.name === "command") appendFileSync(join(folder, "raw-events.log"), `${JSON.stringify({ do: "ran" })}\n`);
 		write({ type: "result", id: message.id, result: {} });
 	}
 }).on("close", () => process.exit(0));

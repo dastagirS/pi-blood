@@ -7,9 +7,10 @@ import { browser, filesOf, mocks, noBrowser, outsideOff, startOauth } from "../s
 const emptyStore = "600 {}";
 const answerDelayMs = 700;
 const lockTouchMs = 2_000;
+const renewalLimitMs = 25_000;
 const minuteMs = 60_000;
 const hourMs = 60 * minuteMs;
-const stepLimitMs = 20_000;
+const stepLimitMs = 8_000;
 const quitLimitMs = 400;
 const slowRenewalMs = 3_000;
 const helperLimitMs = 8_000;
@@ -220,11 +221,13 @@ async function withTokens(options, act) {
 	try { return await act(server); } finally { await server.stop(); }
 }
 
-const holdLock = (place) => {
+const holdLock = (t, place) => {
 	const lock = `${authFileOf(place)}.lock`;
 	mkdirSync(lock);
 	const timer = setInterval(() => utimesSync(lock, new Date(), new Date()), lockTouchMs);
-	return () => { clearInterval(timer); rmSync(lock, { recursive: true }); };
+	const release = () => { clearInterval(timer); rmSync(lock, { recursive: true, force: true }); };
+	t.atEnd(release);
+	return release;
 };
 
 export const defaults = { noScreen: true };
@@ -295,7 +298,7 @@ export const tests = {
 			const ms = performance.now() - begun;
 			t.check("it ends at once", ms < quitLimitMs ? "" : `${ms.toFixed(0)} ms`, `${ms.toFixed(0)} ms`);
 			t.check("no secret is in the arguments of a process", commands.includes("--renew-mcp-tokens") && !secretText.test(commands) ? "" : commands);
-			await session.screen.until(() => readFileSync(join(place.agent, "mcp-auth.json"), "utf8").includes(`refresh-${before + 1}`), helperLimitMs);
+			await session.screen.until(() => readFileSync(join(place.agent, "mcp-auth.json"), "utf8").includes(`refresh-${before + 1}`), helperLimitMs, { outlivesApp: true });
 			t.check("the new token is stored afterwards", readFileSync(join(place.agent, "mcp-auth.json"), "utf8").includes(`refresh-${before + 1}`) ? "" : "it is lost");
 			t.check("it was renewed once", (await server.log()).tokenRequests.length === before + 1 ? "" : "not once");
 		} finally { server.stop(); }
@@ -305,7 +308,7 @@ export const tests = {
 			const label = args.slice(1).join(" ");
 			const place = loginPlace(t, server, Date.now() + left);
 			const before = readFileSync(authFileOf(place), "utf8");
-			const { code, out, err } = await t.run(args, { place });
+			const { code, out, err } = await t.run(args, { place, limitMs: renewalLimitMs });
 			if (!isAppOnly) t.same(label, { code, out, err, login: loginOf(t, label, place), requests: server.requests.length });
 			else loginOf(t, label, place);
 			t.check(`${label}: the server is asked ${requests} times`, server.requests.length === requests ? "" : `${server.requests.length} times`);
@@ -315,8 +318,8 @@ export const tests = {
 	} }])),
 	...Object.fromEntries(oneOfEach.flatMap((args) => [false, true].map((isRenewed) => [`renewal: locked by another, ${args[1]}${isRenewed ? ", then renewed there" : ""}`, (t) => withTokens({}, async (server) => {
 		const place = loginPlace(t, server, 1);
-		const release = holdLock(place);
-		const running = t.run(args, { place });
+		const release = holdLock(t, place);
+		const running = t.run(args, { place, limitMs: renewalLimitMs });
 		await sleep(2_500);
 		t.check("it waits", server.requests.length === 0 ? "" : "it asked the server");
 		if (isRenewed) writeFileSync(authFileOf(place), JSON.stringify({ openai: others.openai, "kimi-coding": login(Date.now() + 10 * hourMs, "their"), xai: others.xai }, null, 2), { mode: 0o600 });
@@ -327,8 +330,8 @@ export const tests = {
 	})]))),
 	"renewal: locked for long": (t) => withTokens({}, async (server) => {
 		const place = loginPlace(t, server, 1);
-		const release = holdLock(place);
-		const { code, out, err, ms } = await t.run(printCommands[0], { place });
+		const release = holdLock(t, place);
+		const { code, out, err, ms } = await t.run(printCommands[0], { place, limitMs: renewalLimitMs });
 		release();
 		t.check("it gives up after about 15 s", code === 1 && out === "" && ms > 14_000 && ms < 20_000 ? "" : `${code} after ${ms.toFixed(0)} ms ${err}`);
 		t.same("answer", { code, err, login: loginOf(t, "after it", place), requests: server.requests.length });
@@ -341,7 +344,7 @@ export const tests = {
 	}) }]))),
 	"renewal: SIGINT while waiting for the lock": { pi: false, run: (t) => withTokens({}, async (server) => {
 		const place = loginPlace(t, server, 1);
-		const release = holdLock(place);
+		const release = holdLock(t, place);
 		let begun;
 		const { code, ms } = await t.run(printCommands[0], { place, signal: "SIGINT", signalWhen: () => { begun ??= performance.now(); return performance.now() - begun > 1_000; } });
 		release();
