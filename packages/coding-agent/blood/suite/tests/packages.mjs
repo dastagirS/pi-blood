@@ -141,6 +141,7 @@ const look = (screen, place) => {
 	const kept = withoutBuiltin(rows.filter(({ line }) => !/^ {2}\(\d+\/\d+\)$/.test(line)));
 	return kept.slice(0, kept.findLastIndex(({ line }) => line !== "") + 1);
 };
+const idleMs = 400;
 const configs = {
 	"user scope": { args: ["-a"], typed: ["space", "down", "space", "space", "down", "enter", "down", "down", "down", "space", "down", "space", "escape"] },
 	"own resources": { args: ["-na"], typed: ["pageDown", "up", "up", "up", "up", "space", "up", "space", "tab", "interrupt"] },
@@ -172,6 +173,9 @@ export const tests = {
 		await screen.until(() => screen.text().trim() !== "");
 		await screen.settled(startMs);
 		t.same("start", look(screen, place));
+		const drawnAt = screen.changedAt;
+		await sleep(idleMs);
+		t.check("writes nothing while idle", screen.changedAt === drawnAt ? "" : "it wrote to the terminal without a key");
 		for (const [index, key] of typed.entries()) {
 			screen.send(keys[key] ?? key);
 			if (key === "pageDown" && t.app === "pi") for (let count = 0; count < builtinCount; count += 1) { await sleep(afterKeyMs); screen.send(keys.up); }

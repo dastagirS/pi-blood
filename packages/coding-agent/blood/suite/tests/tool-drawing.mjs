@@ -8,6 +8,7 @@ const SLOW_FILES = 250;
 const slowSeconds = 2;
 const answered = "search-answered";
 const arriveMs = 2500;
+const drawnMs = 300;
 const variable = /Took \d+\.\ds|Elapsed \d+\.\ds|pi-bash-[0-9a-f]{16}/g;
 const themes = join(import.meta.dirname, "../../../src/modes/interactive/theme");
 const blockColors = (theme) => {
@@ -104,6 +105,7 @@ async function answer({ last }, reply) {
 	if (last.role !== "user") { reply.text(answered); reply.end(); return; }
 	const text = JSON.stringify(this.entry.call.args).replaceAll("HOME/", `${this.places[0].home}/`);
 	const first = this.entry.call.arrives ?? text.length;
+	if (first < text.length) reply.text("Working on it.");
 	reply.call(this.entry.call.tool, text.slice(0, first));
 	if (first < text.length) { await sleep(arriveMs); reply.more(text.slice(first)); }
 	reply.end("tool_calls");
@@ -130,7 +132,7 @@ export const tests = Object.fromEntries(cases.map(({ name, opens, runs, arrives,
 			const sign = call.tool === "bash" ? "$" : call.tool;
 			const isSeen = await t.session.screen.until(() => { const found = view(t, colors); return found.rows.length > 1 && found.state === "pending" && found.rows[1].includes(sign); }, 15000);
 			t.check("it is shown while it runs", isSeen ? "" : "never seen");
-			if (arrives) await t.settle();
+			if (arrives) await sleep(drawnMs);
 			t.same("running", view(t, colors));
 		}
 		await t.sees(answered, 60000);
