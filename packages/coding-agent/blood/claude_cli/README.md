@@ -65,7 +65,7 @@ Changed tools and thinking levels are applied to the running process.
 
 ```bash
 blood test coding-agent/blood/claude_cli/*_tests.blood
-node coding-agent/blood/claude_cli/test/pty-run.mjs <built app>
+node coding-agent/blood/suite/run.mjs "claude "
 ```
 
 ## Removing it

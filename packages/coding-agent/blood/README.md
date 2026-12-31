@@ -112,41 +112,15 @@ The binary links native clipboard/modifier/exit-restore integration through `tui
 - Lint: `blood lint` from `packages/` reports warnings and advice, no errors.
 - End-to-end PTY smoke checks verified alternate-screen enter/exit, faux streaming, tool approval writing `faux-demo.txt`, session persistence, model refresh/cache fallback, and all provider drivers against local SSE/EventStream mock servers (auth headers, request payloads, rendered responses, usage totals, pi-messages tool-call round trip).
 
-## Comparing the screen with Pi
+## Test suite
 
-`typing-bench` starts the built app in a pseudo-terminal, presses keys at uneven intervals and measures the time from each key to the finished redraw: idle, in a long session, during a reply, a shell command and a Claude reply. `floor` is the smallest C program that redraws a line, so it shows what the terminal and the measuring cost. It needs Node.js and Python 3, and uses only local mock models. With `--pi` it also measures an installed TypeScript pi and the case with an extension:
-
-```sh
-node packages/coding-agent/blood/typing-bench/run.mjs --pi <path to pi's dist/cli.js>
-```
-
-`mcp/test/quit-run.mjs` quits the app with slow and stubborn MCP servers and with a moving mouse, and checks that it ends at once and leaves no server open.
+`suite` runs the built app in a test terminal with a local mock model. It presses keys, reads the screen and compares every character, colour and background with saved results of the TypeScript pi. It covers screens, windows of extensions, command-line options, print, JSON and RPC modes, tools, sessions, packages, sign-in and quitting.
 
 ```sh
-node packages/coding-agent/blood/mcp/test/quit-run.mjs <app>
+node packages/coding-agent/blood/suite/run.mjs
 ```
 
-`screen-bench` tries to break windows and widgets of extensions. It runs this app and an installed TypeScript pi in a pseudo-terminal with a local mock model and the same fixture extensions. `speed` measures opening, keys, typing, memory and idle CPU, `looks` compares positions, characters and colours, and `break` runs extensions that hang, crash, flood or send control sequences, then checks that the chat works, the terminal is restored and no process is left. Its needs are those of `screen-compare`.
-
-```sh
-node packages/coding-agent/blood/screen-bench/run.mjs --app <app> --pi <path to pi's dist/bundle/cli.js>
-```
-
-- `--group` and `--case` choose what runs, `--list` shows all cases.
-- `PASS` and `FAIL` judge this app, `PI` shows where pi itself misses a check, `KNOWN` a difference made on purpose, `SKIP` why a case cannot run.
-
-`screen-compare` runs this app and the TypeScript pi from this checkout with a local mock model and the same keys. It compares every character, colour and background. It needs Node.js, Python 3, `npm install --ignore-scripts` at the repository root and a built app.
-
-```bash
-node packages/coding-agent/blood/screen-compare/compare.mjs --known --summary
-```
-
-- Names such as `model` or `reply` run only those scenarios. `--list` shows all of them.
-- `--known` ignores the logo, context percentages and hints for features this app does not have.
-- `--size 80x24`, `--theme light` and `--blood <path>` change the window, the theme and the app. `--show` prints both screens.
-- Everything runs in a temporary folder, never in `~/.pi`.
-
-At 120x40, 61 of 87 screens match with `--known`, and 3 of 87 without it.
+It takes about 4 minutes. `suite/README.md` tells how to choose tests, write one, and move to a newer pi.
 
 ## Limits
 

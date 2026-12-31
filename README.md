@@ -124,7 +124,7 @@ blood check --all-errors
 blood test --all-reaching --timeout 120
 ```
 
-A separate tool [compares the screen with Pi's](packages/coding-agent/blood/README.md#comparing-the-screen-with-pi).
+A [test suite](packages/coding-agent/blood/suite/README.md) runs the built app in a test terminal and compares it with saved results of Pi.
 
 ## License
 
