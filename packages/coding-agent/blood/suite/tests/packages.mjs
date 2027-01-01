@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
+import { closedIn } from "../lab.mjs";
 import { sleep } from "../screen.mjs";
 
 const team = "git:git@host.example:team/pack";
@@ -149,7 +150,10 @@ const configs = {
 	"search": { args: ["-a"], typed: ["b", "e", "t", "space", "erase", "erase", "erase", "z", "z", "z", "space", "escape"] },
 	"project search": { args: ["-l", "-a"], typed: ["b", "e", "t", "space", "space", "space", "erase", "erase", "erase", "l", "o", "c", "space", "space", "escape"] },
 };
-const startAway = (t, place, args) => spawn(t.command[0], args, { cwd: place.work, env: environment(place.home, false), stdio: "ignore", detached: true });
+function startAway(t, place, args) {
+	const [program, ...rest] = closedIn([...t.command, ...args]);
+	return spawn(program, rest, { cwd: place.work, env: environment(place.home, false), stdio: "ignore", detached: true });
+}
 const ended = (child) => new Promise((done) => (child.exitCode === null && child.signalCode === null ? child.once("exit", done) : done()));
 
 export const defaults = { noScreen: true };

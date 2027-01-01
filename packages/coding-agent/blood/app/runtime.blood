@@ -140,7 +140,7 @@ pub fn CodingApp.refresh_dimensions(mut app: CodingApp) -> bool needs { std.sys.
 }
 
 pub fn CodingApp.next_poll_timeout_ms(app: view CodingApp, now_ms: u64) -> i32 {
-    if app.is_reading_sessions() { return 0 }
+    if app.is_reading_sessions() || app.stdin_buffer.has_events() || app.has_link_files_left() { return 0 }
     let timeout = EVENT_POLL_INTERVAL_MS
     let wait = pi_tui.runtime_timeout_until(app.stdin_buffer.pending_deadline_ms(), now_ms, timeout)
     let with_timer = pi_tui.runtime_timeout_until(
@@ -156,11 +156,12 @@ pub fn CodingApp.next_poll_timeout_ms(app: view CodingApp, now_ms: u64) -> i32 {
     std.num.min<u64>(with_progress, app.screen_wait_ms(now_ms)).to_i32()
 }
 
-pub fn CodingApp.apply_advance(mut app: CodingApp, now_ms: u64) -> bool needs { std.sys.Fs } {
+pub fn CodingApp.apply_advance(mut app: CodingApp, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let _ = app.ui.screen.terminal.tick(now_ms)
     let is_drawn = app.ui.advance(now_ms)
     for _ in 0..TEXT_LOAD_ROUNDS_MAX {
-        if !app.session.load_wanted() { break }
+        let has_texts = app.session.load_wanted()
+        if !app.find_link_files(now_ms) && !has_texts { break }
         app.ui.screen.reload_texts()
         is_drawn = app.ui.advance(now_ms) || is_drawn
     }
@@ -180,33 +181,28 @@ pub fn CodingApp.route_input(mut app: CodingApp, data: str, now_ms: u64) needs {
     }
 }
 
+/// Handles the oldest input that waits. Returns whether there was one.
+priv fn CodingApp.route_next_input(mut app: CodingApp, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(event) = app.stdin_buffer.take_event() else { return false }
+    match event {
+        .Data(text) => app.route_input(text, now_ms),
+        .Paste(content) => app.route_input(pi_tui.paste_input_sequence(content), now_ms),
+    }
+    true
+}
+
+/// Handles waiting input up to the first one that asks the app to do something. What follows waits until that is done.
 pub fn CodingApp.drain_stdin_events(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env } {
     let _ = app.stdin_buffer.tick(now_ms)
-    let events = app.stdin_buffer.take_events()
-    let limit = if events.len() > MAX_INPUT_EVENTS_PER_PASS {
-        MAX_INPUT_EVENTS_PER_PASS
-    } else {
-        events.len()
-    }
-    let index: u64 = 0
-    while index < limit && !app.exit_requested {
-        let event = events[index].clone()
-        match event {
-            tui_terminal.StdinBufferEvent.Data(text) => {
-                app.route_input(text, now_ms)
-            },
-            tui_terminal.StdinBufferEvent.Paste(content) => {
-                app.route_input(pi_tui.paste_input_sequence(content), now_ms)
-            },
-        }
-        index += 1
+    for _ in 0..MAX_INPUT_EVENTS_PER_PASS {
+        if app.exit_requested || app.ui.has_events() || !app.route_next_input(now_ms) { return }
     }
 }
 
 pub fn CodingApp.read_input_chunk(mut app: CodingApp, now_ms: u64) -> bool needs { std.sys.Stdio } {
     match pi_tui.read_process_input_chunk() {
         Option.Some(chunk) => {
-            let _ = app.stdin_buffer.feed(chunk, now_ms)
+            let _ = app.stdin_buffer.feed_stream(chunk.view_of(), now_ms)
             true
         },
         Option.None => false,
@@ -253,9 +249,9 @@ pub fn CodingApp.process_host_requests(mut app: CodingApp, now_ms: u64) needs { 
 }
 
 /// Waits up to `wait_ms` for a key. Runs a tick at once when there is one and otherwise at most every `BUSY_TICK_MS`. Returning false stops the work.
-pub fn CodingApp.busy_tick(mut app: CodingApp, wait_ms: i32) -> bool needs { std.sys.Tty, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+pub fn CodingApp.busy_tick(mut app: CodingApp, wait_ms: i32) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     if app.has_sink() { return app.sink_wait(wait_ms) }
-    let has_key = runtime_poll_readable(STDIN_FD, wait_ms) ?? true
+    let has_key = app.wait_for_key(wait_ms) ?? true
     let now_ms = pi_tui.runtime_now_ms()
     if now_ms < app.busy_ticked_ms + BUSY_TICK_MS && !has_key {
         return !app.exit_requested && !app.abort_requested
@@ -265,14 +261,14 @@ pub fn CodingApp.busy_tick(mut app: CodingApp, wait_ms: i32) -> bool needs { std
     app.stream_tick(now_ms)
 }
 
-pub fn CodingApp.stream_tick(mut app: CodingApp, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+pub fn CodingApp.stream_tick(mut app: CodingApp, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     if app.has_sink() { return app.sink_tick(now_ms) }
-    match runtime_poll_readable(0, 0) {
+    match app.wait_for_key(0) {
         Option.Some(readable) => {
             if readable {
                 match pi_tui.read_process_input_chunk() {
                     Option.Some(chunk) => {
-                        let _ = app.stdin_buffer.feed(chunk, now_ms)
+                        let _ = app.stdin_buffer.feed_stream(chunk.view_of(), now_ms)
                     },
                     Option.None => app.finish_exit(0),
                 }
@@ -282,9 +278,11 @@ pub fn CodingApp.stream_tick(mut app: CodingApp, now_ms: u64) -> bool needs { st
     }
     app.drain_stream_stdin(now_ms)
     app.poll_shell()
+    app.poll_links()
     app.pump_claude()
     app.tick_node_extensions()
     if app.has_node_screens() { app.consume_stream_events(now_ms) }
+    app.poll_while_busy(now_ms)
     app.check_signals()
     if app.exit_requested || app.abort_requested {
         return false
@@ -295,31 +293,15 @@ pub fn CodingApp.stream_tick(mut app: CodingApp, now_ms: u64) -> bool needs { st
     !app.exit_requested && !app.abort_requested
 }
 
-pub fn CodingApp.drain_stream_stdin(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn CodingApp.drain_stream_stdin(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let _ = app.stdin_buffer.tick(now_ms)
-    let events = app.stdin_buffer.take_events()
-    let limit = if events.len() > MAX_INPUT_EVENTS_PER_PASS {
-        MAX_INPUT_EVENTS_PER_PASS
-    } else {
-        events.len()
-    }
-    let index: u64 = 0
-    while index < limit && !app.exit_requested && !app.abort_requested {
-        let event = events[index].clone()
-        match event {
-            tui_terminal.StdinBufferEvent.Data(text) => {
-                app.route_input(text, now_ms)
-            },
-            tui_terminal.StdinBufferEvent.Paste(content) => {
-                app.route_input(pi_tui.paste_input_sequence(content), now_ms)
-            },
-        }
+    for _ in 0..MAX_INPUT_EVENTS_PER_PASS {
+        if app.exit_requested || app.has_open_editor() || app.has_stopped_step() || !app.route_next_input(now_ms) { return }
         app.consume_stream_events(now_ms)
-        index += 1
     }
 }
 
-pub fn CodingApp.consume_stream_events(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn CodingApp.consume_stream_events(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let count: u64 = 0
     let running = true
     while running && count < MAX_UI_EVENTS_PER_PASS {
@@ -336,7 +318,7 @@ pub fn CodingApp.consume_stream_events(mut app: CodingApp, now_ms: u64) needs { 
                     },
                     pi_coding_ui.UiEvent.KeyAction { action } => app.run_stream_key_action(action, now_ms),
                     pi_coding_ui.UiEvent.SubmitPrompt { text } => app.queue_typed(text, false, now_ms),
-                    _ => app.answer_node_event(event),
+                    _ => app.handle_ui_event(event, now_ms),
                 }
             },
             Option.None => {
@@ -356,7 +338,7 @@ pub fn CodingApp.show_waiting_calls(mut app: CodingApp, now_ms: u64) {
     if app.is_frame_due(now_ms) { app.show_arriving_calls() }
 }
 
-pub fn CodingApp.consume_provider_event(mut app: CodingApp, event: pi_provider.ProviderEvent, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+pub fn CodingApp.consume_provider_event(mut app: CodingApp, event: pi_provider.ProviderEvent, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     match event {
         pi_provider.ProviderEvent.TextDelta { text } => {
             app.ui.append_assistant_text(text)
@@ -394,6 +376,7 @@ pub fn CodingApp.stream_round(mut app: CodingApp, now_ms: u64) -> pi_provider.Pr
         app.ui.finish_assistant_message(now_ms)
         return refused
     }
+    app.busy_feature.asked = Option.Some(app.config.provider.clone())
     app.refresh_login_before_request()
     app.refresh_mcp_before_request()
     app.compact_before_request()
@@ -405,9 +388,10 @@ pub fn CodingApp.stream_round(mut app: CodingApp, now_ms: u64) -> pi_provider.Pr
             stop_reason: pi_provider.StopReason.Aborted,
         }
     }
+    if app.config.provider.provider_id != app.asked_config().provider_id { app.refresh_login_before_request() }
     app.deliver_late_steering()
     app.drop_missing_tools()
-    app.record_system_change(now_ms)
+    if app.retry_attempt == 0 { app.record_system_change(now_ms) }
     app.begin_reply_report()
     let request = app.build_turn_request() catch {
         error => {
@@ -420,6 +404,7 @@ pub fn CodingApp.stream_round(mut app: CodingApp, now_ms: u64) -> pi_provider.Pr
             }
         },
     }
+    app.busy_feature.asked = Option.Some(app.config.provider.clone())
     app.ui.begin_assistant_message(now_ms)
     if app.config.provider.is_external() {
         let result = app.stream_external_reply(request)
@@ -437,6 +422,7 @@ pub fn CodingApp.stream_round(mut app: CodingApp, now_ms: u64) -> pi_provider.Pr
                 Option.Some(received) => app.consume_provider_event(received, tick_ms),
                 Option.None => {
                     app.show_waiting_calls(tick_ms)
+                    if app.has_open_editor() { let _ = app.wait_for_key(BUSY_TICK_MS.to_i32()) }
                     app.stream_tick(tick_ms)
                 },
             }
@@ -540,7 +526,7 @@ pub fn CodingApp.execute_tool_call(mut app: CodingApp, call: pi_provider.Provide
 }
 
 pub fn CodingApp.request_tool_approval(mut app: CodingApp, request: pi_agent_tools.ApprovalRequest, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    if app.has_sink() { return false }
+    if app.has_sink() || !app.wait_for_closed_picker() { return false }
     app.pending_approval = Option.Some(request.clone())
     app.approval_decision = Option.None
     app.ui.show_approval(
@@ -565,7 +551,7 @@ pub fn CodingApp.request_tool_approval(mut app: CodingApp, request: pi_agent_too
         let _ = app.flush_write_log()
         let _ = app.flush_output()
         let timeout = app.next_poll_timeout_ms(pi_tui.runtime_now_ms())
-        match runtime_poll_readable(0, timeout) {
+        match app.wait_for_key(timeout) {
             Option.None => {
                 app.finish_exit(1)
                 break
@@ -607,33 +593,16 @@ pub fn CodingApp.request_tool_approval(mut app: CodingApp, request: pi_agent_too
     approved
 }
 
-pub fn CodingApp.drain_approval_stdin(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn CodingApp.drain_approval_stdin(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let _ = app.stdin_buffer.tick(now_ms)
-    let events = app.stdin_buffer.take_events()
-    let limit = if events.len() > MAX_INPUT_EVENTS_PER_PASS {
-        MAX_INPUT_EVENTS_PER_PASS
-    } else {
-        events.len()
-    }
-    let index: u64 = 0
-    while index < limit
-        && !app.exit_requested
-        && (app.abort_requested || (app.approval_decision.is_none() && app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Approval)) {
-        let event = events[index].clone()
-        match event {
-            tui_terminal.StdinBufferEvent.Data(text) => {
-                app.route_input(text, now_ms)
-            },
-            tui_terminal.StdinBufferEvent.Paste(content) => {
-                app.route_input(pi_tui.paste_input_sequence(content), now_ms)
-            },
-        }
+    for _ in 0..MAX_INPUT_EVENTS_PER_PASS {
+        let is_open = app.approval_decision.is_none() && app.ui.overlay_kind == pi_coding_ui.UiOverlayKind.Approval
+        if app.exit_requested || !(app.abort_requested || is_open) || !app.route_next_input(now_ms) { return }
         if app.abort_requested {
             app.consume_stream_events(now_ms)
         } else {
             app.consume_approval_events(now_ms)
         }
-        index += 1
     }
 }
 
@@ -734,6 +703,7 @@ pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys
         return
     }
     app.begin_busy(WORKING_ACTIVITY, now_ms)
+    app.busy_feature.holds_queue = false
     app.forget_deleted_images()
     if app.wait_for_servers() { app.begin_node_turn() } else { app.show_stopped_start() }
     app.release_prompt(!app.exit_requested && !app.abort_requested)
@@ -793,6 +763,7 @@ pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys
                     }
                     if app.exit_requested || app.abort_requested {
                         finished = true
+                        if !app.exit_requested && !app.has_sink() { app.record_stopped_request() }
                     }
                 }
             },
@@ -805,6 +776,7 @@ pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys
                         text: result.text.clone(),
                         thinking: result.thinking.clone(),
                         error_message: if app.retry_attempt > 0 { app.stopped_reply() } else { "" },
+                        reply: app.asked_reply(),
                     }
                     if app.has_sink() {
                         partial.reply = app.sent_reply(result.reply)
@@ -834,7 +806,7 @@ pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys
                     text: result.text.clone(),
                     thinking: result.thinking.clone(),
                     error_message: message.clone(),
-                    reply: if app.has_sink() { app.sent_reply(result.reply) } else { pi_provider.ReplyDetails {} },
+                    reply: if app.has_sink() { app.sent_reply(result.reply) } else { app.asked_reply() },
                 }, pi_tui.runtime_now_ms())
                 app.finish_reply_report(result.status)
                 if result.text.len() > 0 {
@@ -857,6 +829,16 @@ pub fn CodingApp.run_agent_turn(mut app: CodingApp, now_ms: u64) needs { std.sys
     app.report_settled(was_aborted)
 }
 
+/// Notes that the request after stopped tools was never sent, as pi does.
+priv fn CodingApp.record_stopped_request(mut app: CodingApp) needs { std.sys.Clock, std.sys.Fs } {
+    let now_ms = pi_tui.runtime_now_ms()
+    app.ui.begin_assistant_message(now_ms)
+    app.ui.finish_assistant_message(now_ms)
+    let _ = app.record_reply(pi_provider.ProviderStreamResult { status: .Aborted, stop_reason: .Aborted, error_message: REQUEST_ABORTED, reply: app.asked_reply() }, now_ms)
+    app.ui.end_reply(false, ABORTED_REPLY)
+    app.mark_dirty_and_save()
+}
+
 pub fn CodingApp.submit_prompt(mut app: CodingApp, text: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     if app.busy {
         return
@@ -865,7 +847,6 @@ pub fn CodingApp.submit_prompt(mut app: CodingApp, text: str, now_ms: u64) needs
     if prompt.len() == 0 {
         return
     }
-    app.ui.clear_editor()
     if app.submit_shell(prompt, now_ms) {
         return
     }
@@ -977,6 +958,7 @@ pub fn normalize_command_name(raw: str) -> str {
 pub fn CodingApp.consume_ui_events(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let count: u64 = 0
     while count < MAX_UI_EVENTS_PER_PASS && !app.exit_requested {
+        app.run_stopped_step(pi_tui.runtime_now_ms())
         match app.ui.take_event() {
             Option.Some(event) => {
                 app.handle_ui_event(event, pi_tui.runtime_now_ms())
@@ -1098,7 +1080,7 @@ pub fn run_coding_agent(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys
             break
         }
         let timeout = app.next_poll_timeout_ms(pi_tui.runtime_now_ms())
-        match runtime_poll_readable(0, timeout) {
+        match app.wait_for_key(timeout) {
             Option.None => {
                 app.finish_exit(1)
                 break
@@ -1120,21 +1102,29 @@ pub fn run_coding_agent(mut app: CodingApp) -> u8 needs { std.sys.Stdio, std.sys
         let after_ms = pi_tui.runtime_now_ms()
         let _ = app.refresh_dimensions()
         app.ui.screen.terminal.refresh_native_shift_pressed()
-        app.drain_stdin_events(after_ms)
-        if app.exit_requested {
-            break
+        for _ in 0..MAX_INPUT_EVENTS_PER_PASS {
+            app.drain_stdin_events(pi_tui.runtime_now_ms())
+            if app.exit_requested {
+                break
+            }
+            app.process_host_requests(after_ms)
+            app.consume_ui_events(after_ms)
+            if app.exit_requested || !app.stdin_buffer.has_events() {
+                break
+            }
         }
-        app.process_host_requests(after_ms)
-        app.consume_ui_events(after_ms)
+        app.poll_links()
         if app.exit_requested {
             break
         }
         let _ = app.apply_advance(pi_tui.runtime_now_ms())
         let _ = app.flush_output()
         app.poll_features(pi_tui.runtime_now_ms())
+        app.run_stopped_step(pi_tui.runtime_now_ms())
         app.sync_exit_restore_sequence()
         let _ = app.flush_write_log()
     }
+    app.stop_editor()
     app.stop_shell()
     app.persist_session()
     app.stop_features()

@@ -1,0 +1,134 @@
+namespace pi_coding_agent
+
+priv const PAGE_START: str = "\u{1b}[?2026h\u{1b}[2J\u{1b}[H\u{1b}[3J"
+
+priv struct PageJob {
+    items: Vec<pi_tui.ListItem>
+    style: pi_tui.ListStyle
+    width: u64
+    height: u64
+}
+
+priv linear struct PageLane {
+    jobs: std.sync.Sink<PageJob>
+    drawn: std.sync.Channel<Vec<pi_tui.ScrollbackText>>
+}
+
+/// Runs `body` with a worker that draws the chat for the normal screen.
+@inline
+pub fn CodingApp.with_page_worker(mut app: CodingApp, body: (mut CodingApp) -> u8) -> u8 needs { std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<PageJob>(1)
+    let drawn = std.sync.Channel.new<Vec<pi_tui.ScrollbackText>>(1)
+    let handover = std.sync.Channel.new<std.sync.Sink<Vec<pi_tui.ScrollbackText>>>(1)
+    match move handover.send(drawn.sink()) {
+        Result.Ok(_) => (),
+        Result.Err(std.sync.SendError.Closed { item }) => std.sync.Sink.release(move item),
+        Result.Err(std.sync.SendError.Full { item }) => std.sync.Sink.release(move item),
+    }
+    std.sync.Channel.close(handover)
+    app.editor_feature.page_lane = match move std.hot.try_box_new<PageLane>(PageLane { jobs: jobs.sink(), drawn }) {
+        Result.Ok(handle) => handle,
+        Result.Err(back) => {
+            release_page_lane(move back)
+            0
+        },
+    }
+    let code: u8 = 0
+    scope {
+        let worker = fork { draw_queued_pages(jobs, handover) }
+        code = body(mut app)
+        match move std.hot.try_box_take<PageLane>(app.editor_feature.page_lane) {
+            Option.Some(lane) => release_page_lane(move lane),
+            Option.None => (),
+        }
+        app.editor_feature.page_lane = 0
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.close_drain(move handover, { move item => std.sync.Sink.release(move item) })
+    code
+}
+
+priv fn release_page_lane(move lane: PageLane) {
+    let PageLane { jobs, drawn } = move lane
+    std.sync.Sink.release(move jobs)
+    std.sync.Channel.release(move drawn)
+}
+
+priv fn draw_queued_pages(jobs: view std.sync.Channel<PageJob>, handover: view std.sync.Channel<std.sync.Sink<Vec<pi_tui.ScrollbackText>>>) needs { std.tasks.Tasks } {
+    match move handover.try_recv() {
+        Result.Ok(results) => {
+            let running = true
+            while running {
+                let next: Option<PageJob> = try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None }
+                running = match move next {
+                    Option.Some(job) => results.send(pi_tui.draw_scrollback(job.items, job.style, job.width, job.height)).is_ok(),
+                    Option.None => false,
+                }
+            }
+            std.sync.Sink.release(move results)
+        },
+        Result.Err(_) => (),
+    }
+}
+
+/// Writes the whole chat to the normal screen. It goes out in parts, so that a long chat takes little memory: while the
+/// worker draws one part, the one before is written and the texts of the next one are read.
+pub fn CodingApp.write_page(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Fs } {
+    let _ = pi_tui.write_process_stdout(PAGE_START)
+    let sent = Set.new<u64>()
+    let count = app.ui.transcript_length()
+    let first: u64 = 0
+    let is_drawing = false
+    while first < count {
+        let end = app.ui.ask_for_part(first)
+        for _ in 0..TEXT_LOAD_ROUNDS_MAX {
+            if !app.session.load_wanted() { break }
+            let _ = app.ui.ask_for_part(first)
+        }
+        let part = app.ui.copy_part(first, end)
+        let drawn = if is_drawing { app.take_drawn_part() } else { [] }
+        is_drawing = app.send_page_part(part)
+        app.write_drawn_part(drawn, mut sent)
+        first = end
+    }
+    if is_drawing { app.write_drawn_part(app.take_drawn_part(), mut sent) }
+    let width = std.num.max<u64>(app.ui.screen.terminal.cols, 1)
+    let page = pi_tui.TuiMainScreen.with_defaults(pi_tui.Terminal.process(width, app.ui.screen.terminal.rows))
+    page.set_raw_lines_override(Option.Some(app.ui.rows_below_transcript(width)))
+    let _ = page.render_now(false, now_ms)
+    page.stop_default()
+    let _ = pi_tui.write_process_stdout(page.core.terminal.take_output())
+}
+
+priv fn CodingApp.send_page_part(app: view CodingApp, move part: Option<(Vec<pi_tui.ListItem>, pi_tui.ListStyle)>) -> bool {
+    let width = std.num.max<u64>(app.ui.screen.terminal.cols, 1)
+    let height = app.ui.screen.terminal.rows
+    match move part {
+        Option.Some((items, style)) => {
+            let job = Option.Some(PageJob { items, style, width, height })
+            std.hot.try_with_box<PageLane, bool>(app.editor_feature.page_lane) { lane =>
+                if std.mem.take(mut job) is .Some(sent) { lane.jobs.send(sent).is_ok() } else { false }
+            } ?? false
+        },
+        Option.None => false,
+    }
+}
+
+priv fn CodingApp.take_drawn_part(app: view CodingApp) -> Vec<pi_tui.ScrollbackText> {
+    std.hot.try_with_box<PageLane, Vec<pi_tui.ScrollbackText>>(app.editor_feature.page_lane) { lane =>
+        try { lane.drawn.recv()? } catch { std.sync.ChannelClosed { .. } => [] }
+    } ?? []
+}
+
+priv fn CodingApp.write_drawn_part(app: view CodingApp, move parts: Vec<pi_tui.ScrollbackText>, mut sent: Set<u64>) needs { std.sys.Stdio } {
+    let output = Vec.new<str>()
+    for drawn in move parts {
+        for image_id in drawn.image_ids {
+            if sent.insert(image_id) && app.images_feature.previews.get_view(image_id) is .Some(png_base64) { output.push(tui_terminal.encode_kitty_upload(png_base64, image_id)) }
+        }
+        output.push(drawn.text)
+    }
+    let _ = pi_tui.write_process_stdout(std.text.join(output, ""))
+}

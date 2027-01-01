@@ -163,7 +163,7 @@ pub fn CodingApp.answer_session_request(mut app: CodingApp, request_id: str, ans
     if request_id == TREE_REQUEST {
         app.move_in_tree(value, now_ms)
     } else if request_id == FORK_REQUEST {
-        app.fork_from(value, now_ms)
+        if app.busy { app.stop_for(StoppedStep.Fork { choice: value.clone() }) } else { app.fork_from(value, now_ms) }
     } else if value == NO_CHOICE {
         app.cancel_import()
     } else if request_id == IMPORT_REQUEST {
@@ -433,7 +433,7 @@ pub fn CodingApp.warn_unsaved(mut app: CodingApp, reason: str) {
 }
 
 pub fn CodingApp.show_session(mut app: CodingApp, move session: pi_coding_core.AgentSession, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let _ = app.restore_queued()
+    app.leave_queue()
     app.ui.clear_transcript()
     app.session.release_text()
     app.session = session
@@ -494,33 +494,42 @@ priv fn copy_session_log(source: view pi_coding_core.FileLog, session: view pi_c
 priv fn CodingApp.clone_open_session(mut app: CodingApp, now_ms: u64) needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match app.clone_log(now_ms) {
         Result.Ok(true) => app.ui.show_status("Cloned to new session"),
-        Result.Ok(false) => if app.session.messages.is_empty() { app.ui.show_status("Nothing to clone yet") } else { app.ui.add_error_message(app.missing_file_reason()) },
+        Result.Ok(false) => app.report_nothing_to_clone(),
         Result.Err(reason) => app.ui.add_error_message("Could not clone the session: ${reason}"),
     }
+}
+
+pub fn CodingApp.report_nothing_to_clone(mut app: CodingApp) {
+    if app.session.messages.is_empty() { app.ui.show_status("Nothing to clone yet") } else { app.ui.add_error_message(app.missing_file_reason()) }
 }
 
 /// Continues in a copy of the open session. Returns false when there is nothing to copy.
 pub fn CodingApp.clone_log(mut app: CodingApp, now_ms: u64) -> Result<bool, str> needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     app.stop_shell()
+    match move app.copy_open_session() {
+        Result.Ok(.Some(found)) => {
+            app.continue_in_log(move found, now_ms)
+            Result.Ok(true)
+        },
+        Result.Ok(.None) => Result.Ok(false),
+        Result.Err(reason) => Result.Err(reason.clone()),
+    }
+}
+
+/// Copies the open session to a new file. Returns nothing when there is nothing to copy.
+pub fn CodingApp.copy_open_session(mut app: CodingApp) -> Result<Option<pi_coding_core.FileSession>, str> needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     app.persist_session()
     let held = std.hot.try_with_box<pi_coding_core.SessionLog, pi_coding_core.FileLog>(app.session_feature.log) { log => log.file_log() }
-    let .Some(source) = (if held.is_some() { held } else { app.session_feature.source.clone() }) else { return Result.Ok(false) }
-    if app.session.messages.is_empty() && source.leaf_of(app.session) == 0 { return Result.Ok(false) }
-    let copied: Result<pi_coding_core.FileSession, str> = match random_bytes(UUID_RANDOM_BYTES) {
+    let .Some(source) = (if held.is_some() { held } else { app.session_feature.source.clone() }) else { return Result.Ok(Option.None) }
+    if app.session.messages.is_empty() && source.leaf_of(app.session) == 0 { return Result.Ok(Option.None) }
+    match random_bytes(UUID_RANDOM_BYTES) {
         Result.Ok(random) => {
             let created_ms = unix_ms()
             let id = pi_agent_export.uuid_v7(created_ms, random)
             let path = pi_coding_core.session_log_path(app.store.directory, id, created_ms)
             try {
-                Result.Ok(copy_session_log(source, app.session, path, id, resolved_path(app.config.workspace_root), created_ms, app.saved_at_ms())?)
+                Result.Ok(Option.Some(copy_session_log(source, app.session, path, id, resolved_path(app.config.workspace_root), created_ms, app.saved_at_ms())?))
             } catch { error => Result.Err(error.message()) }
-        },
-        Result.Err(reason) => Result.Err(reason.clone()),
-    }
-    match move copied {
-        Result.Ok(found) => {
-            app.continue_in_log(move found, now_ms)
-            Result.Ok(true)
         },
         Result.Err(reason) => Result.Err(reason.clone()),
     }
@@ -661,7 +670,11 @@ pub fn CodingApp.ask_missing_folder(mut app: CodingApp, cwd: str, current: str) 
     })
 }
 
-priv fn CodingApp.fork_import(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+pub fn CodingApp.fork_import(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if app.busy {
+        app.stop_for(StoppedStep.ForkImport)
+        return
+    }
     let current = resolved_path(app.config.workspace_root)
     let pending = std.mem.replace(mut app.session_feature.pending, PendingImport {})
     app.show_copying(pending.path, now_ms)
@@ -688,7 +701,7 @@ priv fn CodingApp.fork_session_file(mut app: CodingApp, source_path: str, worksp
     app.open_copied_log(path, now_ms)
 }
 
-priv fn CodingApp.open_copied_log(mut app: CodingApp, path: str, now_ms: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn CodingApp.open_copied_log(mut app: CodingApp, path: str, now_ms: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let opened = app.open_session_log(path, now_ms)
     if opened.is_err() { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () } }
     opened
@@ -698,7 +711,7 @@ pub fn CodingApp.drop_import(mut app: CodingApp) {
     app.session_feature.pending = PendingImport {}
 }
 
-priv fn CodingApp.show_copying(mut app: CodingApp, path: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Fs } {
+priv fn CodingApp.show_copying(mut app: CodingApp, path: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
     if size < LARGE_FILE_BYTES {
         return
@@ -708,7 +721,11 @@ priv fn CodingApp.show_copying(mut app: CodingApp, path: str, now_ms: u64) needs
     let _ = app.flush_output()
 }
 
-priv fn CodingApp.finish_import(mut app: CodingApp, workspace: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+pub fn CodingApp.finish_import(mut app: CodingApp, workspace: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if app.busy {
+        app.stop_for(StoppedStep.Import { workspace: workspace.clone() })
+        return
+    }
     let pending = app.session_feature.pending.clone()
     app.show_copying(pending.path, now_ms)
     if app.open_import(pending, now_ms) is .Err(reason) {

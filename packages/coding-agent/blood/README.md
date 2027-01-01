@@ -74,12 +74,16 @@ The options and commands are those of the TypeScript pi 1.11.0. `--help` lists t
 - `pi update self` never touches an installed TypeScript pi and ends with an error, as do `--tui-mode regular` and `-e` with an npm or git address.
 - `powershell`, `codemode` and tool search are missing. Tools of extensions that ask for a grammar are sent as normal tools.
 
+## Commands while the agent works
+
+Commands and keys of the app work during a reply, a tool, a retry and `/compact`, as in the TypeScript pi. Pickers open while the work goes on, and Escape closes only the picker. A new model or thinking level counts from the next request. `/new`, `/clone`, `/compact` and a choice in `/fork`, `/resume`, `/tree` or `/import` stop the work first. `/reload` has to wait. Queued prompts go back into the editor when another session opens; the TypeScript pi drops them.
+
 ## Shell mode
 
 - `!command` runs in the workspace folder. The model sees the command and its output with the next request.
 - `!!command` runs the same way, but the model never gets it. It is saved in the session and included in exports.
 - Escape stops the command and its child processes. During a reply, the first Escape stops the reply and the next one the command.
-- Only one command runs at a time. A command typed during a reply starts at once, and its result is added when the reply ends.
+- Only one shell command runs at a time. One typed during a reply starts at once, and its result is added when the reply ends.
 - Output over 2,000 lines or 50 KB is cut to its end, and the full output is kept in a private file in the temporary folder.
 - `shellPath` and `shellCommandPrefix` in `settings.json` apply to typed commands and to the `bash` tool. Without `shellPath`, Windows uses `cmd`, not Git Bash as the TypeScript pi does.
 
@@ -124,5 +128,6 @@ It takes about 2 minutes. `suite/README.md` tells how to choose tests, write one
 
 ## Limits
 
+- A click on a link opens it as in pi, except in windows and widgets of extensions, where the click only reaches the extension.
 - macOS and Windows native shims are implemented and statically reviewed but require those platforms to compile and run.
 - All real provider paths were verified against local HTTP/SSE/EventStream mocks, not live paid provider endpoints. Sign-in flows were verified against local mocks only. AWS profiles that use SSO or roles, and Google credential files, are not supported.

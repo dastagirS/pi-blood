@@ -1,0 +1,113 @@
+namespace pi_coding_agent
+
+priv const BUSY_POLL_MS: u64 = 50
+priv const RELOAD_DURING_REPLY: str = "Wait for the current response to finish before reloading."
+priv const RELOAD_DURING_COMPACTION: str = "Wait for compaction to finish before reloading."
+priv const TREE_DURING_COMPACTION: str = "Wait for the current compaction or tree navigation to finish before navigating the session tree."
+
+/// What was asked for while the agent worked and runs once the work has stopped.
+pub enum StoppedStep {
+    Command { name: str, argument: str },
+    OpenCopy { path: str },
+    OpenListed { id: str },
+    Fork { choice: str },
+    Tree { choice: str },
+    Import { workspace: str },
+    ForkImport,
+}
+
+pub struct BusyFeature {
+    /// What the running or last request was asked with. `/model` may have changed the choice for the next one since.
+    pub asked: Option<pi_provider.ProviderConfig> = Option.None
+    /// Whether `/compact` runs.
+    pub is_compacting: bool = false
+    priv polled_ms: u64 = 0
+    priv step: Option<StoppedStep> = Option.None
+    /// Whether queued messages wait for the next prompt, because `/compact` stopped their reply.
+    pub holds_queue: bool = false
+}
+
+/// The provider and model of the reply that runs or just ended.
+pub fn CodingApp.asked_config(app: view CodingApp) -> pi_provider.ProviderConfig {
+    app.busy_feature.asked.clone() ?? app.config.provider.clone()
+}
+
+/// Names the model a stopped or failed reply was asked of.
+pub fn CodingApp.asked_reply(app: view CodingApp) -> pi_provider.ReplyDetails {
+    let config = app.asked_config()
+    pi_provider.ReplyDetails { api: pi_provider.provider_api_name(config.api), provider: config.model.provider.clone(), model: config.model.id.clone() }
+}
+
+/// Keeps open pickers, sign-ins and uploads going while the agent works.
+pub fn CodingApp.poll_while_busy(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if now_ms < app.busy_feature.polled_ms + BUSY_POLL_MS { return }
+    app.busy_feature.polled_ms = now_ms
+    app.process_host_requests(now_ms)
+    app.poll_session(now_ms)
+    app.poll_login(now_ms)
+    if app.resources_feature.project_trusted == app.mcp_feature.project_loaded { app.poll_mcp(now_ms) }
+    app.poll_models(now_ms)
+    app.poll_export(now_ms)
+    app.poll_claude(now_ms)
+    app.poll_chrome(now_ms)
+}
+
+/// Stops the work and runs `step` after it.
+pub fn CodingApp.stop_for(mut app: CodingApp, step: StoppedStep) {
+    app.busy_feature.step = Option.Some(step.clone())
+    app.abort_requested = true
+}
+
+pub fn CodingApp.has_stopped_step(app: view CodingApp) -> bool { app.busy_feature.step.is_some() }
+
+/// Runs what the work was stopped for.
+pub fn CodingApp.run_stopped_step(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if app.busy || app.exit_requested { return }
+    let .Some(step) = std.mem.take(mut app.busy_feature.step) else { return }
+    match step {
+        .Command { name, argument } => { let _ = app.handle_command(name, argument, now_ms) },
+        .OpenCopy { path } => match app.open_copied_log(path, now_ms) {
+            Result.Ok(_) => app.ui.show_status("Cloned to new session"),
+            Result.Err(reason) => app.ui.add_error_message("Could not clone the session: ${reason}"),
+        },
+        .OpenListed { id } => app.load_session_by_id(id, now_ms),
+        .Fork { choice } => app.fork_from(choice, now_ms),
+        .Tree { choice } => app.move_in_tree(choice, now_ms),
+        .Import { workspace } => app.finish_import(workspace, now_ms),
+        .ForkImport => app.fork_import(now_ms),
+    }
+}
+
+/// Copies the session as it is now, then stops the work to go on in the copy.
+priv fn CodingApp.clone_while_busy(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    match app.copy_open_session() {
+        Result.Ok(.Some(copy)) => app.stop_for(StoppedStep.OpenCopy { path: copy.log.file_path() }),
+        Result.Ok(.None) => app.report_nothing_to_clone(),
+        Result.Err(reason) => app.ui.add_error_message("Could not clone the session: ${reason}"),
+    }
+}
+
+/// Runs a command of the app while the agent works.
+pub fn CodingApp.run_busy_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if name == "reload" {
+        app.ui.add_warning_message(if app.busy_feature.is_compacting { RELOAD_DURING_COMPACTION } else { RELOAD_DURING_REPLY })
+        return
+    }
+    match name {
+        "new" | "clear" => app.stop_for(StoppedStep.Command { name: name.clone(), argument: argument.clone() }),
+        "compact" => {
+            if !app.busy_feature.is_compacting { app.busy_feature.holds_queue = app.has_queued() }
+            app.stop_for(StoppedStep.Command { name: name.clone(), argument: argument.clone() })
+        },
+        "clone" => app.clone_while_busy(),
+        _ => { let _ = app.handle_command(name, argument, now_ms) },
+    }
+}
+
+/// Lets the user finish with an open picker before a question takes its place. Returns false when the work was stopped.
+pub fn CodingApp.wait_for_closed_picker(mut app: CodingApp) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    while !(app.ui.overlay_kind is .None) {
+        if !app.busy_tick(BUSY_TICK_MS.to_i32()) { return false }
+    }
+    true
+}

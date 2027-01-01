@@ -87,7 +87,7 @@ def obey(line):
     global main_fd, app_fd, has_terminal
     job = json.loads(line)
     if job["do"] == "send":
-        typed.extend(job["data"].encode())
+        typed.extend(job["data"].encode(errors="surrogateescape"))
     elif job["do"] == "resize":
         fcntl.ioctl(main_fd, termios.TIOCSWINSZ, struct.pack("HHHH", job["rows"], job["cols"], 0, 0))
     elif job["do"] == "signal":
@@ -155,7 +155,7 @@ def press(job):
             pump(rest - time.perf_counter())
         sent = time.perf_counter()
         if has_terminal and status is None:
-            typed.extend(key["data"].encode())
+            typed.extend(key["data"].encode(errors="surrogateescape"))
             pump(0)
         if "mark" in key:
             times.append(wait_for(key["mark"], sent, job.get("limit", 2000) / 1000))

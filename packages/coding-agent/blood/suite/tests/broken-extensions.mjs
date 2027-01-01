@@ -657,8 +657,7 @@ export const tests = {
 			await screen.settled(1500);
 			await screen.press([{ data: "\r" }, { data: `after${rest}ms`, rest }]);
 			const isShown = await screen.shows(`after${rest}ms`, 2000);
-			if (rest === 0 && !isShown) t.known(`${rest} ms after Enter`, "to fix: text typed in the same instant as Enter is lost");
-			else t.check(`${rest} ms after Enter`, isShown ? "" : "the text is lost");
+			t.check(`${rest} ms after Enter`, isShown ? "" : "the text is lost");
 			screen.send("\x15");
 			await screen.settled();
 		}

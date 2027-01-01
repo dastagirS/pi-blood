@@ -1,6 +1,6 @@
 # Test suite
 
-Runs the built app in a test terminal and compares it with saved results of the TypeScript pi. `pi-version.json` names its version. Every test gets its own temporary home folder and mock model. On macOS the programs cannot reach the internet.
+Runs the built app in a test terminal and compares it with saved results of the TypeScript pi. `pi-version.json` names its version. Every test gets its own temporary home folder and mock model. On macOS the programs can reach neither the internet nor the clipboard of the user. The clipboard tools in their `PATH` are fakes that use a file in the test home.
 
 It needs Node.js, Python 3, `npm install --ignore-scripts` at the repository root, a built app, and an installed pi of the saved version, which runs the extensions.
 

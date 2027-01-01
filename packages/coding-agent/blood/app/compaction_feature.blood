@@ -2,6 +2,7 @@ namespace pi_coding_agent
 
 priv const COMPACT_COMMAND: str = "compact"
 priv const OVERFLOW_RECOVERY_FAILED: str = "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
+priv const MISSING_RESULT: str = "No result provided"
 priv const BLOCKED_IMAGE_NOTE: str = "Image reading is disabled."
 
 pub struct CompactionFeature {
@@ -40,8 +41,10 @@ pub fn CodingApp.run_compaction_command(mut app: CodingApp, name: str, argument:
         return true
     }
     app.begin_busy("Compacting context... ${app.cancel_hint()}", now_ms)
+    app.busy_feature.is_compacting = true
     app.refresh_login_before_request()
     let outcome = app.compact_session(argument)
+    app.busy_feature.is_compacting = false
     app.end_busy(pi_tui.runtime_now_ms())
     if outcome is .NothingToCompact {
         app.ui.add_error_message("Compaction failed: Nothing to compact (session too small)")
@@ -71,7 +74,7 @@ pub fn CodingApp.compact_before_request(mut app: CodingApp) needs { std.sys.Stdi
 
 pub fn CodingApp.finish_provider_round(mut app: CodingApp, result: view pi_provider.ProviderStreamResult) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let completed = result.status is .Ok && result.stop_reason is .Stop
-    if !completed && pi_agent_compaction.is_context_overflow(app.config.provider, result) {
+    if !completed && pi_agent_compaction.is_context_overflow(app.asked_config(), result) {
         if result.status is .Failed {
             app.fail_retries(result.error_message)
         }
@@ -91,7 +94,7 @@ pub fn CodingApp.finish_provider_round(mut app: CodingApp, result: view pi_provi
         app.compaction_feature.overflow_prompt_id = Option.None
     }
     let message_index = app.session.messages.len()
-    let report = pi_agent_compaction.reported_usage(app.config.provider.api, result, message_index)
+    let report = pi_agent_compaction.reported_usage(app.asked_config().api, result, message_index)
     if report.is_some() && message_index > 0 {
         app.compaction_feature.usage = report
         app.compaction_feature.usage_parent_id = app.session.messages[message_index - 1].id
@@ -130,12 +133,38 @@ pub fn CodingApp.build_turn_request(mut app: CodingApp) -> pi_provider.ProviderR
         }
         messages.push(message)
     }
+    messages = with_missing_results(move messages)
     let tools = app.turn_tools()
     let system_prompt = app.effective_system_prompt()
     app.add_node_context(mut system_prompt)
     let request = pi_provider.build_request_owned(app.config.provider, move messages, move tools, move system_prompt)
     app.add_thinking(mut request)
     request
+}
+
+/// Answers calls that have no result, such as the last ones of a copy made while they ran. Models refuse a call without one.
+priv fn with_missing_results(move messages: Vec<pi_provider.ProviderMessage>) -> Vec<pi_provider.ProviderMessage> {
+    let out = Vec.with_capacity<pi_provider.ProviderMessage>(messages.len())
+    let open = Vec.new<pi_provider.ProviderToolCall>()
+    for message in move messages {
+        if message.role is .Tool {
+            let place = open.find_index({ call => call.id == message.tool_call_id })
+            if place is .Some(index) { let _ = open.try_remove(index) }
+        } else {
+            push_missing_results(mut out, mut open)
+            open = message.tool_calls.clone()
+        }
+        out.push(message)
+    }
+    push_missing_results(mut out, mut open)
+    out
+}
+
+priv fn push_missing_results(mut messages: Vec<pi_provider.ProviderMessage>, mut open: Vec<pi_provider.ProviderToolCall>) {
+    for call in open {
+        messages.push(pi_provider.ProviderMessage { role: .Tool, content: MISSING_RESULT, tool_call_id: call.id.clone(), tool_name: call.name.clone(), is_error: true })
+    }
+    open.clear()
 }
 
 priv fn fitted_compaction(options: pi_agent_compaction.CompactionSettings, context_window: u64) -> pi_agent_compaction.CompactionSettings {
@@ -247,7 +276,7 @@ priv fn CodingApp.context_tokens(app: view CodingApp) -> u64 {
     total.saturating_add(pi_agent_compaction.estimate_prefix_tokens(app.effective_system_prompt(), app.turn_tools()))
 }
 
-priv fn CodingApp.compact_during_turn(mut app: CodingApp, reason: str) -> CompactionOutcome needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
+priv fn CodingApp.compact_during_turn(mut app: CodingApp, reason: str) -> CompactionOutcome needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let activity = app.activity.clone()
     app.set_activity("${reason}Auto-compacting... ${app.cancel_hint()}", pi_tui.runtime_now_ms())
     app.begin_compaction_report(if reason.is_empty() { "threshold" } else { "overflow" })
@@ -262,7 +291,7 @@ priv fn CodingApp.compact_during_turn(mut app: CodingApp, reason: str) -> Compac
     outcome
 }
 
-priv fn CodingApp.compact_session(mut app: CodingApp, instructions: str) -> CompactionOutcome needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
+priv fn CodingApp.compact_session(mut app: CodingApp, instructions: str) -> CompactionOutcome needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     app.summarize_session(instructions) catch {
         tui_utils.TextReleased { .. } => {
             app.ui.add_error_message("Compaction failed: ${tui_utils.TextReleased {}.message()}")
@@ -289,7 +318,7 @@ pub fn CodingApp.compact_for_client(mut app: CodingApp, instructions: str) -> Re
     if failure.is_empty() { Result.Ok(app.sink.compaction_json.clone()) } else { Result.Err(failure) }
 }
 
-priv fn CodingApp.summarize_session(mut app: CodingApp, instructions: str) -> CompactionOutcome needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } fails { tui_utils.TextReleased } {
+priv fn CodingApp.summarize_session(mut app: CodingApp, instructions: str) -> CompactionOutcome needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { tui_utils.TextReleased } {
     let messages = Vec.with_capacity<pi_provider.ProviderMessage>(app.session.messages.len() + 1)
     let first_index = push_summary(mut messages, app.session)
     let summary_count = messages.len()
@@ -333,27 +362,28 @@ priv fn CodingApp.summarize_session(mut app: CodingApp, instructions: str) -> Co
     CompactionOutcome.Compacted
 }
 
-priv fn CodingApp.send_summary_request(mut app: CodingApp, request: pi_provider.ProviderRequest) -> pi_provider.ProviderStreamResult needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
-    if app.config.provider.is_external() {
-        return app.stream_external_summary(request.clone())
+priv fn CodingApp.send_summary_request(mut app: CodingApp, config: pi_provider.ProviderConfig, request: pi_provider.ProviderRequest) -> pi_provider.ProviderStreamResult needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    if config.is_external() {
+        return app.stream_external_summary(config, request.clone())
     }
     pi_provider.stream_provider_live(
-        app.config.provider.clone(),
+        config,
         request,
         app.watched_input(),
         |_event: Option<pi_provider.ProviderEvent>| -> bool {
             let _ = app.refresh_dimensions()
+            if app.has_open_editor() { let _ = app.wait_for_key(BUSY_TICK_MS.to_i32()) }
             app.stream_tick(pi_tui.runtime_now_ms())
         },
     )
 }
 
-pub fn CodingApp.stream_summary_request(mut app: CodingApp, request: pi_provider.ProviderRequest, shows_errors: bool) -> pi_provider.ProviderStreamResult needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
+pub fn CodingApp.stream_summary_request(mut app: CodingApp, config: pi_provider.ProviderConfig, request: pi_provider.ProviderRequest, shows_errors: bool) -> pi_provider.ProviderStreamResult needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     if app.wait_for_node_extensions() is .Some(reason) { return app.refused_node_request(reason) }
     let options = app.retry_options()
     let attempt: u64 = 0
     loop {
-        let result = app.send_summary_request(request)
+        let result = app.send_summary_request(config, request)
         if attempt > 0 { app.report_summary_end() }
         if !(result.status is .Failed) || !result.retryable || attempt >= options.retries_max || app.abort_requested || app.exit_requested {
             return result
@@ -376,11 +406,12 @@ priv fn CodingApp.stream_summary(
     plan: view pi_agent_compaction.CompactionPlan,
     instructions: str,
     mut usage: pi_provider.TokenUsage,
-) -> str needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } fails { pi_agent_compaction.SummaryError } {
+) -> str needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.TlsRoots, tui_native.NativePlatform } fails { pi_agent_compaction.SummaryError } {
+    let config = app.config.provider.clone()
     let texts = Vec.with_capacity<str>(plan.parts.len())
     for part in plan.parts {
-        let request = pi_agent_compaction.build_compaction_request(app.config.provider, messages, plan, part, instructions)
-        let result = app.stream_summary_request(request, true)
+        let request = pi_agent_compaction.build_compaction_request(config, messages, plan, part, instructions)
+        let result = app.stream_summary_request(config, request, true)
         if app.abort_requested || app.exit_requested {
             fail pi_agent_compaction.SummaryError.Aborted
         }

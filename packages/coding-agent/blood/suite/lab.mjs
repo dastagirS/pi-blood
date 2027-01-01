@@ -18,13 +18,21 @@ const shownPart = 16;
 const shownMs = 1500;
 const pathPartMin = 8;
 const spinner = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/gu;
-const changing = /[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}|\d+\/\d+\/\d{4}, \d+:\d\d:\d\d [AP]M|\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z|Took \d+\.\ds|Elapsed \d+\.\ds|pi-bash-[0-9a-f]{16}/g;
-const noNetwork = `(version 1)
+const changing = /[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}|\d+\/\d+\/\d{4}, \d+:\d\d:\d\d [AP]M|\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z|Took \d+\.\ds|Elapsed \d+\.\ds|pi-bash-[0-9a-f]{16}|pi-editor-(?!X{6})[A-Za-z0-9]{6}/g;
+const closedPlaces = `(version 1)
 (allow default)
 (deny network-outbound)
 (allow network-outbound (remote ip "localhost:*"))
 (allow network-outbound (remote unix-socket))
-(deny network-outbound (literal "/private/var/run/mDNSResponder"))`;
+(deny network-outbound (literal "/private/var/run/mDNSResponder"))
+(deny mach-lookup (global-name "com.apple.pasteboard.1"))`;
+const copies = '/bin/cat > "$HOME/clipboard"';
+const pastes = 'case " $* " in *" image/"*|*" TARGETS "*|*"uri-list"*) exit 1;; esac; [ ! -e "$HOME/clipboard" ] || /bin/cat "$HOME/clipboard"';
+const clipboardTools = {
+	pbcopy: copies, pbpaste: pastes, "wl-copy": copies, "wl-paste": pastes,
+	xclip: `case " $* " in *" -o"*) ${pastes};; *) ${copies};; esac`,
+	xsel: `case " $* " in *" --output"*) ${pastes};; *) ${copies};; esac`,
+};
 
 export const keys = { enter: "\r", escape: "\x1b", up: "\x1b[A", down: "\x1b[B", right: "\x1b[C", left: "\x1b[D", tab: "\t", backspace: "\x7f", newline: "\x1b\r" };
 export const ctrl = (letter) => String.fromCharCode(letter.charCodeAt(0) - 96);
@@ -32,7 +40,8 @@ export const nativeSuffix = `${process.platform}-${process.arch}`;
 export const packageFolder = (cli) => [join(dirname(cli), ".."), join(dirname(cli), "../..")].find((folder) => existsSync(join(folder, "package.json")));
 
 const checkout = join(import.meta.dirname, "../../../..");
-const withoutNetwork = (command) => (process.platform === "darwin" ? ["/usr/bin/sandbox-exec", "-p", noNetwork, ...command] : command);
+/** Keeps a program away from the internet and from the clipboard of the user. */
+export const closedIn = (command) => (process.platform === "darwin" ? ["/usr/bin/sandbox-exec", "-p", closedPlaces, ...command] : command);
 
 function processRows() {
 	return execFileSync("ps", ["-axo", "pid=,ppid=,pgid=,time=,rss=,command="], { encoding: "utf8", maxBuffer: 32 * megabyte }).split("\n").map((line) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(.*)$/.exec(line)).filter(Boolean).map(([, pid, parent, group, time, rss, command]) => ({ pid: Number(pid), parent: Number(parent), group: Number(group), seconds: time.replace("-", ":").split(":").reduce((total, part) => total * 60 + Number(part), 0), rss: Number(rss) / 1024, command }));
@@ -56,6 +65,7 @@ export class Place {
 		[this.agent, this.work, this.temporary, this.bin] = ["agent", "work", "tmp", "bin"].map((folder) => join(this.home, folder));
 		for (const folder of [this.work, this.temporary, this.bin, join(this.agent, "extensions"), ...(repository ? [join(this.work, ".git")] : [])]) mkdirSync(folder, { recursive: true });
 		for (const tool of ["fd", "rg"]) writeFileSync(join(this.bin, tool), searchTools ? `#!/bin/sh\n${slowTools ? `[ "$1" = --version ] || sleep ${slowTools}\n` : ""}exec '${join(searchTools, tool)}' "$@"\n` : "#!/bin/sh\necho 1.0.0\n", { mode: 0o755 });
+		for (const [tool, script] of Object.entries(clipboardTools)) writeFileSync(join(this.bin, tool), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
 		for (const [extension, fixture] of Object.entries(extensions)) cpSync(join(import.meta.dirname, "fixtures", fixture), join(this.agent, "extensions", extension), { recursive: true });
 		const model = (id, label, reasoning) => ({ id, name: label, reasoning, input: ["text"], contextWindow: 200000, maxTokens: 8000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
 		const all = [model("mock-a", "Mock A", true), model("mock-b", "Mock B", false), ...models.map((change) => ({ ...model("mock-c", "Mock C", false), ...change }))];
@@ -92,7 +102,7 @@ export class Session {
 	constructor({ place, program, command, modules, cols, rows, mock }) {
 		Object.assign(this, { place, app: program, mock, home: place.home, work: place.work, agent: place.agent });
 		this.tokens = 0;
-		this.screen = new Screen(modules, { quietMs: quietMs[program], findProblem: () => mock?.requests.failure, command: withoutNetwork(command), cwd: place.work, env: place.env, root: place.home, cols, rows });
+		this.screen = new Screen(modules, { quietMs: quietMs[program], findProblem: () => mock?.requests.failure, command: closedIn(command), cwd: place.work, env: place.env, root: place.home, cols, rows });
 	}
 
 	async start() {
@@ -225,7 +235,7 @@ function runs(line) {
 }
 
 export async function runProgram({ place, command, args, input, limitMs = runLimitMs, talk, signalWhen, leavesWhen, signal = "SIGTERM" }) {
-	const [first, ...rest] = withoutNetwork([...command, ...args]);
+	const [first, ...rest] = closedIn([...command, ...args]);
 	const child = spawn(first, rest, { cwd: place.work, env: place.env, stdio: ["pipe", "pipe", "pipe"], detached: true });
 	let isLate = false;
 	let [out, err] = ["", ""];

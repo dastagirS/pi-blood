@@ -1,0 +1,150 @@
+namespace pi_tui
+
+/// How long an answer is used again while the text of its entry goes on changing.
+priv const LINK_ANSWER_MS: u64 = 1_000
+priv const LINK_TARGETS_PER_ENTRY_MAX: u64 = 1_000
+
+/// Remembers where the link targets of a list lead that are no web, mail or file address.
+/// Drawing only asks. Someone who can look at files takes the questions and answers them, then the entry is drawn again.
+/// Answers stay with their entry until its text, the width or the style changes. The handle can be copied freely;
+/// one owner calls `release`, after which every target leads nowhere.
+@derive(Copy, Eq)
+pub struct LinkTargets {
+    priv handle: u64 = 0
+}
+
+pub struct LinkQuestion {
+    pub entry: u64
+    pub target: str
+}
+
+priv struct TargetBook {
+    entries: Map<u64, EntryTargets> = Map.new<u64, EntryTargets>()
+    questions: Vec<LinkQuestion> = Vec.new<LinkQuestion>()
+    redraws: Vec<u64> = Vec.new<u64>()
+    drawn_entry: u64 = 0
+    now_ms: u64 = 0
+}
+
+priv struct EntryTargets {
+    answers: Map<str, TargetAnswer> = Map.new<str, TargetAnswer>()
+    unknown_count: u64 = 0
+    is_changed: bool = false
+}
+
+priv struct TargetAnswer {
+    address: Option<str> = .None
+    is_known: bool = false
+    is_asked: bool = true
+    answered_ms: u64 = 0
+}
+
+pub fn LinkTargets.new() -> LinkTargets {
+    match move std.hot.try_box_new<TargetBook>(TargetBook {}) {
+        Result.Ok(handle) => LinkTargets { handle },
+        Result.Err(_) => LinkTargets.closed(),
+    }
+}
+
+/// Knows no target and asks for none.
+pub fn LinkTargets.closed() -> LinkTargets { LinkTargets {} }
+
+pub fn LinkTargets.release(mut targets: LinkTargets) {
+    let _ = std.hot.try_box_drop<TargetBook>(targets.handle)
+    targets.handle = 0
+}
+
+pub fn LinkTargets.is_open(targets: LinkTargets) -> bool { targets.handle != 0 }
+
+/// Forgets every answer, so that all targets are asked for again when they are drawn.
+pub fn LinkTargets.forget(targets: LinkTargets) {
+    let _ = std.hot.try_with_box_mut<TargetBook, ()>(targets.handle) { mut book =>
+        book.entries.clear()
+        book.questions.clear()
+        book.redraws.clear()
+    }
+}
+
+/// Takes the targets asked for since the last call.
+pub fn LinkTargets.take_questions(targets: LinkTargets, now_ms: u64) -> Vec<LinkQuestion> {
+    std.hot.try_with_box_mut<TargetBook, Vec<LinkQuestion>>(targets.handle) { mut book =>
+        book.now_ms = now_ms
+        std.mem.replace(mut book.questions, Vec.new<LinkQuestion>())
+    } ?? []
+}
+
+/// Says where a target leads. Returns whether its entry has to be drawn again now.
+pub fn LinkTargets.answer(targets: LinkTargets, question: view LinkQuestion, address: Option<str>) -> bool {
+    std.hot.try_with_box_mut<TargetBook, bool>(targets.handle) { mut book =>
+        let .Some(place) = book.entries.index_of_opt(question.entry) else { return false }
+        let now_ms = book.now_ms
+        let needs_redraw = false
+        book.entries.with_value_mut(place) { mut entry =>
+            let .Some(at) = entry.answers.index_of_str_opt(question.target) else { return }
+            let was_known = entry.answers.values_view()[at].is_known
+            let is_other = entry.answers.values_view()[at].address != address
+            entry.answers.with_value_mut(at) { mut answer => answer = TargetAnswer { address: address.clone(), is_known: true, is_asked: false, answered_ms: now_ms } }
+            if !was_known { entry.unknown_count -= 1 }
+            needs_redraw = if was_known { is_other } else { entry.unknown_count == 0 }
+        }
+        if needs_redraw && !book.redraws.contains(question.entry) { book.redraws.push(question.entry) }
+        needs_redraw
+    } ?? false
+}
+
+pub fn LinkTargets.take_redraws(targets: LinkTargets) -> Vec<u64> {
+    std.hot.try_with_box_mut<TargetBook, Vec<u64>>(targets.handle) { mut book => std.mem.replace(mut book.redraws, Vec.new<u64>()) } ?? []
+}
+
+/// Following targets belong to this entry.
+pub fn LinkTargets.begin_entry(targets: LinkTargets, entry: u64) {
+    let _ = std.hot.try_with_box_mut<TargetBook, ()>(targets.handle) { mut book => book.drawn_entry = entry }
+}
+
+/// Notes whether the text of an entry changed since it was drawn. Only then old answers are asked for again.
+pub fn LinkTargets.set_changed(targets: LinkTargets, entry: u64, is_changed: bool) {
+    let _ = std.hot.try_with_box_mut<TargetBook, ()>(targets.handle) { mut book =>
+        let _ = book.entries.modify(entry) { mut known => known.is_changed = is_changed }
+    }
+}
+
+/// Whether the entry was drawn without knowing where all of its targets lead.
+pub fn LinkTargets.has_unknown(targets: LinkTargets, entry: u64) -> bool {
+    std.hot.try_with_box<TargetBook, bool>(targets.handle) { book =>
+        if book.entries.get_view(entry) is .Some(known) { known.unknown_count > 0 } else { false }
+    } ?? false
+}
+
+pub fn LinkTargets.knows_entry(targets: LinkTargets, entry: u64) -> bool {
+    std.hot.try_with_box<TargetBook, bool>(targets.handle) { book => book.entries.contains(entry) } ?? true
+}
+
+/// Where a target of the entry that is drawn leads, as far as it is known.
+pub fn LinkTargets.address(targets: LinkTargets, target: str) -> Option<str> {
+    std.hot.try_with_box_mut<TargetBook, Option<str>>(targets.handle) { mut book =>
+        let drawn = book.drawn_entry
+        let now_ms = book.now_ms
+        let found: Option<str> = .None
+        let asks = false
+        let place = book.entries.ensure(drawn, EntryTargets {})
+        book.entries.with_value_mut(place) { mut entry =>
+            let .Some(at) = entry.answers.index_of_str_opt(target) else {
+                if entry.answers.len() >= LINK_TARGETS_PER_ENTRY_MAX { return }
+                entry.answers.insert(target.clone(), TargetAnswer {})
+                entry.unknown_count += 1
+                asks = true
+                return
+            }
+            let can_ask = entry.is_changed
+            entry.answers.with_value_mut(at) { mut answer =>
+                found = answer.address.clone()
+                if can_ask && answer.is_known && !answer.is_asked && now_ms >= answer.answered_ms + LINK_ANSWER_MS {
+                    answer.is_asked = true
+                    asks = true
+                }
+            }
+        }
+        if asks { book.questions.push(LinkQuestion { entry: drawn, target: target.clone() }) }
+        found
+    } ?? Option.None
+}

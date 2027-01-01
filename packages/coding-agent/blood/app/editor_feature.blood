@@ -1,0 +1,235 @@
+namespace pi_coding_agent
+
+priv const EDITOR_SETTING: str = "externalEditor"
+priv const EDITOR_FOLDER_START: str = "pi-editor-"
+priv const EDITOR_FOLDER_MODE: u32 = 0o700
+priv const EDITOR_FOLDER_TRIES: u64 = 8
+priv const EDITOR_NAME_LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+priv const EDITOR_NAME_LENGTH: u64 = 6
+priv const EDITOR_FILE_NAME: str = "prompt.md"
+priv const EDITOR_WAIT_NS_PER_MS: u64 = 1_000_000
+priv const BYTE_ORDER_MARK: str = "\u{feff}"
+priv const NO_PROGRAM: str = "The argument 'file' cannot be empty. Received ''"
+
+/// The external editor that owns the terminal, if one is open.
+pub struct EditorFeature {
+    /// The worker that draws the chat, or 0.
+    pub page_lane: u64 = 0
+    priv child: Option<u64> = Option.None
+    priv command: str = ""
+    priv folder: str = ""
+    priv terminal_mode: Option<std.sys.TtyMode> = Option.None
+}
+
+/// Whether an external editor owns the terminal, so that no key may be read.
+pub fn CodingApp.has_open_editor(app: view CodingApp) -> bool { app.editor_feature.child.is_some() }
+
+/// Waits up to `wait_ms` for a key. While an external editor is open it waits for its end instead and reports no key.
+pub fn CodingApp.wait_for_key(mut app: CodingApp, wait_ms: i32) -> Option<bool> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Process } {
+    if !app.has_open_editor() { return runtime_poll_readable(STDIN_FD, wait_ms) }
+    app.poll_editor(std.num.max<i32>(wait_ms, 0).to_u64())
+    Option.Some(false)
+}
+
+/// Gives the terminal to the external editor, with the prompt in a private file. The app goes on working meanwhile.
+pub fn CodingApp.open_editor(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    if app.has_open_editor() { return }
+    let command = app.editor_command()
+    let text = app.ui.expanded_editor_text()
+    app.editor_feature.terminal_mode = app.raw.saved_mode
+    app.ui.screen.stop(pi_tui.TuiStopOptions { preserve_screen: true }, now_ms)
+    app.stdin_buffer.clear()
+    let _ = app.stdin_buffer.take_events()
+    let _ = app.flush_output()
+    app.raw.exit()
+    app.write_page(now_ms)
+    match app.start_editor(command, text) {
+        Result.Ok(child) => {
+            app.editor_feature.command = command
+            app.editor_feature.child = Option.Some(child)
+        },
+        Result.Err(reason) => app.resume_after_editor(Result.Err(reason.clone())),
+    }
+}
+
+/// Ends an editor that is still open when the app quits.
+pub fn CodingApp.stop_editor(mut app: CodingApp) needs { std.sys.Tty, std.sys.Fs, std.sys.Process } {
+    let .Some(handle) = std.mem.take(mut app.editor_feature.child) else { return }
+    match move std.hot.try_box_into_inner<std.sys.IoChild>(handle) {
+        Option.Some(child) => std.sys.IoChild.abort(move child),
+        Option.None => (),
+    }
+    app.restore_terminal_mode()
+    app.remove_editor_folder()
+}
+
+pub fn CodingApp.editor_command(app: view CodingApp) -> str needs { std.sys.Env } {
+    let chosen = app.setting_text(EDITOR_SETTING) ?? ""
+    if !chosen.trim().is_empty() { return chosen }
+    std.sys.Env.var_non_empty("VISUAL") ?? std.sys.Env.var_non_empty("EDITOR") ?? (if std.os.windows() { "notepad" } else { "nano" })
+}
+
+priv fn CodingApp.start_editor(mut app: CodingApp, command: str, text: str) -> Result<u64, str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    match make_editor_folder() {
+        Result.Ok(folder) => app.editor_feature.folder = folder.clone(),
+        Result.Err(reason) => return Result.Err(editor_failure(reason)),
+    }
+    let file = std.path.join(app.editor_feature.folder, EDITOR_FILE_NAME)
+    std.sys.write_text(file, text) catch {
+        std.sys.IoError { kind, .. } => return Result.Err(editor_failure(pi_agent_search.system_error_text(kind, "open", file))),
+    }
+    let _ = pi_tui.write_process_stdout("Launching external editor: $command\nPi will resume when the editor exits.\n")
+    let parts = std.text.split(command, " ")
+    if parts[0].is_empty() { return Result.Err(editor_failure(NO_PROGRAM)) }
+    let program = if std.os.windows() { std.sys.shell_command("$command $file") } else { std.sys.command(parts[0]) }
+    if !std.os.windows() {
+        for index in 1..parts.len() { std.sys.arg(mut program, parts[index]) }
+        std.sys.arg(mut program, file)
+    }
+    program.env = Option.Some(marked_environment())
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(program, options) catch { std.sys.IoError { .. } => return Result.Err(launch_failure(command)) }
+    match move std.hot.try_box_new<std.sys.IoChild>(move child) {
+        Result.Ok(handle) => Result.Ok(handle),
+        Result.Err(back) => {
+            std.sys.IoChild.abort(move back)
+            Result.Err(launch_failure(command))
+        },
+    }
+}
+
+/// Takes the terminal and the text back once the editor has ended.
+priv fn CodingApp.poll_editor(mut app: CodingApp, wait_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let .Some(handle) = app.editor_feature.child else { return }
+    let ended = std.hot.try_with_box_mut<std.sys.IoChild, Result<Option<std.sys.Exit>, std.sys.IoKind>>(handle) { mut child =>
+        try { Result.Ok(child.wait_within(wait_ms * EDITOR_WAIT_NS_PER_MS)?) } catch { std.sys.IoError { kind, .. } => Result.Err(kind) }
+    } ?? Result.Ok(Option.Some(std.sys.Exit.Unknown))
+    if ended is Result.Ok(.None) { return }
+    app.editor_feature.child = Option.None
+    match move std.hot.try_box_into_inner<std.sys.IoChild>(handle) {
+        Option.Some(child) => release_editor(move child, ended is Result.Err(_)),
+        Option.None => (),
+    }
+    app.resume_after_editor(match ended {
+        Result.Ok(.Some(.Code { code: 0 })) => read_edited_text(std.path.join(app.editor_feature.folder, EDITOR_FILE_NAME)),
+        Result.Ok(.Some(.Code { code })) => Result.Err("External editor exited with code $code; prompt unchanged"),
+        Result.Ok(.Some(.Signal { number })) => Result.Err("External editor exited with ${signal_name(number)}; prompt unchanged"),
+        Result.Ok(_) => Result.Err(launch_failure(app.editor_feature.command)),
+        Result.Err(kind) => Result.Err(editor_failure(kind.message())),
+    })
+}
+
+/// Lets go of an editor. One that has ended keeps what it started, for example a window of its own.
+priv fn release_editor(move child: std.sys.IoChild, is_lost: bool) needs { std.sys.Process } {
+    if is_lost {
+        std.sys.IoChild.abort(move child)
+        return
+    }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(failure) => {
+            let std.sys.IoDetachError { child: attached, error: _ } = move failure
+            std.sys.IoChild.abort(move attached)
+        },
+    }
+}
+
+priv fn CodingApp.resume_after_editor(mut app: CodingApp, result: Result<str, str>) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Fs } {
+    app.remove_editor_folder()
+    match result {
+        Result.Ok(text) => app.ui.set_editor_text(text),
+        Result.Err(reason) => app.ui.show_status(reason),
+    }
+    app.restore_terminal_mode()
+    if !app.raw.enter() {
+        app.finish_exit(1)
+        return
+    }
+    let _ = app.refresh_dimensions()
+    app.ui.screen.start(pi_tui.runtime_now_ms())
+    app.ui.screen.request_render(true)
+}
+
+/// Sets the terminal as it was before the app started, whatever an ended editor left.
+priv fn CodingApp.restore_terminal_mode(mut app: CodingApp) needs { std.sys.Tty } {
+    let mode = std.mem.take(mut app.editor_feature.terminal_mode)
+    let before = pi_tui.ProcessRawState { active: mode.is_some(), saved_mode: mode }
+    before.exit()
+}
+
+pub fn CodingApp.remove_editor_folder(mut app: CodingApp) needs { std.sys.Fs } {
+    let folder = std.mem.replace(mut app.editor_feature.folder, "")
+    if folder.is_empty() { return }
+    std.sys.Fs.remove_tree(folder) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn make_editor_folder() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let start = std.path.join(std.sys.temp_dir(), EDITOR_FOLDER_START)
+    let problem = std.sys.IoKind.Exists
+    for _ in 0..EDITOR_FOLDER_TRIES {
+        let bytes: Vec<u8> = match random_bytes(EDITOR_NAME_LENGTH) {
+            Result.Ok(found) => found.clone(),
+            Result.Err(reason) => return Result.Err(reason.clone()),
+        }
+        let folder = start.clone()
+        for byte in bytes {
+            let place = byte.to_u64() % EDITOR_NAME_LETTERS.len()
+            folder.push(EDITOR_NAME_LETTERS[place..place + 1])
+        }
+        try {
+            std.sys.Fs.create_dir_mode(folder, EDITOR_FOLDER_MODE)?
+            return Result.Ok(folder)
+        } catch {
+            std.sys.IoError { kind, .. } => problem = kind,
+        }
+        if !(problem is .Exists) { break }
+    }
+    Result.Err(pi_agent_search.system_error_text(problem, "mkdtemp", "${start}XXXXXX"))
+}
+
+priv fn read_edited_text(file: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        Result.Ok(edited_text(std.text.from_utf8_lossy(std.sys.Fs.read(file)?.view_of())))
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(editor_failure(if kind is .IsDir { "EISDIR: illegal operation on a directory, read" } else { pi_agent_search.system_error_text(kind, "open", file) })),
+    }
+}
+
+/// The text of the file without a byte order mark and without the line end that editors add.
+priv fn edited_text(content: str) -> str {
+    let start = if content.starts_with(BYTE_ORDER_MARK) { BYTE_ORDER_MARK.len() } else { 0 }
+    let end = if content.len() > start && content.ends_with("\n") { content.len() - 1 } else { content.len() }
+    content[start..end].clone()
+}
+
+priv fn launch_failure(command: str) -> str { "Failed to launch external editor: $command" }
+
+priv fn editor_failure(reason: str) -> str { "External editor failed: $reason; prompt unchanged" }
+
+priv fn signal_name(number: u8) -> str {
+    let is_linux = std.os.linux()
+    match number {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => if is_linux { "SIGBUS" } else { "SIGEMT" },
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => if is_linux { "SIGUSR1" } else { "SIGBUS" },
+        11 => "SIGSEGV",
+        12 => if is_linux { "SIGUSR2" } else { "SIGSYS" },
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        26 => "SIGVTALRM",
+        27 => "SIGPROF",
+        30 => if is_linux { "SIGPWR" } else { "SIGUSR1" },
+        31 => if is_linux { "SIGSYS" } else { "SIGUSR2" },
+        _ => "$number",
+    }
+}
