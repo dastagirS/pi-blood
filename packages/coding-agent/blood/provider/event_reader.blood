@@ -1,0 +1,83 @@
+namespace pi_provider
+
+/// One server-sent event.
+priv struct StreamEvent {
+    name: str = "message"
+    data: str = ""
+}
+
+/// Reads server-sent events from a reply. A line may be as long as the whole reply, which has its own limit:
+/// some providers send a large text or tool call in one piece, and the parser of the `http` package stops at one megabyte.
+priv struct EventReader {
+    chunk: Vec<u8> = Vec.new<u8>()
+    at: u64 = 0
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    has_data: bool = false
+    name: str = ""
+    is_first_line: bool = true
+    skips_line_feed: bool = false
+}
+
+/// The next event, or none when the reply has ended. An event that is not finished by then is dropped.
+priv fn next_event(mut stream: http.HttpStream, mut reader: EventReader, cancel: Option<std.tasks.CancelToken>) -> Option<StreamEvent> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { http.ClientError } {
+    loop {
+        if take_event(mut reader) is .Some(event) { return Option.Some(event.clone()) }
+        let received = match cancel {
+            .Some(token) => stream.next_chunk_with_cancel(token)?,
+            .None => stream.next_chunk()?,
+        }
+        let .Some(chunk) = received else { return Option.None }
+        reader.chunk = chunk
+        reader.at = 0
+    }
+}
+
+/// Reads on in the received bytes up to the end of an event.
+priv fn take_event(mut reader: EventReader) -> Option<StreamEvent> {
+    while reader.at < reader.chunk.len() {
+        if reader.skips_line_feed {
+            reader.skips_line_feed = false
+            if reader.chunk[reader.at] == '\n' {
+                reader.at += 1
+                continue
+            }
+        }
+        let end = std.bytes.find_byte2(reader.chunk, reader.at, reader.chunk.len(), '\r', '\n')
+        reader.line.push_bytes(reader.chunk[reader.at..end])
+        if end == reader.chunk.len() {
+            reader.at = end
+            return Option.None
+        }
+        reader.skips_line_feed = reader.chunk[end] == '\r'
+        reader.at = end + 1
+        if end_line(mut reader) is .Some(event) { return Option.Some(event.clone()) }
+    }
+    Option.None
+}
+
+/// Notes a finished line. An empty one ends the event.
+priv fn end_line(mut reader: EventReader) -> Option<StreamEvent> {
+    let line = std.mem.replace(mut reader.line, std.bytes.Bytes.new())
+    let bytes = line.view_of()
+    let start: u64 = if reader.is_first_line && bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+    reader.is_first_line = false
+    if start == bytes.len() {
+        let name = std.mem.replace(mut reader.name, "")
+        if !reader.has_data { return Option.None }
+        reader.has_data = false
+        let data = std.mem.replace(mut reader.data, std.bytes.Bytes.new())
+        return Option.Some(StreamEvent { name: if name.is_empty() { "message" } else { name }, data: std.text.from_utf8_lossy(data.view_of()) })
+    }
+    let colon = std.bytes.find_byte(bytes, start, bytes.len(), ':')
+    let after = std.num.min<u64>(colon + 1, bytes.len())
+    let value = bytes[(if after < bytes.len() && bytes[after] == ' ' { after + 1 } else { after })..]
+    if std.bytes.eq(bytes[start..colon], b"data") {
+        if reader.has_data { reader.data.push_byte('\n') }
+        reader.data.push_bytes(value)
+        reader.has_data = true
+    } else if std.bytes.eq(bytes[start..colon], b"event") {
+        reader.name = std.text.from_utf8_lossy(value)
+    }
+    Option.None
+}

@@ -49,7 +49,11 @@ priv fn openai_stream(
     let api_key: str = config.effective_api_key()
     let endpoint: str = openai_endpoint(config.base_url)
     let plan: OpenAiPlan = openai_plan(config, request)
-    plan.cache_key = openai_cache_key(config, request.session_id, config_read_env(CACHE_RETENTION_ENV) == "long")
+    if !request.avoids_cache {
+        plan.keeps_long = openai_keeps_long(config)
+        plan.cache_key = openai_cache_key(config, request.session_id, plan.keeps_long)
+        plan.marks = chat_marks(config, request, plan.keeps_long)
+    }
 
     let payload: str = openai_encode_request(config, request, plan) catch {
         std.json.Bad { .. } => {
@@ -152,7 +156,7 @@ priv fn openai_valid_json_object(raw: str) -> str {
     }
 }
 
-priv fn openai_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec, support: Option<StrictRules>) fails { std.json.Bad } {
+priv fn openai_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec, support: Option<StrictRules>, mark: AnthropicCacheMark) fails { std.json.Bad } {
     let strict = strict_parameters(tool, support)
     w.begin_object()
     w.field_str("type", "function")
@@ -163,6 +167,7 @@ priv fn openai_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec, s
     w.field_raw("parameters", strict ?? openai_valid_json_object(tool.parameters_json))?
     if support.is_some() { w.field_bool("strict", strict.is_some()) }
     w.end_object()
+    anthropic_write_cache_mark(mut w, mark)
     w.end_object()
 }
 
@@ -189,26 +194,24 @@ priv fn openai_write_image(mut w: std.json.Writer, image: view ProviderImage) {
     w.end_object()
 }
 
-priv fn openai_write_message(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool, needs_reasoning_content: bool) {
+priv fn openai_write_message(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool, needs_reasoning_content: bool, mark: AnthropicCacheMark) {
     w.begin_object()
     match message.role {
         ProviderRole.System => {
             w.field_str("role", "system")
-            w.field_str("content", message.content)
+            openai_write_text(mut w, message.content, mark)
         },
         ProviderRole.User => {
             w.field_str("role", "user")
             if message.images.is_empty() {
-                w.field_str("content", message.content)
+                openai_write_text(mut w, message.content, mark)
             } else {
-                image_write_content(mut w, message, accepts_images, !message.content.is_empty(), "text", { mut out, image =>
-                    openai_write_image(mut out, image)
-                })
+                openai_write_picture_message(mut w, message, accepts_images, mark)
             }
         },
         ProviderRole.Assistant => {
             w.field_str("role", "assistant")
-            w.field_str("content", message.content)
+            openai_write_text(mut w, message.content, mark)
             if message.tool_calls.len() > 0u64 {
                 w.key("tool_calls")
                 w.begin_array()
@@ -223,7 +226,7 @@ priv fn openai_write_message(mut w: std.json.Writer, message: view ProviderMessa
         },
         ProviderRole.Tool => {
             w.field_str("role", "tool")
-            w.field_str("content", image_tool_text(message, accepts_images))
+            openai_write_text(mut w, image_tool_text(message, accepts_images), mark)
             if !message.tool_call_id.is_empty() {
                 w.field_str("tool_call_id", message.tool_call_id)
             }
@@ -251,20 +254,22 @@ priv fn openai_encode_request(
     if !request.system_prompt.trim().is_empty() {
         w.begin_object()
         w.field_str("role", "system")
-        w.field_str("content", request.system_prompt)
+        openai_write_text(mut w, request.system_prompt, plan.marks.kind)
         w.end_object()
     }
     let run_start: u64 = 0u64
     let index: u64 = 0u64
     while index < request.messages.len() {
+        let mark = mark_if(plan.marks.kind, plan.marks.system == Option.Some(index) || (plan.marks.last == Option.Some(index) && !plan.marks.is_on_tool_images))
         if reply_pieces(request.messages[index]) is .Some(pieces) {
-            openai_write_reply(mut w, config, request.messages[index], pieces, plan)?
+            openai_write_reply(mut w, config, request.messages[index], pieces, plan, mark)?
         } else {
-            openai_write_message(mut w, request.messages[index], accepts_images, openai_needs_reasoning_content(plan))
+            openai_write_message(mut w, request.messages[index], accepts_images, openai_needs_reasoning_content(plan), mark)
         }
         index += 1u64
         if index == request.messages.len() || request.messages[index].role != ProviderRole.Tool {
-            image_write_tool_images_message(mut w, request.messages, run_start, index, accepts_images, { mut out, image =>
+            let caption_mark = mark_if(plan.marks.kind, plan.marks.is_on_tool_images && plan.marks.last == Option.Some(index - 1))
+            image_write_tool_images_message(mut w, request.messages, run_start, index, accepts_images, caption_mark, { mut out, image =>
                 openai_write_image(mut out, image)
             })
             run_start = index
@@ -275,6 +280,7 @@ priv fn openai_encode_request(
     if !plan.cache_key.is_empty() {
         w.field_str(PROMPT_CACHE_KEY_FIELD, plan.cache_key)
     }
+    if plan.keeps_long { w.field_str("prompt_cache_retention", "24h") }
     let traits = config.model_traits()
     if traits.reports_stream_usage {
         w.key("stream_options")
@@ -295,8 +301,9 @@ priv fn openai_encode_request(
     if request.tools.len() > 0u64 {
         w.key("tools")
         w.begin_array()
-        for tool in request.tools {
-            openai_write_tool(mut w, tool, strict_support(config, .OpenAiCompletions))?
+        let count = request.tools.len()
+        for place in 0..count {
+            openai_write_tool(mut w, request.tools[place], strict_support(config, .OpenAiCompletions), mark_if(plan.marks.kind, place + 1 == count))?
         }
         w.end_array()
     }
@@ -1004,25 +1011,18 @@ priv fn openai_read_sse(
     on_event: ProviderEvent -> bool,
 ) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let state: OpenAiStreamState = OpenAiStreamState { reply: reply.clone(), ending }
-    let parser: http.SseParser = http.SseParser.new()
+    let reader = EventReader {}
     let events_seen: u64 = 0u64
     loop {
         if openai_cancel_requested(cancel) {
             return openai_finish_state_attempt(move state, ProviderStatus.Aborted, StopReason.Aborted, "", false, status_code)
         }
-        let next_result: Result<Option<http.SseEvent>, http.ClientError> = match cancel {
-            Option.Some(token) => try {
-                Result.Ok { value: stream.next_sse_with_cancel(mut parser, token)? }
-            } catch {
-                error => Result.Err { error },
-            },
-            Option.None => try {
-                Result.Ok { value: stream.next_sse(mut parser)? }
-            } catch {
-                error => Result.Err { error },
-            },
+        let next_result: Result<Option<StreamEvent>, http.ClientError> = try {
+            Result.Ok { value: next_event(mut stream, mut reader, cancel)? }
+        } catch {
+            error => Result.Err { error },
         }
-        let next_opt: Option<http.SseEvent> = match next_result {
+        let next_opt: Option<StreamEvent> = match next_result {
             Result.Ok { value } => value,
             Result.Err { error } => {
                 if openai_client_error_is_cancelled(error) || openai_cancel_requested(cancel) {
@@ -1034,7 +1034,7 @@ priv fn openai_read_sse(
                 return openai_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, message, retryable, error_status)
             },
         }
-        let event: http.SseEvent = match next_opt {
+        let event: StreamEvent = match next_opt {
             Option.Some(value) => value,
             Option.None => break,
         }
@@ -1042,7 +1042,7 @@ priv fn openai_read_sse(
         if events_seen > MAX_SSE_EVENTS {
             return openai_finish_state_attempt(move state, ProviderStatus.Failed, StopReason.Error, "SSE event limit exceeded", false, status_code)
         }
-        let http.SseEvent { event: event_name, data, .. } = event
+        let StreamEvent { name: event_name, data } = event
         let data_len: u64 = data.len()
         if data_len <= 16u64 && data.trim() == "[DONE]" {
             break

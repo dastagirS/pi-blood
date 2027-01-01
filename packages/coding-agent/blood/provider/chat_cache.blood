@@ -1,0 +1,109 @@
+namespace pi_provider
+
+priv const ANTHROPIC_MARKS: str = "anthropic"
+
+/// Where a request for a chat model carries the cache marks of Anthropic.
+priv struct ChatMarks {
+    kind: AnthropicCacheMark = AnthropicCacheMark.Off
+    /// The system message that carries one, when the request has no system prompt of its own.
+    system: Option<u64> = Option.None
+    /// The last message with text, or the message with the images of the tools up to there.
+    last: Option<u64> = Option.None
+    is_on_tool_images: bool = false
+}
+
+/// Claude models behind OpenRouter keep a prompt only when it is marked. Others say so in their settings.
+priv fn chat_marks(config: view ProviderConfig, request: view ProviderRequest, keeps_long: bool) -> ChatMarks {
+    let format = config.model_traits().cache_mark_format
+    let has_marks = format == ANTHROPIC_MARKS || (format.is_empty() && config.model.provider == "openrouter" && config.model.id.starts_with("anthropic/"))
+    if !has_marks { return ChatMarks {} }
+    let marks = ChatMarks { kind: if keeps_long { AnthropicCacheMark.Hour } else { AnthropicCacheMark.FiveMinutes } }
+    let messages: view Vec<ProviderMessage> = request.messages
+    if request.system_prompt.trim().is_empty() {
+        for index in 0..messages.len() {
+            if messages[index].role is .System {
+                marks.system = Option.Some(index)
+                break
+            }
+        }
+    }
+    let accepts_images = config.model.supports_images
+    let index = messages.len()
+    while index > 0 && marks.last.is_none() {
+        index -= 1
+        let message: view ProviderMessage = messages[index]
+        let has_text = match message.role {
+            .System => false,
+            .Tool => {
+                let is_end = index + 1 == messages.len() || messages[index + 1].role != ProviderRole.Tool
+                marks.is_on_tool_images = is_end && accepts_images && run_has_images(messages, index)
+                marks.is_on_tool_images || !image_tool_text(message, accepts_images).is_empty()
+            },
+            .User => !message.content.is_empty() || (!message.images.is_empty() && !accepts_images),
+            .Assistant => if reply_pieces(message) is .Some(pieces) {
+                pieces.any({ piece => piece.kind is .Text && !message.content[piece.start..piece.end].trim().is_empty() })
+            } else {
+                !message.content.is_empty()
+            },
+        }
+        if has_text { marks.last = Option.Some(index) }
+    }
+    marks
+}
+
+/// Whether one of the tool results in a row that ends at `last` has images.
+priv fn run_has_images(messages: view Vec<ProviderMessage>, last: u64) -> bool {
+    let start = last
+    while start > 0 && messages[start - 1].role == ProviderRole.Tool { start -= 1 }
+    image_range_has_tool_images(messages, start, last + 1)
+}
+
+/// Writes the content of a message: as plain text, or as a block when it carries a mark.
+priv fn openai_write_text(mut w: std.json.Writer, text: str, mark: AnthropicCacheMark) {
+    if mark is .Off || text.is_empty() {
+        w.field_str("content", text)
+        return
+    }
+    w.key("content")
+    w.begin_array()
+    anthropic_write_text(mut w, text, mark)
+    w.end_array()
+}
+
+/// Writes a text with images. The last text carries the mark.
+priv fn openai_write_picture_message(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool, mark: AnthropicCacheMark) {
+    let has_text = !message.content.is_empty()
+    let has_note = !accepts_images && (!has_text || message.content != IMAGE_USER_OMITTED_NOTE)
+    w.key("content")
+    w.begin_array()
+    if has_text { anthropic_write_text(mut w, message.content, mark_if(mark, !has_note)) }
+    if has_note { anthropic_write_text(mut w, IMAGE_USER_OMITTED_NOTE, mark) }
+    if accepts_images {
+        for image in message.images { openai_write_image(mut w, image) }
+    }
+    w.end_array()
+}
+
+/// Whether Bedrock keeps the prompts of this model when they are marked. Names of inference profiles may not tell, so the user can force it.
+priv fn bedrock_keeps_prompts(config: view ProviderConfig) -> bool needs { std.sys.Env } {
+    let names = bedrock_model_names(config.model)
+    if !names.contains("claude") { return config_auth_env(config, "AWS_BEDROCK_FORCE_CACHE") == "1" }
+    bedrock_names_any(names, ["fable-5", "opus-5", "sonnet-5", "haiku-5", "-4-", "claude-3-7-sonnet", "claude-3-5-haiku"])
+}
+
+/// The mark of a Bedrock request. Its long one does not depend on the model.
+priv fn bedrock_cache_mark(config: view ProviderConfig, request: view ProviderRequest) -> AnthropicCacheMark needs { std.sys.Env } {
+    if request.avoids_cache || !bedrock_keeps_prompts(config) { return AnthropicCacheMark.Off }
+    if keeps_long_cache(config) { AnthropicCacheMark.Hour } else { AnthropicCacheMark.FiveMinutes }
+}
+
+priv fn bedrock_write_cache_point(mut w: std.json.Writer, mark: AnthropicCacheMark) {
+    if mark is .Off { return }
+    w.begin_object()
+    w.key("cachePoint")
+    w.begin_object()
+    w.field_str("type", "default")
+    if mark is .Hour { w.field_str("ttl", "1h") }
+    w.end_object()
+    w.end_object()
+}

@@ -64,6 +64,13 @@ const overridden = { ...project, files: { ...project.files, "work/.pi/mcp.json":
 
 export const tests = {
 	"the list": { options: withServers(), async run(t) { await opens(t); compares(t, "list"); await t.press(keys.up); compares(t, "up"); await t.press(keys.escape); compares(t, "closed"); } },
+	"the report at the start": { options: { ...withServers({ ...servers, other: { command: "/nonexistent/other" } }), cols: 130 }, async run(t) {
+		await t.sees("Run /mcp to fix.", limitMs);
+		await t.settle();
+		t.matchesPi("start");
+	} },
+	"the report of a damaged file": { options: { cols: 130, files: { ...program, "agent/mcp.json": "{ broken" } }, async run(t) { await t.sees("Run /mcp to fix.", limitMs); await t.settle(); t.matchesPi("start"); } },
+	"no report when all is well": { options: withServers({ off: stdio({ enabled: false }) }), async run(t) { await t.settle(); t.matchesPi("start"); } },
 	"no servers": { options: withServers({}), async run(t) { await opens(t); compares(t, "list"); await t.press(keys.enter); compares(t, "enter"); } },
 	"a damaged file": { options: { cols: 130, files: { ...program, "agent/mcp.json": file({ normal: stdio(), "bad name": stdio(), wrong: { command: 5 } }) } }, async run(t) { await opens(t); compares(t, "list"); } },
 	"narrow": { options: { ...withServers(), cols: 60, rows: 24 }, async run(t) { await opens(t); compares(t, "list"); await picks(t, "normal"); compares(t, "menu"); } },

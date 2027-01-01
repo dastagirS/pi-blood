@@ -26,6 +26,7 @@ const compatNames = [
 	"promptCacheKeyMode",
 	"supportsLongCacheRetention",
 	"supportsCacheControlOnTools",
+	"cacheControlFormat",
 	"supportsEagerToolInputStreaming",
 	"supportsFinishReason",
 	"supportsStore",
