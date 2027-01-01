@@ -57,6 +57,8 @@ pub struct ListItem {
     pub background: Option<u8> = .None,
     pub padding_x: u8 = 1,
     pub click_area: ListClickArea = ListClickArea.Nowhere,
+    /// Whether more text will follow. Only diagrams look at it.
+    pub is_growing: bool = false,
 }
 
 /// How the Markdown of some entries differs from the others.
@@ -65,6 +67,7 @@ pub struct ListLook {
     pub trims: bool = false,
     pub keeps_source: bool = false,
     pub padding_x: u64 = 0,
+    pub diagrams: Option<MarkdownDiagrams> = .None,
 }
 
 /// Styles and Markdown looks that the entries of a list refer to by index.
@@ -117,11 +120,16 @@ pub struct ListComp {
     priv settled_padding: u8 = 0,
 }
 
-/// The finished start of a growing Markdown text and its rows.
+/// The finished start of a growing Markdown text and its rows. With `may_have_diagram` they are drawn again at the end of the text.
+/// `rest` is the text after it with its diagrams drawn, when it has any, and `drawings` are these diagrams.
 priv struct ListSettled {
     look: u64,
     source: str = "",
     lines: Vec<str> = [],
+    may_have_diagram: bool = false,
+    is_growing: bool = false,
+    rest: Option<str> = .None,
+    drawings: Vec<KeptDrawing> = [],
 }
 
 priv const LIST_ROWS_MARGIN: u64 = 128
@@ -335,7 +343,7 @@ priv fn list_is_click_area(c: view ListComp, index: u64, column: u64, row: u64) 
         .FirstPart => {
             let width = std.num.max<u64>(c.width.saturating_sub(padding_x * 2), 1)
             list_targets(c).begin_entry(index)
-            row >= first && item.parts.len() > 0 && row < first + Component.render(list_part_component(item.parts[0], c.style, []), width).len()
+            row >= first && item.parts.len() > 0 && row < first + Component.render(list_part_component(item.parts[0], c.style, [], item.is_growing), width).len()
         },
     }
 }
@@ -696,19 +704,33 @@ priv fn list_settle(mut c: ListComp, index: u64) {
     let width = if c.width > padding { c.width - padding } else { 1 }
     for (look, text) in texts {
         let whole = if look < c.style.looks.len() && c.style.looks[look].trims { text.trim() } else { text.clone() }
+        let is_growing = c.items[index].is_growing
+        let diagrams: Option<MarkdownDiagrams> = if look < c.style.looks.len() { c.style.looks[look].diagrams.clone() } else { .None }
         let start = ListSettled { look }
         for known in settled {
-            if known.look == look && whole.starts_with(known.source) { start = known.clone() }
+            if known.look == look && whole.starts_with(known.source) && (known.is_growing == is_growing || !known.may_have_diagram) { start = known.clone() }
         }
-        if md_reaches_back(whole[start.source.len()..]) { continue }
-        let count = md_settled_bytes(whole[start.source.len()..])
+        if start.is_growing != is_growing { start.drawings = [] }
+        start.is_growing = is_growing
+        start.rest = .None
+        let reaches_back = md_reaches_back(whole[start.source.len()..])
+        if reaches_back {
+            if diagrams.is_none() { continue }
+            start = ListSettled { look, is_growing, drawings: start.drawings }
+        }
+        let count = if reaches_back { 0 } else { md_settled_bytes(whole[start.source.len()..]) }
         if count > 0 {
             let part = whole[start.source.len()..start.source.len() + count].clone()
-            let lines = Component.render(list_markdown(tui_utils.HeldText.Owned(part.clone()), .Some(ListRange { start: 0, end: part.len().to_u32() }), "", look, list_untrimmed(c.style), []), width)
+            let lines = Component.render(list_markdown(tui_utils.HeldText.Owned(part.clone()), .Some(ListRange { start: 0, end: part.len().to_u32() }), "", look, list_untrimmed(c.style), [], is_growing), width)
             if !list_targets(c).has_unknown(index) {
                 start.lines.append_move(lines)
+                start.may_have_diagram = start.may_have_diagram || (diagrams.is_some() && md_may_have_diagram(part))
                 start.source.push(part)
             }
+        }
+        if diagrams is .Some(drawn) && md_may_have_diagram(whole[start.source.len()..]) {
+            let inner = width.saturating_sub(c.style.looks[look].padding_x * 2)
+            start.rest = md_draw_diagrams(whole[start.source.len()..].clone(), drawn, std.num.max<u64>(inner, 1), is_growing, mut start.drawings)
         }
         c.settled.push(start)
     }
@@ -720,7 +742,7 @@ priv fn list_untrimmed(style: view ListStyle) -> ListStyle {
     plain
 }
 
-priv fn list_markdown(text: view tui_utils.HeldText, range: Option<ListRange>, lead: str, look: u64, style: view ListStyle, settled: Vec<ListSettled>) -> Component {
+priv fn list_markdown(text: view tui_utils.HeldText, range: Option<ListRange>, lead: str, look: u64, style: view ListStyle, settled: Vec<ListSettled>, is_growing: bool) -> Component {
     let shown = if look < style.looks.len() { style.looks[look].clone() } else { ListLook {} }
     let markdown = MarkdownComp {
         padding_x: shown.padding_x,
@@ -731,6 +753,8 @@ priv fn list_markdown(text: view tui_utils.HeldText, range: Option<ListRange>, l
             preserve_ordered_list_markers: shown.keeps_source,
             preserve_backslash_escapes: shown.keeps_source,
             transform: if lead.len() > 0 { MarkdownTransform.Prefix(lead.clone()) } else { MarkdownTransform.None },
+            diagrams: shown.diagrams,
+            is_growing,
         },
         capabilities: style.capabilities,
     }
@@ -743,10 +767,12 @@ priv fn list_markdown(text: view tui_utils.HeldText, range: Option<ListRange>, l
     }
     if lead.is_empty() && range.is_none() {
         for start in settled {
-            if start.look != look || start.source.is_empty() { continue }
+            if start.look != look { continue }
             let whole = markdown_source(markdown)
             if whole.starts_with(start.source) && whole.len() > start.source.len() {
-                markdown.set_text(whole[start.source.len()..].clone())
+                markdown.options.diagrams = .None
+                if start.source.is_empty() && start.rest.is_none() { continue }
+                markdown.set_text(if start.rest is .Some(drawn) { drawn.clone() } else { whole[start.source.len()..].clone() })
                 markdown.stored = .None
                 markdown.settled_lines = start.lines.clone()
             }
@@ -818,12 +844,12 @@ priv fn list_code(text: str, language: str, is_growing: bool, index: u64, limit:
     Component.text_with(std.text.join(lines, "\n"), 0, 0)
 }
 
-priv fn list_part_component(part: view ListPart, style: view ListStyle, settled: Vec<ListSettled>) -> Component {
+priv fn list_part_component(part: view ListPart, style: view ListStyle, settled: Vec<ListSettled>, is_growing: bool) -> Component {
     match part {
         .Text { lead, text, trail, style: index, padding_x } => {
             Component.text_with("${list_styled("${lead}${text.text()}", style, index)}${trail}", padding_x, 0)
         },
-        .Markdown { lead, text, range, look } => list_markdown(text, range, lead, look, style, settled),
+        .Markdown { lead, text, range, look } => list_markdown(text, range, lead, look, style, settled, is_growing),
         .Output { text, range, trail, trims, style: index, padding_x, limit, note } => {
             let whole = tui_utils.printable_text("${list_range_text(text, range)}${trail}")
             list_output(if trims { whole.trim() } else { list_without_end(whole) }, index, padding_x, limit, note, style)
@@ -851,13 +877,13 @@ priv fn list_item_component(item: view ListItem, style: view ListStyle, settled:
     for part in item.parts {
         if part is .Body {
             has_body = true
-            children.push(list_markdown(item.text, item.text_range, "", item.look.to_u64(), style, settled))
+            children.push(list_markdown(item.text, item.text_range, "", item.look.to_u64(), style, settled, item.is_growing))
         } else {
-            children.push(list_part_component(part, style, settled))
+            children.push(list_part_component(part, style, settled, item.is_growing))
         }
     }
     if !has_body && item.text.len() > 0 {
-        children.push(list_markdown(item.text, item.text_range, "", item.look.to_u64(), style, settled))
+        children.push(list_markdown(item.text, item.text_range, "", item.look.to_u64(), style, settled, item.is_growing))
     }
     let body = BoxComp.with_padding(item.padding_x.to_u64(), if item.background.is_some() { 1 } else { 0 })
     if item.background is .Some(index) {

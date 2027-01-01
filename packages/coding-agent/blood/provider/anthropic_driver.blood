@@ -108,7 +108,7 @@ priv fn anthropic_stream_at(
     let sends_strict = has_preferred_strict(request, strict_support(config, .AnthropicMessages))
     let result = anthropic_send(config, endpoint, request, cancel, on_event)
     result.refused_strict = result.refused_strict && sends_strict
-    if result.refused_strict && result.status_code == STRICT_REFUSAL_STATUS && !is_stopped(cancel) {
+    if result.refused_strict && !config.is_cache_refresh && result.status_code == STRICT_REFUSAL_STATUS && !is_stopped(cancel) {
         let plain = request.clone()
         plain.avoids_strict = true
         result = anthropic_send(config, endpoint, plain, cancel, on_event)
@@ -140,6 +140,7 @@ priv fn anthropic_send(
         }
     }
     let plan: AnthropicPlan = anthropic_plan(config, request)
+    plan.cache = anthropic_cache_mark(config, request)
     let reply: ReplyDetails = new_reply(config, request, if plan.thinking is .Managed { effort } { effort } else { "" })
 
     let payload: str = anthropic_encode_request(config, request, plan, claude_code) catch {
@@ -181,7 +182,7 @@ priv fn anthropic_send(
         },
     }
 
-    stream_attempts(base_request, ResendPolicy { max_retries: request.max_retries, server_delay_max_ms: config.max_retry_delay_ms }, cancel) {
+    stream_attempts(base_request, ResendPolicy { max_retries: resends_allowed(config, request), server_delay_max_ms: config.max_retry_delay_ms }, cancel) {
         anthropic_run_attempt(
             base_request,
             own_tool_names,
@@ -280,13 +281,15 @@ priv fn anthropic_valid_json_object(raw: str) -> str {
     }
 }
 
-priv fn anthropic_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec, claude_code: bool, support: Option<StrictRules>, avoids_strict: bool) fails { std.json.Bad } {
+priv fn anthropic_write_tool(mut w: std.json.Writer, tool: view ProviderToolSpec, claude_code: bool, support: Option<StrictRules>, avoids_strict: bool, is_eager: bool, mark: AnthropicCacheMark) fails { std.json.Bad } {
     let strict = strict_parameters(tool, support, avoids_strict)
     w.begin_object()
     w.field_str("name", if claude_code { anthropic_claude_code_name(tool.name) } else { tool.name })
     w.field_str("description", tool.description)
+    if is_eager { w.field_bool("eager_input_streaming", true) }
     if strict.is_some() { w.field_bool("strict", true) }
     w.field_raw("input_schema", anthropic_input_schema(strict ?? anthropic_valid_json_object(tool.parameters_json), strict.is_some()))?
+    anthropic_write_cache_mark(mut w, mark)
     w.end_object()
 }
 
@@ -300,7 +303,7 @@ priv fn anthropic_write_tool_call(mut w: std.json.Writer, call: view ProviderToo
     w.end_object()
 }
 
-priv fn anthropic_write_image(mut w: std.json.Writer, image: view ProviderImage) {
+priv fn anthropic_write_image(mut w: std.json.Writer, image: view ProviderImage, mark: AnthropicCacheMark = AnthropicCacheMark.Off) {
     w.begin_object()
     w.field_str("type", "image")
     w.key("source")
@@ -309,10 +312,11 @@ priv fn anthropic_write_image(mut w: std.json.Writer, image: view ProviderImage)
     w.field_str("media_type", image.mime_type)
     w.field_str("data", image.data)
     w.end_object()
+    anthropic_write_cache_mark(mut w, mark)
     w.end_object()
 }
 
-priv fn anthropic_write_tool_result(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool) {
+priv fn anthropic_write_tool_result(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool, mark: AnthropicCacheMark) {
     w.begin_object()
     w.field_str("type", "tool_result")
     w.field_str("tool_use_id", message.tool_call_id)
@@ -336,6 +340,7 @@ priv fn anthropic_write_tool_result(mut w: std.json.Writer, message: view Provid
     if message.is_error {
         w.field_bool("is_error", true)
     }
+    anthropic_write_cache_mark(mut w, mark)
     w.end_object()
 }
 
@@ -345,21 +350,29 @@ priv fn anthropic_write_tool_run(
     start: u64,
     end: u64,
     accepts_images: bool,
+    mark: AnthropicCacheMark,
 ) {
+    let last_result = start
+    let last_moved: Option<u64> = Option.None
+    for index in start..end {
+        if messages[index].role == ProviderRole.Tool { last_result = index }
+        if image_moves_after_error(messages[index], accepts_images) { last_moved = Option.Some(index) }
+    }
     w.begin_object()
     w.field_str("role", "user")
     w.key("content")
     w.begin_array()
     for index in start..end {
         if messages[index].role == ProviderRole.Tool {
-            anthropic_write_tool_result(mut w, messages[index], accepts_images)
+            anthropic_write_tool_result(mut w, messages[index], accepts_images, mark_if(mark, last_moved.is_none() && index == last_result))
         }
     }
     for index in start..end {
         if image_moves_after_error(messages[index], accepts_images) {
             image_write_text_block(mut w, "text", image_error_caption(messages[index]))
-            for image in messages[index].images {
-                anthropic_write_image(mut w, image)
+            let count = messages[index].images.len()
+            for place in 0..count {
+                anthropic_write_image(mut w, messages[index].images[place], mark_if(mark, last_moved == Option.Some(index) && place + 1 == count))
             }
         }
     }
@@ -373,6 +386,7 @@ priv fn anthropic_write_conversation_message(
     message: view ProviderMessage,
     plan: view AnthropicPlan,
     claude_code: bool,
+    mark: AnthropicCacheMark,
 ) fails { std.json.Bad } {
     let accepts_images: bool = config.model.supports_images
     match message.role {
@@ -382,13 +396,7 @@ priv fn anthropic_write_conversation_message(
             if has_text || !message.images.is_empty() {
                 w.begin_object()
                 w.field_str("role", "user")
-                if message.images.is_empty() {
-                    w.field_str("content", message.content)
-                } else {
-                    image_write_content(mut w, message, accepts_images, has_text, "text", { mut out, image =>
-                        anthropic_write_image(mut out, image)
-                    })
-                }
+                anthropic_write_user_blocks(mut w, message, accepts_images, has_text, mark)
                 w.end_object()
             }
         },
@@ -420,22 +428,24 @@ priv fn anthropic_write_conversation_message(
             w.field_str("role", "user")
             w.key("content")
             w.begin_array()
-            anthropic_write_tool_result(mut w, message, accepts_images)
+            anthropic_write_tool_result(mut w, message, accepts_images, mark)
             w.end_array()
             w.end_object()
         },
     }
 }
 
-priv fn anthropic_write_cached_text(mut w: std.json.Writer, text: str) {
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", text)
-    w.key("cache_control")
-    w.begin_object()
-    w.field_str("type", "ephemeral")
-    w.end_object()
-    w.end_object()
+priv fn anthropic_write_user_blocks(mut w: std.json.Writer, message: view ProviderMessage, accepts_images: bool, has_text: bool, mark: AnthropicCacheMark) {
+    let count = message.images.len()
+    let has_note = count > 0 && !accepts_images && (!has_text || message.content != IMAGE_USER_OMITTED_NOTE)
+    w.key("content")
+    w.begin_array()
+    if has_text { anthropic_write_text(mut w, message.content, mark_if(mark, !has_note && (count == 0 || !accepts_images))) }
+    if has_note { anthropic_write_text(mut w, IMAGE_USER_OMITTED_NOTE, mark) }
+    if accepts_images {
+        for place in 0..count { anthropic_write_image(mut w, message.images[place], mark_if(mark, place + 1 == count)) }
+    }
+    w.end_array()
 }
 
 priv fn anthropic_encode_request(
@@ -469,25 +479,29 @@ priv fn anthropic_encode_request(
     if claude_code {
         w.key("system")
         w.begin_array()
-        anthropic_write_cached_text(mut w, anthropic_CLAUDE_CODE_SYSTEM)
+        anthropic_write_text(mut w, anthropic_CLAUDE_CODE_SYSTEM, plan.cache)
         if !system_text.trim().is_empty() {
-            anthropic_write_cached_text(mut w, system_text)
+            anthropic_write_text(mut w, system_text, plan.cache)
         }
         w.end_array()
     } else if !system_text.trim().is_empty() {
-        w.field_str("system", system_text)
+        w.key("system")
+        w.begin_array()
+        anthropic_write_text(mut w, system_text, plan.cache)
+        w.end_array()
     }
     w.key("messages")
     w.begin_array()
+    let marked = anthropic_marked_message(config, request.messages) ?? request.messages.len()
     let index: u64 = 0u64
     while index < request.messages.len() {
         let run_end: u64 = std.num.max<u64>(image_tool_run_end(request.messages, index), index + 1u64)
         if image_range_has_tool_images(request.messages, index, run_end) {
-            anthropic_write_tool_run(mut w, request.messages, index, run_end, accepts_images)
+            anthropic_write_tool_run(mut w, request.messages, index, run_end, accepts_images, mark_if(plan.cache, marked >= index && marked < run_end))
             index = run_end
         }
         while index < run_end {
-            anthropic_write_conversation_message(mut w, config, request.messages[index], plan, claude_code)?
+            anthropic_write_conversation_message(mut w, config, request.messages[index], plan, claude_code, mark_if(plan.cache, marked == index))?
             index += 1u64
         }
     }
@@ -504,14 +518,12 @@ priv fn anthropic_encode_request(
         w.key("tools")
         w.begin_array()
         let support = strict_support(config, .AnthropicMessages)
-        for tool in request.tools {
-            anthropic_write_tool(mut w, tool, claude_code, support, request.avoids_strict)?
+        let mark = mark_if(plan.cache, config.model_traits().supports_cache_on_tools)
+        let count = request.tools.len()
+        for place in 0..count {
+            anthropic_write_tool(mut w, request.tools[place], claude_code, support, request.avoids_strict, config.model_traits().supports_eager_tools, mark_if(mark, place + 1 == count))?
         }
         w.end_array()
-        w.key("tool_choice")
-        w.begin_object()
-        w.field_str("type", "auto")
-        w.end_object()
     }
     w.end_object()
     w.finish()
@@ -778,6 +790,7 @@ priv fn anthropic_parse_usage(
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: Option.Some(usage_detail(usage_cursor, "cache_creation", "ephemeral_1h_input_tokens") ?? current.cache_write_1h_tokens ?? 0),
         is_total_from_provider: Option.Some(false),
         reasoning_tokens: if thinking_tokens.is_some() { thinking_tokens } else { current.reasoning_tokens },
     }

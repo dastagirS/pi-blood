@@ -11,6 +11,7 @@ priv const SHUTDOWN_LIMIT_NS: u64 = 3_000_000_000
 priv const MAX_SETTLE_ROUNDS: u64 = 20_000
 priv const MAX_SHUTDOWN_ROUNDS: u64 = 2_000
 priv const MAX_CALL_ATTEMPTS: u64 = 2
+priv const MAX_ROW_BYTES: u64 = 256
 
 pub struct McpServerStatus {
     pub name: str
@@ -28,6 +29,13 @@ pub struct McpServerStatus {
     pub server_name: str
     pub server_version: str
     pub summary: str
+}
+
+/// One tool of a server, for lists. Long texts are cut.
+pub struct McpToolRow {
+    pub name: str
+    pub description: str
+    pub exposure: McpExposure
 }
 
 pub struct McpToolInfo {
@@ -114,7 +122,7 @@ priv fn server_index(manager: McpManager, name: str) -> Option<u64> {
     .None
 }
 
-/// Applies a newly read configuration. Unchanged servers keep running, missing ones stop, and choices made with `set_enabled` stay.
+/// Applies a newly read configuration. Unchanged servers keep running and missing ones stop.
 pub fn McpManager.update_config(mut manager: McpManager, config: McpConfig) {
     let known = manager.connections.len_linear()
     for i in 0..known {
@@ -148,11 +156,30 @@ pub fn McpManager.reconnect(mut manager: McpManager, server: str) -> bool {
     let .Some(index) = server_index(manager, server) else { return false }
     if manager.connections[index].state is .Disabled { return false }
     connection_stop(mut manager.connections[index], McpServerState.Idle, link_failure("MCP server is reconnecting"))
+    manager.connections[index].mark = StatusMark {}
     connection_start(mut manager.connections[index])
     true
 }
 
-/// Enables or disables a server for this session. Nothing is written to `mcp.json`.
+/// Saves a change to the `mcp.json` that defines or overrides the server and applies it.
+/// A `project_path` saves it there instead, as an override for that project.
+pub fn McpManager.change_server(mut manager: McpManager, server: str, change: McpConfigChange, project_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    let .Some(index) = server_index(manager, server) else { return Result.Err("No MCP server named \"$server\".") }
+    let override_path = if project_path.is_empty() { manager.connections[index].config.override_source.clone() } else { project_path.clone() }
+    let path = if override_path.is_empty() { manager.connections[index].config.source.clone() } else { override_path }
+    if update_mcp_server(path, server, change, !override_path.is_empty()) is .Err(message) { return Result.Err("Could not update $path: $message") }
+    manager.connections[index].config.override_source = override_path
+    match change {
+        .Enabled(enabled) => { let _ = manager.set_enabled(server, enabled) },
+        .Exposure(exposure) => {
+            manager.connections[index].config.exposure = exposure
+            manager.tools_changed = true
+        },
+    }
+    Result.Ok(())
+}
+
+/// Enables or disables a server. Nothing is written to `mcp.json`.
 pub fn McpManager.set_enabled(mut manager: McpManager, server: str, enabled: bool) -> bool {
     let .Some(index) = server_index(manager, server) else { return false }
     let disabled = manager.connections[index].state is .Disabled
@@ -182,8 +209,32 @@ pub fn McpManager.auth_provider(manager: McpManager, server: str) -> str {
     if manager.connections[index].config.endpoint is .Http { auth_provider, .. } { auth_provider.clone() } else { "" }
 }
 
+/// The configuration a server runs with.
+pub fn McpManager.server_config(manager: McpManager, server: str) -> Option<McpServerConfig> {
+    let .Some(index) = server_index(manager, server) else { return .None }
+    .Some(manager.connections[index].config.clone())
+}
+
+/// The tools of a server, in its order.
+pub fn McpManager.tool_rows(manager: McpManager, server: str) -> Vec<McpToolRow> {
+    let .Some(index) = server_index(manager, server) else { return [] }
+    let c = manager.connections[index]
+    [McpToolRow {
+        name: clean_text(row_text(tool.name)),
+        description: std.text.split(clean_text(row_text(tool.description)), "\n")[0].clone(),
+        exposure: c.config.exposure_of(tool.name),
+    } for tool in c.tools]
+}
+
+priv fn row_text(text: str) -> str { text[0..text.floor_char_boundary(std.num.min(text.len(), MAX_ROW_BYTES))].clone() }
+
 /// State of every configured server, in configuration order.
-pub fn McpManager.statuses(manager: McpManager) -> Vec<McpServerStatus> {
+pub fn McpManager.statuses(manager: McpManager) -> Vec<McpServerStatus> { list_statuses(manager, true) }
+
+/// Like `statuses`, but without the names of the tools, which can be thousands.
+pub fn McpManager.brief_statuses(manager: McpManager) -> Vec<McpServerStatus> { list_statuses(manager, false) }
+
+priv fn list_statuses(manager: McpManager, has_names: bool) -> Vec<McpServerStatus> {
     let out: Vec<McpServerStatus> = []
     for i in 0..manager.connections.len_linear() {
         let c = manager.connections[i]
@@ -193,7 +244,7 @@ pub fn McpManager.statuses(manager: McpManager) -> Vec<McpServerStatus> {
             state: c.state,
             error: clean_text(c.error),
             tool_count: c.tools.len(),
-            tools: [clean_text(tool.name) for tool in c.tools],
+            tools: if has_names { [clean_text(tool.name) for tool in c.tools] } else { [] },
             uses_oauth: c.config.uses_oauth(),
             has_resources: c.has_resources,
             exposure: c.config.exposure,
@@ -207,6 +258,18 @@ pub fn McpManager.statuses(manager: McpManager) -> Vec<McpServerStatus> {
         })
     }
     out
+}
+
+/// Whether the state of a server changed since the last call, so lists of servers should be drawn again.
+pub fn McpManager.take_status_change(mut manager: McpManager) -> bool {
+    let has_changed = false
+    for i in 0..manager.connections.len_linear() {
+        let c = manager.connections[i]
+        if c.mark.state == c.state && c.mark.tool_count == c.tools.len() && c.mark.has_resources == c.has_resources && c.mark.retired == c.retired && c.mark.error == c.error { continue }
+        manager.connections[i].mark = StatusMark { state: c.state, tool_count: c.tools.len(), has_resources: c.has_resources, retired: c.retired, error: c.error.clone() }
+        has_changed = true
+    }
+    has_changed
 }
 
 /// Whether any enabled server is still connecting.

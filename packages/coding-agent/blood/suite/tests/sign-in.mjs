@@ -275,9 +275,13 @@ export const tests = {
 		try {
 			const session = await t.open({ place, cols: 140 });
 			await session.command("/mcp login issues");
+			await session.screen.settled();
+			session.screen.send("\r");
 			t.check("signs in", (await session.screen.shows('Signed in to MCP server "issues" (1 tools).', stepLimitMs)) ? "" : session.screen.text());
 			t.check("the token is stored and not shown", store().includes("access-1") && !secretText.test(session.screen.text()) ? "" : "wrong");
 			await session.command("/mcp logout");
+			await session.screen.settled();
+			if (session.screen.text().includes("/mcp logout")) session.screen.send("\r");
 			t.check("signs out", (await session.screen.shows('Signed out of MCP server "issues".', stepLimitMs)) && store().trim() === "{}" ? "" : session.screen.text());
 		} finally { server.stop(); }
 	} },

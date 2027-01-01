@@ -1,0 +1,284 @@
+// Translated to Blood and changed from lovely-mermaid 0.3.3, src/canvas.ts.
+// Copyright Alexey Zaytsev. Apache License 2.0, see LICENSE and NOTICE.
+namespace tui_mermaid
+
+priv const CANVAS_CELLS_MAX: i64 = 2_097_152
+priv const SECOND_COLUMN: u32 = 0
+priv const CLUSTER_BASE: u32 = 0x110000
+
+priv const UP: u8 = 1
+priv const DOWN: u8 = 2
+priv const LEFT: u8 = 4
+priv const RIGHT: u8 = 8
+priv const LINE_DOTTED: u8 = 1
+priv const LINE_THICK: u8 = 2
+priv const LINE_SOLID: u8 = 4
+
+/// Lines by their direction bits.
+priv const MASK_GLYPHS: [u32; 16] = [0x20, 0x2502, 0x2502, 0x2502, 0x2500, 0x2518, 0x2510, 0x2524, 0x2500, 0x2514, 0x250c, 0x251c, 0x2500, 0x2534, 0x252c, 0x253c]
+/// Each line glyph with its thick form.
+priv const THICK_GLYPHS: [(u32, u32); 11] = [(0x2500, 0x2501), (0x2502, 0x2503), (0x250c, 0x250f), (0x2510, 0x2513), (0x2514, 0x2517), (0x2518, 0x251b), (0x251c, 0x2523), (0x2524, 0x252b), (0x252c, 0x2533), (0x2534, 0x253b), (0x253c, 0x254b)]
+/// Glyphs that change places when a drawing is turned upside down.
+priv const FLIPPED_DOWN: [(u32, u32); 13] = [(0x2554, 0x255a), (0x2557, 0x255d), (0x2564, 0x2567), (0x250c, 0x2514), (0x2510, 0x2518), (0x250f, 0x2517), (0x2513, 0x251b), (0x256d, 0x2570), (0x256e, 0x256f), (0x252c, 0x2534), (0x2533, 0x253b), (0x25bc, 0x25b2), (0x25bd, 0x25b3)]
+/// Glyphs that change places when left and right are exchanged.
+priv const FLIPPED_SIDE: [(u32, u32); 13] = [(0x2554, 0x2557), (0x255a, 0x255d), (0x255f, 0x2562), (0x250c, 0x2510), (0x2514, 0x2518), (0x250f, 0x2513), (0x2517, 0x251b), (0x256d, 0x256e), (0x2570, 0x256f), (0x251c, 0x2524), (0x2523, 0x252b), (0x25b6, 0x25c4), (0x25b7, 0x25c1)]
+
+/// Adjacent cells with one role, one set of classes and one link target.
+pub struct Span {
+    pub text: str
+    pub role: Role
+    pub classes: Vec<str> = []
+    pub href: str = ""
+}
+
+/// `tag` and `href` count from 1 in the lists of `Marks`, and 0 is none.
+@derive(Copy)
+priv struct Cell {
+    glyph: u32 = ' '
+    tag: u32 = 0
+    href: u32 = 0
+    role: Role = Role.None
+    mask: u8 = 0
+    style: u8 = 0
+    occupied: bool = false
+}
+
+/// The classes and links that cells refer to. Equal ones have one number.
+priv struct Marks {
+    tags: Vec<str> = []
+    hrefs: Vec<str> = []
+}
+
+/// Grid of cells. Lines are kept as direction bits until `finalize`, so crossings come out right in any order.
+/// A cell holds a character, `SECOND_COLUMN` after a wide one, or from `CLUSTER_BASE` on a place in `clusters`.
+priv struct Canvas {
+    width: i64
+    height: i64
+    cells: Vec<Cell>
+    clusters: Vec<str> = []
+    line: u8 = LINE_SOLID
+    tag: u32 = 0
+    href: u32 = 0
+}
+
+priv fn mark_number(mut known: Vec<str>, text: str) -> u32 {
+    if text.is_empty() { return 0 }
+    for index in 0..known.len() {
+        if known[index] == text { return index.to_u32() + 1 }
+    }
+    known.push(text.clone())
+    known.len().to_u32()
+}
+
+/// An empty canvas, or none when it would have too many cells.
+priv fn sized_canvas(width: i64, height: i64) -> Option<Canvas> {
+    if width > CANVAS_CELLS_MAX || height > CANVAS_CELLS_MAX || width * height > CANVAS_CELLS_MAX { return .None }
+    .Some(Canvas { width, height, cells: Vec.filled((width * height).to_u64(), Cell {}) })
+}
+
+/// The place of a cell, or none outside the canvas.
+@inline
+priv fn canvas_place(canvas: view Canvas, x: i64, y: i64) -> Option<u64> {
+    if x < 0 || y < 0 || x >= canvas.width || y >= canvas.height { .None } else { .Some((y * canvas.width + x).to_u64()) }
+}
+
+priv fn canvas_set(mut canvas: Canvas, x: i64, y: i64, glyph: u32, role: Role) {
+    let .Some(at) = canvas_place(canvas, x, y) else { return }
+    let cell = canvas.cells[at]
+    cell.glyph = if glyph == '\t' { ' ' } else { glyph }
+    cell.role = role
+    if canvas.tag != 0 { cell.tag = canvas.tag }
+    if canvas.href != 0 { cell.href = canvas.href }
+    canvas.cells[at] = cell
+}
+
+/// Adds line directions to a cell that no box has claimed.
+priv fn canvas_add(mut canvas: Canvas, x: i64, y: i64, bits: u8, role: Role) {
+    let .Some(at) = canvas_place(canvas, x, y) else { return }
+    let cell = canvas.cells[at]
+    if cell.occupied { return }
+    cell.mask |= bits
+    cell.style |= canvas.line
+    if cell.role != Role.Border { cell.role = role }
+    if canvas.tag != 0 { cell.tag = canvas.tag }
+    if canvas.href != 0 { cell.href = canvas.href }
+    canvas.cells[at] = cell
+}
+
+/// Copies a finished canvas to a place in this one.
+priv fn canvas_blit(mut canvas: Canvas, source: view Canvas, x: i64, y: i64) {
+    let base = canvas.clusters.len().to_u32()
+    for cluster in source.clusters { canvas.clusters.push(cluster.clone()) }
+    for row in 0..source.height {
+        for column in 0..source.width {
+            let .Some(at) = canvas_place(canvas, x + column, y + row) else { continue }
+            let cell = source.cells[(row * source.width + column).to_u64()]
+            if cell.glyph >= CLUSTER_BASE { cell.glyph += base }
+            cell.mask = canvas.cells[at].mask
+            cell.occupied = true
+            canvas.cells[at] = cell
+        }
+    }
+}
+
+/// Adds line directions even to a cell of a box, so that an edge can meet its border.
+priv fn canvas_join(mut canvas: Canvas, x: i64, y: i64, bits: u8) {
+    let .Some(at) = canvas_place(canvas, x, y) else { return }
+    canvas.cells[at].mask |= bits
+    if canvas.cells[at].role != Role.Border { canvas.cells[at].role = Role.Edge }
+}
+
+priv fn canvas_down(mut canvas: Canvas, x: i64, from: i64, to: i64) {
+    let first = std.num.min<i64>(from, to)
+    let last = std.num.max<i64>(from, to)
+    for y in first..last + 1 { canvas_add(mut canvas, x, y, (if y > first { UP } else { 0 }) | (if y < last { DOWN } else { 0 }), Role.Edge) }
+}
+
+priv fn canvas_across(mut canvas: Canvas, y: i64, from: i64, to: i64) {
+    let first = std.num.min<i64>(from, to)
+    let last = std.num.max<i64>(from, to)
+    for x in first..last + 1 { canvas_add(mut canvas, x, y, (if x > first { LEFT } else { 0 }) | (if x < last { RIGHT } else { 0 }), Role.Edge) }
+}
+
+priv fn line_glyph(mask: u8, style: u8) -> u32 {
+    let glyph = MASK_GLYPHS[mask.to_u64()]
+    if style == LINE_DOTTED { return if glyph == 0x2500 { 0x254c } else if glyph == 0x2502 { 0x254e } else { glyph } }
+    if style == LINE_THICK {
+        for (thin, thick) in THICK_GLYPHS {
+            if thin == glyph { return thick }
+        }
+    }
+    glyph
+}
+
+/// The glyph where an edge meets a double line.
+priv fn double_glyph(glyph: u32, mask: u8) -> u32 {
+    if glyph == 0x2550 { return if mask & UP != 0 && mask & DOWN != 0 { 0x256a } else if mask & DOWN != 0 { 0x2564 } else if mask & UP != 0 { 0x2567 } else { glyph } }
+    if glyph != 0x2551 { return glyph }
+    if mask & LEFT != 0 && mask & RIGHT != 0 { 0x256b } else if mask & RIGHT != 0 { 0x255f } else if mask & LEFT != 0 { 0x2562 } else { glyph }
+}
+
+/// Turns the collected directions into glyphs.
+priv fn canvas_finalize(mut canvas: Canvas) {
+    for cell in mut canvas.cells {
+        if cell.mask != 0 { cell.glyph = if cell.glyph == ' ' { line_glyph(cell.mask, cell.style) } else { double_glyph(cell.glyph, cell.mask) } }
+    }
+}
+
+priv fn is_written(role: Role) -> bool { role == Role.Text || role == Role.EdgeLabel || role == Role.Title }
+
+priv fn flip_glyphs(mut canvas: Canvas, pairs: [(u32, u32)]) {
+    for cell in mut canvas.cells {
+        if cell.glyph < 0x2500 || cell.glyph >= 0x2600 || is_written(cell.role) { continue }
+        for (one, other) in pairs {
+            if cell.glyph == one || cell.glyph == other {
+                cell.glyph = if cell.glyph == one { other } else { one }
+                break
+            }
+        }
+    }
+}
+
+priv fn canvas_swap(mut canvas: Canvas, one: u64, other: u64) {
+    let kept = canvas.cells[one]
+    canvas.cells[one] = canvas.cells[other]
+    canvas.cells[other] = kept
+}
+
+/// Turns the drawing upside down for `BT`.
+priv fn canvas_flip_down(mut canvas: Canvas) {
+    let width = canvas.width.to_u64()
+    let height = canvas.height.to_u64()
+    for y in 0..height / 2 {
+        for x in 0..width { canvas_swap(mut canvas, y * width + x, (height - 1 - y) * width + x) }
+    }
+    flip_glyphs(mut canvas, FLIPPED_DOWN)
+}
+
+/// Exchanges left and right for `RL` and then turns each text back.
+priv fn canvas_flip_side(mut canvas: Canvas) {
+    let width = canvas.width.to_u64()
+    for y in 0..canvas.height.to_u64() {
+        let row = y * width
+        for x in 0..width / 2 { canvas_swap(mut canvas, row + x, row + width - 1 - x) }
+        let x: u64 = 0
+        while x < width {
+            let role = canvas.cells[row + x].role
+            let start = x
+            x += 1
+            if role != Role.Text && role != Role.EdgeLabel { continue }
+            while x < width && canvas.cells[row + x].role == role { x += 1 }
+            for step in 0..(x - start) / 2 { canvas_swap(mut canvas, row + start + step, row + x - 1 - step) }
+        }
+    }
+    flip_glyphs(mut canvas, FLIPPED_SIDE)
+}
+
+/// The rows as runs of equal cells, without blank rows at the top and bottom, and the columns they need.
+priv fn canvas_rows(canvas: view Canvas, marks: view Marks) -> (Vec<Vec<Span>>, i64) {
+    let rows: Vec<Vec<Span>> = []
+    let widest: u64 = 0
+    let width = canvas.width.to_u64()
+    let filled: u64 = 0
+    for y in 0..canvas.height.to_u64() {
+        let first = y * width
+        let last = width
+        while last > 0 && canvas.cells[first + last - 1].glyph == ' ' { last -= 1 }
+        widest = std.num.max<u64>(widest, last)
+        let spans: Vec<Span> = []
+        let shown = Cell {}
+        let is_blank = true
+        for x in 0..last {
+            let cell = canvas.cells[first + x]
+            if cell.glyph == SECOND_COLUMN { continue }
+            if cell.glyph != ' ' { is_blank = false }
+            if spans.is_empty() || cell.role != shown.role || cell.tag != shown.tag || cell.href != shown.href {
+                spans.push(Span {
+                    text: "",
+                    role: cell.role,
+                    classes: if cell.tag == 0 { [] } else { std.text.split(marks.tags[cell.tag.to_u64() - 1], " ") },
+                    href: if cell.href == 0 { "" } else { marks.hrefs[cell.href.to_u64() - 1].clone() },
+                })
+                shown = cell
+            }
+            let place = spans.len() - 1
+            if cell.glyph >= CLUSTER_BASE {
+                spans[place].text.push(canvas.clusters[(cell.glyph - CLUSTER_BASE).to_u64()])
+            } else {
+                std.text.push_scalar(mut spans[place].text, cell.glyph)
+            }
+        }
+        if is_blank && rows.is_empty() { continue }
+        rows.push(spans)
+        if !is_blank { filled = rows.len() }
+    }
+    rows.truncate(filled)
+    (rows, widest.to_i64())
+}
+
+/// The glyph number of a cluster, which is noted when it has several characters.
+priv fn canvas_glyph(mut canvas: Canvas, text: str, start: u64, end: u64) -> u32 {
+    let decoded = std.text.decode_char(text, start)
+    if start + decoded.len == end { return decoded.c }
+    canvas.clusters.push(text[start..end].clone())
+    CLUSTER_BASE + canvas.clusters.len().to_u32() - 1
+}
+
+/// Writes text, one cluster per cell. With `over_edges` it wins over lines below it.
+priv fn draw_text(mut canvas: Canvas, text: str, x: i64, y: i64, role: Role, over_edges: bool = false) {
+    let column = x
+    let at: u64 = 0
+    while at < text.len() {
+        let end = cluster_end(text, at)
+        let columns = cluster_width(text, at, end)
+        if columns > 0 {
+            let glyph = canvas_glyph(mut canvas, text, at, end)
+            for step in 0..columns {
+                if over_edges && canvas_place(canvas, column + step, y) is .Some(place) { canvas.cells[place].mask = 0 }
+                canvas_set(mut canvas, column + step, y, if step == 0 { glyph } else { SECOND_COLUMN }, role)
+            }
+        }
+        column += columns
+        at = end
+    }
+}

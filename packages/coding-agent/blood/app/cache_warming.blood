@@ -1,0 +1,287 @@
+namespace pi_coding_agent
+
+priv const WARMING_SETTING: str = "cacheWarming"
+priv const WARMING_OFF: str = "off"
+priv const WARMING_STREAMING: str = "streaming"
+priv const WARMING_INACTIVE: str = "inactive"
+priv const WARMING_WAITS: str = "waiting for first request"
+priv const WARMING_DISABLED: str = "cache warming disabled"
+priv const WARMING_SETTLED: str = "agent run settled"
+priv const WARMING_CHANGED: str = "conversation context changed"
+priv const WARMING_NO_REPEAT: str = "request cannot be replayed safely"
+priv const WARMING_NO_LIFETIME: str = "cache lifetime unavailable"
+priv const WARMING_NO_PRICES: str = "cache economics unavailable"
+priv const WARMING_NO_SAVINGS: str = "expected savings below threshold"
+priv const WARMING_LATE: str = "cache refresh deadline missed"
+priv const WARMING_IDLE_LIMIT: str = "30-minute idle safety limit reached"
+priv const WARMING_LIMIT: str = "one-hour safety limit reached"
+priv const SECONDS_PER_MINUTE: u64 = 60
+priv const SECONDS_PER_HOUR: u64 = 3_600
+priv const PRICE_PLACES: u64 = 3
+
+/// The last request and when its prompt cache is refreshed. Times are those of the wall clock, which goes on while the computer sleeps.
+priv struct WarmingRun {
+    config: pi_provider.ProviderConfig
+    session_id: str
+    /// The messages of the request: how many there were, the last one and the compactions before it.
+    message_count: u64
+    last_message: u64
+    compaction_count: u64
+    lifetime_ms: u64
+    delay_ms: u64
+    started_ms: u64
+    next_ms: u64 = 0
+    /// A refresh after this may find the cache gone and pay the full price.
+    latest_ms: u64 = 0
+    is_idle: bool = false
+    is_refreshing: bool = false
+}
+
+pub struct WarmingFeature {
+    pub lane: u64 = 0
+    priv held: u64 = 0
+    priv serial: u64 = 0
+    priv run: Option<WarmingRun> = Option.None
+    /// Why nothing is refreshed, and the decision that ended it.
+    priv reason: str = WARMING_WAITS
+    priv ended_by: Option<pi_provider.WarmingDecision> = Option.None
+    /// What the line about refreshes that stands last in the chat counts.
+    priv line: Option<(f64, str)> = Option.None
+}
+
+/// What `/session` says about the prompt cache.
+pub struct WarmingStatus {
+    pub text: str
+    pub decision: Option<pi_provider.WarmingDecision> = Option.None
+}
+
+pub fn CodingApp.warming_mode(app: view CodingApp) -> str { app.setting_text(WARMING_SETTING) ?? WARMING_OFF }
+
+/// Ends the refreshes. One that is under way is cut off.
+pub fn CodingApp.stop_warming(mut app: CodingApp, reason: str, decision: Option<pi_provider.WarmingDecision> = Option.None) {
+    drop_held_request(app.warming_feature.held)
+    app.warming_feature.held = 0
+    app.warming_feature.run = Option.None
+    app.warming_feature.reason = reason.clone()
+    app.warming_feature.ended_by = decision
+}
+
+/// Forgets the refreshes of a session that another one takes the place of.
+pub fn CodingApp.leave_warming(mut app: CodingApp) { app.stop_warming(WARMING_WAITS) }
+
+/// Takes over from the request before: its refreshes end, and those of this one begin.
+pub fn CodingApp.start_warming(mut app: CodingApp, request: view std.sync.Shared<pi_provider.ProviderRequest>, now_ms: u64) needs { std.sys.Env } {
+    app.stop_warming(WARMING_DISABLED)
+    if app.warming_mode() == WARMING_OFF { return }
+    let config = app.config.provider.clone()
+    let (can_repeat, avoids_cache, lifetime) = std.sync.Shared.with(request) { sent => (config.can_repeat(sent), sent.avoids_cache, config.cache_lifetime_ms(sent)) }
+    if !can_repeat {
+        app.stop_warming(WARMING_NO_REPEAT)
+        return
+    }
+    let delay = if lifetime is .Some(lifetime_ms) { pi_provider.warming_delay_ms(lifetime_ms) } else { Option<u64>.None }
+    let .Some(delay_ms) = delay else {
+        app.stop_warming(if avoids_cache { "request disabled prompt caching" } else { WARMING_NO_LIFETIME })
+        return
+    }
+    let count = app.session.messages.len()
+    app.warming_feature.held = hold_request(request)
+    app.warming_feature.run = Option.Some(WarmingRun {
+        config,
+        session_id: app.session.id.clone(),
+        message_count: count,
+        last_message: if count > 0 { app.session.messages[count - 1].id } else { 0 },
+        compaction_count: app.session.compactions.len(),
+        lifetime_ms: lifetime ?? 0,
+        delay_ms,
+        started_ms: now_ms,
+    })
+    app.plan_refresh(now_ms)
+}
+
+priv fn age_limit_ms(is_idle: bool) -> u64 { if is_idle { pi_provider.WARMING_IDLE_AGE_MAX_MS } else { pi_provider.WARMING_AGE_MAX_MS } }
+
+priv fn limit_reason(is_idle: bool) -> str { if is_idle { WARMING_IDLE_LIMIT } else { WARMING_LIMIT } }
+
+pub fn CodingApp.plan_refresh(mut app: CodingApp, now_ms: u64) {
+    let .Some(run) = app.warming_feature.run.clone() else { return }
+    let next = run
+    next.is_refreshing = false
+    next.next_ms = now_ms + next.delay_ms
+    next.latest_ms = next.next_ms + (next.lifetime_ms - next.delay_ms) / 2
+    if next.next_ms > next.started_ms + age_limit_ms(next.is_idle) {
+        app.stop_warming(limit_reason(next.is_idle))
+        return
+    }
+    app.warming_feature.run = Option.Some(next)
+}
+
+/// Notes that the agent waits for the user now.
+pub fn CodingApp.settle_warming(mut app: CodingApp, now_ms: u64) {
+    let .Some(run) = app.warming_feature.run.clone() else { return }
+    if app.warming_mode() == WARMING_STREAMING {
+        app.stop_warming(WARMING_SETTLED)
+        return
+    }
+    let limit_ms = run.started_ms + pi_provider.WARMING_IDLE_AGE_MAX_MS
+    if run.next_ms > limit_ms || now_ms >= limit_ms {
+        app.stop_warming(WARMING_IDLE_LIMIT)
+        return
+    }
+    let settled = run
+    settled.is_idle = true
+    app.warming_feature.run = Option.Some(settled)
+}
+
+/// Why the setting ends the refreshes, if it does.
+priv fn CodingApp.mode_reason(app: view CodingApp, is_idle: bool) -> Option<str> {
+    match app.warming_mode() {
+        "off" => Option.Some(WARMING_DISABLED.clone()),
+        "streaming" => if is_idle { Option.Some(WARMING_SETTLED.clone()) } else { Option.None },
+        _ => Option.None,
+    }
+}
+
+/// Applies a changed setting to refreshes that are planned or under way.
+pub fn CodingApp.apply_warming_mode(mut app: CodingApp) {
+    let .Some(run) = app.warming_feature.run.clone() else { return }
+    if app.mode_reason(run.is_idle) is .Some(reason) { app.stop_warming(reason) }
+}
+
+/// Whether the next request would still begin with the one that is kept.
+pub fn CodingApp.keeps_warm_context(app: view CodingApp) -> bool {
+    let .Some(run) = app.warming_feature.run else { return false }
+    let model: view pi_provider.ModelSpec = app.config.provider.model
+    model.provider == run.config.model.provider && model.id == run.config.model.id && app.session.id == run.session_id
+        && app.session.compactions.len() == run.compaction_count && app.session.messages.len() >= run.message_count
+        && (run.message_count == 0 || app.session.messages[run.message_count - 1].id == run.last_message)
+}
+
+/// The size of the prompt of the newest reply, as the provider reported it.
+priv fn last_prompt_tokens(session: view pi_coding_core.AgentSession) -> u64 {
+    let index = session.messages.len()
+    while index > 0 {
+        index -= 1
+        let message: view pi_coding_core.ConversationMessage = session.messages[index]
+        if message.role is .Assistant && message.custom_type.is_empty() {
+            return message.usage.input_tokens + message.usage.cache_read_tokens + message.usage.cache_write_tokens
+        }
+    }
+    0
+}
+
+/// Takes the answer of a refresh, and sends the next one when it is due and pays for itself.
+pub fn CodingApp.poll_warming(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if app.warming_feature.run.is_none() { return }
+    if !app.keeps_warm_context() {
+        app.stop_warming(WARMING_CHANGED)
+        return
+    }
+    if app.warming_feature.run is .Some(waiting) && !waiting.is_refreshing && now_ms < waiting.next_ms { return }
+    let .Some(run) = app.warming_feature.run.clone() else { return }
+    if run.is_refreshing {
+        if take_warming_answer(app.warming_feature.lane, app.warming_feature.serial) is .Some(answer) { app.finish_refresh(answer, now_ms) }
+        return
+    }
+    if app.mode_reason(run.is_idle) is .Some(reason) {
+        app.stop_warming(reason)
+        return
+    }
+    if now_ms > run.latest_ms {
+        app.stop_warming(WARMING_LATE)
+        return
+    }
+    let decision = pi_provider.warming_decision(run.config.model, last_prompt_tokens(app.session), run.is_idle)
+    if !decision.warms {
+        app.stop_warming(if decision.has_prices { WARMING_NO_SAVINGS } else { WARMING_NO_PRICES }, Option.Some(decision))
+        return
+    }
+    if app.waits_for_renewal() { return }
+    app.send_refresh(run, now_ms)
+}
+
+/// Sends the request again with the sign-in that holds now.
+priv fn CodingApp.send_refresh(mut app: CodingApp, run: WarmingRun, now_ms: u64) {
+    let sent = run.clone()
+    sent.is_refreshing = true
+    app.warming_feature.serial += 1
+    app.warming_feature.run = Option.Some(sent)
+    let config = run.config.clone()
+    config.base_url = app.config.provider.base_url.clone()
+    config.api_key = app.config.provider.api_key.clone()
+    config.auth_headers = app.config.provider.auth_headers.clone()
+    config.auth_env = app.config.provider.auth_env.clone()
+    config.extra_headers = app.config.provider.extra_headers.clone()
+    if !queue_refresh(app.warming_feature.lane, app.warming_feature.held, app.warming_feature.serial, config, app.strict_refused_in == app.session.id) { app.plan_refresh(now_ms) }
+}
+
+/// Notes what a refresh cost and plans the next one.
+pub fn CodingApp.finish_refresh(mut app: CodingApp, answer: WarmingAnswer, now_ms: u64) needs { std.sys.Fs } {
+    let .Some(run) = app.warming_feature.run.clone() else { return }
+    if app.mode_reason(run.is_idle) is .Some(reason) {
+        app.stop_warming(reason)
+        return
+    }
+    if answer.is_ok { app.record_warming(answer, now_ms) }
+    app.plan_refresh(now_ms)
+}
+
+priv fn CodingApp.record_warming(mut app: CodingApp, answer: WarmingAnswer, now_ms: u64) needs { std.sys.Fs } {
+    let is_saved = !app.session_start.in_memory
+    if is_saved && app.save_warming(answer.provider, answer.model, answer.usage, now_ms) is .Err(reason) {
+        app.ui.add_error_message("The cost of cache warming was not saved: $reason")
+    }
+    app.session.record_warming(answer.provider, answer.model, answer.usage, now_ms)
+    if is_saved { app.report_newest_entry() }
+    if !app.has_sink() { app.show_warming(answer.usage.cost_usd, "") }
+    app.refresh_chrome()
+}
+
+/// Shows what a refresh cost. Those in a row with the same note share one line.
+pub fn CodingApp.show_warming(mut app: CodingApp, cost_usd: f64, note: str) {
+    if !app.setting_flag("notices.cacheWarming") { return }
+    if app.warming_feature.line.clone() is .Some((before_usd, before_note)) && before_note == note {
+        let total_usd = before_usd + cost_usd
+        if app.ui.replace_last_line(warming_line(before_usd, note), warming_line(total_usd, note)) {
+            app.warming_feature.line = Option.Some((total_usd, note.clone()))
+            return
+        }
+    }
+    app.warming_feature.line = Option.Some((cost_usd, note.clone()))
+    app.ui.add_line(warming_line(cost_usd, note))
+}
+
+pub fn CodingApp.warming_status(app: view CodingApp, now_ms: u64) -> WarmingStatus {
+    if app.warming_mode() == WARMING_OFF { return inactive_status(WARMING_DISABLED) }
+    let .Some(run) = app.warming_feature.run else {
+        if app.warming_feature.ended_by is .Some(decision) && decision.has_prices { return WarmingStatus { text: "Stopped (${decision_text(decision)})", decision: Option.Some(decision) } }
+        return inactive_status(app.warming_feature.reason)
+    }
+    if !app.keeps_warm_context() { return inactive_status(WARMING_CHANGED) }
+    let decision = pi_provider.warming_decision(run.config.model, last_prompt_tokens(app.session), run.is_idle)
+    if !decision.has_prices && !run.is_refreshing { return inactive_status(WARMING_NO_PRICES) }
+    let lead = if run.is_refreshing { "Warming cache" } else { decision_time(run.next_ms, now_ms) }
+    WarmingStatus { text: "$lead (${decision_text(decision)})", decision: Option.Some(decision) }
+}
+
+priv fn inactive_status(reason: str) -> WarmingStatus { WarmingStatus { text: "Inactive ($reason)" } }
+
+priv fn signed_dollars(value: f64) -> str { if value < 0.0 { "-$$${fixed(-value, PRICE_PLACES)}" } else { "$$${fixed(value, PRICE_PLACES)}" } }
+
+priv fn decision_text(decision: pi_provider.WarmingDecision) -> str {
+    let action = if decision.warms { "warm" } else { "stop" }
+    if !decision.has_prices { return "$WARMING_NO_PRICES -> $action" }
+    let while_running = if decision.is_idle { "" } else { " while agent is running" }
+    let sign = if decision.warms { ">=" } else { "<" }
+    "${fixed(decision.chance * PERCENT, 0)}% continuation probability$while_running, expected savings ${signed_dollars(decision.savings)} $sign ${signed_dollars(pi_provider.WARMING_SAVINGS_MIN)} -> $action"
+}
+
+priv fn decision_time(next_ms: u64, now_ms: u64) -> str {
+    if next_ms <= now_ms { return "Decision now" }
+    let seconds = (next_ms - now_ms + MILLISECONDS_PER_SECOND - 1) / MILLISECONDS_PER_SECOND
+    let parts = Vec.new<str>()
+    if seconds >= SECONDS_PER_HOUR { parts.push("${seconds / SECONDS_PER_HOUR}h") }
+    if seconds % SECONDS_PER_HOUR >= SECONDS_PER_MINUTE { parts.push("${seconds % SECONDS_PER_HOUR / SECONDS_PER_MINUTE}m") }
+    if seconds % SECONDS_PER_MINUTE > 0 { parts.push("${seconds % SECONDS_PER_MINUTE}s") }
+    "Decision in ${std.text.join(parts, " ")}"
+}

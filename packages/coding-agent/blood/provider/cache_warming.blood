@@ -1,0 +1,69 @@
+namespace pi_provider
+
+/// Warming never goes on longer than this after the request that started it while the agent works.
+pub const WARMING_AGE_MAX_MS: u64 = 3_600_000
+/// The same while the agent waits for the user.
+pub const WARMING_IDLE_AGE_MAX_MS: u64 = 1_800_000
+/// What a refresh has to save at least, in US dollars.
+pub const WARMING_SAVINGS_MIN: f64 = 0.05
+/// The chance that the user goes on before the cache ends, as pi measured it.
+priv const WARMING_IDLE_CHANCE: f64 = 0.15
+priv const WARMING_MARGIN_MS: u64 = 10_000
+/// Models of OpenRouter that keep a prompt only when it is marked, which this app does not do there.
+priv const OPENROUTER_CLAUDE: str = "anthropic/"
+priv const MILLIS_PER_SECOND: f64 = 1_000.0
+
+/// Whether one refresh of the prompt cache pays for itself. Costs are in US dollars.
+@derive(Copy, Eq)
+pub struct WarmingDecision {
+    pub is_idle: bool = false
+    /// A cache read of the prompt and one token of output.
+    pub warm_cost: f64 = 0.0
+    /// What the next request costs more when the cache is lost.
+    pub miss_cost: f64 = 0.0
+    pub chance: f64 = 0.0
+    pub savings: f64 = 0.0
+    /// False when the size of the prompt or the prices are not known.
+    pub has_prices: bool = false
+    pub warms: bool = false
+}
+
+/// When a refresh is due after the request before. Nothing for a cache that ends too soon.
+pub fn warming_delay_ms(lifetime_ms: u64) -> Option<u64> {
+    if lifetime_ms <= WARMING_MARGIN_MS { return Option.None }
+    Option.Some(std.num.max<u64>(1, std.num.min<u64>(lifetime_ms * 9 / 10, lifetime_ms - WARMING_MARGIN_MS)))
+}
+
+/// How long the provider keeps the prompt of this request. Nothing when that is not known or the prompt is not kept.
+pub fn ProviderConfig.cache_lifetime_ms(config: view ProviderConfig, request: view ProviderRequest) -> Option<u64> needs { std.sys.Env } {
+    if request.avoids_cache || config.is_external() { return Option.None }
+    if config.api is .BedrockConverseStream || (openrouter_is_target(config.model.provider, config.base_url) && config.model.id.starts_with(OPENROUTER_CLAUDE)) { return Option.None }
+    let traits = config.model_traits()
+    let is_long = if config.api is .AnthropicMessages { anthropic_cache_mark(config, request) is .Hour } else { keeps_long_cache(config) }
+    if is_long && !(config.api is .AnthropicMessages | .PiMessages) { return Option.None }
+    let seconds = if is_long { traits.long_cache_seconds } else { traits.short_cache_seconds }
+    if seconds > 0.0 { Option.Some((seconds * MILLIS_PER_SECOND).to_u64()) } else { Option.None }
+}
+
+/// Whether the request may be sent again with an output limit of one token. Claude models with a thinking budget derive it from that limit, which would make it another prompt.
+pub fn ProviderConfig.can_repeat(config: view ProviderConfig, request: view ProviderRequest) -> bool {
+    let level = requested_thinking_level(config, request) ?? ThinkingLevel.Off
+    level == ThinkingLevel.Off || !(config.api is .AnthropicMessages) || config.model_traits().force_adaptive_thinking
+}
+
+pub fn warming_decision(model: view ModelSpec, prompt_tokens: u64, is_idle: bool) -> WarmingDecision {
+    let hit_cost = TokenUsage { cache_read_tokens: prompt_tokens }.at_prices_of(model).cost_usd
+    let lost = if model.cache_write_cost_per_million > 0.0 { TokenUsage { cache_write_tokens: prompt_tokens } } else { TokenUsage { input_tokens: prompt_tokens } }
+    let lost_cost = lost.at_prices_of(model).cost_usd
+    let warm_cost = TokenUsage { cache_read_tokens: prompt_tokens, output_tokens: 1 }.at_prices_of(model).cost_usd
+    let miss_cost = std.num.max<f64>(lost_cost - hit_cost, 0.0)
+    let chance = if is_idle { WARMING_IDLE_CHANCE } else { 1.0 }
+    let savings = chance * miss_cost - warm_cost
+    WarmingDecision { is_idle, warm_cost, miss_cost, chance, savings, has_prices: prompt_tokens > 0 && (hit_cost > 0.0 || lost_cost > 0.0), warms: savings >= WARMING_SAVINGS_MIN }
+}
+
+/// How often a refused request is sent again. A refresh of the cache never is.
+priv fn resends_allowed(config: view ProviderConfig, request: view ProviderRequest) -> u64 { if config.is_cache_refresh { 0 } else { request.max_retries } }
+
+/// The output limit that the request or the user asks for.
+priv fn asked_output_limit(config: view ProviderConfig, request: view ProviderRequest) -> Option<u64> { if config.is_cache_refresh { Option.Some(1) } else { request.max_output_tokens } }

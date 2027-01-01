@@ -9,6 +9,7 @@ Standalone native terminal UI implementation written in Blood. Components, layou
 - `keys` - keyboard/Kitty/modifyOtherKeys/CSI-u/SS3/legacy parsing and matching, default/overridden keybindings
 - `fuzzy` - fuzzy matching, wheel scroll, word navigation
 - `latex` - LaTeX rendering to Unicode terminal text
+- `mermaid` - Mermaid diagrams as Unicode terminal text, a port of lovely-mermaid
 - `native` - Blood FFI service linking native clipboard text/image/file paths, native text writes, modifier-key polling, Windows virtual-terminal input, and process-exit restore output
 - `terminal` - stdin sequence buffering, Kitty/iTerm2 image protocol helpers, program status/resume, process terminal state, native-platform decisions, write-log/progress helpers
 - `tui` - reusable TUI library: components, containers/stacks/layout/scroll/mouse, Markdown, Editor/autocomplete/kill-ring/undo, Loader/Image/overlays, central TUI orchestration, main/alternate screen renderers, process/runtime loops, host actions
@@ -48,7 +49,7 @@ blood lint
 blood test
 ```
 
-Run one package with `blood test utils`, `blood test colors`, `blood test keys`, `blood test fuzzy`, `blood test latex`, `blood test native`, `blood test terminal`, `blood test tui`, `blood test demo`, or `blood test alt_demo`.
+Run one package with `blood test utils`, `blood test colors`, `blood test keys`, `blood test fuzzy`, `blood test latex`, `blood test mermaid`, `blood test native`, `blood test terminal`, `blood test tui`, `blood test demo`, or `blood test alt_demo`.
 
 `blood-lint.json` allows `large_copy_struct` for the immutable Copy value types (`MouseEvent`, `OverlayOptions`, `StackEntryOptions`, `StackVisibility`, `TextStyle`) whose field sets are intentionally passed by value across the UI API.
 

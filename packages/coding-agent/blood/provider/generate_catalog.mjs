@@ -25,6 +25,8 @@ const compatNames = [
 	"sessionAffinityFormat",
 	"promptCacheKeyMode",
 	"supportsLongCacheRetention",
+	"supportsCacheControlOnTools",
+	"supportsEagerToolInputStreaming",
 	"supportsFinishReason",
 	"supportsStore",
 	"supportsStrictMode",
@@ -613,6 +615,7 @@ for (const models of chatModelsByProvider.values()) {
 		const traits = JSON.stringify({
 			...(model.thinkingLevelMap && { thinkingLevelMap: model.thinkingLevelMap }),
 			...(Object.keys(compat).length > 0 && { compat }),
+			...(model.promptCache && { promptCache: model.promptCache }),
 			...(model.headers && { headers: model.headers }),
 		});
 		if (traits === "{}") continue;

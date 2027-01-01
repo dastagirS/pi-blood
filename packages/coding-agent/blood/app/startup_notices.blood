@@ -1,0 +1,160 @@
+namespace pi_coding_agent
+
+priv const LAST_CHANGELOG_SETTING: str = "lastChangelogVersion"
+priv const TMUX_LIMIT_MS: u64 = 2_000
+priv const TMUX_CHECK_MS: i64 = 10
+priv const TMUX_KEYS_OFF: str = "tmux extended-keys is off. Modified Enter keys may not work. Add `set -g extended-keys on` to ~/.tmux.conf and restart tmux."
+priv const TMUX_KEYS_XTERM: str = "tmux extended-keys-format is xterm. Pi works best with csi-u. Add `set -g extended-keys-format csi-u` to ~/.tmux.conf and restart tmux."
+
+/// What one of the checks after the start found.
+pub enum StartupAnswer {
+    Release { release: pi_provider.LatestRelease },
+    Packages { names: Vec<str> },
+    Tmux { problem: str },
+}
+
+pub struct NoticesFeature {
+    priv lane: u64 = 0
+    priv has_asked: bool = false
+}
+
+priv linear struct NoticeLane {
+    jobs: std.sync.Sink<pi_agent_packages.PackageManager>
+    done: std.sync.Shared<std.sync.Mutex<Vec<StartupAnswer>>>
+}
+
+/// Runs `body` with a worker that looks for newer versions and a tmux that swallows keys.
+@inline
+pub fn CodingApp.with_notice_worker(mut app: CodingApp, body: (mut CodingApp) -> u8) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let jobs = std.sync.Channel.new<pi_agent_packages.PackageManager>(1)
+    let done = std.sync.Shared.new_mutex<Vec<StartupAnswer>>([])
+    app.notices_feature.lane = match move std.hot.try_box_new<NoticeLane>(NoticeLane { jobs: jobs.sink(), done: done.share() }) {
+        Result.Ok(handle) => handle,
+        Result.Err(back) => {
+            release_notice_lane(move back)
+            0
+        },
+    }
+    let stop = std.tasks.CancelSource.new()
+    let code: u8 = 0
+    scope {
+        let token = stop.token()
+        let worker = fork { run_startup_checks(jobs, done.share(), pi_provider.LATEST_VERSION_ADDRESS, token) }
+        code = body(mut app)
+        stop.cancel()
+        match move std.hot.try_box_take<NoticeLane>(app.notices_feature.lane) {
+            Option.Some(lane) => release_notice_lane(move lane),
+            Option.None => (),
+        }
+        app.notices_feature.lane = 0
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move done)
+    code
+}
+
+priv fn release_notice_lane(move lane: NoticeLane) {
+    let NoticeLane { jobs, done } = move lane
+    std.sync.Sink.release(move jobs)
+    std.sync.Shared.release_mutex(move done)
+}
+
+/// Waits for the one job and runs the three checks side by side. Each answer is handed over as soon as it is there.
+priv fn run_startup_checks(jobs: view std.sync.Channel<pi_agent_packages.PackageManager>, move done: std.sync.Shared<std.sync.Mutex<Vec<StartupAnswer>>>, address: str, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let next: Option<pi_agent_packages.PackageManager> = try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None }
+    if next is .Some(manager) {
+        scope {
+            let release = fork { check_release(done, address, stop) }
+            let tmux = fork { check_tmux(done, stop) }
+            check_packages(done, manager, stop)
+            std.tasks.Task.join_ok(move release)
+            std.tasks.Task.join_ok(move tmux)
+        }
+    }
+    std.sync.Shared.release_mutex(move done)
+}
+
+priv fn hand_over(done: view std.sync.Shared<std.sync.Mutex<Vec<StartupAnswer>>>, answer: StartupAnswer) {
+    std.sync.Shared.with_mutex(done) { mut answers => answers.push(answer.clone()) }
+}
+
+priv fn check_release(done: view std.sync.Shared<std.sync.Mutex<Vec<StartupAnswer>>>, address: str, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let .Some(release) = pi_provider.latest_release(address, stop) else { return }
+    if pi_agent_packages.is_newer_version(release.version, pi_provider.PI_VERSION) { hand_over(done, StartupAnswer.Release { release: release.clone() }) }
+}
+
+priv fn check_packages(done: view std.sync.Shared<std.sync.Mutex<Vec<StartupAnswer>>>, manager: view pi_agent_packages.PackageManager, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if std.sys.Env.var_non_empty(OFFLINE_VARIABLE).is_some() { return }
+    hand_over(done, StartupAnswer.Packages { names: manager.available_updates(stop) })
+}
+
+priv fn check_tmux(done: view std.sync.Shared<std.sync.Mutex<Vec<StartupAnswer>>>, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if std.sys.Env.var_non_empty("TMUX").is_none() { return }
+    let .Some(keys) = ask_tmux("extended-keys", stop) else { return }
+    if tmux_problem(keys, ask_tmux("extended-keys-format", stop) ?? "") is .Some(problem) { hand_over(done, StartupAnswer.Tmux { problem: problem.clone() }) }
+}
+
+/// A global option of the running tmux. Nothing when it does not answer in time.
+priv fn ask_tmux(option: str, stop: std.tasks.CancelToken) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let started = pi_agent_export.Program.start("tmux", ["show", "-gv", option.clone()])
+    let .Ok(program) = started else { return Option.None }
+    let deadline_ms = pi_tui.runtime_now_ms() + TMUX_LIMIT_MS
+    while !stop.is_cancelled() && pi_tui.runtime_now_ms() < deadline_ms {
+        if program.poll() is .Some(result) { return if result.succeeded { Option.Some(result.stdout.trim()) } else { Option.None } }
+        std.sys.Clock.sleep(std.time.millis(TMUX_CHECK_MS))
+    }
+    program.cancel()
+    Option.None
+}
+
+priv fn tmux_problem(keys: str, format: str) -> Option<str> {
+    if keys != "on" && keys != "always" { return Option.Some(TMUX_KEYS_OFF.clone()) }
+    if format == "xterm" { Option.Some(TMUX_KEYS_XTERM.clone()) } else { Option.None }
+}
+
+/// Starts the checks once the chat is open and shows what they found, wherever the chat is by then.
+pub fn CodingApp.poll_notices(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env } {
+    if app.notices_feature.lane == 0 { return }
+    if !app.notices_feature.has_asked {
+        if app.resources_feature.trust_question_pending { return }
+        app.notices_feature.has_asked = true
+        let manager = app.package_manager()
+        let _ = std.hot.try_with_box_mut<NoticeLane, bool>(app.notices_feature.lane) { mut lane => lane.jobs.try_send(manager.clone()).is_ok() }
+        return
+    }
+    let answers = std.hot.try_with_box_mut<NoticeLane, Vec<StartupAnswer>>(app.notices_feature.lane) { mut lane =>
+        std.sync.Shared.try_with_mutex(lane.done) { mut items => std.mem.take(mut items) } ?? []
+    } ?? []
+    for answer in answers { app.show_startup_answer(answer) }
+}
+
+pub fn CodingApp.show_startup_answer(mut app: CodingApp, answer: StartupAnswer) {
+    match answer {
+        .Release { release } => app.ui.add_announcement(pi_coding_ui.UiAnnouncement.NewVersion { version: announced_text(release.version), note: pi_agent_mcp.clean_text(release.note) }),
+        .Packages { names } => {
+            if std.os.windows() { app.chrome_feature.title = "" }
+            if !names.is_empty() { app.ui.add_announcement(pi_coding_ui.UiAnnouncement.PackageUpdates { names: [announced_text(name) for name in names] }) }
+        },
+        .Tmux { problem } => app.ui.add_warning_message(problem),
+    }
+}
+
+priv fn announced_text(text: str) -> str { pi_agent_mcp.clean_text(text).replace("\n", " ") }
+
+/// Shows the changelog since the last start of an older version, and notes this version. Not in a session that goes on.
+pub fn CodingApp.show_whats_new(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if app.has_sink() || !app.session.messages.is_empty() { return }
+    let last = app.setting_text(LAST_CHANGELOG_SETTING) ?? ""
+    let known = pi_coding_ui.new_changelog_entries(app.assets.changelog, last)
+    if known is .Some(entries) && entries.is_empty() { return }
+    let _ = app.save_setting(LAST_CHANGELOG_SETTING, Option.Some(std.json.encode<str>(pi_provider.PI_VERSION))).is_ok()
+    let .Some(entries) = known else { return }
+    app.ui.add_announcement(if app.setting_flag("collapseChangelog") {
+        pi_coding_ui.UiAnnouncement.Updated { version: entries[0].version.clone() }
+    } else {
+        pi_coding_ui.UiAnnouncement.WhatsNew { markdown: pi_coding_ui.entries_markdown(entries) }
+    })
+}

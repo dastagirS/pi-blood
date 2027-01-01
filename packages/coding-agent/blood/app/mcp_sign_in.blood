@@ -5,6 +5,7 @@ priv const MCP_SIGN_IN_CODE: str = "mcp:signin:code"
 priv const MCP_SIGN_IN_WAIT: str = "mcp:signin:wait"
 priv const MCP_SIGN_IN_PICK: str = "mcp:signin:pick:"
 priv const MCP_USAGE: str = "Usage: /mcp, /mcp login [server], /mcp logout [server], /mcp reconnect [server]"
+priv const MCP_WAITING_COMMANDS_MAX: u64 = 8
 priv const MCP_NO_OAUTH: str = "No enabled MCP server uses OAuth. Only HTTP servers without an Authorization header do."
 priv const MCP_NO_RECONNECT: str = "No enabled MCP server to reconnect."
 
@@ -15,11 +16,19 @@ pub struct McpSignIn {
     pub is_sign_out: bool = false,
     pub is_connecting: bool = false,
     pub is_url_copied: bool = false,
+    pub is_from_menu: bool = false,
 }
 
+@derive(Copy, Eq)
+priv enum McpEnd { Done, Cancelled, Failed }
+
 pub fn CodingApp.run_mcp_subcommand(mut app: CodingApp, argument: str, now_ms: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
-    let words = [word.clone() for word in argument.split(" ") if !word.is_empty()]
+    let words = [word.clone() for word in argument.replace("\t", " ").split(" ") if !word.is_empty()]
     let action = words[0].clone()
+    if words.len() <= 2 && !app.mcp_feature.has_settled && mcp_is_connecting(app) {
+        if app.mcp_feature.waiting_commands.len() < MCP_WAITING_COMMANDS_MAX { app.mcp_feature.waiting_commands.push(argument.clone()) }
+        return
+    }
     if words.len() > 2 || !(action == "login" || action == "logout" || action == "reconnect") {
         app.ui.add_warning_message(MCP_USAGE)
         return
@@ -43,28 +52,73 @@ pub fn CodingApp.run_mcp_subcommand(mut app: CodingApp, argument: str, now_ms: u
     } else if candidates.len() == 1 || preferred.len() == 1 {
         app.run_mcp_action(action, if candidates.len() == 1 { candidates[0] } else { preferred[0] }, now_ms)
     } else {
-        app.ui.show_columns("$MCP_SIGN_IN_PICK$action", "MCP server", [pi_coding_ui.UiPickerOption { value: name.clone(), label: name.clone() } for name in candidates])
+        app.ui.show_picker(pi_coding_ui.UiPicker {
+            id: "$MCP_SIGN_IN_PICK$action",
+            title: "MCP server",
+            options: [pi_coding_ui.UiPickerOption { value: name.clone(), label: name.clone() } for name in candidates],
+        })
     }
 }
 
 priv fn CodingApp.run_mcp_action(mut app: CodingApp, action: str, server: str, now_ms: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
     if action != "reconnect" {
-        app.start_mcp_sign_change(server, action == "login", now_ms)
+        app.start_mcp_sign_change(server, action == "login", false, now_ms)
         return
     }
-    match move std.hot.try_box_take<pi_agent_mcp.McpManager>(app.mcp_feature.handle) {
-        Option.Some(manager) => {
-            supply_mcp_credentials(mut manager)
-            let is_started = manager.reconnect(server)
-            return_mcp_manager(mut app, move manager)
-            app.ui.flash(if is_started { "Reconnecting MCP server $server" } else { "MCP server $server could not be changed" }, now_ms)
-        },
-        Option.None => app.ui.flash("MCP is not available", now_ms),
+    if app.reconnect_mcp(server) {
+        if !app.mcp_feature.reconnects.contains(server) { app.mcp_feature.reconnects.push(server.clone()) }
+    } else {
+        app.ui.add_error_message("MCP server \"$server\" is disabled.")
+    }
+}
+
+/// Runs the commands that waited for the servers, reports reconnects that ended and returns to the menu after a sign-in.
+pub fn CodingApp.go_on_with_mcp_commands(mut app: CodingApp, has_settled: bool, now_ms: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    app.mcp_feature.has_settled = app.mcp_feature.has_settled || has_settled
+    if app.mcp_feature.has_settled && app.ui.overlay_kind is .None {
+        for argument in std.mem.take(mut app.mcp_feature.waiting_commands) { app.run_mcp_subcommand(argument, now_ms) }
+    }
+    if !app.mcp_feature.reconnects.is_empty() {
+        let reconnects = std.mem.take(mut app.mcp_feature.reconnects)
+        for status in mcp_statuses(app) {
+            if !reconnects.contains(status.name) { continue }
+            match status.state {
+                .Idle | .Connecting => app.mcp_feature.reconnects.push(status.name.clone()),
+                .Connected => app.ui.show_status("Reconnected to MCP server \"${status.name}\" (${mcp_state_label(status, true)})."),
+                .Disabled => (),
+                _ => app.ui.add_error_message(mcp_connect_problem(status)),
+            }
+        }
+    }
+    let server = app.mcp_feature.returns_to.clone()
+    if !server.is_empty() {
+        app.mcp_feature.returns_to = ""
+        if app.ui.overlay_kind is .None { app.show_mcp_server(server) }
+    }
+}
+
+priv fn mcp_connect_problem(status: pi_agent_mcp.McpServerStatus) -> str {
+    if status.state is .NeedsAuth { status.error.clone() } else { "MCP server \"${status.name}\" failed to connect: ${status.error}" }
+}
+
+/// Shows how a sign-in or sign-out ended: in the menu it was started from, or as a message.
+priv fn CodingApp.end_mcp_sign_in(mut app: CodingApp, text: str, kind: McpEnd) {
+    let server = app.mcp_feature.sign_in.server.clone()
+    let is_from_menu = app.mcp_feature.sign_in.is_from_menu
+    let is_sign_out = app.mcp_feature.sign_in.is_sign_out
+    app.close_mcp_sign_in()
+    if is_from_menu {
+        app.set_mcp_message(server, if kind is .Done { "" } else { text })
+        if !is_sign_out { app.mcp_feature.returns_to = server }
+    } else if kind is .Failed {
+        app.ui.add_error_message(text)
+    } else {
+        app.ui.show_status(text)
     }
 }
 
 /// Starts signing in to a server or out of it. `follow_mcp_sign_in` shows how it goes on.
-pub fn CodingApp.start_mcp_sign_change(mut app: CodingApp, server: str, is_sign_in: bool, now_ms: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+pub fn CodingApp.start_mcp_sign_change(mut app: CodingApp, server: str, is_sign_in: bool, is_from_menu: bool, now_ms: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
     match move std.hot.try_box_take<pi_agent_mcp.McpManager>(app.mcp_feature.handle) {
         Option.Some(manager) => {
             if !app.mcp_feature.sign_in.server.is_empty() {
@@ -75,13 +129,13 @@ pub fn CodingApp.start_mcp_sign_change(mut app: CodingApp, server: str, is_sign_
             return_mcp_manager(mut app, move manager)
             match started {
                 .Ok(_) => {
-                    app.mcp_feature.sign_in = McpSignIn { server: server.clone(), is_sign_out: !is_sign_in }
+                    app.mcp_feature.sign_in = McpSignIn { server: server.clone(), is_sign_out: !is_sign_in, is_from_menu }
                     if is_sign_in {
                         app.pause_write_log()
                         app.show_mcp_sign_in()
                     }
                 },
-                .Err(message) => app.ui.add_error_message(message),
+                .Err(message) => if is_from_menu { app.set_mcp_message(server, message) } else { app.ui.add_error_message(message) },
             }
         },
         Option.None => app.ui.flash("MCP is not available", now_ms),
@@ -97,16 +151,15 @@ pub fn CodingApp.follow_mcp_sign_in(mut app: CodingApp, mut manager: pi_agent_mc
         app.mcp_feature.sign_in.is_connecting = true
     } else if result is .Some(ended) {
         let is_sign_out = app.mcp_feature.sign_in.is_sign_out
-        app.close_mcp_sign_in()
         match ended {
-            .SignedOut { was_stored } => app.ui.show_status(if was_stored { "Signed out of MCP server \"$server\"." } else { "No stored credentials for MCP server \"$server\"." }),
-            .Failed { message } => app.ui.add_error_message(if is_sign_out { "Could not sign out of MCP server \"$server\": $message" } else { "Sign-in failed: $message" }),
-            _ => app.ui.show_status("Sign-in cancelled."),
+            .SignedOut { was_stored } => app.end_mcp_sign_in(if was_stored { "Signed out of MCP server \"$server\"." } else { "No stored credentials for MCP server \"$server\"." }, .Done),
+            .Failed { message } => app.end_mcp_sign_in(if is_sign_out { "Could not sign out of MCP server \"$server\": $message" } else { "Sign-in failed: $message" }, .Failed),
+            _ => app.end_mcp_sign_in("Sign-in cancelled.", .Cancelled),
         }
         return
     }
     let found: Option<pi_agent_mcp.McpServerStatus> = Option.None
-    for status in manager.statuses() {
+    for status in manager.brief_statuses() {
         if status.name == server { found = Option.Some(status.clone()) }
     }
     let .Some(status) = found else {
@@ -120,11 +173,10 @@ pub fn CodingApp.follow_mcp_sign_in(mut app: CodingApp, mut manager: pi_agent_mc
             app.show_mcp_sign_in()
             return
         }
-        app.close_mcp_sign_in()
         if status.state is .Connected {
-            app.ui.show_status("Signed in to MCP server \"$server\" (${status.tool_count} tools).")
+            app.end_mcp_sign_in("Signed in to MCP server \"$server\" (${status.tool_count} tools).", .Done)
         } else {
-            app.ui.add_error_message("Signed in, but ${if status.state is .NeedsAuth { status.error.clone() } else { "MCP server \"$server\" failed to connect: ${status.error}" }}")
+            app.end_mcp_sign_in("Signed in, but ${mcp_connect_problem(status)}", .Failed)
         }
         return
     }
@@ -191,7 +243,7 @@ priv fn CodingApp.mcp_sign_in_parts(app: view CodingApp, sign_in: McpSignIn, wai
             pi_coding_ui.UiPart.Input,
         ])
         footer.append_move(app.ui.key_hint("tui.select.confirm", "submit"))
-        footer.push(pi_coding_ui.UiSpan.of(" • ", .Dim))
+        footer.push(pi_coding_ui.UiSpan.of(" • ", .Plain))
     } else {
         parts.push(pi_coding_ui.UiPart.text(if sign_in.is_connecting { "Connecting…" } else { "Contacting the authorization server…" }, .Muted, 1))
     }
@@ -219,8 +271,8 @@ pub fn CodingApp.answer_mcp_sign_in(mut app: CodingApp, request_id: str, answer:
         app.show_mcp_sign_in()
         return
     }
-    app.close_mcp_sign_in()
-    app.ui.show_status("Sign-in cancelled.")
+    app.end_mcp_sign_in("Sign-in cancelled.", .Cancelled)
+    app.go_on_with_mcp_commands(false, now_ms)
 }
 
 pub fn CodingApp.run_mcp_picker_action(mut app: CodingApp, request: pi_coding_ui.UiPickerAction, now_ms: u64) {
@@ -237,7 +289,7 @@ pub fn CodingApp.refresh_mcp_before_request(mut app: CodingApp) needs { std.sys.
         Option.Some(manager) => {
             supply_mcp_credentials(mut manager)
             manager.reconnect_signed_in()
-            for status in manager.statuses() {
+            for status in manager.brief_statuses() {
                 let provider = manager.auth_provider(status.name)
                 if !provider.is_empty() && !(status.state is .Disabled) { app.renew_mcp_login(provider) }
             }

@@ -1,0 +1,98 @@
+namespace pi_provider
+
+priv const SHORT_MARK: str = r#""cache_control":{"type":"ephemeral"}"#
+priv const HOUR_MARK: str = r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#
+
+priv fn marks_in(body: str) -> u64 { std.text.count(body, "\"cache_control\"") }
+
+priv fn marked_body(config: view ProviderConfig, request: view ProviderRequest, claude_code: bool) -> str needs { std.sys.Env } fails { std.json.Bad } {
+    let plan = anthropic_plan(config, request)
+    plan.cache = anthropic_cache_mark(config, request)
+    anthropic_encode_request(config, request, plan, claude_code)?
+}
+
+priv fn picture(data: str) -> ProviderImage { ProviderImage { mime_type: "image/png", data: data.clone() } }
+
+/// A conversation that ends with tool results, one of them a failed one with images.
+priv fn rich_request() -> ProviderRequest {
+    let request = claude_wire_request()
+    request.messages[0].images = [picture("AAAA")]
+    request.messages[2].images = [picture("BBBB")]
+    request.messages[2].is_error = true
+    request.messages[3].images = [picture("CCCC"), picture("DDDD")]
+    request
+}
+
+test "cache marks: an api key marks the system text, the last tool and the last message" {
+    provide { LoginWireHost } {
+        let request = claude_wire_request()
+        let body = marked_body(claude_wire_config("anthropic", "key"), request, false)?
+        assert body.contains("\"system\":[{\"type\":\"text\",\"text\":\"Be brief.\",$SHORT_MARK}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Look\"}]}")
+        assert body.contains("{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"one\"}") && body.contains("{\"type\":\"tool_result\",\"tool_use_id\":\"c2\",\"content\":\"two\",$SHORT_MARK}]}],")
+        assert body.ends_with("\"required\":[]},$SHORT_MARK}]}") && marks_in(body) == 3
+        request.messages.push(ProviderMessage { content: "Go on" })
+        request.messages.push(ProviderMessage { content: " " })
+        assert marked_body(claude_wire_config("anthropic", "key"), request, false)?.contains("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Go on\",$SHORT_MARK}]}],")
+        request.messages.push(ProviderMessage { role: .Assistant, content: "Done" })
+        let ended = marked_body(claude_wire_config("anthropic", "key"), request, false)?
+        assert marks_in(ended) == 2 && ended.contains("\"content\":[{\"type\":\"text\",\"text\":\"Go on\"}]")
+    }
+}
+
+test "cache marks: no request has more than four" {
+    provide { LoginWireHost } {
+        for (accepts_images, is_failed) in [(true, true), (true, false), (false, true)] {
+            let config = claude_wire_config("anthropic", LOGIN_WIRE_TOKEN)
+            config.model.supports_images = accepts_images
+            let request = rich_request()
+            request.messages[2].is_error = is_failed
+            let body = marked_body(config, request, true)?
+            assert marks_in(body) == 4
+            assert body.contains("official CLI for Claude.\",$SHORT_MARK},{\"type\":\"text\",\"text\":\"Be brief.\",$SHORT_MARK}]")
+            if accepts_images && is_failed { assert body.contains("\"data\":\"BBBB\"},$SHORT_MARK}]}],") }
+            if accepts_images && !is_failed { assert body.contains("\"data\":\"DDDD\"}}],$SHORT_MARK}]}],") }
+            request.messages.push(ProviderMessage { content: "See", images: [picture("EEEE"), picture("FFFF")] })
+            let asked = marked_body(config, request, true)?
+            assert marks_in(asked) == 4 && asked.contains(if accepts_images { "\"data\":\"FFFF\"},$SHORT_MARK}]}]," } else { "\"text\":\"$IMAGE_USER_OMITTED_NOTE\",$SHORT_MARK}]}]," })
+        }
+    }
+}
+
+test "cache marks: models can forbid the one on tools and the long one" {
+    provide { LoginWireHost } {
+        let config = claude_wire_config("anthropic", "key")
+        config.traits = Option.Some(ModelTraits { supports_cache_on_tools: false, supports_long_cache: Option.Some(false) })
+        config.auth_env = [AuthEnvEntry { name: CACHE_RETENTION_ENV, value: "long" }]
+        let body = marked_body(config, claude_wire_request(), false)?
+        assert marks_in(body) == 2 && std.text.count(body, SHORT_MARK) == 2 && body.ends_with("\"required\":[]}}]}")
+        assert !catalog_model_traits("fireworks", "accounts/fireworks/models/minimax-m3").supports_cache_on_tools && catalog_model_traits("anthropic", "claude-haiku-4-5").supports_cache_on_tools
+    }
+}
+
+test "cache marks: long retention comes from the provider's variables or the app's" {
+    provide { LoginWireHost } {
+        let config = claude_wire_config("anthropic", "key")
+        for value in ["short", "LONG", ""] {
+            std.sys.Env.Test.set(CACHE_RETENTION_ENV, value)
+            assert anthropic_cache_mark(config, claude_wire_request()) is .FiveMinutes
+        }
+        config.auth_env = [AuthEnvEntry { name: CACHE_RETENTION_ENV, value: "long" }]
+        let body = marked_body(config, claude_wire_request(), true)?
+        assert marks_in(body) == 4 && std.text.count(body, HOUR_MARK) == 4
+        config.auth_env = []
+        std.sys.Env.Test.set(CACHE_RETENTION_ENV, "long")
+        assert anthropic_cache_mark(config, claude_wire_request()) is .Hour
+        let summary = claude_wire_request()
+        summary.avoids_cache = true
+        assert marks_in(marked_body(config, summary, true)?) == 0
+    }
+}
+
+test "cache marks: an hour costs twice the input price" {
+    let usage = anthropic_parse_usage(std.json.Cursor.new(r#"{"input_tokens":1,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":3000000,"cache_creation":{"ephemeral_5m_input_tokens":1000000,"ephemeral_1h_input_tokens":2000000}}"#), TokenUsage {})?
+    assert usage.cache_write_1h_tokens == Option.Some(2_000_000)
+    let later = anthropic_parse_usage(std.json.Cursor.new(r#"{"output_tokens":9}"#), usage)?
+    assert later.cache_write_1h_tokens == Option.Some(2_000_000)
+    let model = ModelSpec { input_cost_per_million: 4.0, cache_write_cost_per_million: 5.0, price_tiers_json: NO_PRICE_TIERS }
+    assert later.at_prices_of(model).cost_parts.cache_write == 21.0
+}

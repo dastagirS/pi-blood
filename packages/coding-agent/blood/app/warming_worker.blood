@@ -1,0 +1,164 @@
+namespace pi_coding_agent
+
+/// One refresh of the prompt cache. It reads the request that the reply before was asked with, without a copy.
+priv linear struct WarmingJob {
+    serial: u64
+    stop: std.tasks.CancelSource
+    request: std.sync.Shared<pi_provider.ProviderRequest>
+    config: pi_provider.ProviderConfig
+    /// Whether the provider refused the strict tools of the request and answered without them.
+    avoids_strict: bool
+}
+
+pub struct WarmingAnswer {
+    pub serial: u64
+    pub is_ok: bool
+    pub provider: str
+    pub model: str
+    pub usage: pi_provider.TokenUsage
+}
+
+priv linear struct WarmingLane {
+    jobs: std.sync.Sink<WarmingJob>
+    done: std.sync.Shared<std.sync.Mutex<Vec<WarmingAnswer>>>
+}
+
+/// The request to repeat and what stops a refresh that is under way.
+priv linear struct HeldRequest {
+    request: std.sync.Shared<pi_provider.ProviderRequest>
+    stop: std.tasks.CancelSource
+}
+
+/// Runs `body` with a worker that refreshes the prompt cache meanwhile.
+@inline
+pub fn CodingApp.with_warming_worker(mut app: CodingApp, body: (mut CodingApp) -> u8) -> u8 needs { std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Net, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<WarmingJob>(1)
+    let done = std.sync.Shared.new_mutex<Vec<WarmingAnswer>>([])
+    app.warming_feature.lane = match move std.hot.try_box_new<WarmingLane>(WarmingLane { jobs: jobs.sink(), done: done.share() }) {
+        Result.Ok(handle) => handle,
+        Result.Err(back) => {
+            release_warming_lane(move back)
+            0
+        },
+    }
+    let code: u8 = 0
+    scope {
+        let worker = fork { refresh_queued(jobs, done.share()) }
+        code = body(mut app)
+        app.stop_warming(WARMING_INACTIVE)
+        match move std.hot.try_box_take<WarmingLane>(app.warming_feature.lane) {
+            Option.Some(lane) => release_warming_lane(move lane),
+            Option.None => (),
+        }
+        app.warming_feature.lane = 0
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.close_drain(move jobs, { move job => release_warming_job(move job) })
+    std.sync.Shared.release_mutex(move done)
+    code
+}
+
+priv fn release_warming_lane(move lane: WarmingLane) {
+    let WarmingLane { jobs, done } = move lane
+    std.sync.Sink.release(move jobs)
+    std.sync.Shared.release_mutex(move done)
+}
+
+priv fn release_warming_job(move job: WarmingJob) {
+    let WarmingJob { stop, request, .. } = move job
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Shared.release(move request)
+}
+
+priv fn refresh_queued(jobs: view std.sync.Channel<WarmingJob>, move done: std.sync.Shared<std.sync.Mutex<Vec<WarmingAnswer>>>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let running = true
+    while running {
+        match move try jobs.recv() {
+            Result.Ok(job) => {
+                let answer = refresh_cache(job)
+                release_warming_job(move job)
+                std.sync.Shared.with_mutex(done) { mut answers => answers.push(answer.clone()) }
+            },
+            Result.Err(_) => running = false,
+        }
+    }
+    std.sync.Shared.release_mutex(move done)
+}
+
+priv fn refresh_cache(job: view WarmingJob) -> WarmingAnswer needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let token = job.stop.token()
+    let config = job.config.clone()
+    config.is_cache_refresh = true
+    let result = std.sync.Shared.with(job.request) { request =>
+        if job.avoids_strict && !request.avoids_strict {
+            let plain = request.clone()
+            plain.avoids_strict = true
+            pi_provider.stream_provider(config, plain, Option.Some(token), { _ => true })
+        } else {
+            pi_provider.stream_provider(config, request, Option.Some(token), { _ => true })
+        }
+    }
+    WarmingAnswer {
+        serial: job.serial,
+        is_ok: result.status is .Ok && !(result.stop_reason is .Error | .Aborted | .ContentFilter),
+        provider: config.model.provider.clone(),
+        model: if result.reply.response_model.is_empty() { config.model.id.clone() } else { result.reply.response_model.clone() },
+        usage: result.usage,
+    }
+}
+
+priv fn hold_request(request: view std.sync.Shared<pi_provider.ProviderRequest>) -> u64 {
+    match move std.hot.try_box_new<HeldRequest>(HeldRequest { request: request.share(), stop: std.tasks.CancelSource.new() }) {
+        Result.Ok(handle) => handle,
+        Result.Err(back) => {
+            release_held_request(move back)
+            0
+        },
+    }
+}
+
+priv fn release_held_request(move held: HeldRequest) {
+    let HeldRequest { request, stop } = move held
+    stop.cancel()
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Shared.release(move request)
+}
+
+/// Ends a refresh that is under way and lets the request go.
+priv fn drop_held_request(handle: u64) {
+    match move std.hot.try_box_take<HeldRequest>(handle) {
+        Option.Some(held) => release_held_request(move held),
+        Option.None => (),
+    }
+}
+
+/// Hands a refresh to the worker. Returns false when it cannot take one.
+priv fn queue_refresh(lane: u64, handle: u64, serial: u64, config: view pi_provider.ProviderConfig, avoids_strict: bool) -> bool {
+    std.hot.try_with_box<HeldRequest, bool>(handle) { held =>
+        std.hot.try_with_box<WarmingLane, bool>(lane) { found =>
+            match move found.jobs.try_send(WarmingJob { serial, stop: held.stop.share(), request: held.request.share(), config: config.to_owned(), avoids_strict }) {
+                Result.Ok(_) => true,
+                Result.Err(std.sync.SendError.Closed { item }) => {
+                    release_warming_job(move item)
+                    false
+                },
+                Result.Err(std.sync.SendError.Full { item }) => {
+                    release_warming_job(move item)
+                    false
+                },
+            }
+        } ?? false
+    } ?? false
+}
+
+/// The answer to the refresh `serial`. Those of earlier ones are dropped.
+priv fn take_warming_answer(lane: u64, serial: u64) -> Option<WarmingAnswer> {
+    let answers = std.hot.try_with_box<WarmingLane, Vec<WarmingAnswer>>(lane) { found =>
+        std.sync.Shared.try_with_mutex(found.done) { mut items => std.mem.take(mut items) } ?? []
+    } ?? []
+    for answer in answers {
+        if answer.serial == serial { return Option.Some(answer.clone()) }
+    }
+    Option.None
+}

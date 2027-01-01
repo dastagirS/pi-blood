@@ -1,0 +1,76 @@
+namespace pi_provider
+
+priv fn warmed_config(provider: str, id: str) -> ProviderConfig needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.NotFound } {
+    let config = ProviderConfig {}
+    let .Some(model) = configured_model(provider, id) else { fail std.NotFound {} }
+    config.apply_model(model)
+    config
+}
+
+priv fn thinking_request(level: ThinkingLevel) -> ProviderRequest {
+    let request = claude_wire_request()
+    request.thinking_level = Option.Some(level)
+    request
+}
+
+test "cache warming: a refresh is due at nine tenths of the lifetime and ten seconds before its end" {
+    for (lifetime_ms, wanted_ms) in [(300_000u64, 270_000u64), (60_000, 50_000), (3_600_000, 3_240_000), (10_001, 1)] { assert warming_delay_ms(lifetime_ms) == Option.Some(wanted_ms) }
+    assert warming_delay_ms(10_000).is_none() && warming_delay_ms(0).is_none()
+}
+
+test "cache warming: lifetimes come from the model, the retention and the request" {
+    provide { LoginWireHost } {
+        let config = warmed_config("anthropic", "claude-opus-4-6")?
+        let request = claude_wire_request()
+        assert config.cache_lifetime_ms(request) == Option.Some(300_000)
+        request.avoids_cache = true
+        assert config.cache_lifetime_ms(request).is_none()
+        request.avoids_cache = false
+        std.sys.Env.Test.set(CACHE_RETENTION_ENV, "long")
+        assert config.cache_lifetime_ms(request) == Option.Some(3_600_000)
+        std.sys.Env.Test.set(CACHE_RETENTION_ENV, "")
+        for (provider, id) in [("openai", "gpt-5.4"), ("deepseek", "deepseek-v4-pro")] { assert warmed_config(provider, id)?.cache_lifetime_ms(request).is_none() }
+        config.register_external(ExternalProvider { id: "anthropic" })
+        assert config.cache_lifetime_ms(request).is_none()
+    }
+}
+
+test "cache warming: a claude model with a thinking budget is not repeated" {
+    provide { LoginWireHost } {
+        let budget = warmed_config("anthropic", "claude-haiku-4-5")?
+        assert !budget.can_repeat(thinking_request(.Medium)) && budget.can_repeat(thinking_request(.Off)) && budget.can_repeat(claude_wire_request())
+        assert warmed_config("anthropic", "claude-opus-4-6")?.can_repeat(thinking_request(.High)) && warmed_config("openai", "gpt-5.4")?.can_repeat(thinking_request(.Medium))
+    }
+}
+
+test "cache warming: the prices decide" {
+    let model = ModelSpec { input_cost_per_million: 5.0, output_cost_per_million: 25.0, cache_read_cost_per_million: 0.5, cache_write_cost_per_million: 6.25, price_tiers_json: NO_PRICE_TIERS }
+    let busy = warming_decision(model, 100_000, false)
+    assert busy.warms && busy.has_prices && (busy.miss_cost - 0.575).abs() < 0.000001 && (busy.warm_cost - 0.050025).abs() < 0.000001
+    let idle = warming_decision(model, 100_000, true)
+    assert !idle.warms && idle.has_prices && (idle.savings - 0.036225).abs() < 0.000001
+    assert warming_decision(model, 400_000, true).warms && !warming_decision(model, 5_000, false).warms
+    assert !warming_decision(model, 0, false).has_prices && !warming_decision(ModelSpec { price_tiers_json: NO_PRICE_TIERS }, 100_000, false).has_prices
+}
+
+test "cache warming: a refresh differs from the request only in its output limit and is never sent again" {
+    provide { LoginWireHost } {
+        for (level, key) in [(ThinkingLevel.High, "key"), (ThinkingLevel.Off, LOGIN_WIRE_TOKEN)] {
+            let config = claude_wire_config("anthropic", key)
+            config.model = warmed_config("anthropic", "claude-opus-4-6")?.model
+            let request = thinking_request(level)
+            request.max_retries = 3
+            let sent = claude_wire_send(config, request, claude_wire_reply([]))?
+            config.is_cache_refresh = true
+            let repeated = claude_wire_send(config, request, claude_wire_reply([]))?
+            assert sent.sent.body.contains("\"max_tokens\":512") && repeated.sent.body == sent.sent.body.replace("\"max_tokens\":512", "\"max_tokens\":1")
+            let refused = claude_wire_send(config, request, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+            assert refused.result.attempts == 1 && refused.result.status is .Failed
+        }
+        let radius = ProviderConfig { provider_id: "radius", api: .PiMessages, model: ModelSpec { id: "auto" } }
+        let plain = claude_wire_request()
+        let first = pi_messages_encode_request(radius, plain)?
+        radius.is_cache_refresh = true
+        assert pi_messages_encode_request(radius, plain)? == first.replace("\"maxTokens\":512", "\"maxTokens\":1")
+    }
+}

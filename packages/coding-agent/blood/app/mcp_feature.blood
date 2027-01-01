@@ -12,8 +12,6 @@ priv const MCP_WAIT_TICK_MS: i32 = 20
 priv const MCP_CALL_LIMIT_MS: u64 = 86_400_000
 priv const MCP_LINE_BYTES: u64 = 200
 priv const MCP_APPROVAL_BYTES: u64 = 1_200
-priv const MCP_SERVERS_PICKER: str = "mcp:servers"
-priv const MCP_ACTION_PICKER: str = "mcp:action:"
 
 pub struct McpFeature {
     pub handle: u64 = 0,
@@ -26,6 +24,18 @@ pub struct McpFeature {
     pub sign_in: McpSignIn = McpSignIn {},
     /// Whether a prompt already waited for the servers to connect.
     pub has_waited: bool = false,
+    /// Whether the servers have finished connecting for the first time. `/mcp login` and the like wait for it.
+    pub has_settled: bool = false,
+    pub waiting_commands: Vec<str> = Vec.new<str>(),
+    /// Servers whose reconnect was asked for with `/mcp reconnect` and is reported when it ends.
+    pub reconnects: Vec<str> = Vec.new<str>(),
+    pub config_errors: Vec<str> = Vec.new<str>(),
+    /// The `mcp.json` of the project, when the project is trusted.
+    pub project_path: str = "",
+    /// What went wrong with the last choice in the menu of a server.
+    pub messages: Map<str, str> = Map.new<str, str>(),
+    /// The server whose menu opens once its sign-in has ended.
+    pub returns_to: str = "",
 }
 
 priv struct McpToolChoice {
@@ -70,29 +80,16 @@ priv fn mcp_approval_details(arguments: str) -> str {
     "$shown$note"
 }
 
-priv fn mcp_state_label(status: pi_agent_mcp.McpServerStatus) -> str {
-    match status.state {
-        pi_agent_mcp.McpServerState.Idle => "not started",
-        pi_agent_mcp.McpServerState.Disabled => "disabled",
-        pi_agent_mcp.McpServerState.Connecting => "connecting",
-        pi_agent_mcp.McpServerState.Connected => "connected · ${status.tool_count} tools",
-        pi_agent_mcp.McpServerState.Disconnected => "disconnected",
-        pi_agent_mcp.McpServerState.NeedsAuth => "needs sign-in",
-        pi_agent_mcp.McpServerState.Failed => "failed",
-    }
-}
-
 pub fn mcp_commands() -> Vec<pi_coding_ui.UiCommand> {
-    [pi_coding_ui.UiCommand { name: "mcp", description: "Show MCP servers, sign in, reconnect, enable or disable them", argument_hint: "[login|logout|reconnect] [server]" }]
+    [pi_coding_ui.UiCommand { name: "mcp", description: "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure", completes_in_steps: true }]
 }
 
 priv fn load_app_mcp_config(mut app: CodingApp) -> pi_agent_mcp.McpConfig needs { std.sys.Fs, std.sys.Env } {
     app.mcp_feature.project_loaded = app.resources_feature.project_trusted
-    let config = pi_agent_mcp.load_mcp_config(
-        pi_provider.auth_dir(),
-        app.config.workspace_root,
-        app.mcp_feature.project_loaded,
-    )
+    let folder = resolved_path(app.config.workspace_root)
+    let config = pi_agent_mcp.load_mcp_config(pi_provider.auth_dir(), folder, app.mcp_feature.project_loaded)
+    app.mcp_feature.config_errors = config.errors.clone()
+    app.mcp_feature.project_path = if app.mcp_feature.project_loaded { pi_agent_mcp.project_mcp_path(folder) } else { "" }
     for i in 0..std.num.min(config.errors.len(), MCP_ERRORS_SHOWN) {
         app.ui.add_error_message("MCP configuration: ${mcp_line(config.errors[i])}")
     }
@@ -103,7 +100,7 @@ priv fn load_app_mcp_config(mut app: CodingApp) -> pi_agent_mcp.McpConfig needs 
 }
 
 pub fn supply_mcp_credentials(mut manager: pi_agent_mcp.McpManager) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    for status in manager.statuses() {
+    for status in manager.brief_statuses() {
         let provider = manager.auth_provider(status.name)
         if provider.is_empty() {
             continue
@@ -145,6 +142,7 @@ pub fn CodingApp.start_mcp(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdi
     manager.renew_with(app.mcp_feature.closer_program)
     supply_mcp_credentials(mut manager)
     manager.connect_all()
+    app.mcp_feature.has_settled = false
     match move std.hot.try_box_new<pi_agent_mcp.McpManager>(move manager) {
         Result.Ok(handle) => {
             app.mcp_feature.handle = handle
@@ -172,15 +170,21 @@ pub fn CodingApp.poll_mcp(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio
                 supply_mcp_credentials(mut manager)
             }
             manager.pump(0)
+            let has_new_state = manager.take_status_change()
             if manager.take_tools_changed() {
+                has_new_state = true
                 let choice = choose_mcp_tools([spec.clone() for spec in manager.tool_specs() if app.cli_feature.tools.permits(spec.name)], MCP_TOOL_LIMIT, MCP_TOOL_BYTES_LIMIT)
                 app.mcp_feature.specs = std.mem.replace(mut choice.declared, [])
                 app.mcp_feature.left_out = std.mem.replace(mut choice.left_out, [])
             }
+            let had_sign_in = !app.mcp_feature.sign_in.server.is_empty()
             app.follow_mcp_sign_in(mut manager, now_ms)
+            if had_sign_in && app.mcp_feature.sign_in.server.is_empty() { has_new_state = true }
             let settled = !manager.is_connecting()
             let notices: Vec<str> = if now_ms >= app.mcp_feature.next_notice_ms { manager.take_notices() } else { [] }
             return_mcp_manager(mut app, move manager)
+            if has_new_state { app.refresh_mcp_views() }
+            app.go_on_with_mcp_commands(settled, now_ms)
             if settled {
                 show_left_out_mcp_tools(mut app)
             }
@@ -228,7 +232,10 @@ priv fn show_mcp_notices(mut app: CodingApp, notices: Vec<str>, now_ms: u64) {
 }
 
 /// Ends the MCP servers and waits for them, so that they can be started again.
-pub fn CodingApp.stop_mcp(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } { end_mcp(mut app, "") }
+pub fn CodingApp.stop_mcp(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    end_mcp(mut app, "")
+    app.refresh_mcp_views()
+}
 
 /// Ends the MCP servers without waiting for them. Only for the end of the app.
 pub fn CodingApp.leave_mcp(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } { end_mcp(mut app, app.mcp_feature.closer_program.clone()) }
@@ -244,16 +251,9 @@ priv fn end_mcp(mut app: CodingApp, closer_program: str) needs { std.sys.Process
     }
     app.mcp_feature.handle = 0
     app.mcp_feature.specs = []
-}
-
-priv fn mcp_statuses(app: CodingApp) -> Vec<pi_agent_mcp.McpServerStatus> {
-    if app.mcp_feature.handle == 0 {
-        return []
-    }
-    std.hot.try_with_box<pi_agent_mcp.McpManager, Vec<pi_agent_mcp.McpServerStatus>>(
-        app.mcp_feature.handle,
-        |manager: pi_agent_mcp.McpManager| -> Vec<pi_agent_mcp.McpServerStatus> { manager.statuses() },
-    ) ?? []
+    app.mcp_feature.waiting_commands.clear()
+    app.mcp_feature.reconnects.clear()
+    app.mcp_feature.messages.clear()
 }
 
 pub fn CodingApp.run_mcp_command(mut app: CodingApp, name: str, argument: str, now_ms: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
@@ -264,89 +264,12 @@ pub fn CodingApp.run_mcp_command(mut app: CodingApp, name: str, argument: str, n
         app.run_mcp_subcommand(argument.trim(), now_ms)
         return true
     }
-    let options: Vec<pi_coding_ui.UiPickerOption> = []
-    for status in mcp_statuses(app) {
-        let detail = if status.error.is_empty() { status.summary.clone() } else { status.error.clone() }
-        options.push(pi_coding_ui.UiPickerOption {
-            value: status.name.clone(),
-            label: status.name.clone(),
-            description: mcp_line("${mcp_state_label(status)}${if detail.is_empty() { "" } else { " · $detail" }}"),
-        })
-    }
     if !app.mcp_is_on() {
         app.ui.add_system_message("Built-in MCP support is off, by `--no-mcp`, `-ne` or the `extensions` setting.")
         return true
     }
-    if options.is_empty() {
-        app.ui.add_system_message("No MCP servers are configured. Add them to `${std.path.join(pi_provider.auth_dir(), "mcp.json")}`, or to `.pi/mcp.json` in a trusted project.")
-        return true
-    }
-    pi_coding_ui.show_list(mut app.ui, MCP_SERVERS_PICKER, "MCP servers", move options)
+    app.show_mcp_servers()
     true
-}
-
-priv fn show_mcp_actions(mut app: CodingApp, server: str, now_ms: u64) {
-    for status in mcp_statuses(app) {
-        if status.name != server {
-            continue
-        }
-        if !status.error.is_empty() {
-            app.ui.add_error_message("MCP server $server: ${status.error}")
-        }
-        let options: Vec<pi_coding_ui.UiPickerOption> = []
-        if status.uses_oauth && status.state is .NeedsAuth { options.push(pi_coding_ui.UiPickerOption { value: "signin", label: "Sign in", description: "opens the browser" }) }
-        if status.uses_oauth && status.state is .Connected { options.push(pi_coding_ui.UiPickerOption { value: "signout", label: "Sign out", description: "deletes the stored credentials" }) }
-        options.append_move(if status.state is .Disabled {
-            [pi_coding_ui.UiPickerOption { value: "enable", label: "Enable", description: "Start it for this session" }]
-        } else {
-            [
-                pi_coding_ui.UiPickerOption { value: "reconnect", label: "Reconnect", description: "Stop it and start it again" },
-                pi_coding_ui.UiPickerOption { value: "disable", label: "Disable", description: "Stop it for this session" },
-            ]
-        })
-        app.ui.show_columns("$MCP_ACTION_PICKER$server", "$server: ${mcp_state_label(status)}", options)
-        return
-    }
-    app.ui.flash("MCP server $server is no longer configured", now_ms)
-}
-
-pub fn CodingApp.answer_mcp_request(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
-    if request_id.starts_with(MCP_SIGN_IN_PREFIX) {
-        app.answer_mcp_sign_in(request_id, answer, now_ms)
-        return
-    }
-    let .Some(choice) = answer else { return }
-    if request_id == MCP_SERVERS_PICKER {
-        show_mcp_actions(mut app, choice, now_ms)
-        return
-    }
-    if !request_id.starts_with(MCP_ACTION_PICKER) || app.mcp_feature.handle == 0 {
-        return
-    }
-    let server = request_id[MCP_ACTION_PICKER.len()..].clone()
-    if choice == "signin" || choice == "signout" {
-        app.start_mcp_sign_change(server, choice == "signin", now_ms)
-        return
-    }
-    match move std.hot.try_box_take<pi_agent_mcp.McpManager>(app.mcp_feature.handle) {
-        Option.Some(manager) => {
-            supply_mcp_credentials(mut manager)
-            let done = match choice {
-                "reconnect" => manager.reconnect(server),
-                "enable" => manager.set_enabled(server, true),
-                "disable" => manager.set_enabled(server, false),
-                _ => false,
-            }
-            return_mcp_manager(mut app, move manager)
-            let message = match choice {
-                "reconnect" => "Reconnecting MCP server $server",
-                "enable" => "Starting MCP server $server",
-                _ => "Disabled MCP server $server for this session",
-            }
-            app.ui.flash(if done { message } else { "MCP server $server could not be changed" }, now_ms)
-        },
-        Option.None => app.ui.flash("MCP is not available", now_ms),
-    }
 }
 
 pub fn CodingApp.mcp_tool_specs(app: view CodingApp) -> Vec<pi_provider.ProviderToolSpec> {

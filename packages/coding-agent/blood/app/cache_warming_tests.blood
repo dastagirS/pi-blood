@@ -1,0 +1,266 @@
+namespace pi_coding_agent
+
+priv const WARM_START_MS: u64 = 1_800_000_000_000
+priv const WARM_DELAY_MS: u64 = 270_000
+priv const WARM_REPLY: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":400000,\"output_tokens\":0}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+bundle WarmWireHost = {
+    std.sys.MemFs,
+    std.sys.Env.Test,
+    std.sys.Clock.Live,
+    std.sys.Poll.Live,
+    std.sys.Stdio.Null,
+    std.sys.Tty.Live,
+    std.sys.Process.Test,
+    std.sys.Net.Live,
+    std.sys.Dns.Live,
+    std.sys.Random.Fixed,
+    std.sys.TlsRoots.Empty,
+    std.tasks.PoolTasks,
+    http.DnsLookup,
+    http.TlsNone,
+    tui_native.NativePlatform.Unavailable
+}
+
+/// An app whose last reply had a prompt of this size, with refreshes planned for it.
+priv fn warmed_app(mode: str, prompt_tokens: u64, model: str = "claude-opus-4-6", level: str = "high") -> CodingApp needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree("/agent") ?? ()
+    let app = models_app("{\"cacheWarming\":\"$mode\",\"notices\":{\"cacheWarming\":true}}")?
+    let _ = app.run_models_command("model", "anthropic/$model", 2)
+    app.session.thinking_level = level.clone()
+    app.session.record_user_message("question", 3)
+    let _ = app.session.record_assistant_result(pi_provider.ProviderStreamResult { text: "answer", usage: pi_provider.TokenUsage { cache_read_tokens: prompt_tokens } }, 4)
+    warm_up(mut app)
+    app
+}
+
+priv fn warm_up(mut app: CodingApp) needs { std.sys.Env } {
+    let request = pi_provider.ProviderRequest { messages: [pi_provider.ProviderMessage { content: "question" }], system_prompt: "Be brief." }
+    app.add_thinking(mut request)
+    let held = std.sync.Shared.new<pi_provider.ProviderRequest>(request)
+    app.start_warming(held, WARM_START_MS)
+    std.sync.Shared.release(move held)
+}
+
+priv fn warming_text(app: view CodingApp, after_ms: u64 = 0) -> str { app.warming_status(WARM_START_MS + after_ms).text }
+
+test "cache warming: the status tells when and why" {
+    provide { ModelsTestHost } {
+        let app = warmed_app("idle", 400_000)?
+        assert warming_text(app, 47_500) == "Decision in 3m 43s (100% continuation probability while agent is running, expected savings $2.100 >= $0.050 -> warm)"
+        assert warming_text(app, WARM_DELAY_MS) .starts_with("Decision now (")
+        app.settle_warming(WARM_START_MS + 1)
+        assert warming_text(app, WARM_DELAY_MS).contains("(15% continuation probability, expected savings $0.145 >= $0.050 -> warm)")
+        app.stop_warming(WARMING_INACTIVE)
+        assert warming_text(app) == "Inactive (inactive)" && app.warming_feature.held == 0
+    }
+}
+
+test "cache warming: it does not begin when it is off or cannot work" {
+    provide { ModelsTestHost } {
+        assert warming_text(warmed_app("off", 400_000)?) == "Inactive (cache warming disabled)"
+        assert warming_text(warmed_app("idle", 400_000, "claude-haiku-4-5")?) == "Inactive (request cannot be replayed safely)"
+        let app = warmed_app("idle", 400_000)?
+        let _ = app.run_models_command("model", "deepseek/deepseek-v4-pro", 5)
+        assert warming_text(app) == "Inactive (conversation context changed)"
+        warm_up(mut app)
+        assert warming_text(app) == "Inactive (cache lifetime unavailable)" && app.warming_feature.run.is_none()
+    }
+}
+
+test "cache warming: a prompt too small or of unknown price ends it" {
+    provide { ModelsTestHost } {
+        let small = warmed_app("idle", 5_000)?
+        small.poll_warming(WARM_START_MS + WARM_DELAY_MS - 1)
+        assert small.warming_feature.run.is_some()
+        small.poll_warming(WARM_START_MS + WARM_DELAY_MS)
+        assert warming_text(small).starts_with("Stopped (100% continuation probability while agent is running, expected savings $0.0") && warming_text(small).ends_with("< $0.050 -> stop)")
+        let unknown = warmed_app("idle", 0)?
+        assert warming_text(unknown) == "Inactive (cache economics unavailable)"
+        unknown.poll_warming(WARM_START_MS + WARM_DELAY_MS)
+        assert unknown.warming_feature.run.is_none() && warming_text(unknown) == "Inactive (cache economics unavailable)"
+    }
+}
+
+test "cache warming: a refresh that comes too late is not sent" {
+    provide { ModelsTestHost } {
+        let app = warmed_app("idle", 400_000)?
+        app.poll_warming(WARM_START_MS + 285_001)
+        assert app.warming_feature.run.is_none() && app.warming_feature.serial == 0 && warming_text(app) == "Inactive (cache refresh deadline missed)"
+        let in_time = warmed_app("idle", 400_000)?
+        in_time.poll_warming(WARM_START_MS + 285_000)
+        assert in_time.warming_feature.serial == 1
+    }
+}
+
+test "cache warming: the setting ends it, at once and when a refresh is due" {
+    provide { ModelsTestHost } {
+        let app = warmed_app("idle", 400_000)?
+        app.change_setting("cache-warming-mode", "off")
+        assert app.warming_feature.run.is_none() && warming_text(app) == "Inactive (cache warming disabled)" && models_saved("cacheWarming") == "\"off\""
+        let streaming = warmed_app("streaming", 400_000)?
+        assert streaming.warming_feature.run.is_some()
+        streaming.settle_warming(WARM_START_MS + 1)
+        assert warming_text(streaming) == "Inactive (agent run settled)"
+        let settled = warmed_app("idle", 400_000)?
+        settled.settle_warming(WARM_START_MS + 1)
+        settled.change_setting("cache-warming-mode", "streaming")
+        assert warming_text(settled) == "Inactive (agent run settled)"
+        let changed = warmed_app("idle", 400_000)?
+        assert changed.save_setting("cacheWarming", Option.Some("\"off\"")).is_ok()
+        changed.poll_warming(WARM_START_MS + WARM_DELAY_MS)
+        assert changed.warming_feature.run.is_none() && changed.warming_feature.serial == 0
+    }
+}
+
+test "cache warming: it ends after an hour of work and half an hour of waiting" {
+    provide { ModelsTestHost } {
+        let app = warmed_app("idle", 400_000)?
+        app.plan_refresh(WARM_START_MS + 3_600_000 - WARM_DELAY_MS)
+        assert app.warming_feature.run.is_some()
+        app.plan_refresh(WARM_START_MS + 3_600_001 - WARM_DELAY_MS)
+        assert warming_text(app) == "Inactive (one-hour safety limit reached)"
+        let idle = warmed_app("idle", 400_000)?
+        idle.settle_warming(WARM_START_MS + 1)
+        idle.plan_refresh(WARM_START_MS + 1_800_001 - WARM_DELAY_MS)
+        assert warming_text(idle) == "Inactive (30-minute idle safety limit reached)"
+        let late = warmed_app("idle", 400_000)?
+        late.settle_warming(WARM_START_MS + 1_800_000)
+        assert warming_text(late) == "Inactive (30-minute idle safety limit reached)"
+    }
+}
+
+test "cache warming: another model, another session and a changed conversation end it" {
+    provide { ModelsTestHost } {
+        let app = warmed_app("idle", 400_000)?
+        app.session.record_user_message("more", 6)
+        assert app.keeps_warm_context()
+        let _ = app.run_models_command("model", "anthropic/claude-haiku-4-5", 5)
+        app.poll_warming(WARM_START_MS + 1)
+        assert app.warming_feature.run.is_none() && app.warming_feature.held == 0 && warming_text(app) == "Inactive (conversation context changed)"
+        let shorter = warmed_app("idle", 400_000)?
+        shorter.session.messages.truncate(1)
+        shorter.poll_warming(WARM_START_MS + 1)
+        assert shorter.warming_feature.run.is_none()
+        let compacted = warmed_app("idle", 400_000)?
+        compacted.session.record_compaction("summary", 0, 5, 6)
+        compacted.poll_warming(WARM_START_MS + 1)
+        assert compacted.warming_feature.run.is_none()
+        let left = warmed_app("idle", 400_000)?
+        left.reset_to_new_session(7, false)
+        assert left.warming_feature.run.is_none() && left.warming_feature.held == 0 && warming_text(left) == "Inactive (waiting for first request)"
+    }
+}
+
+test "cache warming: a new request takes over from the one before" {
+    provide { ModelsTestHost } {
+        let app = warmed_app("idle", 400_000)?
+        app.settle_warming(WARM_START_MS + 1)
+        app.poll_warming(WARM_START_MS + WARM_DELAY_MS)
+        let before = app.warming_feature.held
+        warm_up(mut app)
+        assert app.warming_feature.held != before && app.warming_feature.run is .Some(run) && !run.is_idle && !run.is_refreshing
+    }
+}
+
+test "cache warming: a refresh is counted, shown on one line and saved as pi saves it" {
+    provide { ModelsTestHost } {
+        let app = warmed_app("idle", 400_000)?
+        let usage = pi_provider.TokenUsage { cache_read_tokens: 400_000, output_tokens: 1, cost_usd: 0.2 }
+        let before_usd = app.session.total_cost_usd
+        for _ in 0..2 { app.finish_refresh(WarmingAnswer { serial: 1, is_ok: true, provider: "anthropic", model: "claude-opus-4-6", usage }, WARM_START_MS + WARM_DELAY_MS) }
+        app.finish_refresh(WarmingAnswer { serial: 1, is_ok: false, provider: "anthropic", model: "claude-opus-4-6", usage }, WARM_START_MS + WARM_DELAY_MS)
+        assert app.session.warmings.len() == 2 && (app.session.total_cost_usd - before_usd - 0.4).abs() < 0.000001 && app.session.warmings[0].prompt_tokens == 400_000
+        let drawn = models_drawn(mut app)
+        assert drawn.contains("Cache warmed: $0.400") && !drawn.contains("$0.200")
+        let path = app.session.text_path.clone()
+        let text = std.sys.Fs.read_text(if path.is_empty() { saved_path(app.store, app.session.id) } else { path })?
+        assert std.text.count(text, "\"type\":\"usage\"") == 2 && text.contains("\"kind\":\"cache_warm\",\"provider\":\"anthropic\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input\":0,\"output\":1,\"cacheRead\":400000")
+        app.persist_session()
+        let read = pi_coding_core.read_session_file(saved_path(app.store, app.session.id), app.config.provider.model)?
+        assert read.session.warmings.len() == 2 && (read.session.total_cost_usd - app.session.total_cost_usd).abs() < 0.000001
+    }
+}
+
+test "cache warming: its cost does not hide the cost of a later compaction" {
+    provide { ModelsTestHost } {
+        let app = warmed_app("idle", 400_000)?
+        app.finish_refresh(WarmingAnswer { serial: 1, is_ok: true, provider: "anthropic", model: "claude-opus-4-6", usage: pi_provider.TokenUsage { cache_read_tokens: 400_000, cost_usd: 0.2 } }, WARM_START_MS + WARM_DELAY_MS)
+        app.session.total_cost_usd += 1.0
+        app.session.record_compaction("summary", 0, 5, 6)
+        app.persist_session()
+        let read = pi_coding_core.read_session_file(saved_path(app.store, app.session.id), app.config.provider.model)?
+        assert (read.session.total_cost_usd - app.session.total_cost_usd).abs() < 0.000001
+    }
+}
+
+test "cache warming: a request that keeps no prompt is not repeated" {
+    provide { ModelsTestHost } {
+        let app = warmed_app("idle", 400_000)?
+        let held = std.sync.Shared.new<pi_provider.ProviderRequest>(pi_provider.ProviderRequest { avoids_cache: true })
+        app.start_warming(held, WARM_START_MS)
+        std.sync.Shared.release(move held)
+        assert app.warming_feature.run.is_none() && warming_text(app) == "Inactive (request disabled prompt caching)"
+    }
+}
+
+/// Answers each connection with the reply after `delay_ms`, until the count is reached. Returns what was asked.
+priv fn warm_serve(listener: std.os.Fd, count: u64, delay_ms: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let asked = Vec.new<str>()
+    for _ in 0..count {
+        if !(runtime_poll_readable(listener.borrow().raw_fd(), 3_000) ?? false) { break }
+        let received = std.bytes.Bytes.new()
+        try {
+            let peer: std.os.Fd = std.sys.Net.accept(listener)?
+            defer { std.sys.Net.close(move peer) ?? () }
+            for _ in 0..256 {
+                if std.text.from_utf8_lossy(received.view_of()).ends_with("}") || !(runtime_poll_readable(peer.borrow().raw_fd(), 3_000) ?? false) || std.sys.Net.recv_upto(peer, mut received, 65_536)? == 0 { break }
+            }
+            std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+            std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${WARM_REPLY.len()}\r\nConnection: close\r\n\r\n$WARM_REPLY")?
+        } catch { std.sys.IoError { .. } => () }
+        asked.push(std.text.from_utf8_lossy(received.view_of()))
+    }
+    asked
+}
+
+/// Lets a refresh go out to a local server and waits for its answer, or cuts it off after `stop_ms`.
+priv fn refreshed(delay_ms: u64, stop_ms: Option<u64>) -> (CodingApp, Vec<str>, u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let app = warmed_app("idle", 400_000)?
+    app.config.provider.base_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let asked = Vec.new<str>()
+    let ended_ms: u64 = 0
+    scope {
+        let server = fork { warm_serve(listener, 1, delay_ms) }
+        let started_ms = pi_tui.runtime_now_ms()
+        let _ = app.with_warming_worker({ mut app =>
+            app.poll_warming(WARM_START_MS + WARM_DELAY_MS)
+            for _ in 0..400 {
+                if !app.session.warmings.is_empty() || (stop_ms is .Some(limit_ms) && pi_tui.runtime_now_ms() - started_ms >= limit_ms) { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+                app.poll_warming(WARM_START_MS + WARM_DELAY_MS + 1)
+            }
+            0
+        })
+        ended_ms = pi_tui.runtime_now_ms() - started_ms
+        asked = std.tasks.Task.join_ok(move server)
+    }
+    (app, asked, ended_ms)
+}
+
+test "cache warming: the worker sends the request with one token of output and its answer is counted" {
+    provide { WarmWireHost } {
+        let (app, asked, _) = refreshed(0, Option.None)?
+        assert asked.len() == 1 && asked[0].contains("\"max_tokens\":1,") && asked[0].contains("question") && asked[0].contains("x-api-key: k")
+        assert app.session.warmings.len() == 1 && app.session.warmings[0].prompt_tokens == 400_000 && app.session.warmings[0].cost_usd > 0.2
+    }
+}
+
+test "cache warming: leaving the app cuts a refresh off and counts nothing" {
+    provide { WarmWireHost } {
+        let (app, asked, ended_ms) = refreshed(1_500, Option.Some(200))?
+        assert asked.len() == 1 && ended_ms < 1_000 && app.session.warmings.is_empty()
+    }
+}

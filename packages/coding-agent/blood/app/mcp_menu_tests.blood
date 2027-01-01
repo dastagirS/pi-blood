@@ -1,0 +1,137 @@
+namespace pi_coding_agent
+
+priv const MENU_FRAME_NS: u64 = 16_000_000
+priv const MENU_TOOLS: u64 = 4_096
+
+priv fn menu_status(name: str, state: pi_agent_mcp.McpServerState) -> pi_agent_mcp.McpServerStatus {
+    pi_agent_mcp.McpServerStatus {
+        name: name.clone(), state, error: "", tool_count: 2, tools: [], uses_oauth: true, has_resources: false, exposure: .Codemode, scope: .User,
+        source: "/a/mcp.json", override_source: "", protocol_version: "", server_name: "", server_version: "", summary: "",
+    }
+}
+
+priv fn option_values(menu: McpMenu) -> str { std.text.join([option.value.clone() for option in menu.options], " ") }
+
+test "mcp server list puts servers that need the user first and tells where they come from" {
+    let failed = menu_status("z", .Failed)
+    failed.error = "first\nsecond"
+    let overridden = menu_status("b", .Connected)
+    overridden.override_source = "/p/.pi/mcp.json"
+    overridden.has_resources = true
+    let project = menu_status("a", .Connected)
+    project.scope = .Project
+    project.tool_count = 1
+    project.exposure = .Direct
+    let menu = mcp_servers_menu([menu_status("off", .Disabled), overridden, project, menu_status("new", .Connecting), failed, menu_status("auth", .NeedsAuth)], ["/x: bad"], "/a/mcp.json")
+    assert option_values(menu) == "auth z new a b off" && menu.error == "config: /x: bad"
+    let texts = [option.description.clone() for option in menu.options]
+    assert texts == [
+        "needs sign-in · codemode · global",
+        "failed: first · codemode · global",
+        "connecting… · codemode · global",
+        "connected · 1 tool · direct · project",
+        "connected · 2 tools · resources · codemode · global, project override",
+        "disabled · codemode · global",
+    ]
+}
+
+test "mcp server menu offers what fits the state" {
+    for (state, has_project, expected) in [
+        (pi_agent_mcp.McpServerState.Disabled, true, "enable enable-project"),
+        (pi_agent_mcp.McpServerState.Disabled, false, "enable"),
+        (pi_agent_mcp.McpServerState.Connecting, false, "exposure disable"),
+        (pi_agent_mcp.McpServerState.NeedsAuth, false, "signin reconnect exposure disable"),
+        (pi_agent_mcp.McpServerState.Failed, true, "reconnect exposure disable disable-project"),
+        (pi_agent_mcp.McpServerState.Disconnected, false, "reconnect exposure disable"),
+        (pi_agent_mcp.McpServerState.Connected, true, "tools reconnect signout exposure disable disable-project"),
+    ] {
+        let menu = mcp_server_menu(menu_status("s", state), "https://h", "", has_project)
+        std.test.assert_msg(option_values(menu) == expected, option_values(menu))
+    }
+    let status = menu_status("s", .Failed)
+    status.uses_oauth = false
+    status.error = "broke"
+    status.override_source = "/p/.pi/mcp.json"
+    let menu = mcp_server_menu(status, "node x", "not saved", true)
+    assert option_values(menu) == "reconnect exposure disable" && menu.options[2].description == "saved to the project mcp.json"
+    assert menu.details == "node x\nglobal: /a/mcp.json\nproject override: /p/.pi/mcp.json\nState: failed" && menu.error == "not saved\nbroke"
+}
+
+test "mcp enable and disable in one project are saved there only" {
+    let search_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide { McpTestHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "pi-mcp-menu")?
+        let problem = try {
+            let root = folder.path().clone()
+            let app = mcp_app(root, search_path, mock_server("one", "mock-stdio.mjs", "normal")?)?
+            defer app.stop_mcp()
+            app.resources_feature.project_trusted = true
+            app.start_mcp(1)
+            settle_mcp(mut app)
+            let before = std.sys.Fs.read_text("$root/agent/mcp.json")?
+            app.show_mcp_server("one")
+            pick(mut app, ["\u{1b}[A", "\r"])
+            require(state_of(app, "one") == "disabled", "the server stops")?
+            require(std.sys.Fs.read_text("$root/agent/mcp.json")? == before, "the global file stays")?
+            require(std.sys.Fs.read_text("$root/project/.pi/mcp.json")?.contains("\"enabled\": false"), "the project overrides it")?
+            require(option_values(app.server_menu_now("one")) == "enable", "the override is changed from now on")?
+            app.run_mcp_subcommand("reconnect one", 1)
+            draw_mcp(mut app)
+            require(shown_text().contains("No enabled MCP server to reconnect."), "a disabled server cannot reconnect")?
+            require([argument.value.clone() for argument in app.mcp_arguments()] == ["login ", "logout ", "reconnect "], "a disabled server is not completed")?
+            pick(mut app, ["\r"])
+            app.run_mcp_subcommand("reconnect one", 1)
+            require(app.mcp_feature.reconnects == ["one"], "a reconnect is followed")?
+            settle_mcp(mut app)
+            app.poll_mcp(pi_tui.runtime_now_ms())
+            draw_mcp(mut app)
+            require(shown_text().contains("Reconnected to MCP server \"one\""), "the end of a reconnect is reported")?
+            require(std.sys.Fs.read_text("$root/project/.pi/mcp.json")?.contains("\"enabled\": true"), "the override keeps the default value")?
+            let last = app.mcp_arguments()
+            require(last.len() == 4 && last[3].value == "reconnect one" && last[3].label == "one" && last[3].description == "connected · 19 tools · resources", "only reconnect is completed for a server without sign-in")?
+            pick(mut app, ["\u{1b}", "\u{1b}"])
+            require(app.ui.overlay_kind is .None, "escape closes both menus")?
+            std.sys.Stdio.Capture.clear_stdout()
+            for key in "/mcp reconnect ".split("") { if !key.is_empty() { pick(mut app, [key.clone()]) } }
+            for _round in 0..20 {
+                std.sys.Clock.sleep(std.time.millis(10))
+                draw_mcp(mut app)
+            }
+            require(app.ui.editor_text() == "/mcp reconnect " && shown_text().contains("connected · 19 tools · resources"), "typing the action offers the servers with their state")?
+            pick(mut app, ["\t"])
+            require(app.ui.editor_text() == "/mcp reconnect one", "tab takes the server")?
+            app.stop_mcp()
+            require(app.mcp_arguments().len() == 3, "no server is completed once they are stopped")?
+            ""
+        } catch {
+            std.sys.IoError { kind, path } => "${kind.message()}: $path",
+            std.Malformed { .. } => "a file is not valid UTF-8",
+            McpProblem { message } => message,
+        }
+        std.r#test.TempDir.close(move folder)?
+        std.test.assert_msg(problem == "", problem)
+    }
+}
+
+test "mcp tool list names other exposures and stays quick with thousands of tools" {
+    let config = pi_agent_mcp.McpServerConfig { name: "s", endpoint: .Stdio { command: "x", args: [], env: [], cwd: "" } }
+    config.tool_exposure = [pi_agent_mcp.McpToolExposure { pattern: "t1", exposure: .Hidden }]
+    let tools = [pi_agent_mcp.McpToolRow { name: "t$i", description: std.text.repeat("word ", 50), exposure: config.exposure_of("t$i") } for i in 0..MENU_TOOLS]
+    let menu = mcp_tools_menu(config, tools)
+    assert menu.options[1].description.starts_with("[hidden] word") && menu.options[0].description.starts_with("word")
+    assert menu.details == "Exposure codemode: called from codemode scripts, which find them with api()\nSome tools override it with toolExposure."
+    provide { McpTestHost } {
+        let app = CodingApp.new(pi_tui.Terminal.memory(120, 40), pi_coding_core.AppConfig.default("/ws"), 1)
+        app.ui.screen.start(1)
+        app.ui.show_picker(app.mcp_picker(menu))
+        let times_ns: Vec<u64> = []
+        for index in 0..8 {
+            let begun_ns = std.sys.Clock.now()
+            let _ = app.ui.handle_input("\u{1b}[B", 100 + index * 100)
+            let _ = app.ui.advance(100 + index * 100)
+            times_ns.push(std.sys.Clock.now() - begun_ns)
+        }
+        times_ns.sort()
+        std.test.assert_msg(times_ns[0] < MENU_FRAME_NS, "${times_ns[0]} ns")
+    }
+}

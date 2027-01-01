@@ -72,15 +72,26 @@ The options and commands are those of the TypeScript pi 1.11.0. `--help` lists t
 - `install`, `remove`, `update`, `list` and `config` manage packages, `auth` logins and `mcp` MCP servers.
 - `grep` and `find` are off by default, as in pi. Turn them on with `--tools +grep,+find` or `defaultTools` in `settings.json`.
 - `pi update self` never touches an installed TypeScript pi and ends with an error, as do `--tui-mode regular` and `-e` with an npm or git address.
-- `/settings` shows only what this app applies. Mermaid diagrams and the regular TUI mode are missing.
-- This app does not warm prompt caches. It shows what the TypeScript pi spent on that in a session.
+- `/settings` shows only what this app applies. The regular TUI mode is missing.
+- Mermaid code blocks of messages and summaries are drawn as in the TypeScript pi, by `packages/tui/blood/mermaid`. The `Mermaid diagrams` row in `/settings` chooses `off`, `final` or `streaming`. One message draws at most 128 KB of diagram code; what is over that stays a code block.
+- Prompt caches are kept warm as in the TypeScript pi: shortly before the cache ends, the last request is sent again with one token of output, when that is expected to save money. This is on by default and costs money. "Cache warming" in `/settings` turns it off or limits it to running replies, and `/session` shows what comes next. Only models with a known cache lifetime are warmed: Claude with an Anthropic or Copilot login, Radius, and models with `promptCache` in `models.json`. Extensions cannot change the decision.
 - Cache misses are counted on the open branch only, not across all branches of the session file.
 - Newer model lists come from `pi.dev`, as in the TypeScript pi: at the start, in `/model` and `/scoped-models`, after `/login`, and with `pi update --models`. They are kept in the shared `models-store.json`. Radius' own list is not fetched. `PI_OFFLINE=1` turns this off.
+- After an update the chat shows what is new, or one line with "Collapse changelog" in `/settings`. Changelogs of extensions are not shown.
+- At the start the app looks in the background for a newer pi, for newer npm and git packages and for a tmux that swallows keys, and says so in the chat. It does not offer `pi update` for itself. `PI_SKIP_VERSION_CHECK=1` turns off the question for a newer pi, `PI_OFFLINE=1` also the one for packages.
 - `powershell`, `codemode` and tool search are missing. Tools of extensions that ask for a grammar are sent as normal tools.
 
 ## Commands while the agent works
 
 Commands and keys of the app work during a reply, a tool, a retry and `/compact`, as in the TypeScript pi. Pickers open while the work goes on, and Escape closes only the picker. A new model or thinking level counts from the next request. `/new`, `/clone`, `/compact` and a choice in `/fork`, `/resume`, `/tree` or `/import` stop the work first. `/reload` has to wait. Queued prompts go back into the editor when another session opens; the TypeScript pi drops them.
+
+## MCP servers
+
+- `/mcp` lists the servers of `mcp.json` and manages each: sign in, tools, reconnect, sign out, exposure, enable and disable. The list updates while servers connect, and Escape goes back one step.
+- Enable, disable and exposure are saved as in the TypeScript pi: to the `mcp.json` that defines the server, or to the project's `.pi/mcp.json` when that overrides it. In a trusted project, a global server can be enabled or disabled there alone. Other content of the file stays.
+- `/mcp login`, `/mcp logout` and `/mcp reconnect` take a server name and complete it.
+- As `codemode` and tool search are missing, `codemode` and `deferred` offer the tools directly, like `direct`. Only `hidden` takes them away.
+- At most 64 tools or 128 KB of descriptions are offered. The app names the tools it leaves out.
 
 ## Shell mode
 

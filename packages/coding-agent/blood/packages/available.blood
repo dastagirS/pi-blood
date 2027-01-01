@@ -1,0 +1,95 @@
+namespace pi_agent_packages
+
+priv const COMMIT_DIGITS: u64 = 40
+
+/// Whether a version is newer than another one. Texts that are no versions count as newer when they differ.
+pub fn is_newer_version(candidate: str, current: str) -> bool {
+    if read_version(candidate) is .Some(newest) && read_version(current) is .Some(known) { return compare_versions(newest, known) is .Greater }
+    candidate.trim() != current.trim()
+}
+
+/// The names of the installed packages with a newer version, in the order of the settings. What cannot be asked is left out.
+pub fn PackageManager.available_updates(manager: view PackageManager, stop: std.tasks.CancelToken) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if manager.is_offline { return [] }
+    let entries: Vec<PackageEntry> = [entry.clone() for entry in manager.places.entries() if entry.base.is_empty()]
+    let count = entries.len()
+    if count == 0 { return [] }
+    let waiting = std.sync.Channel.new<u64>(count)
+    let ended = std.sync.Channel.new<(u64, str)>(count)
+    for index in 0..count { let _ = waiting.send(index).is_ok() }
+    waiting.close()
+    scope {
+        let first = fork { check_waiting(manager, entries, waiting, ended, stop) }
+        let second = fork { check_waiting(manager, entries, waiting, ended, stop) }
+        let third = fork { check_waiting(manager, entries, waiting, ended, stop) }
+        check_waiting(manager, entries, waiting, ended, stop)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+        std.tasks.Task.join_ok(move third)
+    }
+    ended.close()
+    let names: Vec<str> = ["" for _ in 0..count]
+    for _ in 0..count {
+        let .Ok((index, name)) = ended.try_recv() else { break }
+        names[index] = name.clone()
+    }
+    std.sync.Channel.release(move waiting)
+    std.sync.Channel.release(move ended)
+    names.retain { name => !name.is_empty() }
+    names
+}
+
+priv fn check_waiting(manager: view PackageManager, entries: view Vec<PackageEntry>, waiting: view std.sync.Channel<u64>, ended: view std.sync.Channel<(u64, str)>, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    while !stop.is_cancelled() {
+        let .Ok(index) = waiting.try_recv() else { return }
+        if manager.available_update(entries[index], stop) is .Some(name) { let _ = ended.send((index, name)).is_ok() }
+    }
+}
+
+priv fn PackageManager.available_update(manager: view PackageManager, entry: view PackageEntry, stop: std.tasks.CancelToken) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let parsed = parse_source(entry.source)
+    if source_danger(parsed).is_some() { return Option.None }
+    let folder = manager.places.package_path(entry.source, entry.is_project)
+    match parsed {
+        .Npm(npm) => {
+            if read_version(npm.version).is_some() { return Option.None }
+            let installed = read_version(installed_version(folder)?)?
+            let newest = read_version(manager.latest_version(npm, { _ => !stop.is_cancelled() })?)?
+            if compare_versions(newest, installed) is .Greater { Option.Some(npm.name.clone()) } else { Option.None }
+        },
+        .Git(git) => {
+            if !git.reference.is_empty() || !is_checkout(folder) { return Option.None }
+            let has_update = try { ask_git(["rev-parse", "HEAD"], folder, { _ => !stop.is_cancelled() })? != remote_head(folder, stop)? } catch { PackageError { .. } => false }
+            if has_update { Option.Some("${git.host}/${git.path}") } else { Option.None }
+        },
+        .Local(_) => Option.None,
+    }
+}
+
+/// The commit that the repository of a checkout has for the branch it follows, else for its default branch.
+priv fn remote_head(folder: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { PackageError } {
+    let prefix = "origin/"
+    let upstream = ask_git(["rev-parse", "--abbrev-ref", "@{upstream}"], folder, { _ => !stop.is_cancelled() }) ?? ""
+    if upstream.starts_with(prefix) && upstream.len() > prefix.len() {
+        let listed = ask_git(["ls-remote", "origin", "refs/heads/${upstream[prefix.len()..]}"], folder, { _ => !stop.is_cancelled() })?
+        if listed_commit(listed, "") is .Some(commit) { return commit.clone() }
+    }
+    let listed = ask_git(["ls-remote", "origin", "HEAD"], folder, { _ => !stop.is_cancelled() })?
+    let .Some(commit) = listed_commit(listed, "HEAD") else { fail failure("Failed to determine remote HEAD") }
+    commit
+}
+
+/// The first commit in the output of `git ls-remote`, of the named ref when there is a name.
+priv fn listed_commit(output: str, name: str) -> Option<str> {
+    for line in std.text.split(output, "\n") {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 || words[0].len() != COMMIT_DIGITS || (!name.is_empty() && words[1] != name) { continue }
+        let is_commit = true
+        for index in 0..COMMIT_DIGITS {
+            let byte = words[0].byte(index)
+            is_commit = is_commit && (std.text.is_ascii_digit(byte) || (byte >= 'a' && byte <= 'f'))
+        }
+        if is_commit { return Option.Some(words[0].clone()) }
+    }
+    Option.None
+}
