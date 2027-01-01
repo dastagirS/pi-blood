@@ -26,7 +26,7 @@ It is an unofficial rewrite of Pi, which is written in TypeScript. The aim is th
 | Memory after a long reply and 1,000 file reads | 424 MB | **89 MB** | 5x less |
 | Show a fast reply sent in 5,000 pieces | 235 ms | **54 ms** | 4x faster |
 | 1,000 file reads asked for by the model | 861 ms | **762 ms** | 1.1x faster |
-| Size on disk | 165 MB, plus Node.js | **13 MB** | 12x smaller |
+| Size on disk | 165 MB, plus Node.js | **14 MB** | 11x smaller |
 
 The difference grows with the length of the session:
 
@@ -94,7 +94,7 @@ You need Blood 0.0.22 and a C compiler with `#embed` support, such as Clang 19 o
 cd packages
 blood pkg fetch
 mkdir -p coding-agent/blood/bin
-blood build pi_coding_agent.main --release -o coding-agent/blood/bin/pi-coding-agent
+blood build pi_coding_agent.main --release --opt s -o coding-agent/blood/bin/pi-coding-agent
 ```
 
 To try it without touching an existing Pi setup, give it its own agent folder:

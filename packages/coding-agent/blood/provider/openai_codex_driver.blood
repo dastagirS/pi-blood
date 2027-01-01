@@ -11,7 +11,6 @@ priv const CODEX_CODEX_PATH: str = "/codex"
 priv const CODEX_JWT_CLAIM_PATH: str = "https://api.openai.com/auth"
 priv const CODEX_JWT_ACCOUNT_FIELD: str = "chatgpt_account_id"
 priv const CODEX_MIN_OUTPUT_TOKENS: u64 = 16u64
-priv const CODEX_MAX_TIMEOUT_MS: u64 = 3_600_000u64
 priv const CODEX_TOKENS_PER_MILLION: f64 = 1_000_000.0
 priv const CODEX_MAX_OUTPUT_SLOTS: u64 = 512u64
 priv const CODEX_BETA_HEADER: str = "responses=experimental"
@@ -106,14 +105,13 @@ pub fn openai_codex_stream(
         },
     }
 
-    let effective_timeout_ms: u64 = codex_effective_timeout_ms(config, request)
     let auth: CodexRequestAuth = CodexRequestAuth {
         endpoint,
         access_token,
         account_id,
         session_id,
     }
-    let base_request: http.ClientRequest = codex_build_request(config, auth, move payload, effective_timeout_ms) catch {
+    let base_request: http.ClientRequest = codex_build_request(config, auth, move payload, reply_timeout(request)) catch {
         error => {
             let _ = error
             let message: str = "Invalid OpenAI Codex request headers"
@@ -121,14 +119,10 @@ pub fn openai_codex_stream(
         },
     }
 
-    let input_cost_per_million: f64 = config.model.input_cost_per_million
-    let output_cost_per_million: f64 = config.model.output_cost_per_million
     let result: ProviderStreamResult = stream_attempts(base_request, ResendPolicy { max_retries: request.max_retries, base_delay_ms: CODEX_RESEND_BASE_DELAY_MS, delay_max_ms: std.u64.MAX, server_delay_max_ms: config.max_retry_delay_ms }, cancel) {
         codex_run_attempt(
             base_request,
             new_reply(config, request, plan.marker),
-            input_cost_per_million,
-            output_cost_per_million,
             cancel,
             on_event,
         )
@@ -274,25 +268,6 @@ priv fn codex_endpoint(base_url: str) -> str {
     }
     root.push(CODEX_RESPONSES_PATH)
     root
-}
-
-priv fn codex_effective_timeout_ms(config: view ProviderConfig, request: view ProviderRequest) -> u64 {
-    let raw: u64 = if request.timeout_ms > 0u64 { request.timeout_ms } else { config.timeout_ms }
-    let effective: u64 = if raw == 0u64 { DEFAULT_TIMEOUT_MS } else { raw }
-    std.num.min<u64>(effective, CODEX_MAX_TIMEOUT_MS)
-}
-
-priv fn codex_effective_max_tokens(request: view ProviderRequest) -> Option<u64> {
-    match request.max_output_tokens {
-        Option.Some { value } => {
-            if value == 0u64 {
-                Option.None
-            } else {
-                Option.Some { value: std.num.max<u64>(value, CODEX_MIN_OUTPUT_TOKENS) }
-            }
-        },
-        Option.None => Option.None,
-    }
 }
 
 priv fn codex_valid_json_object(raw: str) -> str {
@@ -469,14 +444,8 @@ priv fn codex_build_request(
     config: view ProviderConfig,
     auth: CodexRequestAuth,
     move payload: str,
-    effective_timeout_ms: u64,
+    timeout: http.ClientTimeout,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
-    let timeout: http.ClientTimeout = http.ClientTimeout {
-        connect_ms: effective_timeout_ms,
-        headers_ms: effective_timeout_ms,
-        total_ms: effective_timeout_ms,
-        idle_ms: effective_timeout_ms,
-    }
     let request: http.ClientRequest = http.ClientRequest.post(auth.endpoint)
     let request: http.ClientRequest = request.with_timeout(timeout)
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
@@ -664,21 +633,8 @@ priv fn codex_format_stream_error(body: str) -> str {
     }
 }
 
-priv fn codex_cost_usd(
-    billable_input_tokens: u64,
-    output_tokens: u64,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
-) -> f64 {
-    let input_cost: f64 = billable_input_tokens.to_f64() * input_cost_per_million
-    let output_cost: f64 = output_tokens.to_f64() * output_cost_per_million
-    (input_cost + output_cost) / CODEX_TOKENS_PER_MILLION
-}
-
 priv fn codex_parse_usage(
     usage_cursor: std.json.Cursor,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
 ) -> TokenUsage fails { std.json.Bad } {
     let raw_input_tokens: u64 = match usage_cursor.opt_u64("input_tokens")? {
         Option.Some { value } => value,
@@ -721,13 +677,6 @@ priv fn codex_parse_usage(
         output_tokens,
         cache_read_tokens: cached_tokens,
         cache_write_tokens,
-        cost_usd: codex_cost_usd(
-            raw_input_tokens,
-            output_tokens,
-            input_cost_per_million,
-            output_cost_per_million,
-        ),
-        cost_parts: cost_parts_of(input_tokens, output_tokens, cached_tokens, cache_write_tokens, input_cost_per_million, output_cost_per_million),
         is_total_from_provider: Option.Some(false),
         reasoning_tokens: Option.Some(usage_detail(usage_cursor, "output_tokens_details", "reasoning_tokens") ?? 0),
     }
@@ -1313,8 +1262,6 @@ priv fn codex_handle_terminal_event(
     mut state: CodexStreamState,
     event_type: str,
     cursor: std.json.Cursor,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
 ) -> CodexDispatch fails { std.json.Bad } {
     let status: str = ""
     let incomplete_reason: str = ""
@@ -1360,8 +1307,6 @@ priv fn codex_handle_terminal_event(
                         std.json.Kind.Object => {
                             state.usage = codex_parse_usage(
                                 usage,
-                                input_cost_per_million,
-                                output_cost_per_million,
                             )?
                         },
                         std.json.Kind.Null => (),
@@ -1438,8 +1383,6 @@ priv fn codex_sign_reply_block(mut state: CodexStreamState, cursor: std.json.Cur
 priv fn codex_handle_sse_data_inner(
     mut state: CodexStreamState,
     data: str,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     on_event: ProviderEvent -> bool,
 ) -> CodexDispatch fails { std.json.Bad } {
     let bytes: [u8] = data
@@ -1502,8 +1445,6 @@ priv fn codex_handle_sse_data_inner(
             mut state,
             event_type,
             cursor,
-            input_cost_per_million,
-            output_cost_per_million,
         )?
     }
     CodexDispatch.Continue
@@ -1512,16 +1453,12 @@ priv fn codex_handle_sse_data_inner(
 priv fn codex_handle_sse_data(
     mut state: CodexStreamState,
     data: str,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     on_event: ProviderEvent -> bool,
 ) -> CodexDispatch {
     let result: Result<CodexDispatch, std.json.Bad> = try {
         Result.Ok { value: codex_handle_sse_data_inner(
             mut state,
             data,
-            input_cost_per_million,
-            output_cost_per_million,
             on_event,
         )? }
     } catch {
@@ -1672,8 +1609,6 @@ priv fn codex_open_stream(
 priv fn codex_read_sse(
     status_code: u16,
     reply: ReplyDetails,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
@@ -1731,8 +1666,6 @@ priv fn codex_read_sse(
         let dispatch: CodexDispatch = codex_handle_sse_data(
             mut state,
             data,
-            input_cost_per_million,
-            output_cost_per_million,
             on_event,
         )
         match dispatch {
@@ -1766,8 +1699,6 @@ priv fn codex_read_sse(
 priv fn codex_run_attempt(
     base_request: http.ClientRequest,
     reply: ReplyDetails,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
@@ -1821,8 +1752,6 @@ priv fn codex_run_attempt(
     codex_read_sse(
         status_code,
         reply,
-        input_cost_per_million,
-        output_cost_per_million,
         mut stream,
         cancel,
         on_event,

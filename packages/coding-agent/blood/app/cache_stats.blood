@@ -1,0 +1,211 @@
+namespace pi_coding_agent
+
+priv const CACHE_LIFETIME_MS: u64 = 300_000
+priv const MISSED_TOKENS_NOISE: u64 = 1_024
+priv const SHOWN_MISSED_TOKENS_MIN: u64 = 20_000
+priv const SHOWN_MISSED_COST_MIN: f64 = 0.1
+priv const SHOWN_COST_MIN: f64 = 0.01
+priv const TOKENS_PER_PRICE: f64 = 1_000_000.0
+priv const WARMING_COST_PLACES: u64 = 6
+priv const WARMING_COST_PLACES_MIN: u64 = 3
+priv const BRANCH_SUMMARY_LABEL: str = "Branch summary"
+priv const COMPACTION_LABEL: str = "Compaction"
+
+/// Prompt tokens of a reply that the request before had already sent, but that were billed again.
+@derive(Copy)
+pub struct CacheMiss {
+    pub missed_tokens: u64 = 0
+    pub missed_cost: f64 = 0.0
+    /// The time since the request before.
+    pub idle_ms: u64 = 0
+    pub is_other_model: bool = false
+}
+
+priv struct PreviousRequest {
+    prompt_tokens: u64
+    model: str
+    at_ms: u64
+    has_reported_cache: bool
+}
+
+priv fn served_model(reply: view pi_provider.ReplyDetails) -> str {
+    "${reply.provider}/${if reply.response_model.len() > 0 { reply.response_model } else { reply.model }}"
+}
+
+/// The cache misses of a conversation by the index of the reply that paid for them.
+pub fn find_cache_misses(
+    messages: view Vec<pi_coding_core.ConversationMessage>,
+    compactions: view Vec<pi_coding_core.SessionCompaction>,
+    warmings: view Vec<pi_coding_core.CacheWarming>,
+    models: view Vec<pi_provider.ModelSpec>,
+) -> Map<u64, CacheMiss> {
+    let misses = Map.new<u64, CacheMiss>()
+    let previous: Option<PreviousRequest> = Option.None
+    let passed: u64 = 0
+    let warmed: u64 = 0
+    for index in 0..messages.len() {
+        while passed < compactions.len() && compactions[passed].message_count <= index {
+            previous = Option.None
+            passed += 1
+        }
+        while warmed < warmings.len() && warmings[warmed].message_count <= index {
+            let warming: view pi_coding_core.CacheWarming = warmings[warmed]
+            if warming.prompt_tokens > 0 { previous = Option.Some(PreviousRequest { prompt_tokens: warming.prompt_tokens, model: warming.model.clone(), at_ms: warming.at_ms, has_reported_cache: true }) }
+            warmed += 1
+        }
+        let message: view pi_coding_core.ConversationMessage = messages[index]
+        if message.custom_type == BRANCH_SUMMARY_TYPE { previous = Option.None }
+        if !(message.role is .Assistant) || message.custom_type.len() > 0 { continue }
+        let usage = message.usage
+        let prompt_tokens = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens
+        if prompt_tokens == 0 { continue }
+        let model = served_model(message.reply)
+        let has_reported_cache = usage.cache_read_tokens + usage.cache_write_tokens > 0
+        if previous is .Some(before) {
+            let missed_tokens = std.num.min<u64>(before.prompt_tokens, prompt_tokens).saturating_sub(usage.cache_read_tokens)
+            if (has_reported_cache || before.has_reported_cache) && missed_tokens > MISSED_TOKENS_NOISE {
+                let paid = (usage.cost_parts.input + usage.cost_parts.cache_write) / std.num.max<u64>(usage.input_tokens + usage.cache_write_tokens, 1).to_f64()
+                let read = if usage.cache_read_tokens > 0 { usage.cost_parts.cache_read / usage.cache_read_tokens.to_f64() } else { cache_read_price(models, message.reply) / TOKENS_PER_PRICE }
+                misses.insert(index, CacheMiss {
+                    missed_tokens,
+                    missed_cost: missed_tokens.to_f64() * std.num.max<f64>(paid - read, 0.0),
+                    idle_ms: message.at_ms.saturating_sub(before.at_ms),
+                    is_other_model: model != before.model,
+                })
+            }
+            has_reported_cache = has_reported_cache || before.has_reported_cache
+        }
+        previous = Option.Some(PreviousRequest { prompt_tokens, model, at_ms: message.at_ms, has_reported_cache })
+    }
+    misses
+}
+
+priv fn cache_read_price(models: view Vec<pi_provider.ModelSpec>, reply: view pi_provider.ReplyDetails) -> f64 {
+    for index in 0..models.len() {
+        let model: view pi_provider.ModelSpec = models[index]
+        if model.provider == reply.provider && model.id == reply.model { return model.cache_read_cost_per_million }
+    }
+    0.0
+}
+
+priv fn cost_note(cost: f64) -> str {
+    if cost >= SHOWN_COST_MIN { " (~$$${fixed(cost, 2)})" } else { "" }
+}
+
+/// What the chat says about a cache miss, or nothing for a small one.
+pub fn CacheMiss.notice(miss: CacheMiss) -> Option<str> {
+    if miss.missed_tokens < SHOWN_MISSED_TOKENS_MIN && miss.missed_cost < SHOWN_MISSED_COST_MIN { return Option.None }
+    let label = if miss.is_other_model {
+        "Cache miss after model switch"
+    } else if miss.idle_ms >= CACHE_LIFETIME_MS {
+        "Cache miss after ${(miss.idle_ms + MINUTE_MS / 2) / MINUTE_MS}m idle"
+    } else {
+        "Cache miss"
+    }
+    Option.Some("$label: ${format_tokens(miss.missed_tokens)} tokens re-billed${cost_note(miss.missed_cost)}")
+}
+
+pub fn CodingApp.cache_misses(app: view CodingApp, messages: view Vec<pi_coding_core.ConversationMessage>) -> Map<u64, CacheMiss> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !app.setting_flag("notices.cacheMisses") { return Map.new<u64, CacheMiss>() }
+    if !app.models_feature.available.is_empty() { return find_cache_misses(messages, app.session.compactions, app.session.warmings, app.models_feature.available) }
+    find_cache_misses(messages, app.session.compactions, app.session.warmings, pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key))
+}
+
+pub fn CodingApp.show_cache_miss(mut app: CodingApp, misses: view Map<u64, CacheMiss>, index: u64) {
+    if (try misses.get(index)).ok() is .Some(miss) && miss.notice() is .Some(text) { app.ui.add_notice(text) }
+}
+
+/// Shows the notices about the reply that just ended.
+pub fn CodingApp.show_reply_notices(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    app.show_dropped_reasoning()
+    let misses = app.cache_misses(app.session.messages)
+    app.show_cache_miss(misses, app.session.messages.len() - 1)
+}
+
+pub fn CodingApp.show_summary_cost(mut app: CodingApp, usage: pi_provider.TokenUsage, is_branch: bool) {
+    let tokens = usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens
+    if tokens == 0 || !app.setting_flag("notices.compactionCosts") { return }
+    app.ui.add_notice("${if is_branch { BRANCH_SUMMARY_LABEL } else { COMPACTION_LABEL }}: ${format_tokens(tokens)} tokens billed${cost_note(usage.cost_usd)}")
+}
+
+/// Shows what the cache warmings before the message `index` cost. Those in a row with the same note are one line.
+pub fn CodingApp.show_warmings(mut app: CodingApp, index: u64) {
+    if !app.setting_flag("notices.cacheWarming") { return }
+    let note = ""
+    let cost_usd = 0.0
+    let has_line = false
+    let warmings = app.session.warmings.clone()
+    for warming in warmings {
+        if warming.message_count != index { continue }
+        if has_line && warming.note != note {
+            app.ui.add_line(warming_line(cost_usd, note))
+            cost_usd = 0.0
+        }
+        note = warming.note.clone()
+        cost_usd += warming.cost_usd
+        has_line = true
+    }
+    if has_line { app.ui.add_line(warming_line(cost_usd, note)) }
+}
+
+priv fn warming_line(cost_usd: f64, note: str) -> str {
+    let cost = fixed(cost_usd, WARMING_COST_PLACES)
+    for _ in 0..WARMING_COST_PLACES - WARMING_COST_PLACES_MIN {
+        if !cost.ends_with("0") { break }
+        cost = cost[0..cost.len() - 1].clone()
+    }
+    "Cache warmed${if note.is_empty() { "" } else { " ($note)" }}: $$$cost"
+}
+
+priv struct DroppedReasoning {
+    provider: str = ""
+    noun: str = ""
+    count: u64 = 0
+    reasons: Vec<str> = Vec.new<str>()
+}
+
+/// The reasoning that a provider says it withheld from the model.
+priv fn dropped_reasoning(diagnostics_json: str) -> Option<DroppedReasoning> {
+    if diagnostics_json.is_empty() { return Option.None }
+    let found: Option<DroppedReasoning> = try {
+        let list = std.json.Cursor.new(std.bytes.of_str(diagnostics_json))
+        let first: Option<DroppedReasoning> = Option.None
+        while list.next_elem()? is .Some(entry) {
+            let (wanted, dropped): (str, DroppedReasoning) = match entry.str_or("type", "")? {
+                "anthropic_input_transformations" => ("thinking_dropped", DroppedReasoning { provider: "Anthropic", noun: "thinking block" }),
+                "openai_input_transformations" => ("reasoning", DroppedReasoning { provider: "OpenAI", noun: "reasoning item" }),
+                _ => continue,
+            }
+            let .Some(details) = entry.opt_field("details")? else { continue }
+            let .Some(changes) = details.opt_field("transformations")? else { continue }
+            let mine = dropped
+            while changes.next_elem()? is .Some(change) {
+                if change.str_or("type", "")? != wanted { continue }
+                mine.count += 1
+                let reason = change.str_or("reason", "")?
+                if !reason.is_empty() && !mine.reasons.contains(reason) { mine.reasons.push(reason) }
+            }
+            if mine.count > 0 {
+                first = Option.Some(mine)
+                break
+            }
+        }
+        first
+    } catch { std.json.Bad { .. } => Option<DroppedReasoning>.None }
+    found
+}
+
+/// Says when the provider withheld more reasoning from the model than at the reply before.
+pub fn CodingApp.show_dropped_reasoning(mut app: CodingApp) {
+    if !app.setting_flag("notices.reasoningDrops") { return }
+    let index = app.session.messages.len() - 1
+    let .Some(dropped) = dropped_reasoning(app.session.messages[index].reply.diagnostics_json) else { return }
+    while index > 0 {
+        index -= 1
+        if !(app.session.messages[index].role is .Assistant) { continue }
+        if dropped_reasoning(app.session.messages[index].reply.diagnostics_json) is .Some(before) && before.provider == dropped.provider && dropped.count <= before.count { return }
+        break
+    }
+    let reasons = if dropped.reasons.is_empty() { "" } else { ": ${std.text.join(dropped.reasons, ", ")}" }
+    app.ui.add_notice("${dropped.provider} dropped ${dropped.count} ${dropped.noun}${if dropped.count == 1 { "" } else { "s" }}$reasons (details in session)")
+}

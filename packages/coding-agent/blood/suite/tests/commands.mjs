@@ -312,7 +312,7 @@ export const tests = {
 	"while running a tool: another session": busy("while running a tool", [...forking, emptied, again("while running a tool", "second tool"), ...resuming, again("while running a tool", "third tool"), ...importing, again("while running a tool", "fourth tool"), line("/new")]),
 	"while retrying: another session": busy("while retrying", [line("/reload"), line("/new")]),
 	"while compacting: another session": busy("while compacting", [line("/clone"), again("while compacting", "second compaction"), ...importing, again("while compacting", "third compaction"), line("/new")]),
-	"while compacting: another compaction and place": busy("while compacting", [line("/tree"), ["refused", async (t) => { await press(t, "say first", keys.enter); if (t.app === "pi") await press(t, keys.enter); }], line("/compact")]),
+	"while compacting: another compaction and place": busy("while compacting", [line("/tree"), ["refused", async (t) => { await press(t, "say first", keys.enter); await press(t, keys.enter); }], line("/compact")]),
 	"while replying: queued prompts and a copy": queued("while replying", ["/clone", "/resume", "/new"]),
 	"while replying: queued prompts and an import": queued("while replying", ["/fork", "/import"]),
 	"while compacting: queued prompts and a copy": queued("while compacting", ["/clone", "/fork"]),

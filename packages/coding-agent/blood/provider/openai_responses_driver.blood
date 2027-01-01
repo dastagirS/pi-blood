@@ -2,7 +2,6 @@ namespace pi_provider
 
 priv const openai_responses_ENDPOINT_PATH: str = "/responses"
 priv const openai_responses_MIN_OUTPUT_TOKENS: u64 = 16u64
-priv const openai_responses_MAX_TIMEOUT_MS: u64 = 3_600_000u64
 
 @derive(Eq, Copy)
 priv enum OpenAiResponsesSlotKind { Text, Thinking, ToolCall }
@@ -73,7 +72,7 @@ pub fn openai_responses_stream(
         },
     }
 
-    let base_request: http.ClientRequest = openai_responses_build_request(config, request.messages, request.session_id, endpoint, api_key, azure, move payload, request.timeout_ms) catch {
+    let base_request: http.ClientRequest = openai_responses_build_request(config, request.messages, request.session_id, endpoint, api_key, azure, move payload, reply_timeout(request)) catch {
         error => {
             let _ = error
             let message: str = "Invalid OpenAI Responses request headers"
@@ -97,8 +96,6 @@ pub fn openai_responses_stream(
         openai_responses_run_attempt(
             base_request,
             new_reply(config, request, plan.marker),
-            config.model.input_cost_per_million,
-            config.model.output_cost_per_million,
             cancel,
             on_event,
         )
@@ -142,33 +139,6 @@ priv fn openai_responses_endpoint(base_url: str) -> str {
 priv fn openai_responses_is_azure(base_url: str) -> bool {
     let lowered: str = std.text.lower(base_url)
     std.text.contains(lowered, ".azure.com") || std.text.contains(lowered, ".azure-api.net")
-}
-
-priv fn openai_responses_effective_timeout_ms(timeout_ms: u64) -> u64 {
-    if timeout_ms == 0u64 {
-        return DEFAULT_TIMEOUT_MS
-    }
-    std.num.min<u64>(timeout_ms, openai_responses_MAX_TIMEOUT_MS)
-}
-
-priv fn openai_responses_effective_max_output_tokens(
-    config: view ProviderConfig,
-    request: view ProviderRequest,
-) -> Option<u64> {
-    let raw: Option<u64> = match request.max_output_tokens {
-        Option.Some(value) => Option.Some(value),
-        Option.None => config.max_output_tokens,
-    }
-    match raw {
-        Option.Some(value) => {
-            if value == 0u64 {
-                Option.None
-            } else {
-                Option.Some(std.num.max<u64>(value, openai_responses_MIN_OUTPUT_TOKENS))
-            }
-        },
-        Option.None => Option.None,
-    }
 }
 
 priv fn openai_responses_effective_temperature(
@@ -337,15 +307,8 @@ priv fn openai_responses_build_request(
     api_key: str,
     azure: bool,
     move payload: str,
-    timeout_ms: u64,
+    timeout: http.ClientTimeout,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
-    let effective_timeout: u64 = openai_responses_effective_timeout_ms(timeout_ms)
-    let timeout: http.ClientTimeout = http.ClientTimeout {
-        connect_ms: effective_timeout,
-        headers_ms: effective_timeout,
-        total_ms: effective_timeout,
-        idle_ms: effective_timeout,
-    }
     let request: http.ClientRequest = http.ClientRequest.post(endpoint)
     let request: http.ClientRequest = request.with_timeout(timeout)
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
@@ -584,15 +547,6 @@ priv fn openai_responses_sat_add(a: u64, b: u64) -> u64 {
     }
 }
 
-priv fn openai_responses_cost_usd(
-    input_side_tokens: u64,
-    output_tokens: u64,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
-) -> f64 {
-    (input_side_tokens.to_f64() * input_cost_per_million + output_tokens.to_f64() * output_cost_per_million) / 1_000_000.0
-}
-
 priv fn openai_responses_usage_detail_tokens(
     usage_cursor: std.json.Cursor,
     details_key: str,
@@ -612,8 +566,6 @@ priv fn openai_responses_usage_detail_tokens(
 
 priv fn openai_responses_parse_usage(
     usage_cursor: std.json.Cursor,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
 ) -> TokenUsage fails { std.json.Bad } {
     let raw_input_tokens: u64 = match usage_cursor.opt_u64("input_tokens")? {
         Option.Some(value) => value,
@@ -648,13 +600,6 @@ priv fn openai_responses_parse_usage(
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
-        cost_usd: openai_responses_cost_usd(
-            input_side_tokens,
-            output_tokens,
-            input_cost_per_million,
-            output_cost_per_million,
-        ),
-        cost_parts: cost_parts_of(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, input_cost_per_million, output_cost_per_million),
         is_total_from_provider: Option.Some(false),
         reasoning_tokens: Option.Some(usage_detail(usage_cursor, "output_tokens_details", "reasoning_tokens") ?? 0),
     }
@@ -1178,8 +1123,6 @@ priv fn openai_responses_failed_event_message(cursor: std.json.Cursor) -> str fa
 priv fn openai_responses_apply_terminal(
     mut state: OpenAiResponsesStreamState,
     response: std.json.Cursor,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
 ) -> OpenAiResponsesDispatch fails { std.json.Bad } {
     match response.kind()? {
         std.json.Kind.Object => (),
@@ -1192,8 +1135,6 @@ priv fn openai_responses_apply_terminal(
             std.json.Kind.Object => {
                 state.usage = openai_responses_parse_usage(
                     usage_cursor,
-                    input_cost_per_million,
-                    output_cost_per_million,
                 )?
             },
             std.json.Kind.Null => (),
@@ -1249,8 +1190,6 @@ priv fn openai_responses_handle_sse_data_inner(
     mut state: OpenAiResponsesStreamState,
     event_name: str,
     data: str,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     on_event: ProviderEvent -> bool,
 ) -> OpenAiResponsesDispatch fails { std.json.Bad } {
     let bytes: [u8] = data
@@ -1346,8 +1285,6 @@ priv fn openai_responses_handle_sse_data_inner(
                 return openai_responses_apply_terminal(
                     mut state,
                     response,
-                    input_cost_per_million,
-                    output_cost_per_million,
                 )?
             },
             Option.None => {
@@ -1369,8 +1306,6 @@ priv fn openai_responses_handle_sse_data(
     mut state: OpenAiResponsesStreamState,
     event_name: str,
     data: str,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     on_event: ProviderEvent -> bool,
 ) -> OpenAiResponsesDispatch {
     let result: Result<OpenAiResponsesDispatch, std.json.Bad> = try {
@@ -1378,8 +1313,6 @@ priv fn openai_responses_handle_sse_data(
             mut state,
             event_name,
             data,
-            input_cost_per_million,
-            output_cost_per_million,
             on_event,
         )? }
     } catch {
@@ -1550,8 +1483,6 @@ priv fn openai_responses_open_stream(
 priv fn openai_responses_read_sse(
     status_code: u16,
     reply: ReplyDetails,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
@@ -1611,8 +1542,6 @@ priv fn openai_responses_read_sse(
             mut state,
             event_name,
             data,
-            input_cost_per_million,
-            output_cost_per_million,
             on_event,
         )
         match dispatch {
@@ -1669,8 +1598,6 @@ priv fn openai_responses_read_sse(
 priv fn openai_responses_run_attempt(
     base_request: http.ClientRequest,
     reply: ReplyDetails,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
@@ -1719,5 +1646,5 @@ priv fn openai_responses_run_attempt(
             },
         }
     }
-    openai_responses_read_sse(status_code, reply, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+    openai_responses_read_sse(status_code, reply, mut stream, cancel, on_event)
 }

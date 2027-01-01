@@ -5,6 +5,11 @@ priv const ENTRY_TEXT_CHARS: u64 = 200
 priv const ERROR_TEXT_CHARS: u64 = 80
 priv const COMMAND_CHARS: u64 = 50
 priv const ARGUMENT_CHARS: u64 = 40
+priv const BRANCH_RESERVE_TOKENS: u64 = 16_384
+priv const NO_SUMMARY: str = "No summary"
+priv const PLAIN_SUMMARY: str = "Summarize"
+priv const FOCUSED_SUMMARY: str = "Summarize with custom prompt"
+priv const NOTHING_TO_SUMMARIZE: str = "No content to summarize"
 
 priv fn first_chars(text: str, chars_max: u64) -> str {
     let out: str = ""
@@ -255,7 +260,7 @@ priv fn CodingApp.full_entry_text(mut app: CodingApp, id: u64) -> str needs { st
     }
 }
 
-priv fn CodingApp.move_in_log(mut app: CodingApp, target: u64) -> Result<pi_coding_core.AgentSession, str> needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn CodingApp.move_in_log(mut app: CodingApp, target: u64) -> Result<pi_coding_core.AgentSession, str> needs { std.sys.Fs, std.tasks.Tasks } {
     try {
         let found = pi_coding_core.read_session_file_at(app.session.text_path, app.session.model, Option.Some(target))?
         let moved = std.hot.try_with_box_mut<pi_coding_core.SessionLog, Result<(), str>>(app.session_feature.log) { mut log =>
@@ -277,15 +282,143 @@ priv fn CodingApp.move_in_log(mut app: CodingApp, target: u64) -> Result<pi_codi
     } catch { error => Result.Err(error.message()) }
 }
 
-pub fn CodingApp.move_in_tree(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+/// Asks whether to summarize the branch that is left, unless the entry is already the place or the settings skip the question.
+pub fn CodingApp.choose_tree_place(mut app: CodingApp, choice: str, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     let .Some((entry, leaf)) = app.chosen_entry(choice) else { return }
-    let goes_back = entry.kind is .User | .Custom
-    if entry.id == leaf && !goes_back {
+    if entry.id == leaf && !(entry.kind is .User | .Custom) {
         app.ui.show_status("Already at this point")
         return
     }
+    if app.setting_flag("branchSummary.skipPrompt") {
+        app.move_in_tree(choice, Option.None, now_ms)
+        return
+    }
+    app.session_feature.tree_choice = choice.clone()
+    app.ask_about_branch()
+}
+
+priv fn CodingApp.ask_about_branch(mut app: CodingApp) {
+    app.ui.show_picker(pi_coding_ui.UiPicker {
+        id: SUMMARY_REQUEST.clone(),
+        title: "Summarize branch?",
+        options: [pi_coding_ui.UiPickerOption { value: label.clone(), label: label.clone() } for label in [NO_SUMMARY, PLAIN_SUMMARY, FOCUSED_SUMMARY]],
+    })
+}
+
+pub fn CodingApp.answer_branch_question(mut app: CodingApp, request_id: str, answer: Option<str>, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let choice = app.session_feature.tree_choice.clone()
+    let .Some(value) = answer else {
+        if request_id == SUMMARY_REQUEST { app.show_tree(std.num.parse_u64(choice) ?? 0) } else { app.ask_about_branch() }
+        return
+    }
+    if request_id == SUMMARY_REQUEST && value == FOCUSED_SUMMARY {
+        app.ui.show_editor(pi_coding_ui.UiEditorRequest { id: SUMMARY_FOCUS_REQUEST, title: "Custom summarization instructions" })
+        return
+    }
+    app.ui.focus_editor()
+    let summary: Option<pi_agent_compaction.BranchInstructions> = if request_id == SUMMARY_FOCUS_REQUEST && !value.is_empty() {
+        Option.Some(pi_agent_compaction.BranchInstructions.Focus { text: value.clone() })
+    } else if value == NO_SUMMARY {
+        Option.None
+    } else {
+        Option.Some(pi_agent_compaction.BranchInstructions.Default)
+    }
+    app.move_in_tree(choice, summary, now_ms)
+}
+
+/// Whether `target` comes after the entry `leaf`, so that nothing is left behind.
+priv fn is_after(tree: view pi_coding_core.SessionTree, target: u64, leaf: u64) -> bool {
+    let parents = Map.with_capacity<u64, u64>(tree.entries.len())
+    for entry in tree.entries { parents.insert(entry.id, entry.parent) }
+    let id = target
+    for _ in 0..tree.entries.len() + 1 {
+        if id == leaf { return true }
+        let .Some(parent) = parents.remove(id) else { return false }
+        id = parent
+    }
+    false
+}
+
+/// The messages and summaries of the open session that the path `kept` does not have.
+priv fn push_left_messages(mut messages: Vec<pi_provider.ProviderMessage>, mut session: pi_coding_core.AgentSession, kept: view pi_coding_core.AgentSession) needs { std.sys.Fs, std.tasks.Tasks } fails { tui_utils.TextReleased } {
+    let known = Set.new<u64>()
+    for message in kept.messages { known.insert(message.id) }
+    for compaction in kept.compactions { known.insert(compaction.id) }
+    let indexes: Vec<u64> = []
+    for index in 0..session.messages.len() {
+        let message: view pi_coding_core.ConversationMessage = session.messages[index]
+        if !known.contains(message.id) && !message.is_omitted && !message.is_excluded() { indexes.push(index) }
+    }
+    let texts = session.read_texts(indexes)?
+    let compactions = session.compactions.clone()
+    let passed: u64 = 0
+    let next: u64 = 0
+    for text in move texts {
+        let index = indexes[next]
+        next += 1
+        while passed < compactions.len() && compactions[passed].message_count <= index {
+            if !known.contains(compactions[passed].id) { messages.push(pi_agent_compaction.compaction_summary_message(compactions[passed].summary)) }
+            passed += 1
+        }
+        messages.push(provider_message(session.messages[index], move text, [pi_provider.ProviderImage {} for _ in session.messages[index].images]))
+    }
+    for place in passed..compactions.len() {
+        if !known.contains(compactions[place].id) { messages.push(pi_agent_compaction.compaction_summary_message(compactions[place].summary)) }
+    }
+}
+
+/// Asks the model for a summary of what `target` leaves behind and saves it there. Returns its entry, or `target` when nothing is left behind.
+priv fn CodingApp.add_branch_summary(mut app: CodingApp, target: u64, leaf: u64, instructions: pi_agent_compaction.BranchInstructions) -> Result<u64, pi_agent_compaction.SummaryError> needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let .Some(tree) = app.read_tree() else { return Result.Err(pi_agent_compaction.SummaryError.Aborted) }
+    if is_after(tree, target, leaf) { return Result.Ok(target) }
+    let messages: Vec<pi_provider.ProviderMessage> = []
+    let kept = pi_coding_core.read_session_file_at(app.session.text_path, app.session.model, Option.Some(target)) catch {
+        error => return Result.Err(pi_agent_compaction.SummaryError.ProviderFailed { message: error.message() }),
+    }
+    push_left_messages(mut messages, mut app.session, kept.session) catch {
+        tui_utils.TextReleased { .. } => return Result.Err(pi_agent_compaction.SummaryError.ProviderFailed { message: tui_utils.TextReleased {}.message() }),
+    }
+    let summary = NOTHING_TO_SUMMARIZE.clone()
+    let files = pi_agent_compaction.FileLists {}
+    let usage = pi_provider.TokenUsage {}
+    let config = app.config.provider.clone()
+    if pi_agent_compaction.prepare_branch_summary(messages, config.model.context_window, app.setting_number("branchSummary.reserveTokens") ?? BRANCH_RESERVE_TOKENS) is .Some(plan) {
+        let request = pi_agent_compaction.build_branch_summary_request(config, messages, plan, instructions)
+        app.add_thinking(mut request)
+        let result = app.stream_summary_request(config, request, true)
+        if app.abort_requested || app.exit_requested { return Result.Err(pi_agent_compaction.SummaryError.Aborted) }
+        let written: Result<str, pi_agent_compaction.SummaryError> = try { Result.Ok(pi_agent_compaction.finish_branch_summary(plan, pi_agent_compaction.summary_text(result)?)?) } catch { error => Result.Err(error) }
+        match written {
+            Result.Ok(text) => summary = text.clone(),
+            Result.Err(error) => return Result.Err(error.clone()),
+        }
+        usage = result.usage
+        files = plan.files.clone()
+    }
+    let details = "{\"readFiles\":${json_strings(files.read_files)},\"modifiedFiles\":${json_strings(files.modified_files)}}"
+    let at_ms = app.saved_at_ms()
+    let saved = std.hot.try_with_box_mut<pi_coding_core.SessionLog, Result<u64, str>>(app.session_feature.log) { mut log =>
+        try { Result.Ok(log.add_branch_summary(target, leaf, summary, details, usage, at_ms)?) } catch { error => Result.Err(error.message()) }
+    } ?? Result.Err(WRITER_LOST.clone())
+    match saved {
+        Result.Ok(id) => {
+            app.session.total_input_tokens += usage.input_tokens
+            app.session.total_output_tokens += usage.output_tokens
+            app.session.total_cache_read_tokens += usage.cache_read_tokens
+            app.session.total_cache_write_tokens += usage.cache_write_tokens
+            app.session.total_cost_usd += usage.cost_usd
+            Result.Ok(id)
+        },
+        Result.Err(reason) => Result.Err(pi_agent_compaction.SummaryError.ProviderFailed { message: reason.clone() }),
+    }
+}
+
+/// Goes on from another entry. With `summary` the model first sums up the branch that is left.
+pub fn CodingApp.move_in_tree(mut app: CodingApp, choice: str, summary: Option<pi_agent_compaction.BranchInstructions>, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let .Some((entry, leaf)) = app.chosen_entry(choice) else { return }
+    let goes_back = entry.kind is .User | .Custom
     if app.busy {
-        if app.busy_feature.is_compacting { app.ui.add_error_message(TREE_DURING_COMPACTION) } else { app.stop_for(StoppedStep.Tree { choice: choice.clone() }) }
+        if app.busy_feature.is_compacting { app.ui.add_error_message(TREE_DURING_COMPACTION) } else { app.stop_for(StoppedStep.Tree { choice: choice.clone(), summary: summary.clone() }) }
         return
     }
     if !app.can_move_in_tree() {
@@ -294,6 +427,26 @@ pub fn CodingApp.move_in_tree(mut app: CodingApp, choice: str, now_ms: u64) need
     let prompt = if goes_back { app.full_entry_text(entry.id) } else { "" }
     let pictures = if goes_back { app.prompt_pictures(entry.id) } else { [] }
     let target = if goes_back { entry.parent } else { entry.id }
+    if summary is .Some(instructions) {
+        app.begin_busy("Summarizing branch... ${app.cancel_hint()}", now_ms)
+        app.busy_feature.is_compacting = true
+        app.refresh_login_before_request()
+        let outcome = app.add_branch_summary(target, leaf, instructions)
+        app.busy_feature.is_compacting = false
+        app.end_busy(pi_tui.runtime_now_ms())
+        match outcome {
+            Result.Ok(id) => target = id,
+            Result.Err(pi_agent_compaction.SummaryError.Aborted) => {
+                app.ui.show_status("Branch summarization cancelled")
+                if !app.exit_requested && !app.has_stopped_step() { app.show_tree(entry.id) }
+                return
+            },
+            Result.Err(error) => {
+                app.ui.add_error_message(error.describe().replace("Summarization", "Branch summarization"))
+                return
+            },
+        }
+    }
     match move app.move_in_log(target) {
         Result.Ok(session) => {
             session.id = app.session.id.clone()

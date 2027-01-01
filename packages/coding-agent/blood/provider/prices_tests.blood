@@ -1,0 +1,70 @@
+namespace pi_provider
+
+priv fn price_test_model() -> ModelSpec {
+    ModelSpec { input_cost_per_million: 3.0, output_cost_per_million: 15.0, cache_read_cost_per_million: 0.3, cache_write_cost_per_million: 3.75 }
+}
+
+test "every kind of token has its own price" {
+    let usage = TokenUsage { input_tokens: 1_000_000, output_tokens: 100_000, cache_read_tokens: 2_000_000, cache_write_tokens: 200_000 }.at_prices_of(price_test_model())
+    assert usage.cost_parts.input == 3.0 && usage.cost_parts.output == 1.5 && usage.cost_parts.cache_read == 0.6 && usage.cost_parts.cache_write == 0.75
+    assert usage.cost_usd == usage.cost_parts.input + usage.cost_parts.output + usage.cost_parts.cache_read + usage.cost_parts.cache_write
+}
+
+test "cached tokens of an openai reply are not new ones as well" {
+    for (json, input, read, write) in [
+        (r#"{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":10}}"#, 30u64, 60u64, 10u64),
+        (r#"{"prompt_tokens":100,"completion_tokens":5,"prompt_cache_hit_tokens":70}"#, 30u64, 70u64, 0u64),
+        (r#"{"prompt_tokens":100,"completion_tokens":5,"cached_tokens":80}"#, 20u64, 80u64, 0u64),
+        (r#"{"prompt_tokens":10,"completion_tokens":5,"cached_tokens":80}"#, 0u64, 80u64, 0u64),
+        (r#"{"prompt_tokens":100,"completion_tokens":5}"#, 100u64, 0u64, 0u64),
+    ] {
+        let usage = openai_parse_usage(std.json.Cursor.new(json))?
+        assert usage.input_tokens == input && usage.cache_read_tokens == read && usage.cache_write_tokens == write && usage.output_tokens == 5
+    }
+}
+
+test "a reply may be silent for the idle timeout and take as long as it needs" {
+    for (timeout_ms, idle_ms, headers_ms) in [(0u64, 300_000u64, 300_000u64), (0u64, 0u64, 0u64), (5_000u64, 300_000u64, 5_000u64), (5_000u64, 0u64, 5_000u64), (9_000u64, 1_000u64, 1_000u64)] {
+        let limits = reply_timeout(ProviderRequest { timeout_ms, idle_timeout_ms: idle_ms })
+        assert limits.total_ms == 0 && limits.idle_ms == idle_ms && limits.headers_ms == headers_ms
+    }
+}
+
+test "long prompts cost what their tier says" {
+    let model = ModelSpec { input_cost_per_million: 1.0, price_tiers_json: r#"[{"inputTokensAbove":200,"input":4,"output":0,"cacheRead":0,"cacheWrite":0},{"inputTokensAbove":100,"input":2,"output":0,"cacheRead":0,"cacheWrite":0}]"# }
+    for (tokens, price) in [(100u64, 1.0f64), (101u64, 2.0f64), (200u64, 2.0f64), (201u64, 4.0f64)] { assert prices_for(model, tokens).input == price }
+    assert prices_for(ModelSpec { input_cost_per_million: 1.0, price_tiers_json: "[{" }, 500).input == 1.0
+    let listed = find_catalog_model("amazon-bedrock", "anthropic.claude-haiku-5-5").map({ move model => model_spec_from_catalog(model) }) ?? ModelSpec {}
+    assert prices_for(listed, 100_000).input == 0.11 && prices_for(listed, 100_001).input == 0.55
+    listed.price_tiers_json = NO_PRICE_TIERS
+    assert prices_for(listed, 100_001).input == 0.11
+}
+
+test "only a complete report of openrouter replaces the price" {
+    for (json, wanted) in [
+        (r#"{"cost":0.5,"is_byok":false}"#, Option.Some(0.5f64)),
+        (r#"{"cost":0.5,"is_byok":true,"cost_details":{"upstream_inference_cost":0.25}}"#, Option.Some(0.75f64)),
+        (r#"{"cost":0.5,"is_byok":true,"cost_details":{"upstream_inference_cost":null,"upstream_inference_prompt_cost":0.25,"upstream_inference_completions_cost":0.125}}"#, Option.Some(0.875f64)),
+        (r#"{"cost":0.5,"is_byok":true,"cost_details":null}"#, Option<f64>.None),
+        (r#"{"cost":0.5,"is_byok":true,"cost_details":{}}"#, Option<f64>.None),
+        (r#"{"cost":-1,"is_byok":false}"#, Option<f64>.None),
+        (r#"{"cost":null,"is_byok":false}"#, Option<f64>.None),
+        (r#"{"cost":0.5}"#, Option<f64>.None),
+    ] { assert openrouter_bill(std.json.Cursor.new(json))? == wanted }
+}
+
+test "reports of the providers keep what pi keeps" {
+    let list = std.json.Cursor.new(r#"[{"type":"reasoning","id":"r1","action":"removed","reason":"prefix_mismatch","extra":1},{"type":"reasoning","action":"removed","reason":"turn_boundary"},{"type":"reasoning","action":"kept"},5]"#)
+    assert diagnostics_text("openai_input_transformations", ["type", "id", "action", "reason"], true, list)? == r#"[{"type":"openai_input_transformations","details":{"transformations":[{"type":"reasoning","id":"r1","action":"removed","reason":"prefix_mismatch"}]}}]"#
+    assert diagnostics_text("x", ["type"], false, std.json.Cursor.new("[]"))? == "" && diagnostics_text("x", ["type"], false, std.json.Cursor.new("{}"))? == ""
+}
+
+test "every request limits its output to what fits the window" {
+    let request = ProviderRequest { system_prompt: std.text.repeat("word", 1_000), messages: [ProviderMessage { content: "hi" }] }
+    for (window, limit, asked, wanted) in [(0u64, 9_000u64, 0u64, 9_000u64), (200_000u64, 9_000u64, 0u64, 9_000u64), (200_000u64, 9_000u64, 500u64, 500u64), (10_000u64, 9_000u64, 0u64, 4_760u64), (100u64, 9_000u64, 0u64, 1u64)] {
+        let config = ProviderConfig { model: ModelSpec { context_window: window, max_output_tokens: limit } }
+        let sent = request.clone()
+        if asked > 0 { sent.max_output_tokens = Option.Some(asked) }
+        assert "$window ${fitted_max_tokens(config, sent) ?? 0}" == "$window $wanted"
+    }
+}

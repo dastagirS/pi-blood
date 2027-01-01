@@ -1,6 +1,6 @@
 const LAST = 0x10ffff;
 const REPEATS_MAX = 64;
-export const NONE = 0xfffffff;
+export const NONE = 0x1fffff;
 const ops = { match: 0, char: 1, set: 2, jump: 3, split: 4, splitLazy: 5, save: 6, lineStart: 7, lineEnd: 8, wordEdge: 9, noWordEdge: 10, back: 11, look: 12, lookNot: 13, lookEnd: 14, repeat: 15, repeatLazy: 16, mark: 17, progress: 18, clear: 19, peek: 20 };
 
 function normal(ranges) {
@@ -251,5 +251,5 @@ export function compile(source, ignoresCase, keepsFirstGroup, setOf) {
 	}
 	emit(tree);
 	put(ops.match);
-	return { code, slotCount, first: firstOf(tree), firstSlot: slots.get(1) ?? 0xfff };
+	return { code, slotCount, first: firstOf(tree), firstSlot: slots.get(1) ?? 0x1ff };
 }

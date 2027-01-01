@@ -90,6 +90,8 @@ pub struct ModelSpec {
     pub cache_write_cost_per_million: f64 = 0.0
     /// The listed model a custom id behaves like.
     pub based_on: str = ""
+    /// Prices for long prompts as a JSON list. Empty means those of the catalog.
+    pub price_tiers_json: str = ""
 }
 
 pub struct ProviderConfig {
@@ -100,7 +102,10 @@ pub struct ProviderConfig {
     pub base_url: str = "https://api.openai.com/v1"
     pub api_key: str = ""
     pub api_key_env: str = "OPENAI_API_KEY"
-    pub timeout_ms: u64 = 120_000
+    /// The longest wait for the start of a reply. Zero sets no limit of its own.
+    pub timeout_ms: u64 = 0
+    /// The longest silence before and during a reply. Zero means no limit.
+    pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
     pub max_retries: u64 = DEFAULT_MAX_RETRIES
     pub max_retry_delay_ms: u64 = DEFAULT_MAX_RETRY_DELAY_MS
     pub max_output_tokens: Option<u64> = .None
@@ -154,6 +159,8 @@ pub struct ReplyDetails {
     pub provider_thinking_level: str = ""
     pub blocks: Vec<ReplyBlock> = Vec.new<ReplyBlock>()
     pub raw_stop_reason: str = ""
+    /// What the provider reported about the request, as pi's JSON list. New entries have no time yet. Empty when it reported nothing.
+    pub diagnostics_json: str = ""
 }
 
 @derive(std.Json)
@@ -185,7 +192,10 @@ pub struct ProviderRequest {
     pub system_prompt: str = ""
     pub max_output_tokens: Option<u64> = .None
     pub temperature: Option<f64> = .None
-    pub timeout_ms: u64 = 120_000
+    /// The longest wait for the start of a reply. Zero sets no limit of its own.
+    pub timeout_ms: u64 = 0
+    /// The longest silence before and during a reply. Zero means no limit.
+    pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
     pub max_retries: u64 = DEFAULT_MAX_RETRIES
     pub faux_scenario: FauxScenario = FauxScenario.Auto
     pub faux_chunk_delay_ms: u64 = 28
@@ -224,13 +234,38 @@ pub struct TokenUsage {
 
 priv const COST_UNIT_TOKENS: f64 = 1_000_000.0
 
-priv fn cost_parts_of(input: u64, output: u64, cache_read: u64, cache_write: u64, input_rate: f64, output_rate: f64) -> CostParts {
-    CostParts {
-        input: input.to_f64() * input_rate / COST_UNIT_TOKENS,
-        output: output.to_f64() * output_rate / COST_UNIT_TOKENS,
-        cache_read: cache_read.to_f64() * input_rate / COST_UNIT_TOKENS,
-        cache_write: cache_write.to_f64() * input_rate / COST_UNIT_TOKENS,
+/// The same usage with what it costs at the prices of `model`.
+pub fn TokenUsage.at_prices_of(usage: TokenUsage, model: view ModelSpec) -> TokenUsage {
+    let prices = prices_for(model, usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens)
+    let parts = CostParts {
+        input: usage.input_tokens.to_f64() * prices.input / COST_UNIT_TOKENS,
+        output: usage.output_tokens.to_f64() * prices.output / COST_UNIT_TOKENS,
+        cache_read: usage.cache_read_tokens.to_f64() * prices.cache_read / COST_UNIT_TOKENS,
+        cache_write: usage.cache_write_tokens.to_f64() * prices.cache_write / COST_UNIT_TOKENS,
     }
+    let is_billed = usage.is_total_from_provider == Option.Some(true)
+    TokenUsage { cost_parts: parts, cost_usd: if is_billed { usage.cost_usd } else { parts.input + parts.output + parts.cache_read + parts.cache_write }, ..usage }
+}
+
+/// Notes what the provider did to the request, in the form pi saves. Later reports of one reply replace earlier ones.
+priv fn diagnostics_text(kind: str, names: [str], removals_only: bool, list: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !(list.kind()? is .Array) { return "" }
+    let out = std.json.Writer.new()
+    out.begin_array()
+    let items = list
+    let count: u64 = 0
+    while items.next_elem()? is .Some(item) {
+        if !(item.kind()? is .Object) { continue }
+        if removals_only && (item.str_or("type", "")? != "reasoning" || item.str_or("action", "")? != "removed" || item.str_or("reason", "")? == "turn_boundary") { continue }
+        out.begin_object()
+        for name in names {
+            if item.get_field(name)? is .Some(value) && !(value.kind()? is .Null) { out.field_raw(name, std.text.from_utf8_lossy(value.raw()?))? }
+        }
+        out.end_object()
+        count += 1
+    }
+    out.end_array()
+    if count == 0 { "" } else { "[{\"type\":\"$kind\",\"details\":{\"transformations\":${out.finish()}}}]" }
 }
 
 /// Reads a count from the object `details` of a usage report.
@@ -328,7 +363,7 @@ pub fn stream_provider(
         let _ = on_event(ProviderEvent.Error { message: message.clone(), retryable: false, status_code: 0 })
         return ProviderStreamResult { status: ProviderStatus.Failed, stop_reason: StopReason.Error, error_message: message.clone() }
     }
-    match config.api {
+    let result = match config.api {
         ProviderApi.Faux => faux_stream(config, request, cancel, on_event),
         ProviderApi.OpenAiCompletions => openai_stream(config, request, cancel, on_event),
         ProviderApi.OpenAiResponses => openai_responses_stream(config, request, cancel, on_event),
@@ -343,4 +378,15 @@ pub fn stream_provider(
         ProviderApi.PiMessages => pi_messages_stream(config, request, cancel, on_event),
         ProviderApi.Unsupported => unsupported_stream(config.api, on_event),
     }
+    result.usage = result.usage.at_prices_of(config.model)
+    result
+}
+
+pub fn reply_timeout(request: view ProviderRequest) -> http.ClientTimeout {
+    let headers_ms = if request.timeout_ms == 0 || request.idle_timeout_ms == 0 {
+        std.num.max<u64>(request.timeout_ms, request.idle_timeout_ms)
+    } else {
+        std.num.min<u64>(request.timeout_ms, request.idle_timeout_ms)
+    }
+    http.ClientTimeout { connect_ms: headers_ms, headers_ms, total_ms: 0, idle_ms: request.idle_timeout_ms }
 }

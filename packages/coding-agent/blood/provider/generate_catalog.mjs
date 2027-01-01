@@ -26,6 +26,7 @@ const compatNames = [
 	"promptCacheKeyMode",
 	"supportsLongCacheRetention",
 	"supportsFinishReason",
+	"supportsStore",
 	"supportsStrictMode",
 	"supportsStrictTools",
 ];
@@ -421,7 +422,7 @@ const seenModels = new Set();
 const otherModels = [];
 let totalChatModels = 0;
 
-for (const fileName of readdirSync(dataDirectory).filter((name) => name.endsWith(".json")).sort()) {
+for (const fileName of readdirSync(dataDirectory).filter((name) => name.endsWith(".json") && !name.startsWith(".")).sort()) {
 	const data = JSON.parse(readFileSync(join(dataDirectory, fileName), "utf8"));
 	for (const models of Object.values(data)) {
 		for (const model of Object.values(models)) {
@@ -594,8 +595,15 @@ writeFileSync(outputPath, lines.join("\n"), "utf8");
 
 const traitIndexes = new Map();
 const traitLines = [];
+const tierIndexes = new Map();
+const tierLines = [];
 for (const models of chatModelsByProvider.values()) {
 	for (const model of models) {
+		if (model.cost.tiers?.length > 0) {
+			const tiers = JSON.stringify(model.cost.tiers);
+			if (!tierIndexes.has(tiers)) tierIndexes.set(tiers, tierIndexes.size);
+			tierLines.push(`${model.provider}/${model.id}=${tierIndexes.get(tiers)}`);
+		}
 		const compat = Object.fromEntries(
 			compatNames.filter((name) => model.compat?.[name] !== undefined).map((name) => [name, model.compat[name]]),
 		);
@@ -621,6 +629,12 @@ writeFileSync(
 		"]",
 		"",
 		`priv const CATALOG_TRAIT_INDEXES: str = r#"\n${traitLines.join("\n")}\n"#`,
+		"",
+		`priv const CATALOG_TIERS: [str; ${tierIndexes.size}] = [`,
+		...[...tierIndexes.keys()].map((tiers) => `    r#"${tiers}"#,`),
+		"]",
+		"",
+		`priv const CATALOG_TIER_INDEXES: str = r#"\n${tierLines.join("\n")}\n"#`,
 		"",
 		`priv const CATALOG_OTHER_MODELS: str = r#"\n${otherModels.join("\n")}\n"#`,
 		"",

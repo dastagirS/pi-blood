@@ -20,6 +20,7 @@ function pattern(expression, ignoresCase, keepsFirstGroup) {
 	return keep(`pattern ${ignoresCase} ${keepsFirstGroup} ${text}`, () => {
 		const made = compile(text, ignoresCase, keepsFirstGroup, setOf);
 		const at = words.length;
+		if (made.slotCount >= 0x1ff) throw new Error(`${text} has too many groups`);
 		words.push(made.first ? setOf(made.first.ranges) : NONE, made.first?.atEnd ? 1 : 0, made.slotCount | (made.firstSlot << 12), ...made.code);
 		return at;
 	});
@@ -97,7 +98,7 @@ const rangesAt = words.length; words.push(...rangeWords);
 
 const packed = words.map((word) => {
 	if (!Number.isInteger(word) || word < 0 || word > NONE) throw new Error(`${word} does not fit`);
-	return String.fromCharCode(...[0, 7, 14, 21].map((shift) => ((word >> shift) & 127) ^ 64));
+	return String.fromCharCode(...[0, 7, 14].map((shift) => ((word >> shift) & 127) ^ 64));
 }).join("");
 const quoted = (text) => `"${text.replace(/["\\$\u0000-\u001f\u007f]/g, (letter) => (letter === "$" ? "$$" : letter === '"' || letter === "\\" ? `\\${letter}` : `\\u{${letter.charCodeAt(0).toString(16)}}`))}"`;
 writeFileSync(join(here, "tables.blood"), `// Made by generate.mjs from highlight.js ${version}, BSD-3-Clause, Copyright (c) 2006, Ivan Sagalaev.

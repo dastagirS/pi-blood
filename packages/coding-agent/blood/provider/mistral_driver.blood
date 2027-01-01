@@ -3,7 +3,6 @@ namespace pi_provider
 priv const mistral_DEFAULT_BASE_URL: str = "https://api.mistral.ai"
 priv const mistral_ENDPOINT_PATH: str = "/v1/chat/completions"
 priv const mistral_DEFAULT_MODEL_ID: str = "mistral-small-latest"
-priv const mistral_MAX_TIMEOUT_MS: u64 = 3_600_000u64
 priv const mistral_CALL_ID_CHARACTERS: u64 = 9u64
 priv const mistral_CALL_ID_ATTEMPTS_MAX: u64 = 1_000u64
 priv const mistral_INVALID_EVENT: str = "Invalid Mistral streaming event"
@@ -71,7 +70,7 @@ pub fn mistral_stream(
         },
     }
 
-    let base_request: http.ClientRequest = mistral_build_request(config, request.session_id, endpoint, api_key, move payload, request.timeout_ms) catch {
+    let base_request: http.ClientRequest = mistral_build_request(config, request.session_id, endpoint, api_key, move payload, reply_timeout(request)) catch {
         error => {
             let _ = error
             let message: str = "Invalid Mistral request headers"
@@ -95,8 +94,6 @@ pub fn mistral_stream(
         mistral_run_attempt(
             base_request,
             new_reply(config, request, ""),
-            config.model.input_cost_per_million,
-            config.model.output_cost_per_million,
             cancel,
             on_event,
         )
@@ -113,13 +110,6 @@ priv fn mistral_endpoint(base_url: str) -> str {
     }
     let root: str = if end == 0u64 { mistral_DEFAULT_BASE_URL.clone() } else { trimmed[0u64..end].clone() }
     "${root}${mistral_ENDPOINT_PATH}"
-}
-
-priv fn mistral_effective_timeout_ms(timeout_ms: u64) -> u64 {
-    if timeout_ms == 0u64 {
-        return DEFAULT_TIMEOUT_MS
-    }
-    std.num.min<u64>(timeout_ms, mistral_MAX_TIMEOUT_MS)
 }
 
 priv struct MistralCallIds {
@@ -380,15 +370,8 @@ priv fn mistral_build_request(
     endpoint: str,
     api_key: str,
     move payload: str,
-    timeout_ms: u64,
+    timeout: http.ClientTimeout,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
-    let effective_timeout: u64 = mistral_effective_timeout_ms(timeout_ms)
-    let timeout: http.ClientTimeout = http.ClientTimeout {
-        connect_ms: effective_timeout,
-        headers_ms: effective_timeout,
-        total_ms: 0u64,
-        idle_ms: effective_timeout,
-    }
     let request: http.ClientRequest = http.ClientRequest.post(endpoint)
     let request: http.ClientRequest = request.with_timeout(timeout)
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
@@ -455,17 +438,6 @@ priv fn mistral_format_http_error(status: u16, body: str) -> str {
     "Mistral API error (${status}): ${if shown.is_empty() { "Request failed with status ${status}" } else { shown }}"
 }
 
-priv fn mistral_cost_usd(
-    input_tokens: u64,
-    output_tokens: u64,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
-) -> f64 {
-    let input_cost: f64 = input_tokens.to_f64() * input_cost_per_million
-    let output_cost: f64 = output_tokens.to_f64() * output_cost_per_million
-    (input_cost + output_cost) / 1_000_000.0
-}
-
 priv fn mistral_filled(value: std.json.Cursor, name: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
     if !(value.kind()? is .Object) {
         return Option.None
@@ -504,17 +476,14 @@ priv fn mistral_cached_tokens(usage: std.json.Cursor) -> u64 fails { std.json.Ba
 
 priv fn mistral_parse_usage(
     usage: std.json.Cursor,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
 ) -> TokenUsage fails { std.json.Bad } {
-    let input_tokens: u64 = if mistral_filled(usage, "prompt_tokens")? is .Some(value) { mistral_count(value)? } else { 0u64 }
+    let prompt_tokens: u64 = if mistral_filled(usage, "prompt_tokens")? is .Some(value) { mistral_count(value)? } else { 0u64 }
     let output_tokens: u64 = if mistral_filled(usage, "completion_tokens")? is .Some(value) { mistral_count(value)? } else { 0u64 }
+    let cache_read_tokens = std.num.min<u64>(prompt_tokens, mistral_cached_tokens(usage)?)
     TokenUsage {
-        input_tokens,
+        input_tokens: prompt_tokens - cache_read_tokens,
         output_tokens,
-        cache_read_tokens: std.num.min<u64>(input_tokens, mistral_cached_tokens(usage)?),
-        cost_usd: mistral_cost_usd(input_tokens, output_tokens, input_cost_per_million, output_cost_per_million),
-        cost_parts: cost_parts_of(input_tokens, output_tokens, 0, 0, input_cost_per_million, output_cost_per_million),
+        cache_read_tokens,
         is_total_from_provider: Option.Some(false),
     }
 }
@@ -628,8 +597,6 @@ priv fn mistral_apply_tool_call(mut state: MistralStreamState, call: std.json.Cu
 priv fn mistral_apply_event(
     mut state: MistralStreamState,
     event: std.json.Cursor,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     on_event: ProviderEvent -> bool,
 ) -> MistralDispatch fails { std.json.Bad } {
     let choices: std.json.Cursor = mistral_filled(event, "choices")? ?? return MistralDispatch.Error { message: mistral_INVALID_EVENT.clone() }
@@ -640,7 +607,7 @@ priv fn mistral_apply_event(
         state.reply.response_id = mistral_text(event, "id")?
     }
     if mistral_filled(event, "usage")? is .Some(usage) {
-        state.usage = mistral_parse_usage(usage, input_cost_per_million, output_cost_per_million)?
+        state.usage = mistral_parse_usage(usage)?
     }
     let choice: std.json.Cursor = choices.next_elem()? ?? return MistralDispatch.Continue
     mistral_apply_finish_reason(mut state, mistral_text(choice, "finish_reason")?)
@@ -667,8 +634,6 @@ priv fn mistral_apply_event(
 priv fn mistral_handle_event(
     mut state: MistralStreamState,
     data: str,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     on_event: ProviderEvent -> bool,
 ) -> MistralDispatch {
     let checked: Option<std.json.Bad> = try {
@@ -683,7 +648,7 @@ priv fn mistral_handle_event(
             JsonFault { message } => return MistralDispatch.Error { message },
         }
     }
-    mistral_apply_event(mut state, std.json.Cursor.new(data), input_cost_per_million, output_cost_per_million, on_event) catch {
+    mistral_apply_event(mut state, std.json.Cursor.new(data), on_event) catch {
         std.json.Bad { .. } => MistralDispatch.Error { message: mistral_INVALID_EVENT.clone() },
     }
 }
@@ -811,8 +776,6 @@ priv fn mistral_open_stream(
 priv fn mistral_read_sse(
     status_code: u16,
     reply: ReplyDetails,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
@@ -863,7 +826,7 @@ priv fn mistral_read_sse(
         if data.is_empty() {
             continue
         }
-        let dispatch: MistralDispatch = mistral_handle_event(mut state, data, input_cost_per_million, output_cost_per_million, on_event)
+        let dispatch: MistralDispatch = mistral_handle_event(mut state, data, on_event)
         match dispatch {
             MistralDispatch.Continue => (),
             MistralDispatch.CallbackStopped => {
@@ -894,8 +857,6 @@ priv fn mistral_read_sse(
 priv fn mistral_run_attempt(
     base_request: http.ClientRequest,
     reply: ReplyDetails,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
@@ -930,5 +891,5 @@ priv fn mistral_run_attempt(
             },
         }
     }
-    mistral_read_sse(status_code, reply, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+    mistral_read_sse(status_code, reply, mut stream, cancel, on_event)
 }

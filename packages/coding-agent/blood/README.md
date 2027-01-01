@@ -46,7 +46,7 @@ Defaults to the deterministic faux provider with no network access or credential
 | `PI_CODING_AUTO_APPROVE` | Set to `0` to be asked before `write`, `edit`, `bash`, MCP and extension tools run. Default: on, as the TypeScript pi has no such question |
 | `PI_CODING_SHOW_THINKING` | Show thinking sections (`1`/`true`/`on`, default on) |
 | `PI_CODING_SHOW_TOOL_DETAILS` | Show tool detail text (default on) |
-| `PI_CODING_TIMEOUT_MS` / `PI_PROVIDER_TIMEOUT_MS` | Request timeout override |
+| `PI_CODING_TIMEOUT_MS` / `PI_PROVIDER_TIMEOUT_MS` | Longest silence of a provider, instead of `httpIdleTimeoutMs` in `settings.json` (5 minutes). A reply may take longer in total |
 | `PI_CODING_MAX_RETRIES` / `PI_PROVIDER_MAX_RETRIES` | Overrides `retry.maxRetries`, the number of times a failed reply is asked for again |
 | `PI_TUI_WRITE_LOG` | Optional file path or directory for terminal write logging |
 
@@ -72,6 +72,9 @@ The options and commands are those of the TypeScript pi 1.11.0. `--help` lists t
 - `install`, `remove`, `update`, `list` and `config` manage packages, `auth` logins and `mcp` MCP servers.
 - `grep` and `find` are off by default, as in pi. Turn them on with `--tools +grep,+find` or `defaultTools` in `settings.json`.
 - `pi update self` never touches an installed TypeScript pi and ends with an error, as do `--tui-mode regular` and `-e` with an npm or git address.
+- `/settings` shows only what this app applies. Mermaid diagrams and the regular TUI mode are missing.
+- This app does not warm prompt caches. It shows what the TypeScript pi spent on that in a session.
+- Cache misses are counted on the open branch only, not across all branches of the session file.
 - `powershell`, `codemode` and tool search are missing. Tools of extensions that ask for a grammar are sent as normal tools.
 
 ## Commands while the agent works
@@ -100,7 +103,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 cd packages
 blood check
 blood test
-blood build coding-agent/blood/app --release -o ../coding-agent/blood/bin/pi-coding-agent
+blood build coding-agent/blood/app --release --opt s -o ../coding-agent/blood/bin/pi-coding-agent
 ```
 
 ```bash

@@ -32,7 +32,6 @@ priv const anthropic_CLAUDE_CODE_TOOLS: [str; 17] = [
 ]
 priv const anthropic_DEFAULT_MODEL_ID: str = "claude-sonnet-4-5"
 priv const anthropic_DEFAULT_MAX_TOKENS: u64 = 4096u64
-priv const anthropic_MAX_TIMEOUT_MS: u64 = 3_600_000u64
 priv const anthropic_MAX_BLOCKS: u64 = 512u64
 
 @derive(Copy, Eq)
@@ -162,7 +161,7 @@ priv fn anthropic_send(
         },
     }
 
-    let base_request: http.ClientRequest = anthropic_build_request(config, request.messages, request.session_id, plan.betas, endpoint, api_key, claude_code, move payload, request.timeout_ms) catch {
+    let base_request: http.ClientRequest = anthropic_build_request(config, request.messages, request.session_id, plan.betas, endpoint, api_key, claude_code, move payload, reply_timeout(request)) catch {
         error => {
             let _ = error
             let message: str = "Invalid Anthropic request headers"
@@ -187,8 +186,6 @@ priv fn anthropic_send(
             base_request,
             own_tool_names,
             reply,
-            config.model.input_cost_per_million,
-            config.model.output_cost_per_million,
             cancel,
             on_event,
         )
@@ -255,28 +252,8 @@ priv fn anthropic_own_tool_name(own_names: Vec<str>, name: str) -> str {
     name.clone()
 }
 
-priv fn anthropic_effective_timeout_ms(timeout_ms: u64) -> u64 {
-    if timeout_ms == 0u64 {
-        return DEFAULT_TIMEOUT_MS
-    }
-    std.num.min<u64>(timeout_ms, anthropic_MAX_TIMEOUT_MS)
-}
-
 priv fn anthropic_effective_max_tokens(config: view ProviderConfig, request: view ProviderRequest) -> u64 {
-    match request.max_output_tokens {
-        Option.Some { value } => {
-            if value > 0u64 {
-                return value
-            }
-        },
-        Option.None => (),
-    }
-    let model_limit: u64 = config.model.max_output_tokens
-    if model_limit > 0u64 {
-        model_limit
-    } else {
-        anthropic_DEFAULT_MAX_TOKENS
-    }
+    fitted_max_tokens(config, request) ?? anthropic_DEFAULT_MAX_TOKENS
 }
 
 priv fn anthropic_valid_json_object(raw: str) -> str {
@@ -559,15 +536,8 @@ priv fn anthropic_build_request(
     api_key: str,
     claude_code: bool,
     move payload: str,
-    timeout_ms: u64,
+    timeout: http.ClientTimeout,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
-    let effective_timeout: u64 = anthropic_effective_timeout_ms(timeout_ms)
-    let timeout: http.ClientTimeout = http.ClientTimeout {
-        connect_ms: effective_timeout,
-        headers_ms: effective_timeout,
-        total_ms: effective_timeout,
-        idle_ms: effective_timeout,
-    }
     let request: http.ClientRequest = http.ClientRequest.post(endpoint)
     let request: http.ClientRequest = request.with_timeout(timeout)
     let request: http.ClientRequest = request.with_max_response_bytes(MAX_RESPONSE_BYTES)
@@ -774,23 +744,13 @@ priv fn anthropic_map_stop_reason(reason: str, explanation: str) -> AnthropicSto
     }
 }
 
-priv fn anthropic_cost_usd(
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read_tokens: u64,
-    cache_write_tokens: u64,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
-) -> f64 {
-    let input_side: f64 = input_tokens.to_f64() + cache_read_tokens.to_f64() + cache_write_tokens.to_f64()
-    (input_side * input_cost_per_million + output_tokens.to_f64() * output_cost_per_million) / 1_000_000.0
+priv fn take_anthropic_diagnostics(mut reply: ReplyDetails, source: std.json.Cursor) fails { std.json.Bad } {
+    if source.opt_field("input_transformations")? is .Some(list) && list.kind()? is .Array { reply.diagnostics_json = diagnostics_text("anthropic_input_transformations", ["type", "path", "reason"], false, list)? }
 }
 
 priv fn anthropic_parse_usage(
     usage_cursor: std.json.Cursor,
     current: TokenUsage,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
 ) -> TokenUsage fails { std.json.Bad } {
     let input_tokens: u64 = current.input_tokens
     let output_tokens: u64 = current.output_tokens
@@ -818,15 +778,6 @@ priv fn anthropic_parse_usage(
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
-        cost_usd: anthropic_cost_usd(
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-            input_cost_per_million,
-            output_cost_per_million,
-        ),
-        cost_parts: cost_parts_of(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, input_cost_per_million, output_cost_per_million),
         is_total_from_provider: Option.Some(false),
         reasoning_tokens: if thinking_tokens.is_some() { thinking_tokens } else { current.reasoning_tokens },
     }
@@ -859,8 +810,6 @@ priv fn anthropic_emit_event(
 priv fn anthropic_handle_sse_data_inner(
     mut state: AnthropicStreamState,
     data: str,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     on_event: ProviderEvent -> bool,
 ) -> AnthropicDispatch fails { std.json.Bad } {
     let bytes: [u8] = data
@@ -884,6 +833,7 @@ priv fn anthropic_handle_sse_data_inner(
                 std.json.Kind.Object => {
                     state.reply.response_id = message_cursor.str_or("id", "")?
                     let answered_by: str = message_cursor.str_or("model", "")?
+                    take_anthropic_diagnostics(mut state.reply, message_cursor)?
                     if answered_by != state.reply.model {
                         state.reply.response_model = answered_by
                     }
@@ -893,8 +843,6 @@ priv fn anthropic_handle_sse_data_inner(
                                 let updated: TokenUsage = anthropic_parse_usage(
                                     usage_cursor,
                                     state.usage,
-                                    input_cost_per_million,
-                                    output_cost_per_million,
                                 )?
                                 state.usage = updated
                             },
@@ -1133,6 +1081,7 @@ priv fn anthropic_handle_sse_data_inner(
         return AnthropicDispatch.Continue
     }
     if event_type == "message_delta" {
+        take_anthropic_diagnostics(mut state.reply, cursor)?
         match cursor.opt_field("delta")? {
             Option.Some { value: delta_cursor } => match delta_cursor.kind()? {
                 std.json.Kind.Object => match delta_cursor.opt_str("stop_reason")? {
@@ -1168,8 +1117,6 @@ priv fn anthropic_handle_sse_data_inner(
                     let updated: TokenUsage = anthropic_parse_usage(
                         usage_cursor,
                         state.usage,
-                        input_cost_per_million,
-                        output_cost_per_million,
                     )?
                     state.usage = updated
                 },
@@ -1189,12 +1136,10 @@ priv fn anthropic_handle_sse_data_inner(
 priv fn anthropic_handle_sse_data(
     mut state: AnthropicStreamState,
     data: str,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     on_event: ProviderEvent -> bool,
 ) -> AnthropicDispatch {
     let result: Result<AnthropicDispatch, std.json.Bad> = try {
-        Result.Ok { value: anthropic_handle_sse_data_inner(mut state, data, input_cost_per_million, output_cost_per_million, on_event)? }
+        Result.Ok { value: anthropic_handle_sse_data_inner(mut state, data, on_event)? }
     } catch {
         error => Result.Err { error },
     }
@@ -1340,8 +1285,6 @@ priv fn anthropic_read_sse(
     status_code: u16,
     own_tool_names: Vec<str>,
     reply: ReplyDetails,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     mut stream: http.HttpStream,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
@@ -1396,8 +1339,6 @@ priv fn anthropic_read_sse(
         let dispatch: AnthropicDispatch = anthropic_handle_sse_data(
             mut state,
             data,
-            input_cost_per_million,
-            output_cost_per_million,
             on_event,
         )
         match dispatch {
@@ -1447,8 +1388,6 @@ priv fn anthropic_run_attempt(
     base_request: http.ClientRequest,
     own_tool_names: Vec<str>,
     reply: ReplyDetails,
-    input_cost_per_million: f64,
-    output_cost_per_million: f64,
     cancel: Option<std.tasks.CancelToken>,
     on_event: ProviderEvent -> bool,
 ) -> ProviderAttempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
@@ -1501,5 +1440,5 @@ priv fn anthropic_run_attempt(
             },
         }
     }
-    anthropic_read_sse(status_code, own_tool_names, reply, input_cost_per_million, output_cost_per_million, mut stream, cancel, on_event)
+    anthropic_read_sse(status_code, own_tool_names, reply, mut stream, cancel, on_event)
 }
