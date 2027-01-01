@@ -1,0 +1,381 @@
+namespace pi_provider
+
+pub const CATALOG_ADDRESS: str = "https://pi.dev"
+priv const CATALOG_QUERY: str = "types=chat%2Cimage%2Cclassifier"
+priv const CATALOG_FRESH_MS: u64 = 14_400_000
+priv const CATALOG_LIMIT_MS: u64 = 15_000
+priv const CATALOG_ATTEMPT_MS: u64 = 4_000
+priv const CATALOG_ATTEMPTS: u64 = 3
+priv const CATALOG_BYTES_MAX: u64 = 33_554_432
+priv const OPENROUTER_ADDRESS: str = "https://openrouter.ai/api/v1"
+priv const PRICE_PLACES: f64 = 1_000_000.0
+
+pub struct CatalogFailure {
+    pub provider: str
+    pub message: str
+}
+
+/// How a refresh of the model catalogs ended.
+pub struct CatalogReport {
+    pub failures: Vec<CatalogFailure> = Vec.new<CatalogFailure>()
+    pub is_timed_out: bool = false
+}
+
+priv struct CatalogTask {
+    provider: str
+    /// What the file has for the provider, as JSON. Empty when it has nothing.
+    stored: str
+    /// OpenRouter's key and address, whose list depends on the key.
+    key: str = ""
+    address: str = ""
+}
+
+priv enum CatalogOutcome {
+    Unchanged,
+    Save { provider: str, entry: str, problem: str },
+    Failed { provider: str, problem: str },
+    TimedOut,
+}
+
+priv struct CatalogReply {
+    status: u16
+    body: str = ""
+    etag: str = ""
+    modified_ms: u64 = 0
+}
+
+priv enum CatalogStop { TimedOut, Lost }
+
+/// Asks for the newest models of every provider with a login and saves them. Those checked in the last hours are left alone unless `is_forced`.
+pub fn refresh_catalogs(external: Vec<ExternalProvider>, runtime_key: RuntimeKey, address: str, is_forced: bool, cancel: std.tasks.CancelToken) -> CatalogReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let tasks = catalog_tasks(external, runtime_key, is_forced)
+    let report = CatalogReport {}
+    if tasks.is_empty() { return report }
+    let count = tasks.len()
+    let end_ms = clock_ms() + CATALOG_LIMIT_MS
+    let waiting = std.sync.Channel.new<CatalogTask>(count)
+    let ended = std.sync.Channel.new<CatalogOutcome>(count)
+    for task in move tasks { let _ = waiting.send(task).is_ok() }
+    waiting.close()
+    scope {
+        let first = fork { fetch_waiting(waiting, ended, address, end_ms, cancel) }
+        let second = fork { fetch_waiting(waiting, ended, address, end_ms, cancel) }
+        let third = fork { fetch_waiting(waiting, ended, address, end_ms, cancel) }
+        fetch_waiting(waiting, ended, address, end_ms, cancel)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+        std.tasks.Task.join_ok(move third)
+    }
+    ended.close()
+    let entries: Vec<(str, str)> = []
+    for _ in 0..count {
+        let .Ok(outcome) = ended.try_recv() else { break }
+        match outcome {
+            .Unchanged => (),
+            .TimedOut => report.is_timed_out = true,
+            .Failed { provider, problem } => report.failures.push(CatalogFailure { provider: provider.clone(), message: problem.clone() }),
+            .Save { provider, entry, problem } => {
+                entries.push((provider.clone(), entry.clone()))
+                if !problem.is_empty() { report.failures.push(CatalogFailure { provider: provider.clone(), message: problem.clone() }) }
+            },
+        }
+    }
+    std.sync.Channel.release(move waiting)
+    std.sync.Channel.release(move ended)
+    if !entries.is_empty() && save_catalogs(entries) is .Err(problem) {
+        for (provider, _) in entries { report.failures.push(CatalogFailure { provider: provider.clone(), message: problem.clone() }) }
+    }
+    report
+}
+
+priv fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.num.max<i64>(std.sys.Clock.wall().ns, 0) / 1_000_000).to_u64() }
+
+priv fn catalog_tasks(external: Vec<ExternalProvider>, runtime_key: RuntimeKey, is_forced: bool) -> Vec<CatalogTask> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let record: AuthRecord = load_auth().ok() ?? AuthRecord.new()
+    runtime_key.add_to(mut record)
+    let config = load_models_config()
+    let path = models_store_path()
+    let saved: str = match read_settled_json(path, "$path.lock", MODELS_STORE_BYTES_MAX) {
+        Result.Ok(found) => auth_strip_bom(found ?? ""),
+        Result.Err(_) => "",
+    }
+    let tasks: Vec<CatalogTask> = []
+    for profile in provider_profiles() {
+        let id = profile.id.clone()
+        if id == RADIUS_PROVIDER_ID || external_index(external, id).is_some() || !provider_is_configured(id, record, config) { continue }
+        let stored = stored_entry(saved, id)
+        if id != OPENROUTER_PROVIDER_ID {
+            if is_forced || !is_fresh(stored, wall_ms()) { tasks.push(CatalogTask { provider: id, stored }) }
+            continue
+        }
+        let key: str = if runtime_key.serves(id) { resolve_provider_auth_with_record(id, profile.api_default, record).map({ move auth => auth.api_key }) ?? "" } else { (resolve_provider_secret(id).ok() ?? Option.None) ?? "" }
+        let models = models_compose(config, id).models
+        let address: str = if models.is_empty() || models[0].spec.base_url.is_empty() { OPENROUTER_ADDRESS } else { models[0].spec.base_url.clone() }
+        if !key.is_empty() { tasks.push(CatalogTask { provider: id, stored, key, address }) }
+    }
+    tasks
+}
+
+priv fn stored_entry(saved: str, provider: str) -> str {
+    if saved.trim_view().is_empty() { return "" }
+    try {
+        let .Some(entry) = std.json.Cursor.new(saved).get_field(provider)? else { return "" }
+        if entry.kind()? is .Object { std.text.from_utf8_lossy(entry.raw()?) } else { "" }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+/// Whether pi.dev was asked in the last hours. An entry without a date of its models is asked for again.
+priv fn is_fresh(stored: str, now_ms: u64) -> bool {
+    if stored.is_empty() { return false }
+    try {
+        let entry = std.json.Cursor.new(stored)
+        let checked_ms = stored_number(entry, "checkedAt")?
+        entry.get_field("checkedAt")?.is_some() && entry.get_field("lastModified")?.is_some() && now_ms < checked_ms + CATALOG_FRESH_MS
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn fetch_waiting(waiting: view std.sync.Channel<CatalogTask>, ended: view std.sync.Channel<CatalogOutcome>, address: str, end_ms: u64, cancel: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    while true {
+        let .Ok(task) = waiting.try_recv() else { return }
+        let _ = ended.send(fetch_catalog(task, address, end_ms, cancel)).is_ok()
+    }
+}
+
+priv fn fetch_catalog(task: view CatalogTask, address: str, end_ms: u64, cancel: std.tasks.CancelToken) -> CatalogOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let provider = task.provider.clone()
+    let url = "$address/api/models/providers/$provider?$CATALOG_QUERY"
+    let is_personal = !task.key.is_empty()
+    let headers: Vec<(str, str)> = [(USER_AGENT_HEADER, pi_user_agent(CATALOG_ADDRESS))]
+    if !is_personal && validator_of(task.stored) is .Some(etag) { headers.push(("If-None-Match", etag.clone())) }
+    let reply = match ask_catalog(url, headers, CATALOG_ATTEMPT_MS, CATALOG_ATTEMPTS, end_ms, cancel) {
+        Result.Ok(found) => found.clone(),
+        Result.Err(.TimedOut) => return CatalogOutcome.TimedOut,
+        Result.Err(.Lost) => return CatalogOutcome.Failed { provider, problem: "fetch failed" },
+    }
+    let failed = "Model catalog request failed for $provider: ${reply.status}"
+    let is_ok = reply.status >= 200 && reply.status < 300
+    try {
+        if is_personal {
+            if !is_ok { return if reply.status == 404 || reply.status == 501 { CatalogOutcome.Unchanged } else { CatalogOutcome.Failed { provider, problem: failed } } }
+            return personal_catalog(task, catalog_models_json(provider, reply.body)?, end_ms, cancel)?
+        }
+        let kept: str = if task.stored.is_empty() { "{\"models\":[]}" } else { task.stored.clone() }
+        let checked = "{\"checkedAt\":${wall_ms()}}"
+        if reply.status == 304 && !task.stored.is_empty() { return CatalogOutcome.Save { provider, entry: merged_json_fields(kept, checked)?, problem: "" } }
+        if reply.status == 404 || reply.status == 501 {
+            return CatalogOutcome.Save { provider, entry: merged_json_fields(without_field(kept, "etag")?, "{\"checkedAt\":${wall_ms()},\"lastModified\":0}")?, problem: "" }
+        }
+        if !is_ok { return CatalogOutcome.Save { provider, entry: merged_json_fields(kept, checked)?, problem: failed } }
+        let etag = if reply.etag.is_empty() { "" } else { ",\"etag\":${std.json.encode<str>(reply.etag)}" }
+        CatalogOutcome.Save { provider, entry: "{\"models\":${catalog_models_json(provider, reply.body)?},\"lastModified\":${reply.modified_ms}$etag,\"checkedAt\":${wall_ms()}}", problem: "" }
+    } catch { std.json.Bad { .. } => CatalogOutcome.Failed { provider: provider.clone(), problem: "Invalid model catalog for provider \"$provider\"" } }
+}
+
+/// What proves to pi.dev that the saved models are still known. Only when there are some, so that "not changed" never leaves an empty list.
+priv fn validator_of(stored: str) -> Option<str> {
+    if stored.is_empty() { return Option.None }
+    try {
+        let entry = std.json.Cursor.new(stored)
+        let models = entry.field("models")?
+        if models.next_elem()?.is_none() { return Option<str>.None }
+        entry.opt_str("etag")?
+    } catch { std.json.Bad { .. } => Option<str>.None }
+}
+
+priv fn without_field(object: str, name: str) -> str fails { std.json.Bad } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    let fields = std.json.Cursor.new(object)
+    while fields.next_field()? is .Some(field) {
+        if field.key_str()? != name { out.field_raw(field.key_str()?, std.text.from_utf8_lossy(field.value.raw()?))? }
+    }
+    out.end_object()
+    out.finish()
+}
+
+priv fn is_known_type(name: str) -> bool { name == CHAT_MODEL_TYPE || name == "image" || name == "classifier" }
+
+/// The models of a reply of pi.dev that this app knows the kind of, as a JSON list. The reply is a list, an object with a list, or an object of models.
+priv fn catalog_models_json(provider: str, body: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let source = root
+    let is_list = root.kind()? is .Array
+    if !is_list && root.get_field("models")? is .Some(models) && models.kind()? is .Array {
+        source = models
+        is_list = true
+    }
+    let named = "{\"provider\":${std.json.encode<str>(provider)}}"
+    let found: Vec<str> = []
+    while true {
+        let next: Option<std.json.Cursor> = if is_list { source.next_elem()? } else if source.next_field()? is .Some(field) { Option.Some(field.value) } else { Option.None }
+        let .Some(model) = next else { break }
+        if !(model.kind()? is .Object) || model.get_field("id")?.is_none() { continue }
+        let kind = model.get_field("type")?
+        if kind is .Some(given) && !(given.kind()? is .Str && is_known_type(given.as_str()?)) { continue }
+        found.push(merged_json_fields(std.text.from_utf8_lossy(model.raw()?), named)?)
+    }
+    "[${std.text.join(found, ",")}]"
+}
+
+/// Keeps the chat models that the user's key may use, with the limits and prices of the key.
+priv fn personal_catalog(task: view CatalogTask, models: str, end_ms: u64, cancel: std.tasks.CancelToken) -> CatalogOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } fails { std.json.Bad } {
+    let provider = task.provider.clone()
+    let end = task.address.len()
+    while end > 0 && task.address.byte(end - 1) == '/' { end -= 1 }
+    let url = "${task.address[0..end]}/models/user"
+    let reply = match ask_catalog(url, [("Authorization", "Bearer ${task.key}")], CATALOG_LIMIT_MS, 1, end_ms, cancel) {
+        Result.Ok(found) => found.clone(),
+        Result.Err(.TimedOut) => return CatalogOutcome.TimedOut,
+        Result.Err(.Lost) => return CatalogOutcome.Failed { provider, problem: "fetch failed" },
+    }
+    let kept = models.clone()
+    if !(reply.status == 401 || reply.status == 403 || reply.status == 404) {
+        if reply.status < 200 || reply.status >= 300 { return CatalogOutcome.Failed { provider, problem: "OpenRouter model list request failed: ${reply.status}" } }
+        kept = allowed_models(models, reply.body) catch { std.json.Bad { .. } => return CatalogOutcome.Failed { provider, problem: "Invalid OpenRouter model list response" } }
+    }
+    CatalogOutcome.Save { provider, entry: "{\"models\":$kept,\"checkedAt\":${wall_ms()}}", problem: "" }
+}
+
+priv fn allowed_models(models: str, body: str) -> str fails { std.json.Bad } {
+    let allowed = Map.new<str, str>()
+    let entries = std.json.Cursor.new(body).field("data")?
+    while entries.next_elem()? is .Some(entry) {
+        if entry.kind()? is .Object && entry.get_field("id")? is .Some(id) && id.kind()? is .Str { allowed.insert(id.as_str()?, std.text.from_utf8_lossy(entry.raw()?)) }
+    }
+    let kept: Vec<str> = []
+    let list = std.json.Cursor.new(models)
+    while list.next_elem()? is .Some(model) {
+        let text = std.text.from_utf8_lossy(model.raw()?)
+        if model.str_or("type", CHAT_MODEL_TYPE)? != CHAT_MODEL_TYPE {
+            kept.push(text)
+        } else if allowed.lookup(model.str_or("id", "")?) is .Some(entry) {
+            kept.push(merged_json_fields(text, key_limits(std.json.Cursor.new(entry))?)?)
+        }
+    }
+    "[${std.text.join(kept, ",")}]"
+}
+
+/// The limits and prices of OpenRouter's entry in the form of a model. What it leaves out stays as it is.
+priv fn key_limits(entry: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    let top: std.json.Cursor = match entry.get_field("top_provider")? {
+        Option.Some(found) => if found.kind()? is .Object { found } else { std.json.Cursor.new("{}") },
+        Option.None => std.json.Cursor.new("{}"),
+    }
+    let top_window = stored_number(top, "context_length")?
+    let window = if top_window > 0 { top_window } else { stored_number(entry, "context_length")? }
+    if window > 0 { out.field_u64("contextWindow", window) }
+    let limit = stored_number(top, "max_completion_tokens")?
+    if limit > 0 { out.field_u64("maxTokens", limit) }
+    if entry.get_field("pricing")? is .Some(pricing) && pricing.kind()? is .Object {
+        let base = CostParts { input: price_of(pricing, "prompt", 0.0)?, output: price_of(pricing, "completion", 0.0)?, cache_read: price_of(pricing, "input_cache_read", 0.0)?, cache_write: price_of(pricing, "input_cache_write", 0.0)? }
+        out.key("cost")
+        out.begin_object()
+        write_prices(mut out, base)
+        let tiers: Vec<(u64, CostParts)> = []
+        if pricing.get_field("overrides")? is .Some(overrides) && overrides.kind()? is .Array {
+            let list = overrides
+            while list.next_elem()? is .Some(tier) {
+                if !(tier.kind()? is .Object) || tier.get_field("min_prompt_tokens")?.is_none() || tier.get_field("utc_start")?.is_some() || tier.get_field("utc_end")?.is_some() || tier.get_field("utc_days")?.is_some() { continue }
+                tiers.push((stored_number(tier, "min_prompt_tokens")?, CostParts { input: price_of(tier, "prompt", base.input)?, output: price_of(tier, "completion", base.output)?, cache_read: price_of(tier, "input_cache_read", base.cache_read)?, cache_write: price_of(tier, "input_cache_write", base.cache_write)? }))
+            }
+        }
+        if !tiers.is_empty() {
+            out.key("tiers")
+            out.begin_array()
+            for (above, prices) in tiers {
+                out.begin_object()
+                out.field_u64("inputTokensAbove", above)
+                write_prices(mut out, prices)
+                out.end_object()
+            }
+            out.end_array()
+        }
+        out.end_object()
+    }
+    out.end_object()
+    out.finish()
+}
+
+priv fn write_prices(mut out: std.json.Writer, prices: CostParts) {
+    for (name, value) in [("input", prices.input), ("output", prices.output), ("cacheRead", prices.cache_read), ("cacheWrite", prices.cache_write)] {
+        if value == 0.0 { out.field_u64(name, 0) } else { out.field_f64(name, value) }
+    }
+}
+
+/// A price per token as the price of a million. OpenRouter gives -1 where the price is not known.
+priv fn price_of(source: std.json.Cursor, name: str, fallback: f64) -> f64 fails { std.json.Bad } {
+    let .Some(value) = source.get_field(name)? else { return fallback }
+    if !(value.kind()? is .Str) { return fallback }
+    let text = value.as_str()?.trim()
+    let price = std.num.parse_f64(text) catch { std.Malformed { .. } => return fallback }
+    if !price.is_finite() || price < 0.0 { return fallback }
+    (price * COST_UNIT_TOKENS * PRICE_PLACES + 0.5).to_u64().to_f64() / PRICE_PLACES
+}
+
+priv fn is_passing_status(status: u16) -> bool {
+    match status {
+        408 | 425 | 429 | 500 | 502 | 503 | 504 => true,
+        _ => false,
+    }
+}
+
+priv fn ask_catalog(url: str, headers: Vec<(str, str)>, attempt_ms: u64, attempts: u64, end_ms: u64, cancel: std.tasks.CancelToken) -> Result<CatalogReply, CatalogStop> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let last: Option<CatalogReply> = Option.None
+    for _ in 0..attempts {
+        let now_ms = clock_ms()
+        if cancel.is_cancelled() || now_ms >= end_ms { return Result.Err(.TimedOut) }
+        let limit_ms = std.num.min<u64>(attempt_ms, end_ms - now_ms)
+        last = try { Option.Some(ask_once(url, headers, limit_ms, cancel)?) } catch {
+            _ => Option<CatalogReply>.None,
+        }
+        if last is .Some(reply) && !is_passing_status(reply.status) { return Result.Ok(reply.clone()) }
+    }
+    if last is .Some(reply) { return Result.Ok(reply.clone()) }
+    Result.Err(if clock_ms() >= end_ms { CatalogStop.TimedOut } else { CatalogStop.Lost })
+}
+
+priv fn ask_once(url: str, headers: Vec<(str, str)>, limit_ms: u64, cancel: std.tasks.CancelToken) -> CatalogReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } fails { http.ClientError, http.InvalidHeader } {
+    let request = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: limit_ms, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
+        .with_max_response_bytes(CATALOG_BYTES_MAX)
+        .with_header("Accept", "application/json")?
+    for (name, value) in headers { request = request.with_header(name, value)? }
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: Option.Some(CATALOG_BYTES_MAX) }
+    let stream = http.HttpStream.open_with_cancel(request, config, cancel)?
+    defer http.HttpStream.close(move stream)
+    let reply = CatalogReply { status: stream.status(), etag: stream.header("etag") ?? "", modified_ms: http_date_ms(stream.header("last-modified") ?? "") ?? 0 }
+    reply.body = stream.read_all_text_with_cancel(cancel)?
+    reply
+}
+
+/// Adds the entries to the file, which the TypeScript pi may use at the same time. What it has for other providers stays.
+priv fn save_catalogs(entries: Vec<(str, str)>) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = models_store_path()
+    let lock = match move FileLock.acquire("$path.lock", AUTH_LOCK_STALE_MS, AUTH_LOCK_ATTEMPTS) {
+        Result.Ok(held) => move held,
+        Result.Err(_) => return Result.Err("$MODELS_STORE_NAME is in use"),
+    }
+    let result = write_catalogs(path, lock, entries)
+    FileLock.release(move lock)
+    result
+}
+
+priv fn write_catalogs(path: str, lock: view FileLock, entries: Vec<(str, str)>) -> Result<(), str> needs { std.sys.Fs } {
+    let .Ok(read) = read_locked_json(path, lock, MODELS_STORE_BYTES_MAX) else { return Result.Err("$MODELS_STORE_NAME cannot be read") }
+    let current = auth_strip_bom(read ?? "").trim()
+    try {
+        let added = std.json.Writer.new()
+        added.begin_object()
+        for (provider, entry) in entries { added.field_raw(provider, entry)? }
+        added.end_object()
+        write_in_place(path, std.json.format_pretty(merged_json_fields(current, added.finish())?)?, AUTH_FILE_MODE)?
+        Result.Ok(())
+    } catch {
+        std.json.Bad { .. } => Result.Err("$MODELS_STORE_NAME is not valid JSON"),
+        std.sys.IoError { kind, .. } => Result.Err("$MODELS_STORE_NAME cannot be written: ${kind.message()}"),
+    }
+}

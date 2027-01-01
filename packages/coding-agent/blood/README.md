@@ -75,6 +75,7 @@ The options and commands are those of the TypeScript pi 1.11.0. `--help` lists t
 - `/settings` shows only what this app applies. Mermaid diagrams and the regular TUI mode are missing.
 - This app does not warm prompt caches. It shows what the TypeScript pi spent on that in a session.
 - Cache misses are counted on the open branch only, not across all branches of the session file.
+- Newer model lists come from `pi.dev`, as in the TypeScript pi: at the start, in `/model` and `/scoped-models`, after `/login`, and with `pi update --models`. They are kept in the shared `models-store.json`. Radius' own list is not fetched. `PI_OFFLINE=1` turns this off.
 - `powershell`, `codemode` and tool search are missing. Tools of extensions that ask for a grammar are sent as normal tools.
 
 ## Commands while the agent works

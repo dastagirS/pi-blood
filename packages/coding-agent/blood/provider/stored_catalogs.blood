@@ -1,0 +1,117 @@
+namespace pi_provider
+
+priv const MODELS_STORE_NAME: str = "models-store.json"
+priv const MODELS_STORE_BYTES_MAX: u64 = 67_108_864
+priv const OPENROUTER_PROVIDER_ID: str = "openrouter"
+priv const RADIUS_PROVIDER_ID: str = "radius"
+priv const CHAT_MODEL_TYPE: str = "chat"
+
+/// The newer models of a provider, as pi.dev sent them to this app or to the TypeScript pi.
+priv struct StoredCatalog {
+    provider: str
+    /// The JSON list of the models. It is read only for the provider that is asked for.
+    models: str
+}
+
+/// The file that the TypeScript pi also keeps its model lists in.
+priv fn models_store_path() -> str needs { std.sys.Env } { std.path.join(auth_dir(), MODELS_STORE_NAME) }
+
+/// Reads the saved catalogs that are newer than the built-in one. OpenRouter's holds what the user's key may use, so its age does not matter.
+priv fn load_stored_catalogs() -> Vec<StoredCatalog> needs { std.sys.Env, std.sys.Fs } {
+    let path = models_store_path()
+    let .Ok(.Some(text)) = read_settled_json(path, "$path.lock", MODELS_STORE_BYTES_MAX) else { return [] }
+    try {
+        let catalogs: Vec<StoredCatalog> = []
+        let fields = std.json.Cursor.new(auth_strip_bom(text))
+        while fields.next_field()? is .Some(field) {
+            let provider = field.key_str()?
+            if provider == RADIUS_PROVIDER_ID || !(field.value.kind()? is .Object) { continue }
+            let is_newer = stored_number(field.value, "lastModified")? > CATALOG_GENERATED_AT_MS
+            if !is_newer && provider != OPENROUTER_PROVIDER_ID { continue }
+            let .Some(models) = field.value.get_field("models")? else { continue }
+            if !(models.kind()? is .Array) { continue }
+            catalogs.push(StoredCatalog { provider, models: std.text.from_utf8_lossy(models.raw()?) })
+        }
+        catalogs
+    } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn stored_number(entry: std.json.Cursor, name: str) -> u64 fails { std.json.Bad } {
+    let .Some(value) = entry.get_field(name)? else { return 0 }
+    if value.kind()? is .Number { value.as_f64()?.to_u64() } else { 0 }
+}
+
+priv fn stored_index(config: view ModelsConfig, provider: str) -> Option<u64> {
+    for index in 0..config.stored.len() {
+        if config.stored[index].provider == provider { return Option.Some(index) }
+    }
+    Option.None
+}
+
+priv fn is_stored_chat_model(tree: view JsonTree, entry: u64, provider: str) -> bool {
+    (json_member_text(tree, entry, "type") ?? CHAT_MODEL_TYPE) == CHAT_MODEL_TYPE
+        && (json_member_text(tree, entry, "provider") ?? provider) == provider
+        && !(json_member_text(tree, entry, "id") ?? "").is_empty()
+}
+
+/// The built-in models of a provider with the saved ones over them.
+priv fn listed_models(config: view ModelsConfig, provider: str) -> Vec<ComposedModel> {
+    let models = catalog_composed_models(provider)
+    let .Some(index) = stored_index(config, provider) else { return models }
+    let tree = parse_json_tree(config.stored[index].models.clone()) catch { JsonFault { .. } => return models }
+    let places = Map.new<str, u64>()
+    if provider == OPENROUTER_PROVIDER_ID && !tree.nodes[0].children.is_empty() { models.clear() }
+    for place in 0..models.len() { places.insert(models[place].spec.id.clone(), place) }
+    for entry in tree.nodes[0].children {
+        if !is_stored_chat_model(tree, entry, provider) { continue }
+        let id = json_member_text(tree, entry, "id") ?? ""
+        let api = json_member_text(tree, entry, "api") ?? ""
+        let spec = ModelSpec {
+            id: id.clone(),
+            name: id.clone(),
+            provider: provider.clone(),
+            api: config_api_from_name(api),
+            base_url: json_member_text(tree, entry, "baseUrl") ?? "",
+            context_window: CONFIG_CONTEXT_WINDOW,
+            max_output_tokens: CONFIG_MAX_TOKENS,
+            supports_reasoning: false,
+            price_tiers_json: NO_PRICE_TIERS,
+        }
+        apply_model_fields(tree, entry, mut spec)
+        let model = ComposedModel { spec, api_name: api }
+        match places.lookup(id) {
+            Option.Some(place) => models[place] = model,
+            Option.None => {
+                places.insert(id, models.len())
+                models.push(model)
+            },
+        }
+    }
+    models
+}
+
+/// The traits that a saved catalog gives a model. `None` when none lists it.
+priv fn stored_traits(config: view ModelsConfig, provider: str, id: str) -> Option<ModelTraits> {
+    let index = stored_index(config, provider)?
+    let entry = stored_model(config.stored[index].models, id)?
+    let traits = ModelTraits {}
+    try {
+        merge_model_traits(mut traits, std.json.Cursor.new(entry))?
+        let tree = parse_json_tree(entry) catch { JsonFault { .. } => return Option.Some(traits) }
+        if !is_stored_chat_model(tree, 0, provider) { return Option<ModelTraits>.None }
+        merge_entry_traits(mut traits, tree, 0)?
+    } catch { std.json.Bad { .. } => return Option.Some(ModelTraits {}) }
+    Option.Some(traits)
+}
+
+/// The JSON of the last model with this id, which wins as in the list.
+priv fn stored_model(models: str, id: str) -> Option<str> {
+    try {
+        let found: Option<str> = Option.None
+        let list = std.json.Cursor.new(models)
+        while list.next_elem()? is .Some(model) {
+            if model.kind()? is .Object && model.str_or("id", "")? == id && model.str_or("type", CHAT_MODEL_TYPE)? == CHAT_MODEL_TYPE { found = Option.Some(std.text.from_utf8_lossy(model.raw()?)) }
+        }
+        found
+    } catch { std.json.Bad { .. } => Option<str>.None }
+}

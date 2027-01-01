@@ -30,7 +30,6 @@ pub struct ModelsFeature {
     pub checked_error: Option<str> = Option.None,
     /// Whether `available` was read during this start, so that the footer need not read it again.
     pub is_just_read: bool = false,
-    priv opened_at_ms: Option<u64> = Option.None,
 }
 
 pub fn models_commands() -> Vec<pi_coding_ui.UiCommand> {
@@ -66,7 +65,7 @@ pub fn CodingApp.start_models(mut app: CodingApp, now_ms: u64) needs { std.sys.S
 
 pub fn CodingApp.poll_models(mut app: CodingApp, now_ms: u64) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
     app.keep_thinking_level()
-    app.reload_open_model_list(now_ms)
+    app.poll_catalogs(now_ms)
 }
 
 pub fn CodingApp.stop_models(mut app: CodingApp) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
@@ -199,31 +198,33 @@ pub fn CodingApp.cycle_model(mut app: CodingApp, forward: bool, now_ms: u64) nee
     app.ui.show_status("Switched to ${name}${shown}")
 }
 
-/// Switch to a model by its exact name, or open the model picker with the text as its search.
+/// Switch to a model by its exact name, or open the model picker with the text as its search. An unknown name is looked up again after a refresh.
 pub fn CodingApp.run_model_command(mut app: CodingApp, argument: str, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let text: str = argument.trim()
-    if !text.is_empty() {
-        let candidates: Vec<pi_provider.ModelSpec> = []
-        if app.models_feature.scoped.is_empty() {
-            candidates = pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key)
-            app.models_feature.available = candidates.clone()
-        }
-        for item in app.models_feature.scoped {
-            candidates.push(item.model.clone())
-        }
-        let found: Option<pi_provider.ModelSpec> = match pi_provider.find_exact_model(text, candidates) {
-            Option.Some(index) => Option.Some(candidates[index].clone()),
-            Option.None => blood_only_model(text),
-        }
-        if found is .Some(model) {
-            app.switch_model(model, Option.None, now_ms)
-            app.ui.show_status("Model: ${model.id}")
-            return
-        }
+    if text.is_empty() || !app.models_feature.scoped.is_empty() {
+        if text.is_empty() || !app.switch_to_named(text, now_ms) { app.open_model_list(text) }
+        return
     }
-    app.models_feature.opened_at_ms = Option.Some(now_ms)
+    app.models_feature.available = pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key)
+    if !app.switch_to_named(text, now_ms) { app.look_up_later(text) }
+}
+
+priv fn CodingApp.switch_to_named(mut app: CodingApp, name: str, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let candidates = if app.models_feature.scoped.is_empty() { app.models_feature.available.clone() } else { [item.model.clone() for item in app.models_feature.scoped] }
+    let found: Option<pi_provider.ModelSpec> = match pi_provider.find_exact_model(name, candidates) {
+        Option.Some(index) => Option.Some(candidates[index].clone()),
+        Option.None => blood_only_model(name),
+    }
+    let .Some(model) = found else { return false }
+    app.switch_model(model, Option.None, now_ms)
+    app.ui.show_status("Model: ${model.id}")
+    true
+}
+
+priv fn CodingApp.open_model_list(mut app: CodingApp, search: str) needs { std.sys.Env } {
+    app.start_catalog_refresh()
     app.models_feature.shows_scope = !app.models_feature.scoped.is_empty()
-    app.ui.show_picker(app.model_picker(Option.Some(text)))
+    app.ui.show_picker(app.model_picker(Option.Some(search.clone())))
 }
 
 /// Read models.json again and show what is wrong with it.
@@ -486,47 +487,58 @@ priv fn CodingApp.model_picker(app: view CodingApp, move search: Option<str>) ->
         app.default_hint(SAVE_MODELS_ACTION),
         pi_coding_ui.UiPart.Border(.Border),
     ])
+    let (status, status_tone, refresh_problem) = app.catalog_status()
+    let problem = if refresh_problem.is_empty() { app.models_feature.config_error.clone() } else { refresh_problem }
     pi_coding_ui.UiPicker {
         id: SELECT_REQUEST.clone(),
         parts,
         rows: .Marked,
         empty_text: "No matching models",
         options,
-        problem: app.models_feature.config_error.clone(),
+        status: if problem.is_empty() || app.catalog_feature.is_running { status } else { "" },
+        status_tone,
+        problem,
         selected: if opens { current } else { "" },
         search,
         actions: [SAVE_MODELS_ACTION.clone(), SWITCH_SCOPE_ACTION.clone()],
     }
 }
 
-priv fn CodingApp.reload_open_model_list(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let .Some(opened_at_ms) = app.models_feature.opened_at_ms else { return }
-    if now_ms <= opened_at_ms {
-        return
-    }
-    app.models_feature.opened_at_ms = Option.None
-    let shows_scopes = app.ui.overlay_request_id == SCOPED_REQUEST
-    if !(app.ui.overlay_kind is .Picker) || (!shows_scopes && app.ui.overlay_request_id != SELECT_REQUEST) {
-        return
-    }
+/// Shows the models as they are after a refresh in the footer and in an open list, and looks up the name that waits for them.
+pub fn CodingApp.finish_catalog_refresh(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    app.read_models_again()
+    let .Some(name) = app.take_wanted_model() else { return }
+    if app.switch_to_named(name, now_ms) || !(app.ui.overlay_kind is .None) { return }
+    app.open_model_list(name)
+    app.ui.guard_panel()
+}
+
+priv fn CodingApp.read_models_again(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let available = pi_provider.available_models(app.config.provider.external, app.config.provider.runtime_key)
-    let config_error = pi_provider.models_config_error()
-    if available == app.models_feature.available && config_error == app.models_feature.config_error {
-        return
-    }
+    app.models_feature.config_error = pi_provider.models_config_error()
     app.models_feature.available = available.clone()
-    app.models_feature.config_error = config_error
-    if !shows_scopes {
+    if app.models_feature.scoped.is_empty() && app.ui.overlay_request_id != SCOPED_REQUEST { return app.update_model_list() }
+    for item in mut app.models_feature.scoped {
+        for model in available {
+            if model_key(model) == model_key(item.model) { item.model = model.clone() }
+        }
+    }
+    app.update_model_list()
+}
+
+priv fn CodingApp.update_model_list(mut app: CodingApp) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !(app.ui.overlay_kind is .Picker) { return }
+    if app.ui.overlay_request_id == SELECT_REQUEST {
         let _ = app.ui.update_picker(app.model_picker(Option.None))
         return
     }
+    if app.ui.overlay_request_id != SCOPED_REQUEST { return }
     if !app.models_feature.unsaved && app.models_feature.scoped.is_empty() {
-        app.models_feature.enabled = configured_model_keys(app.enabled_model_patterns(), available)
+        app.models_feature.enabled = configured_model_keys(app.enabled_model_patterns(), app.models_feature.available)
     }
-    app.models_feature.scoped = scope_from_keys(app.models_feature.enabled, available)
+    app.models_feature.scoped = scope_from_keys(app.models_feature.enabled, app.models_feature.available)
     let _ = app.ui.update_picker(app.scope_picker("", Option.None))
 }
-
 priv fn CodingApp.show_scoped_models(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     app.models_feature.enabled = if app.models_feature.scoped.is_empty() {
         configured_model_keys(app.enabled_model_patterns(), app.models_feature.available)
@@ -537,7 +549,7 @@ priv fn CodingApp.show_scoped_models(mut app: CodingApp, now_ms: u64) needs { st
         }
         Option.Some(keys)
     }
-    app.models_feature.opened_at_ms = Option.Some(now_ms)
+    app.start_catalog_refresh()
     app.models_feature.unsaved = false
     app.ui.show_picker(app.scope_picker("", Option.Some("")))
 }
@@ -596,6 +608,7 @@ priv fn CodingApp.scope_picker(app: view CodingApp, selected: str, move search: 
     if feature.unsaved {
         footer.push(pi_coding_ui.UiSpan.of("(unsaved)", .Warning))
     }
+    let (status, status_tone) = app.scope_catalog_status()
     pi_coding_ui.UiPicker {
         id: SCOPED_REQUEST.clone(),
         parts: [
@@ -608,6 +621,7 @@ priv fn CodingApp.scope_picker(app: view CodingApp, selected: str, move search: 
             pi_coding_ui.UiPart.Blank,
             pi_coding_ui.UiPart.Body,
             pi_coding_ui.UiPart.Blank,
+            pi_coding_ui.UiPart.text("  $status", status_tone, 0),
             pi_coding_ui.UiPart.Line { spans: footer, padding: 0 },
             pi_coding_ui.UiPart.Border(.Border),
         ],

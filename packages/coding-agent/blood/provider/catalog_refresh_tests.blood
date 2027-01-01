@@ -1,0 +1,112 @@
+namespace pi_provider
+
+priv const CATALOG_TEST_DATE: str = "Fri, 01 Jan 2027 10:00:00 GMT"
+priv const CATALOG_TEST_MODEL: str = r#"{"id":"claude-new-9","name":"Claude New 9","api":"anthropic-messages","provider":"other","baseUrl":"https://api.anthropic.com","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":4,"cacheRead":1,"cacheWrite":3,"tiers":[{"inputTokensAbove":10,"input":5,"output":6,"cacheRead":7,"cacheWrite":8}]},"contextWindow":123456,"maxTokens":4321,"type":"chat","thinkingLevelMap":{"off":null,"max":"max"},"compat":{"supportsStrictTools":true}}"#
+
+priv fn catalog_reply(status: str, body: str, headers: str = "") -> str {
+    "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\n${headers}Connection: close\r\n\r\n$body"
+}
+
+/// Answers one connection after the other and returns what was asked.
+priv fn catalog_serve(listener: std.os.Fd, replies: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Poll } {
+    [catalog_answer(listener, reply) for reply in replies]
+}
+
+priv fn catalog_answer(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net, std.sys.Poll } {
+    if !image_test_wait(listener) { return "" }
+    let received = std.bytes.Bytes.new()
+    try {
+        let peer: std.os.Fd = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move peer) ?? () }
+        for _ in 0u64..IMAGE_TEST_READS_MAX {
+            if std.text.from_utf8_lossy(received.view_of()).ends_with("\r\n\r\n") || !image_test_wait(peer) || std.sys.Net.recv_upto(peer, mut received, IMAGE_TEST_READ_BYTES)? == 0u64 { break }
+        }
+        std.sys.Net.send(peer, reply)?
+        std.text.from_utf8_lossy(received.view_of())
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Refreshes with a server that gives these replies. Returns the report and the requests.
+priv fn catalog_refreshed(replies: Vec<str>, is_forced: bool) -> (CatalogReport, Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let address = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let stop = std.tasks.CancelSource.new()
+    let report = CatalogReport {}
+    let asked: Vec<str> = []
+    scope {
+        let server = fork { catalog_serve(listener, replies) }
+        report = refresh_catalogs([], RuntimeKey {}, address, is_forced, stop.token())
+        asked = std.tasks.Task.join_ok(move server)
+    }
+    std.tasks.CancelSource.close(move stop)
+    (report, asked)
+}
+
+priv fn catalog_saved() -> str needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.read_text(models_store_path()) ?? "" }
+
+test "newer models are fetched once, saved as pi saves them and used" {
+    provide { LoginWireHost } {
+        assert login_wire_store(Credential.api_key("anthropic", "a-SECRET-key"))
+        std.sys.write_text(models_store_path(), "{\"kept\":{\"models\":[{\"id\":\"x\"}],\"extra\":1.50}}")?
+        let body = "{\"models\":[$CATALOG_TEST_MODEL,{\"id\":\"drawn\",\"type\":\"image\"},{\"id\":\"later\",\"type\":\"video\"},5,{\"name\":\"no id\"}]}"
+        let (first, asked) = catalog_refreshed([catalog_reply("200 OK", body, "Last-Modified: $CATALOG_TEST_DATE\r\nETag: \"v1\"\r\n")], false)?
+        assert first.failures.is_empty() && !first.is_timed_out
+        assert asked[0].starts_with("GET /api/models/providers/anthropic?types=chat%2Cimage%2Cclassifier HTTP/1.1\r\n") && asked[0].contains("pi-coding-agent\r\n") && !asked[0].contains("SECRET") && !asked[0].contains("If-None-Match")
+        let saved = catalog_saved()
+        assert saved.contains("\"extra\": 1.50") && saved.contains("\"etag\": \"\\\"v1\\\"\"") && saved.contains("\"drawn\"") && !saved.contains("later") && !saved.contains("no id") && !saved.contains("\"other\"")
+        let .Some(model) = configured_model("anthropic", "claude-new-9") else { assert false }
+        assert model.context_window == 123_456 && model.max_output_tokens == 4_321 && model.supports_images && model.supports_reasoning && prices_for(model, 11).input == 5.0
+        let models = available_models()
+        assert models.any({ found => found.id == "claude-new-9" }) && models.any({ found => found.id == "claude-haiku-4-5" }) && !models.any({ found => found.id == "drawn" })
+        assert find_saved_model("anthropic", "claude-new-9").is_some() && resolve_configured_model("claude-new-9", "").is_some()
+        let config = ProviderConfig {}
+        config.apply_model(model)
+        assert config.model_traits().level_value(ThinkingLevel.Max) is .Mapped("max") && config.api == ProviderApi.AnthropicMessages
+        let (again, _) = catalog_refreshed([], false)?
+        assert again.failures.is_empty() && catalog_saved() == saved
+        let (same, checked) = catalog_refreshed([catalog_reply("304 Not Modified", "")], true)?
+        assert same.failures.is_empty() && checked[0].contains("If-None-Match: \"v1\"\r\n") && configured_model("anthropic", "claude-new-9").is_some()
+    }
+}
+
+test "a catalog older than the built-in one, damaged or of another kind changes nothing" {
+    provide { LoginWireHost } {
+        std.sys.Fs.make_dir_all(auth_dir())?
+        for text in ["", "{", "[]", "{\"anthropic\":5}", "{\"anthropic\":{\"models\":{}}}", "{\"anthropic\":{\"models\":[$CATALOG_TEST_MODEL],\"lastModified\":5}}", "{\"anthropic\":{\"models\":[$CATALOG_TEST_MODEL]}}", "{\"radius\":{\"models\":[$CATALOG_TEST_MODEL],\"lastModified\":9999999999999}}"] {
+            std.sys.write_text(models_store_path(), text)?
+            assert configured_model("anthropic", "claude-new-9").is_none() && configured_model("anthropic", "claude-haiku-4-5").is_some()
+        }
+    }
+}
+
+test "a refused request is repeated, reported and keeps the saved models" {
+    provide { LoginWireHost } {
+        assert login_wire_store(Credential.api_key("anthropic", "key"))
+        let model = CATALOG_TEST_MODEL.replace("\"provider\":\"other\",", "")
+        std.sys.write_text(models_store_path(), "{\"anthropic\":{\"models\":[$model],\"lastModified\":9999999999999,\"etag\":\"e\"}}")?
+        let refusal = catalog_reply("503 Busy", "")
+        let (busy, asked) = catalog_refreshed([refusal.clone(), refusal.clone(), refusal.clone()], false)?
+        assert asked.len() == 3 && busy.failures.len() == 1 && busy.failures[0].message == "Model catalog request failed for anthropic: 503"
+        assert configured_model("anthropic", "claude-new-9").is_some()
+        let (gone, _) = catalog_refreshed([catalog_reply("404 Not Found", "")], true)?
+        assert gone.failures.is_empty() && configured_model("anthropic", "claude-new-9").is_none()
+        assert catalog_saved().contains("\"lastModified\": 0") && !catalog_saved().contains("etag")
+        let (broken, _) = catalog_refreshed([catalog_reply("200 OK", "<html>")], true)?
+        assert broken.failures[0].message == "Invalid model catalog for provider \"anthropic\""
+    }
+}
+
+test "the list of openrouter holds what the key may use, with its limits and prices" {
+    provide { LoginWireHost } {
+        assert login_wire_store(Credential.api_key("openrouter", "or-SECRET-key"))
+        let models = "[{\"id\":\"a/one\",\"api\":\"openai-completions\",\"contextWindow\":1000,\"maxTokens\":100,\"cost\":{\"input\":9,\"output\":9,\"cacheRead\":9,\"cacheWrite\":9}},{\"id\":\"a/two\"},{\"id\":\"p/image\",\"type\":\"image\"}]"
+        let own = r#"{"data":[{"id":"a/one","context_length":2000,"top_provider":{"context_length":null,"max_completion_tokens":300},"pricing":{"prompt":"0.0000025","completion":"-1","overrides":[{"min_prompt_tokens":50,"prompt":"0.000005"},{"min_prompt_tokens":60,"utc_start":1}]}}]}"#
+        let kept = allowed_models(models, own)?
+        assert kept == r#"[{"id":"a/one","api":"openai-completions","contextWindow":2000,"maxTokens":300,"cost":{"input":2.5,"output":0,"cacheRead":0,"cacheWrite":0,"tiers":[{"inputTokensAbove":50,"input":5.0,"output":0,"cacheRead":0,"cacheWrite":0}]}},{"id":"p/image","type":"image"}]"#
+        std.sys.write_text(models_store_path(), "{\"openrouter\":{\"models\":$kept,\"checkedAt\":1}}")?
+        let listed = available_models()
+        assert listed.len() == 1 && listed[0].id == "a/one" && listed[0].context_window == 2_000 && listed[0].provider == "openrouter"
+    }
+}

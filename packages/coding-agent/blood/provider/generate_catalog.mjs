@@ -593,6 +593,9 @@ lines.push("");
 
 writeFileSync(outputPath, lines.join("\n"), "utf8");
 
+const generatedAt = Date.parse(JSON.parse(readFileSync(join(dataDirectory, ".manifest.json"), "utf8")).generatedAt);
+if (!Number.isInteger(generatedAt)) throw new Error("The manifest of the model data names no time");
+
 const traitIndexes = new Map();
 const traitLines = [];
 const tierIndexes = new Map();
@@ -623,6 +626,9 @@ writeFileSync(
 	traitsPath,
 	[
 		"namespace pi_provider",
+		"",
+		"/// When the model data of this catalog was generated, in milliseconds since 1970.",
+		`priv const CATALOG_GENERATED_AT_MS: u64 = ${generatedAt}`,
 		"",
 		`priv const CATALOG_TRAITS: [str; ${traitIndexes.size}] = [`,
 		...[...traitIndexes.keys()].map((traits) => `    r#"${traits}"#,`),

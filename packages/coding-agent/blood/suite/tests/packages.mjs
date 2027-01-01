@@ -165,7 +165,7 @@ export const tests = {
 			if (typeof entry === "function") { entry(place.home); continue; }
 			const { args, offline } = Array.isArray(entry) ? { args: entry } : entry;
 			const { files: now, ...answer } = await step(t, place, args, offline);
-			const changed = Object.fromEntries([...new Set([...Object.keys(before), ...Object.keys(now)])].filter((file) => before[file] !== now[file]).map((file) => [file, now[file] ?? "gone"]));
+			const changed = Object.fromEntries([...new Set([...Object.keys(before), ...Object.keys(now)])].filter((file) => before[file] !== now[file] && !(now[file] === "{}" && /(auth|models-store)\.json$/.test(file))).map((file) => [file, now[file] ?? "gone"]));
 			t.same(`${index} ${args.join(" ")}`, { ...answer, changed });
 			before = now;
 		}

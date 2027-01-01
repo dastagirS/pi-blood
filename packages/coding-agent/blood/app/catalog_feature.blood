@@ -1,0 +1,146 @@
+namespace pi_coding_agent
+
+priv const CATALOGS_REFRESHING: str = "Refreshing model catalogs…"
+priv const CATALOGS_REFRESHED: str = "Model catalogs refreshed."
+priv const SHOWS_CACHED: str = "showing cached models."
+priv const SEARCHES_CACHED: str = "searching cached models."
+
+pub struct CatalogFeature {
+    priv lane: u64 = 0
+    priv is_running: bool = false
+    /// How the last refresh ended.
+    priv report: pi_provider.CatalogReport = pi_provider.CatalogReport {}
+    /// The name that `/model` was given and no known model has. It is looked up again after the refresh.
+    priv wanted: Option<str> = Option.None
+}
+
+priv struct CatalogJob {
+    external: Vec<pi_provider.ExternalProvider>
+    runtime_key: pi_provider.RuntimeKey
+}
+
+priv linear struct CatalogLane {
+    jobs: std.sync.Sink<CatalogJob>
+    done: std.sync.Shared<std.sync.Mutex<Vec<pi_provider.CatalogReport>>>
+}
+
+/// Runs `body` with a worker that asks for newer models meanwhile.
+@inline
+pub fn CodingApp.with_catalog_worker(mut app: CodingApp, body: (mut CodingApp) -> u8) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, tui_native.NativePlatform } {
+    let jobs = std.sync.Channel.new<CatalogJob>(1)
+    let done = std.sync.Shared.new_mutex<Vec<pi_provider.CatalogReport>>([])
+    app.catalog_feature.lane = match move std.hot.try_box_new<CatalogLane>(CatalogLane { jobs: jobs.sink(), done: done.share() }) {
+        Result.Ok(handle) => handle,
+        Result.Err(back) => {
+            release_catalog_lane(move back)
+            0
+        },
+    }
+    let stop = std.tasks.CancelSource.new()
+    let code: u8 = 0
+    scope {
+        let token = stop.token()
+        let worker = fork { refresh_queued_catalogs(jobs, done.share(), token) }
+        app.start_catalog_refresh()
+        code = body(mut app)
+        stop.cancel()
+        match move std.hot.try_box_take<CatalogLane>(app.catalog_feature.lane) {
+            Option.Some(lane) => release_catalog_lane(move lane),
+            Option.None => (),
+        }
+        app.catalog_feature.lane = 0
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move done)
+    code
+}
+
+priv fn release_catalog_lane(move lane: CatalogLane) {
+    let CatalogLane { jobs, done } = move lane
+    std.sync.Sink.release(move jobs)
+    std.sync.Shared.release_mutex(move done)
+}
+
+priv fn refresh_queued_catalogs(jobs: view std.sync.Channel<CatalogJob>, move done: std.sync.Shared<std.sync.Mutex<Vec<pi_provider.CatalogReport>>>, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let running = true
+    while running {
+        let next: Option<CatalogJob> = try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None }
+        match move next {
+            Option.Some(job) => {
+                let report = pi_provider.refresh_catalogs(job.external, job.runtime_key, pi_provider.CATALOG_ADDRESS, false, stop)
+                std.sync.Shared.with_mutex(done) { mut reports => reports.push(report) }
+            },
+            Option.None => running = false,
+        }
+    }
+    std.sync.Shared.release_mutex(move done)
+}
+
+/// Asks for newer models unless that is under way. Offline it ends at once, as in pi.
+pub fn CodingApp.start_catalog_refresh(mut app: CodingApp) needs { std.sys.Env } {
+    if app.catalog_feature.is_running { return }
+    app.catalog_feature.is_running = true
+    app.catalog_feature.report = pi_provider.CatalogReport {}
+    if std.sys.Env.var_non_empty(OFFLINE_VARIABLE).is_some() { return }
+    let job = CatalogJob { external: app.config.provider.external.clone(), runtime_key: app.config.provider.runtime_key.clone() }
+    let _ = std.hot.try_with_box_mut<CatalogLane, bool>(app.catalog_feature.lane) { mut lane => lane.jobs.try_send(job.clone()).is_ok() }
+}
+
+/// Takes the newer models once they are saved.
+pub fn CodingApp.poll_catalogs(mut app: CodingApp, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !app.catalog_feature.is_running { return }
+    let is_asking = app.catalog_feature.lane != 0 && std.sys.Env.var_non_empty(OFFLINE_VARIABLE).is_none()
+    if is_asking {
+        let reports = std.hot.try_with_box_mut<CatalogLane, Vec<pi_provider.CatalogReport>>(app.catalog_feature.lane) { mut lane =>
+            std.sync.Shared.try_with_mutex(lane.done) { mut items => std.mem.take(mut items) } ?? []
+        } ?? []
+        if reports.is_empty() { return }
+        app.catalog_feature.report = reports[reports.len() - 1].clone()
+    }
+    app.catalog_feature.is_running = false
+    if is_asking { app.chrome_feature.is_stale = true }
+    app.finish_catalog_refresh(now_ms)
+}
+
+priv fn CodingApp.failed_catalogs(app: view CodingApp) -> Vec<str> {
+    [failure.provider.clone() for failure in app.catalog_feature.report.failures]
+}
+
+/// What the model list says about the refresh: a status with its tone, and a problem.
+pub fn CodingApp.catalog_status(app: view CodingApp) -> (str, pi_coding_ui.UiTone, str) {
+    if app.catalog_feature.is_running { return (CATALOGS_REFRESHING, .Muted, "") }
+    if app.catalog_feature.report.is_timed_out { return ("", .Muted, "Model refresh timed out; $SHOWS_CACHED") }
+    let failed = app.failed_catalogs()
+    if failed.is_empty() { return (CATALOGS_REFRESHED, .Success, "") }
+    let names = if failed.len() == 1 { failed[0].clone() } else { "${failed.len()} model catalogs (${std.text.join(failed, ", ")})" }
+    ("", .Muted, "Could not refresh $names; $SHOWS_CACHED")
+}
+
+/// The line about the refresh in `/scoped-models`.
+pub fn CodingApp.scope_catalog_status(app: view CodingApp) -> (str, pi_coding_ui.UiTone) {
+    let (status, tone, problem) = app.catalog_status()
+    if problem.is_empty() { return (status, tone) }
+    (if app.catalog_feature.report.is_timed_out { problem } else { "Could not refresh ${std.text.join(app.failed_catalogs(), ", ")}; $SHOWS_CACHED" }, .Warning)
+}
+
+/// Looks for a model again once the catalogs are refreshed.
+pub fn CodingApp.look_up_later(mut app: CodingApp, name: str) needs { std.sys.Env } {
+    app.ui.show_status(CATALOGS_REFRESHING)
+    app.catalog_feature.wanted = Option.Some(name.clone())
+    app.start_catalog_refresh()
+}
+
+/// The name that waits for the refresh, with a warning when the refresh did not work.
+pub fn CodingApp.take_wanted_model(mut app: CodingApp) -> Option<str> {
+    let wanted = std.mem.take(mut app.catalog_feature.wanted)?
+    let failed = app.failed_catalogs()
+    if app.catalog_feature.report.is_timed_out {
+        app.ui.add_warning_message("Model refresh timed out; $SEARCHES_CACHED")
+    } else if !failed.is_empty() {
+        app.ui.add_warning_message("Could not refresh ${std.text.join(failed, ", ")}; $SEARCHES_CACHED")
+    }
+    Option.Some(wanted)
+}
